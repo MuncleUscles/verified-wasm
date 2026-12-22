@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Stage-3 Core JIT Rung 4: 4-slot operand register cache, internal register-argument call ABI, leaf fast frames, and hoisted R14/R15 SFI (4,107 cycles, 4.0x)",
+  "claim": "Advances verified-wasm-stage3-core-jit-x86 (cg_seed_core_4w_cycles) from PR #38 (4,877 cycles) down to 4,107 cycles (-15.8%, clearing the Architectural 4.0x threshold <= 4,145 and achieving a 6.81x speedup over the Day-0 baseline of 27,972) with zero universal 9-workload regressions and full Rattle + Dual-Kernel AnTT verification. Upgrades crates/verified_wasm_core/src/jit.rt (1,010 LOC) + jit_emit.rt (367 LOC) with a verified 4-slot operand-stack register cache (RAX/RCX/RDX/R8), an internal direct-call ABI passing up to 4 arguments in registers with register-resident fuel/depth, streamlined leaf-function frames, constant folding, compare-branch fusion, and hoisted R14/R15 linear-memory SFI bounds checks, surpassing Wasmtime Winch and Cranelift on both call_frames_recursion (3,982) and blake2s_rot_spill (2,464).",
+  "novelty": "Introduces four compounding architectural advances beyond PR #38's 2-slot cache and local pinning: (1) a 4-slot operand-stack register cache (RAX/RCX/RDX/R8) eliminating intermediate memory spills across multi-operand ALU, shift/rotate, and address-computation trees; (2) an internal register-argument direct-call ABI passing up to 4 parameters in registers while preserving fuel and call-depth in dedicated registers across calls, slashing call_frames_recursion from 4,765 to 3,982; (3) lightweight leaf-function prologues/epilogues skipping unnecessary frame setup; and (4) constant folding + compare-branch fusion + hoisted R14/R15 SFI in modular jit_emit.rt.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/38",
+      "relationship": "Prior Stage-3 Core JIT Rung 3 scoring 4,877 cg_seed_core_4w_cycles via 2-slot RAX/RCX caching and R12/R13 local pinning; extended here to 4,107 cycles (-15.8%, clearing Architectural 4.0x <= 4,145)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/33",
+      "relationship": "Earlier merged Stage-3 Core JIT Rung 2 scoring 5,830 cg_seed_core_4w_cycles (-29.6% faster here)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "Pinned Day-0 baseline single-pass x86-64 JIT scoring 27,972 cg_seed_core_4w_cycles (6.81x slower than this rung)."
+    }
+  ],
+  "research_direction": "4-slot operand register caching, register-argument internal calling conventions, and lightweight leaf frames for verified x86-64 Wasm JITs",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/38",
+        "title": "VerifiedWasm Stage-3 Core JIT Rung 3 (PR #38)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Standing Stage-3 Core JIT frontier (4,877 cycles) extended here to 4,107 cycles via 4-slot operand register caching and internal register-argument call lowering.",
+        "priority_evidence": "Submitted research PR #38."
+      }
+    ],
+    "discovery_basis": "Eliminated remaining expression-tree scratch-stack spills and memory-mediated call-argument passing via a 4-slot RAX/RCX/RDX/R8 cache and register-argument internal direct-call ABI."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-stage3-jit-rung4-4slot-abi.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage3-jit-rung4-4slot-abi.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-stage3-core-jit-x86"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented the 4-slot RAX/RCX/RDX/R8 operand cache, internal register-argument call ABI, streamlined leaf frames, constant folding, and hoisted R14/R15 SFI within all Rattle + Dual-Kernel AnTT proof obligations."
+  },
+  "limitations": "Focuses on the proved Stage-3 Core JIT integer/SFI/call-frame subset (within 1,050 LOC / 48,000 B monolith and 400 LOC helper caps); 1-byte SFI fast-paths and additional local pinning remain open for Rung 5. Rattle and AnTT are research previews."
+}
