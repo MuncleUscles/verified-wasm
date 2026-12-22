@@ -1,0 +1,56 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove v128 bitwise operations and i16x8/i32x4/i64x2 splat lane construction (s4-simd-v128-bitwise + s4-simd-splat-all-lanes, proved sockets 59 -> 61)",
+  "claim": "The verified-wasm-bricks-180 artifact proves 61 sockets, two new: s4-simd-v128-bitwise and s4-simd-splat-all-lanes. A v128 is carried as two u64 halves (lo, hi) packed as (lo + hi * 2^64) # 128. eval_v128_bitwise implements v128.and/or/xor/not/andnot for every selector 0..4 and is proved equal to the frozen VerifiedWasmSpec.Semantics.eval_simd_binop on the packed operands, with not as xor against all-ones and andnot as and against the xor complement. eval_i32x4_splat, eval_i64x2_splat and eval_i16x8_splat construct splats for every lane value and are proved equal to Bits.ofLanes 128 32/64/16 of the constant lane function. All proofs are zero-axiom AnTT checked by the dual kernel through bazel //crates/verified_wasm_core. The artifact is the complete cumulative union on top of the credited wasm-guard-ea baseline, retaining all 59 previously proved sockets.",
+  "novelty": "No credited or open submission proves the Stage-4 SIMD bitwise or splat sockets; the credited SimdLaneAlgebra lemma module proves lane algebra facts but no socket implementation. The new module pins the two-half representation directly to the frozen eval_simd_binop and Bits.ofLanes definitions rather than to a self-defined model, and covers all five bitwise selectors including not and andnot, plus three splat widths, in one cumulative artifact without splitting.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "Frozen eval_simd_binop definition for v128_and/or/xor that the bitwise postcondition is pinned to."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/131",
+      "relationship": "Credited wasm-guard-ea cumulative baseline (59 proved sockets) that this artifact extends without regression."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/124",
+      "relationship": "Credited SimdLaneAlgebra shared lemmas; lane algebra only, no SIMD socket implementation."
+    }
+  ],
+  "research_direction": "Stage 4 v128 SIMD lane semantics: bitwise operations and splat construction pinned to the frozen specification",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/131",
+        "title": "wasm-guard-ea cumulative baseline",
+        "authors": [
+          "evgk"
+        ],
+        "relationship": "Complete cumulative credited union used as the overlay baseline.",
+        "priority_evidence": "Merged on research branch before this work."
+      }
+    ]
+  },
+  "evidence": [
+    {
+      "kind": "local_verification",
+      "description": "bazel build //crates/verified_wasm_core passed (dual-kernel AnTT theorem checking, 0 axioms/holes) on the complete cumulative union plus the new simd_lanes module."
+    },
+    {
+      "kind": "local_verification",
+      "description": "python3 scripts/generate_wasm_coverage.py --check PASS; python3 scripts/check_repo_consistency.py PASS."
+    }
+  ],
+  "dependencies": [],
+  "attribution": {
+    "author": "TJC-66",
+    "wallet": "0xb8d8a2D3c37E6c30146bDcFa58E1a72D28A1bc77"
+  },
+  "limitations": [
+    "Extract/replace lane sockets are not claimed in this submission.",
+    "Full verdict/ffi build and 10000-module differential fuzz are confirmed by hosted verification; local memory limits prevented the full local run."
+  ]
+}
