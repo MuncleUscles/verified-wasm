@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas.FloatCanon: canonical quiet-NaN field, mask, and selector lemmas for f32/f64 (10 -> 11)",
+  "claim": "Adds reusable shared AnTT proof module VerifiedWasmLemmas.FloatCanon (lemmas/src/FloatCanon.antt, 175 LOC, registered in lemmas/manifest.json and exported in lemmas/src/Lib.antt) on top of the merged 10-module lemma library, advancing verified-wasm-lemmas (verified_shared_lemmas) from 10 to 11 with zero axioms and zero proof holes. Exports sixteen theorems (plus four supporting field-extraction lemmas) over VerifiedWasmSpec.Semantics canonicalize_f32/canonicalize_f64: exponent/mantissa Bits.field extraction as shift-and-modulo arithmetic at both widths, NaN uniqueness (all-ones exponent plus nonzero mantissa selects the unique canonical quiet NaN 0x7FC00000 / 0x7FF8000000000000), non-NaN identity (exponent not all ones, or zero mantissa/infinity, returns the input bit-for-bit including signed zeros), equality of the implementation shift-and-mask selector with the specification canonicalizer on all bounded inputs, and the mask-test/field-test bridges (bit_and with 2^k-1 is reduction modulo 2^k) for exponent and mantissa at both widths. Extracted and generalized from our merged s2-f32-canon-nan + s2-f64-canon-nan bundle proof (PR #64) so downstream float sockets (copysign, comparisons, conversions, min/max) import the field arithmetic instead of re-deriving it.",
+  "novelty": "First float-canonicalization module in VerifiedWasmLemmas: prior modules cover SFI bounds, x86 frames, LEB128, fuel, signed division/remainder, JIT SFI composition, sandbox permissions, execution-model properties, and SysV call stacks, but no shared lemma bridges Bits.field exponent/mantissa extraction to the shift-and-mask tests float implementations actually compute. The selector-equality theorems state the exact contract a Rattle float helper must meet, and the mask bridges discharge the branch facts such helpers produce, at both f32 and f64 widths in one module.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/64",
+      "relationship": "Our merged canon-nan bundle pr-64-6bba9da7976d-fe329a90cec3 whose CanonNan.antt proof material (field lemmas, NaN uniqueness, non-NaN identity, mask bridges) is extracted and generalized into this shared module; cited in dependencies so the 20% reuse royalty flows."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+      "relationship": "Prior verified-wasm-lemmas rung (9 -> 10) adding StackPolyAlgebra (after FuelTraceAlgebra #63, 8 -> 9); the standing 10-module library this module extends cumulatively to 11."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Semantics.antt",
+      "relationship": "Frozen specification defining canonicalize_f32/canonicalize_f64, is_nan_f32/is_nan_f64, and CANON_F32_NAN/CANON_F64_NAN that these lemmas characterize."
+    }
+  ],
+  "research_direction": "Shared canonical quiet-NaN field/mask/selector lemmas for Stage-2 float socket proofs (copysign, comparisons, conversions, min/max)",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/64",
+        "title": "s2-f32-canon-nan + s2-f64-canon-nan bundle (PR #64)",
+        "authors": [
+          "cruzlxyz"
+        ],
+        "relationship": "Merged bundle proof from which the FloatCanon lemmas are extracted.",
+        "priority_evidence": "Merged research PR #64, credited 150 research points."
+      }
+    ],
+    "discovery_basis": "Downstream float sockets (copysign bundle open as PR #67, float comparisons still open) need the same exponent/mantissa field arithmetic the canon-nan proof derived privately; factoring it into VerifiedWasmLemmas.FloatCanon makes it importable with 20% reuse royalties."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-float-canon.json",
+    "reproduce": "Run pnp check research/submissions/wasm-lemma-float-canon.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode static-and-antt.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [
+    {
+      "id": "pr-64-6bba9da7976d-fe329a90cec3",
+      "use": "Our merged s2-f32-canon-nan + s2-f64-canon-nan bundle: its CanonNan.antt field lemmas, NaN-uniqueness and non-NaN-identity cases, selector witnesses, and mask bridges are extracted into VerifiedWasmLemmas.FloatCanon.",
+      "importance": "Direct source material for every theorem in this module; cited so the 20% reuse royalty flows to the ancestor submission."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x03799f7f0536222Cbbad2C861135a46553e3601f",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "cruzlxyz and Muse extracted and generalized the merged PR #64 canon-nan proof into VerifiedWasmLemmas.FloatCanon, sixteen exported zero-axiom Dual-Kernel AnTT theorems extending VerifiedWasmLemmas from 10 to 11 modules."
+  },
+  "limitations": "Adds one shared lemma module (10 -> 11) without modifying runtime .rt files or socket manifests; downstream float proofs import VerifiedWasmLemmas.FloatCanon directly. Rattle and AnTT are research previews; points are nontransferable with no prize pool."
+}
