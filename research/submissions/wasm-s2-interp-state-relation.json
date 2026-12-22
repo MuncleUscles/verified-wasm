@@ -1,0 +1,93 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove that the live interpreter's locals, globals, operands and memory follow the frozen Store and Frame (four Stage 2 state sockets, 34 -> 41)",
+  "claim": "Proves the open sockets `s2-locals-frame`, `s2-parametric-ops`, `s2-globals-store` and `s2-mem-size-grow`. These four are the new work. The artifact goes from 34 to 41 proved sockets on the merged incumbent (#94), because it also carries three sockets that were proved before.\n\nCarried forward, not claimed: `s3-x86-enc-extend-cwd` (#75, `pr-75-b2c4f08d1d0a-b40f2b2218c0`), and `s2-f32-canon-nan` and `s2-f64-canon-nan` (#64, `pr-64-6bba9da7976d-fe329a90cec3`). Artifacts built in parallel had displaced them from the live tree. Their contracts, proof modules and manifest entries are unchanged. #64's edits to src/interp.rt were joined with the new dispatch by hand.\n\nOne relation, `HoldsState`, ties the live interpreter's untagged locals, globals, operands, memory and page limit to the frozen Store and Frame. It covers the operands below open blocks and leaves the slots of all callers fixed. Eleven live instruction steps and call entry are proved to preserve it:\n- `SimulatesStateOp`, for `nop`, `unreachable`, `drop`, `select`, `local.get`, `local.set`, `local.tee`, `global.get`, `global.set`, `memory.size` and `memory.grow`. For every related and typed state in which the frozen `check_instr` accepts the instruction, the frozen `exec_instr` goes on, the new states are related again, and the operands have the types that validation computed. The step traps only at `unreachable`, with the frozen trap. So the interpreter's `InvalidModule` answers never occur on such states.\n- `SimulatesCall`, for call entry. The arguments move from the operands to the locals, the declared locals start at the frozen default values, and the new frame is the one that the frozen `call` opens.\n\nThe functions that the manifest names have their own contracts against `exec_instr`: `local_get`, `exec_select`, `global_set` and `exec_memory_grow`. The last covers both outcomes: growth by zeroed pages with the old size as result, and refusal with -1 and memory unchanged, exactly when the frozen page limit says so.\n\nThe code is live. `exec_func_metered` in src/interp.rt calls one `step_*` function per instruction and `enter_call` for calls. The former inline arms are removed.",
+  "novelty": "To our knowledge this is the first relation in this repository between the state of the live interpreter and the frozen `Store` and `Frame`. Earlier interpreter sockets relate the operands and the result of one operation. The credited call-frame socket (#49) states the depth guard alone, #66 covers comparisons and the memory section, and #70 relates the validator's type stack, not run-time values.\n\nThe difficulty is that the two sides have different shapes. The frozen semantics keeps tagged values, a fresh operand list per block and one frame per call. The interpreter keeps 64-bit slots without tags in one operand stack and one locals arena for all calls. The relation forgets the tag with the frozen `encode_wasm_val64` and flattens the operands of open blocks. The types come back from the frozen checker.\n\n`HoldsState` and `HasTypes` can be taken as they are, before and after a step, by contracts for the interpreter's other instructions. `hypotheses_can_hold` gives a checked state that meets all hypotheses: non-empty slots of callers, an open block, two locals, a global, memory, and a page limit past 65536. `first_frame` shows that a frame with the arguments, zeroed locals and no operands is related to the frozen initial frame.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "The frozen `Store`, `Frame` and `exec_instr`, which are the other side of every statement. `check_instr` in Validation.antt supplies the typing hypothesis."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/X86JitSpec.antt",
+      "relationship": "Supplies `encode_wasm_val64` and `vals_match_types`, which the relation uses. That file relates the frozen store to the machine state of JIT code; here it is related to the interpreter's own data."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/66",
+      "relationship": "Credited record pr-66-aebfc0a05544-e7b4ae8e1a38: integer comparisons, memory limits and the memory section. Defines no relation on Store or Frame. Related, not imported."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/49",
+      "relationship": "Credited socket s2-call-frame-stack: the call depth guard. The live call arm still runs it before `enter_call`. Not imported by the proofs."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/70",
+      "relationship": "Credited record pr-70-425f5c3f05f5-1a5b0e34972a: the live validator agrees with `check_instr` on typing, including locals. The typing hypothesis here is the frozen check itself. Related, not imported."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/75",
+      "relationship": "Credited record pr-75-b2c4f08d1d0a-b40f2b2218c0. Its socket is carried forward. Not claimed here and not imported by the new proofs."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/64",
+      "relationship": "Credited record pr-64-6bba9da7976d-fe329a90cec3. Its two sockets are carried forward. Not claimed here and not imported by the new proofs."
+    },
+    {
+      "reference": "https://github.com/anthropics/rattle",
+      "relationship": "Rattle and AnTT, with the library lemmas on lists and machine words that the proofs use."
+    }
+  ],
+  "research_direction": "Stage 2 verified WebAssembly interpreter: simulation of the frozen small-step semantics by the live interpreter state",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/94",
+        "title": "VerifiedWasm cumulative 34-socket artifact (wasm-s3-sfi-guard-load32-store32)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The live bricks artifact that this one extends. Its 34 proved sockets are carried along.",
+        "priority_evidence": "Pull request #94 to the research branch, merged as 5652a9d on 22 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/75",
+        "title": "VerifiedWasm cumulative 30-socket artifact (wasm-x86-extend-cwd)",
+        "authors": [
+          "akwayi20"
+        ],
+        "relationship": "Source of the extend and cwd encoder socket, carried forward and not claimed.",
+        "priority_evidence": "Pull request #75 to the research branch, merged as e7b3566 on 22 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/64",
+        "title": "VerifiedWasm cumulative 20-socket artifact (wasm-canon-nan-bundle)",
+        "authors": [
+          "cruzlxyz"
+        ],
+        "relationship": "Source of the two canonical NaN sockets, carried forward and not claimed.",
+        "priority_evidence": "Pull request #64 to the research branch, merged as 01b643c on 22 Dec 2026."
+      }
+    ],
+    "discovery_basis": "The four sockets were OPEN_IMPL in bricks/manifest.json of the incumbent. The pull requests open on the research branch on 22 Dec 2026 were checked by title, and #52 and #103 by content: they prove memory loads and stores, not these sockets. #87, #96 and #101 are open lemma modules on `memory.grow` and `select`, not contracts of live functions. No search was made for similar relations in other verified interpreters."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s2-interp-state-relation.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. Code: src/state.rt and the `step_*` functions in src/interp.rt. Statements: specs/InterpState.antt. Proofs: the nine modules proofs/State*.antt, ending in StateLinks.antt and StateFrames.antt. All are in crates/verified_wasm_core."
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x8562799a4d8AC66F732fd47aF5c20018FF509f8F",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "Claude Code"
+    },
+    "contributions": "src/state.rt, the `step_*` functions and their use in src/interp.rt, the statements in specs/InterpState.antt and the nine proof modules proofs/State*.antt. Everything else in the artifact is carried from merged submissions, apart from module lists, the manifest and the joining of #64's and #75's edits with the current src/interp.rt and src/jit.rt. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "Not covered: the dispatch loop as a whole, fuel, the program counter against the frozen `rest_code`, block, branch and return instructions, and the return to a caller's frame. `first_frame` is a lemma about the initial frame and is not attached to `exec_func_metered`.\n\nThe steps assume a related state, values of the validated types, and that the frozen `check_instr` accepts the instruction on a stack without unknown types. That the live decoder and validator establish this for whole modules is not proved. The library instantiates only modules that its validator accepted. `SimulatesCall` assumes that the callee's parameter and local counts match the frozen function, and enough operands and call depth. It gives the relation for the new frame, not its typing.\n\nA v128 value has no slot, so states with one are outside the relation.\n\nAn index out of range: the frozen `local.set` and `global.set` do nothing, the interpreter traps. The frozen `global.set` also ignores mutability. Accepted code reaches neither case, because `check_instr` refuses it.\n\nThe interpreter no longer stores the number of locals per frame. The bound is now the end of the locals arena, which is the end of the running frame's locals in every related state. That the return path restores this is by truncation in the code, not by proof.\n\nThe manifest's equation for `select` has no frozen symbol. The contract is `MatchesSpecSelect`, stated on `exec_instr`; the lemma `as_written` proves that it implies that equation. `memory.grow` is proved without the manifest's bound of 4096 pages. Functions that allocate are not marked total.\n\nThe equivalence is with the frozen subset specification, a research preview, not with the W3C text."
+}

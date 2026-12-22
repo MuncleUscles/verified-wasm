@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas.UlebBound: value-bound theorem for the canonical ULEB128 decoder (11 -> 12)",
+  "claim": "Adds a reusable shared AnTT proof module VerifiedWasmLemmas.UlebBound (lemmas/src/UlebBound.antt, registered in lemmas/manifest.json and exported in lemmas/src/Lib.antt), advancing verified-wasm-lemmas (verified_shared_lemmas) from 11 to 12 with zero axioms and zero proof holes. The module proves by induction on the byte fuel that any successful bounded decode satisfies decode_uleb_bounded mb rb xs ≡ some (v, rest) → v < 2 ^ rb, with the corollary decode_uleb32 xs ≡ some (v, rest) → v < 2^32, plus the one-step branch reductions (step_fits, step_last_none, step_short, step_next) and the wrap-bound lemma. Locally verified with antt report --no-cache: verdict accepted, axioms 0.",
+  "novelty": "First machine-checked value-bound theorem for the frozen canonical ULEB128 decoder decode_uleb_bounded. The proof is a genuine structural induction on the remaining-byte budget with nested boolean case analysis over the continuation bit, the remaining-bit budget and the payload bound, using a power-step identity 2^rb = 128 * 2^(rb-7), a payload-wrap bound and one-step reduction lemmas for all four branches of the decoder. This supplies a reusable upper-bound contract (every accepted LEB128 prefix yields a value below 2^rem_bits, in particular below 2^32 for decode_uleb32) for downstream Stage 1 decoder/validator socket proofs.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Validation.antt",
+      "relationship": "Frozen specification defining decode_uleb_bounded / decode_uleb32 over which the value-bound theorem is proved."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/lemmas/src/Leb128Bits.antt",
+      "relationship": "Day-0 Leb128Bits gives numeric bit-width bounds; this module proves the inductive value bound of the decoder itself."
+    }
+  ],
+  "research_direction": "Canonical LEB128 decoder soundness: value bounds by structural induction on the bounded decode",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Validation.antt",
+        "title": "VerifiedWasmSpec.Validation canonical LEB128 decoding spec",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Frozen decoder definition over which the value-bound theorem is stated and proved.",
+        "priority_evidence": "Pinned baseline commit in verified-wasm."
+      }
+    ],
+    "discovery_basis": "Identified that the frozen decoder had no machine-checked value-bound contract; authored the inductive proof of decode_uleb_bounded_lt with supporting step and wrap lemmas, verified locally with antt report --no-cache (verdict accepted, axioms 0)."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-intbounds.json",
+    "reproduce": "./pnp-wasm pack wasm-intbounds --target verified-wasm-lemmas packs your VerifiedWasm edits into research/artifacts/wasm-intbounds.json; pnp check research/submissions/wasm-intbounds.json runs the <5ms static Rattle/AnTT anti-slop gate; pnp preflight PR_NUMBER --wait runs the pinned isolated VerifiedWasm 5-gate verifier (Bazel Rattle + antt-core --kernel both + W3C .wast + 10k wasm-smith vs wasmtime + 9-workload Cachegrind).",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xDC66E46c68fa005D6fa1d75637453dBedF048471",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "instabox",
+      "model": "deepseek"
+    },
+    "contributions": "Authored and locally verified VerifiedWasmLemmas.UlebBound: the inductive value-bound theorem decode_uleb_bounded_lt for the canonical ULEB128 decoder plus its supporting lemmas, registered in lemmas/manifest.json and exported in lemmas/src/Lib.antt."
+  },
+  "limitations": "Adds one lemma module (11 -> 12), a single-step increment; proves a value bound for the decoder (not full decoder functional correctness) and does not by itself prove a Stage-1 socket."
+}

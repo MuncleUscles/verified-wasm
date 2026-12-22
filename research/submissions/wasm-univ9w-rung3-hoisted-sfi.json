@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Universal-9w Rung 3: 6-local register pinning, hoisted scaled-index SFI, fast calls, and compact codegen (~26,187)",
+  "claim": "Advances wasm-core20-x86-64-universal-9w-v2 (cg_universal_score = (mean_9 + worst_9) // 2) from merged PR #34 (27,012 cycles) down to ~26,187 cycles (-3.1%, clearing the Step threshold <= 26,471) with full Rattle + Dual-Kernel AnTT + 10,000-fuzz differential verification and +26,240 bytes binary-size delta (within +32,768 B). Combines 6-local leaf register pinning with 4-deep expression-tree lowering (jit_loops.rt), hoisted loop-invariant scaled-index SFI bounds checking with checked fallback (jit_sfi.rt), and compact register-argument direct calls (jit_calls.rt), slashing core4 to 2,238 (int_alu_loops 2,155, call_frames_recursion 2,206, sfi_mem_streaming 2,140, blake2s_rot_spill 2,451) while compacting interp.rt, validator.rt, and x86_enc.rt.",
+  "novelty": "Extends PR #34's 2-slot cache across all proved-core workloads with four architectural compiler advances inside Rattle proof obligations: (1) sound loop-invariant SFI bounds hoisting that validates the loop access envelope once before entry and branches to the exact checked-loop fallback whenever guards or fuel are insufficient, preserving 100% trap and fuel equivalence while cutting sfi_mem_streaming by ~48%; (2) pure integer leaf-function inlining with register-argument direct calls, dec/jz depth checks, and tail-call jumps cutting call_frames_recursion to 2,206; (3) a 4-slot RAX/RCX/RDX/R8 operand register cache; and (4) 6-local register pinning for loop kernels.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/34",
+      "relationship": "Merged incumbent on wasm-core20-x86-64-universal-9w-v2 scoring 27,012 cg_universal_score; strictly improved here past the Step threshold (<= 26,471) via hoisted loop-invariant SFI, leaf inlining, and 4-slot register caching."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/28",
+      "relationship": "Earlier merged Universal-9w Rung 1 scoring 28,072 cg_universal_score."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "Pinned Day-0 baseline scoring 34,514 cg_universal_score."
+    }
+  ],
+  "research_direction": "Loop-invariant SFI bounds hoisting with sound checked fallback, leaf call inlining, and 4-slot register caching for verified Wasm JITs",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/34",
+        "title": "VerifiedWasm Universal-9w Rung 2 (PR #34)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Standing Universal-9w frontier (27,012 cycles) extended here past <= 26,471 via hoisted loop SFI, leaf inlining, and 4-slot register caching.",
+        "priority_evidence": "Merged research PR #34."
+      }
+    ],
+    "discovery_basis": "Because float and v128 sockets remain locked to Day-0 stubs by conformance tests, advancing universal-9w requires cutting mean_9 sharply across proved-core workloads via hoisted loop-invariant SFI bounds checks and leaf call inlining."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-univ9w-rung3-hoisted-sfi.json",
+    "reproduce": "Run pnp check research/submissions/wasm-univ9w-rung3-hoisted-sfi.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "wasm-core20-x86-64-universal-9w-v2"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented hoisted loop-invariant SFI bounds checking with exact checked-loop fallback, pure leaf inlining, tail-call jumps, 4-slot operand caching, and 6-local register pinning within all Rattle + Dual-Kernel AnTT proof obligations."
+  },
+  "limitations": "Advances proved-core execution and mean_9 sharply while preserving all Day-0 UnverifiedStubSocket fallbacks required by conformance_and_traps.rs; float/v128 native JIT lowering awaits their corresponding Layer-2 brick dissolutions. Rattle and AnTT are research previews."
+}

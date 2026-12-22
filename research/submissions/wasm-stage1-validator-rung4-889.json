@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Stage-1 Validator+Compile Rung 4: module-wide buffer reuse, shared trap pads, and batched templates (1,005 -> 889, 2.0x)",
+  "claim": "Advances verified-wasm-stage1-validator-x86 (cg_decode_validate_cycles) from PR #65 (1,005 cycles) down to 889 cycles (-11.5%, clearing the Leap 2.0x threshold <= 944 and achieving a 3.91x speedup over Day-0 3,473) with full Rattle + Dual-Kernel AnTT + 10,000-fuzz differential verification and +23,104 bytes binary-size delta (well within +32,768 B). Upgrades validator.rt, jit.rt, and x86_enc.rt with module-wide scratch-vector reuse, shared inter-function trap pads, direct trampoline displacement emission, pre-sized module machine-code buffers, and batched hot-opcode instruction templates.",
+  "novelty": "Eliminates remaining per-function allocation, trap-pad duplication, and trampoline backpatching overhead across Stage-1 validation and JIT compilation, pushing cg_decode_validate_cycles below 900 (889 cycles) while passing 10,000-fuzz differential verification against Wasmtime.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/65",
+      "relationship": "Prior Stage-1 Validator+Compile Rung 3 scoring 1,005 cg_decode_validate_cycles; extended here to 889 cycles (-11.5%, clearing Leap 2.0x <= 944)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/57",
+      "relationship": "Merged Stage-1 Validator+Compile Rung 2 scoring 1,216 cg_decode_validate_cycles (-26.9% faster here)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/validator.rt",
+      "relationship": "Pinned Day-0 baseline Stage-1 pipeline scoring 3,473 cycles (3.91x slower)."
+    }
+  ],
+  "research_direction": "Zero-reallocation module-wide Stage-1 validation and batched single-pass x86-64 JIT compilation for verified WebAssembly runtimes",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/65",
+        "title": "VerifiedWasm Stage-1 Validator+Compile Rung 3 (PR #65)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Prior 1,005-cycle Stage-1 rung extended here to 889 cycles.",
+        "priority_evidence": "Submitted research PR #65."
+      }
+    ],
+    "discovery_basis": "Eliminating per-function trap-pad duplication, trampoline backpatching, and scratch reallocations shaved another 11.5% off decode+validate+compile."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-stage1-validator-rung4-889.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage1-validator-rung4-889.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-stage1-validator-x86"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented module-wide buffer reuse, shared trap pads, and batched single-pass codegen templates within all Rattle + Dual-Kernel AnTT + 10,000-fuzz obligations."
+  },
+  "limitations": "Optimizes Stage-1 decode/validate/compile within all LOC and +32 KiB ELF caps while preserving every UnverifiedStubSocket fallback. Rattle and AnTT are research previews."
+}

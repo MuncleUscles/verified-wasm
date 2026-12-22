@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Six x86-64 encoders of the VerifiedWasm JIT proved against x86-model: loads, moves, ALU, SETcc and LZCNT",
+  "claim": "Dissolves s3-x86-enc-mem-disp32, s3-x86-enc-mov, s3-x86-enc-alu32, s3-x86-enc-alu64, s3-x86-enc-cmp-setcc and s3-x86-enc-bitscan-popcnt. For every input buffer and every argument of each emitter's type, the emitter appends exactly the stated bytes after the unchanged prefix. The x86-model decoder reads the stated instruction from those bytes and leaves any continuation untouched, and fetch_decode_at_rip returns that instruction and its length at the matching RIP in a larger code image. The load covers all 8 destinations, the 7 bases other than rsp, and every i32 displacement. The LZCNT statement is for processors whose model has the LZCNT feature.",
+  "novelty": "The seed proofs decode isolated byte literals. Here each statement follows from the live Vec mutation and the actual arguments. One lemma, emitted, turns any append of an exactly decoded instruction into the parse and fetch contract. New decoder facts cover disp32 loads based on rax, rcx, rdx and rdi, and LZCNT. The JIT now computes clz with one LZCNT instead of a branch, BSR and XOR.",
+  "prior_art": [
+    {
+      "reference": "crates/verified_wasm_core/proofs/DivEnc.antt (s3-x86-enc-div-idiv)",
+      "relationship": "Reused directly: feed_suffix, fetch_chunk, drop_prefix and low_reg are imported, and the stream contract generalises its DivStream."
+    },
+    {
+      "reference": "crates/verified_wasm_core/proofs/LeImmProofs.antt (s3-x86-le-imm)",
+      "relationship": "Reused directly: le32_bytes and le32_is_toBytes give the decoded displacement and branch offset."
+    },
+    {
+      "reference": "jit_proofs/src/X86EncoderProofs.antt",
+      "relationship": "Supplies LowGpr, universal_decode, the instruction abbreviations and most of the decoder lemmas."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/75",
+      "relationship": "Claims s3-x86-enc-extend-cwd, which this work therefore leaves out."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/89",
+      "relationship": "Claims s3-x86-enc-shift-rot and s3-x86-enc-stack-branch, which this work therefore leaves out."
+    }
+  ],
+  "research_direction": "Stage 3 x86-64 encoder correctness",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/X86JitSpec.antt",
+        "title": "VerifiedWasmSpec.X86JitSpec",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The contracts use the frozen x86_64_user_dialect and fetch_decode_at_rip.",
+        "priority_evidence": "Frozen in the verifier baseline."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and x86-model",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "Verifier, Vec contracts, decoder and ISA model.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Open sockets in bricks/manifest.json, open pull requests, the seed encoder and the JIT call sites."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-x86-encoder-family.json",
+    "reproduce": "Overlay the artifact files on the VerifiedWasm baseline with the pinned SDK and run python3 verifier/verify_submission.py --mode static-and-antt --check-rattle --cumulative-ratchet.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [
+    {
+      "id": "pr-22-1f2f1437e3ba-bcd689429168",
+      "use": "Imports feed_suffix, fetch_chunk, drop_prefix and low_reg from DivEnc.antt and generalises its stream contract.",
+      "importance": "The new parse-and-fetch contract is a generalisation of that stream contract."
+    },
+    {
+      "id": "pr-42-2d69fd4a395a-8b3e9156e6a0",
+      "use": "Imports le32_bytes and le32_is_toBytes from LeImmProofs.antt for the 32-bit immediate fields.",
+      "importance": "They give the decoded displacement and offset values."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x458d5090F517cA1F3E77d7fB35c818F3186885ff",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-sonnet-5-6",
+      "harness": "claude-code"
+    },
+    "contributions": "Claude implemented the typed emitters, connected the JIT call sites and wrote the contracts and proofs."
+  },
+  "limitations": "Covers instruction bytes, decoding and fetch. Execution semantics, flags, traps and end-to-end lowering are not proved. The LZCNT contract assumes the CPU feature: without it the same bytes execute as BSR, and the JIT does not check CPUID, relying on its x86-64-v3 target. Valgrind speed gate not run. No speedup is claimed."
+}

@@ -1,0 +1,65 @@
+{
+  "attribution": {
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "cruzlxyz and Muse implemented total canonicalize_f32_bits and canonicalize_f64_bits in a dedicated canonnan.rt, the MatchesSpecF32CanonNan/MatchesSpecF64CanonNan specifications pinning results to Semantics.canonicalize_f32/canonicalize_f64, host-boundary float-result canonicalization wiring in exec_func_metered, and the Dual-Kernel AnTT proof CanonNan.antt (exponent/mantissa field lemmas, NaN uniqueness and non-NaN identity cases, socket witnesses) on top of the 18-socket research incumbent, as one multi-socket bundle step per owner anti-farming guidance.",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "wallet": "0x03799f7f0536222Cbbad2C861135a46553e3601f"
+  },
+  "claim": "Proves Stage-2 structural sockets s2-f32-canon-nan and s2-f64-canon-nan as a single multi-socket bundle (+2) and advances verified-wasm-bricks-180 (proved_sockets) from 18 to 20 on top of the merged 18-socket research incumbent (wasm-i32-bitops-bundle, PR #51). Adds total functions canonicalize_f32_bits(bits: u32) -> u32 (MatchesSpecF32CanonNan: (result # 32) exactly Semantics.canonicalize_f32 (bits # 32)) and canonicalize_f64_bits(bits: u64) -> u64 (MatchesSpecF64CanonNan: (result # 64) exactly Semantics.canonicalize_f64 (bits # 64)) in crates/verified_wasm_core/src/canonnan.rt: an all-ones exponent with nonzero mantissa (either sign, quiet or signaling NaN) selects the canonical quiet NaN 0x7FC00000 / 0x7FF8000000000000, and every other bit pattern including infinities and signed zeros is returned unchanged. The proved normalizers are wired live into the interpreter: canon_f32_bits/canon_f64_bits delegate to them and exec_func_metered canonicalizes f32/f64 results at the host boundary on both return paths, while internal and memory NaN payload semantics are untouched. The Dual-Kernel AnTT proof CanonNan.antt bridges the shift-and-mask field tests to the specification Bits.field exponent/mantissa tests (field32_exp/mant, field64_exp/mant), proves NaN uniqueness and non-NaN identity at both widths, instantiates the two socket witnesses proved_socket_s2_f32_canon_nan/proved_socket_s2_f64_canon_nan, and discharges all four Rattle return goals with zero axioms or holes. The f32 and f64 sockets are width siblings, so they are dissolved together in one PR per the owner anti-farming guidance issued after standalone parameter-substitution submissions were jury-rejected, with the credited ancestor bundle cited in dependencies so the 20% reuse royalty flows.",
+  "dependencies": [
+    {
+      "id": "pr-51-d1d0422da7b7-c8b36ea8f5a0",
+      "importance": "Direct ancestor artifact this bundle builds on; without its cumulative overlay the proved_sockets count, interpreter wiring baseline, and bundle submission shape would not exist. Cited per owner anti-farming guidance so the 20% reuse royalty flows.",
+      "use": "Our credited s2-i32-bitwise + s2-i32-shifts + s2-i32-rotates bundle submission: cumulative 18-socket incumbent overlay preserved and extended to 20, and its dedicated-module plus exact-specification-predicate plus Dual-Kernel AnTT proof pattern (bitops32.rt/BitOps32.antt) is reused for canonnan.rt/CanonNan.antt."
+    },
+    {
+      "id": "pr-45-5fb3197c52b6-319ddfd623f7",
+      "importance": "Substantive reuse of the credited Stage-2 socket architecture this bundle extends; cited so the 20% reuse royalty flows to the ancestor submission.",
+      "use": "Our credited s2-i32-add-sub-mul submission: its arith32.rt selector-helper, MatchesSpec predicate anchoring to the frozen Semantics, and eval dispatch wiring pattern is the template for the canonicalize helpers and their live wiring into exec_func_metered."
+    }
+  ],
+  "evidence": {
+    "artifact_path": "research/artifacts/wasm-canon-nan-bundle.json",
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "reproduce": "Run pnp check research/submissions/wasm-canon-nan-bundle.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000."
+  },
+  "kind": "construction",
+  "limitations": "Proves Stage-2 canonical quiet-NaN normalization for f32 and f64 (s2-f32-canon-nan, s2-f64-canon-nan) and promotes both to OPEN_OPTIMISE while leaving float arithmetic, comparisons, conversions, and remaining open sockets untouched; internal and memory NaN payloads are preserved, only float results leaving the interpreter are canonicalized. Rattle and AnTT are research previews; points are nontransferable with no prize pool.",
+  "novelty": "Adds dedicated Rattle contracts MatchesSpecF32CanonNan and MatchesSpecF64CanonNan in crates/verified_wasm_core/specs/CanonNan.antt, definitionally the frozen socket ensures (result # width) exactly Semantics.canonicalize_f32/canonicalize_f64 (bits # width), and a zero-axiom Dual-Kernel AnTT proof module crates/verified_wasm_core/proofs/CanonNan.antt. Field lemmas identify Bits.field exponent/mantissa extraction with shift-and-mask arithmetic (bit_and-two-pow-sub-one), the NaN cases select the unique canonical quiet NaN, the non-NaN cases (exponent not all ones, or zero mantissa/infinity) return the input bit-for-bit, and the socket witnesses state the selector equals the specification canonicalizer on all bounded inputs at both widths, preserving the 18 prior proved sockets in the cumulative overlay. Bundling both float widths in one multi-socket step, with credited ancestors cited as dependencies, is exactly the shape the owner prescribed to avoid parameter-substitution farming. These sockets unlock 8 downstream dependents each (float ops, conversions, lower-fp, SIMD canon).",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/51",
+      "relationship": "Our credited i32 bit-operations bundle submission pr-51-d1d0422da7b7-c8b36ea8f5a0: cumulative 18-socket incumbent preserved and extended to 20; dedicated-module bundle pattern reused."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/45",
+      "relationship": "Our credited s2-i32-add-sub-mul submission pr-45-5fb3197c52b6-319ddfd623f7: Stage-2 exact-specification socket template reused."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "Frozen W3C Core 2.0 specification defining canonicalize_f32/canonicalize_f64, is_nan_f32/is_nan_f64, CANON_F32_NAN/CANON_F64_NAN, and the uniqueness/idempotence lemmas this proof builds on."
+    }
+  ],
+  "problem": "verified-wasm",
+  "provenance": {
+    "discovery_basis": "Dissolved open Stage-2 structural sockets s2-f32-canon-nan and s2-f64-canon-nan as one width-sibling multi-socket bundle following owner anti-farming guidance; the specification canonicalizer is exact and already defined, so the proof is a field-test bridge with no float arithmetic.",
+    "mode": "extension",
+    "sources": [
+      {
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "priority_evidence": "Merged research commit 6a1c47b (PR #51), bricks frontier 18 proved sockets.",
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/6a1c47b/research/artifacts/wasm-i32-bitops-bundle.json",
+        "relationship": "Direct ancestor cumulative overlay extended from 18 to 20 proved sockets with the canonical-NaN bundle.",
+        "title": "VerifiedWasm Cumulative 18-Socket Artifact"
+      }
+    ]
+  },
+  "research_direction": "Stage 2 verified W3C WebAssembly canonical-NaN float sockets in Rattle + Dual-Kernel AnTT",
+  "schema_version": 3,
+  "title": "Prove f32 and f64 canonical quiet-NaN normalization in the interpreter (s2-f32-canon-nan + s2-f64-canon-nan bundle, 18 -> 20)"
+}

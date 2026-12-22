@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the validator's typing of integer ALU, constant, local and memory instructions (s1-typecheck-alu-locals + s1-typecheck-memory, 23 -> 25)",
+  "claim": "Proves the open sockets `s1-typecheck-alu-locals` and `s1-typecheck-memory`, proved_sockets 23 -> 25 on the merged 23-socket incumbent (#66).\n\n`check_alu_or_local` and `check_mem_instr` in src/typecheck.rt have the manifest's signatures, no precondition, and ensure `SoundAluLocalTyping` and `SoundMemTyping`. The manifest gives only the names of these predicates; specs/Typecheck.antt defines them. They state that the frozen `check_instr C i before` equals `some after` if the result is true and `none` if it is false. Here `before` and `after` are the frozen states that the live stack represents before and after the call, and `C` is any frozen context with the same locals (for memory: with a memory exactly when the live one has one). So a covered instruction is accepted exactly when the frozen rule accepts it, and the resulting stack is the one that the rule gives. Any other instruction is refused.\n\nCovered by the first socket: i32/i64/f32/f64.const, every i32 and i64 unary, binary, comparison and eqz instruction of the frozen syntax, i32.wrap_i64, i64.extend_i32_s/u, local.get/set/tee.\n\n`check_mem_instr` is proved equivalent to the frozen `check_instr` for every load and store the specification allows, including f32/f64, plus `memory.size` and `memory.grow`: 14 loads and 9 stores with their alignment limits. The lemmas `every_load` and `every_store` prove that no load or store that the frozen `width_valid_for` allows is left out. The frozen syntax also has signed narrow stores, for which WebAssembly has no opcode; `every_store` maps them to the unsigned form, which has the same alignment limit.\n\n`validate_one_func` calls `check_alu_or_local` for all opcodes of the first socket and `check_mem_instr` for all integer loads and stores, memory.size and memory.grow, in place of its former inline checks. Float memory opcodes still stop at the existing float-decoder stub, so the live validator does not reach the proved float forms yet: it always passes `float: false`.",
+  "novelty": "These are the first typing sockets proved in this repository. The validator keeps one operand stack for all nested frames, with its top last and a mark for operands of unknown type. The frozen `StackState` belongs to one frame, has its top first and has no such mark. The relation `Represents` connects the two, including in unreachable code. The contracts hold for every value of the live stack, so no invariant is assumed, and `hypotheses_hold` proves that the hypotheses can always be satisfied.\n\n`pop_type` and `push_type` are proved against `pop_one` and `push_list`, and lifted to the frozen `step_sig` for the signatures [a] -> [b], [a a] -> [b] and [i32 a] -> []. The lemmas `to_steps`, `from_steps`, `step_one`, `step_two` and `step_refused` do not mention particular opcodes. They should be reusable for the control typing and module validator sockets, which remain open.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Validation.antt",
+      "relationship": "The frozen typing rules `check_instr`, `step_sig`, `pop_one` and `push_list` that the proved statements refer to."
+    },
+    {
+      "reference": "W3C WebAssembly Core Specification 2.0, section 3.3 and the appendix on the validation algorithm",
+      "relationship": "Source of the typing rules and of the method that the live validator uses: one operand stack, control frames, and unknown operand types in unreachable code."
+    },
+    {
+      "reference": "Conrad Watt, Mechanising and Verifying the WebAssembly Specification, CPP 2018",
+      "relationship": "Earlier mechanised work in Isabelle that includes a verified type checker for WebAssembly. No code or proof is taken from it. This work proves the Rattle validator of this repository against its own frozen AnTT specification."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+      "relationship": "Credited start section proof. Its lemma `not_ble` is imported here; see dependencies."
+    }
+  ],
+  "research_direction": "Stage 1 verified WebAssembly validation: exact correspondence of the live type checker with the frozen typing rules",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/66",
+        "title": "VerifiedWasm cumulative 23-socket artifact (wasm-memory-limits-and-comparisons)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The live bricks artifact that this one extends from 23 to 25 proved sockets. Its files are carried along; the typing proofs do not use the memory section or comparison lemmas that it added.",
+        "priority_evidence": "Merged on the research branch as 85ed372 on 22 Dec 2026."
+      }
+    ],
+    "discovery_basis": "Both sockets were OPEN_IMPL in bricks/manifest.json of the merged incumbent. The titles of the pull requests open on the research branch on 22 Dec 2026 name neither. No search was made for Rattle or AnTT proofs of WebAssembly validators outside this repository."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s1-typecheck-alu-locals-memory.json",
+    "ratchet": "verified-wasm-bricks-180",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. Code: src/typecheck.rt, called from src/validator.rt. Contracts: specs/Typecheck.antt. Proofs: proofs/Typecheck.antt, proofs/TypecheckMem.antt and proofs/TypecheckModel.antt, all in crates/verified_wasm_core."
+  },
+  "dependencies": [
+    {
+      "id": "pr-8-2ceca27efe4d-c500f3fe97ae",
+      "use": "proofs/TypecheckMem.antt imports the lemma `not_ble` from proofs/StartSection.antt: if b < a then the Boolean test a <= b is false.",
+      "importance": "It turns the live comparison of the alignment exponent into the frozen Boolean test in the two goals where a load or a store is refused for its alignment. It is a small lemma, and the only one taken from an earlier submission."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x8562799a4d8AC66F732fd47aF5c20018FF509f8F",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "Claude Code"
+    },
+    "contributions": "The two checkers and their helpers in src/typecheck.rt, their use in src/validator.rt, `#[total]` on `ValType` in src/types.rt so that its derived equality is proved total, the contracts in specs/Typecheck.antt and the proofs in proofs/Typecheck.antt, TypecheckMem.antt and TypecheckModel.antt. Everything else in the artifact is carried unchanged from merged submissions, apart from module lists and the manifest. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "The equivalence is with the frozen subset specification of this repository, not with the W3C text. The frozen record `Stage1OpcodeTypecheckSocket` ranges over all instructions; no inhabitant of it is built, and its equation is proved for the live code on the instructions of the two sockets only.\n\nNot proved: that `enter_frame` in validator.rt copies the innermost control frame's height and unreachable flag into the checked stack and is called wherever they change; the decoding of opcodes, memargs and constants; `max_stack`; the choice of error code; validation of whole functions. The old and the new validator were compared on 20,000,000 random modules (321,799 accepted), with floats on and off, without a difference in verdict or error code. The run includes 45,452 float stub and 212,647 floats-disabled results. The JIT code of 20,000 accepted modules was identical.\n\nNot covered: control, calls, drop, select, nop, globals, float arithmetic, SIMD. The theorem for memory instructions covers f32 and f64 loads and stores, but the live validator does not use it for them: it refuses these opcodes before typing, as disabled floats or with the existing float-decoder stub error.\n\nSpeed was measured on three modules in executed instructions, before the float forms were added to `check_mem_instr`: the proved checkers alone cost 2 to 4 percent, and with a preallocated `ops` vector validation takes 3 to 5 percent fewer instructions than before. This is not claimed as a speed record. Rattle and AnTT are research previews."
+}

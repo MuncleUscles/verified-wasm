@@ -1,0 +1,73 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the JIT lowering of integer division and remainder on the x86 model (s3-lower-i32-div-s + rem-s + div-u-rem-u, s3-lower-i64-div-rem, 25 -> 29)",
+  "claim": "Proves the open sockets `s3-lower-i32-div-s`, `s3-lower-i32-rem-s`, `s3-lower-i32-div-u-rem-u` and `s3-lower-i64-div-rem`, proved_sockets 25 -> 29 on the merged 25-socket incumbent (#70).\n\nThe four functions in src/jit_divrem.rt have the manifest's signatures and precondition. Their contracts speak about the bytes they append to the code buffer, run on x86-model. Start with the left operand in RAX, the right one in RCX and RIP at the first appended byte. The code may be placed after any code of the length already emitted and before any other code. The recorded rel32 fields are linked to trap exits. The exits may be any offsets from the end of the chunk to the end of the image, below 2^31. Then for all operands:\n- If the frozen `exec_instr` gives a value, every finishing run is at the end of the chunk with that value in RAX (i32 results zero-extended).\n- If it traps, every finishing run is at the exit recorded for that trap, with RAX as on entry.\n- A finishing run exists and no run faults, so none raises #DE. This includes INT_MIN / -1, where `div_s` leaves through the overflow exit, and INT_MIN rem -1, where `rem_s` gives 0.\n- Memory and all general registers except RAX and RDX are unchanged, and every memory access stays in the sandbox.\n\nNo run, trace or access list is supplied by the proof: the statement quantifies over all executions through the frozen `SimulatesChunkOnModel`. The contracts also say that earlier code and trap records are kept and that `sp` changes as the interpreter's operand stack does.\n\nThe functions are live. `compile_internal_func` in src/jit.rt calls them for all eight operators in both widths, in place of its former inline code. The code emitted for a set of test modules that covers the eight operators is byte-identical before and after this change.",
+  "novelty": "To our knowledge these are the first `s3-lower-*` sockets proved in this repository. Earlier simulation proofs on main (jit_proofs: LoweringProofs, LogicalOps, Multiply, CountCL, SignedShift32, RelativeJump) treat byte sequences of one or two instructions given in the proof, and verifier/nonvacuity/AddFuncWitness.antt treats one fixed function that adds two parameters. Here the bytes are those that the live emitter appends to its buffer, at any offset, and the chunks have conditional branches, a jump over the divide, two kinds of trap exit and displacement fields that are linked later.\n\nThe arithmetic part connects the divider of x86-model, which works on sign and magnitude in double width and raises #DE on overflow, to the W3C quotient and remainder at both widths, and shows that the guards exclude every faulting input.\n\nParts that other lowering sockets can use: `step` in DivRemSteps.antt (fetch and run one instruction at an offset of a larger image), the rules for taken and untaken jumps there, the chunk rules in DivRemProgram.antt, the linking lemmas in DivRemLink.antt, and `simulates` in DivRemStep.antt, which goes from runs of a two-operand chunk to the step of the frozen interpreter.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/X86JitSpec.antt",
+      "relationship": "The frozen execution relation: `ExecutesOnModel`, `ModelWp` and `SimulatesChunkOnModel`, on which the proved statements are built. `exec_instr` in Semantics.antt is the other side."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/jit_proofs/src/LoweringProofs.antt",
+      "relationship": "Supplies `prove_chunk_sim_via_wp`, which is imported, and earlier simulations of single add and sub instructions. The instruction decoding lemmas come from X86EncoderProofs.antt."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/jit_proofs/src/RelativeJump.antt",
+      "relationship": "The rules for near jumps in DivRemSteps.antt follow the pattern of this proof of `jmp rel32`."
+    },
+    {
+      "reference": "https://github.com/anthropics/rattle",
+      "relationship": "Rattle, AnTT and x86-model. DivRemBridge.antt follows the plan of Rattle's own compiler proof of division (backend/x86, Lemmas/Quotient.antt, Apache-2.0) for the arithmetic of the divider."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/22",
+      "relationship": "Credited proof of the DIV and IDIV emitter. Its contract and lemmas are imported; see dependencies."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/16 , /18 , /20 , /30 and /36",
+      "relationship": "Credited proofs that the interpreter computes the same division and remainder operators. Related work on the interpreter side. The lowering proofs refer to the frozen specification directly and import nothing from them."
+    }
+  ],
+  "research_direction": "Stage 3 verified x86-64 JIT: simulation of emitted instruction sequences, traps included, against the frozen WebAssembly interpreter",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/70",
+        "title": "VerifiedWasm cumulative 25-socket artifact (wasm-s1-typecheck-alu-locals-memory)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The live bricks artifact that this one extends from 25 to 29 proved sockets. Its files are carried along.",
+        "priority_evidence": "Pull request #70 to the research branch, head 425f5c3, 22 Dec 2026."
+      }
+    ],
+    "discovery_basis": "The four sockets were OPEN_IMPL in bricks/manifest.json of the merged incumbent. The titles of the pull requests open on the research branch on 22 Dec 2026 name none of them. No search was made for proofs of division lowerings in other verified compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s3-lower-divrem.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. Code: src/jit_divrem.rt, called from src/jit.rt. Statements: specs/DivRemLowering.antt. Proofs: the 15 modules proofs/DivRem*.antt, ending in DivRemLowering.antt. All are in crates/verified_wasm_core."
+  },
+  "dependencies": [
+    {
+      "id": "pr-22-1f2f1437e3ba-bcd689429168",
+      "use": "All lowerings emit their divide through `emit_div`, the function that #22 proved. `emit_div_rcx` in jit.rt restates its contract `DecodesOnX86ModelDiv` at RCX, and DivRemLowering.antt and DivRemStep.antt import `div_bytes` and `drop_prefix` from proofs/DivEnc.antt. `feed_suffix` in DivRemSteps.antt is restated from the same file.",
+      "importance": "The contract fixes the bytes that `emit_div` appends, so the divide in each chunk is known to be the DIV or IDIV instruction that is then run on the model. Without it the emitter would have to be proved again."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x8562799a4d8AC66F732fd47aF5c20018FF509f8F",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "Claude Code"
+    },
+    "contributions": "The lowerings in src/jit_divrem.rt, with the types `JitFuncState`, `TrapReloc` and `TrapPadKind` (the last two moved from jit.rt), their use in src/jit.rt, the statements in specs/DivRemLowering.antt and the 15 proof modules proofs/DivRem*.antt. Everything else in the artifact is carried from merged submissions, apart from module lists and the manifest. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "The manifest only names the predicates `SimulatesWasmChunkOnX86Model`, `SimulatesI32UdivUremChunkOnX86Model`, `SimulatesI64DivRemChunkOnX86Model` and the type `JitFuncState`. This submission defines them. The predicate has the shape of a two-operand instruction and would need more cases for others.\n\nThe proof covers the register part of each lowering. Not covered: the fuel check before it, the two operand pops and the result push around it, the trap pads, and whole functions. The manifest lists the fuel and stack sockets as dependencies; they are still open. `sp` is read as the number of operands held in registers. The live caller passes 2 and does not use the value afterwards.\n\nThe run is stated for the linked image. The live `patch_rel32` loop at the end of `compile_internal_func` is meant to do this linking with the same formula and pads past the chunk, but it has no contract, so that step is not proved. Operands of the wrong type, for which the interpreter gives `InvalidModule`, are excluded; validation rules them out.\n\nRDX and the flags are scratch. Nothing is said of vector registers beyond the frozen user-state condition. The equivalence is with the frozen subset specification and x86-model, not with the W3C text or hardware. Rattle, AnTT and x86-model are research previews."
+}

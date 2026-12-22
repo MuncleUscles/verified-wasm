@@ -1,0 +1,99 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Verify Wasm memory descriptors, complete memory sections and both integer comparison widths",
+  "claim": "This cumulative implementation targets 23 proved sockets. It combines the 18 in #51 with the independently credited call-frame check from #49 and four additional sockets. The limits decoder proves both acceptance and rejection for flags 0 and 1, bounded unsigned LEB128 values, minimum and maximum ordering, and the remaining input. The Section 5 parser requires zero or one memory and consumes the complete payload with a 65,536-page ceiling. The interpreter routes all ten comparisons at each width through functions tied to eval_i32_relop and eval_i64_relop. Both eqz paths reuse equality with zero.",
+  "novelty": "The frozen ULEB decoder returns a residual list while the runtime returns an absolute cursor. The new prefix contract relates them at every recursive call and bounds the cursor and decoded value. The limits parser uses that contract for the mandatory minimum and optional maximum, then applies the same bounds as limits_valid. The section contract rejects trailing data, invalid counts and malformed limits. The module decoder enforces the configured cap separately and preserves legacy error classification. The signed comparison proofs connect the two’s-complement casts to strict and non-strict word order. The new decoder proofs and the union of the two credited forks extend the earlier comparison work.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/56",
+      "relationship": "Our earlier comparison-only artifact passed hosted preflight at 17. The current frontier reached 18 while it was queued. The same two comparison proofs are retained here with their provenance. The two decoder proofs are new, and we do not claim authorship of the call-frame component."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/6a1c47b57634347d9939dbefe6692018b6193e6d/spec/src/Validation.antt",
+      "relationship": "The frozen decode_uleb_bounded, decode_uleb32 and limits_valid functions determine the reference decoding and validation behavior. The interpreter proofs use the companion Semantics module."
+    }
+  ],
+  "research_direction": "Verify Wasm integer decoding, memory limits and signed comparisons against the frozen semantics.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/51",
+        "authors": [
+          "cruzlxyz"
+        ],
+        "title": "Verified i32 bit operations",
+        "relationship": "The cumulative artifact preserves all 18 sockets from the bit-operation bundle and its three checked helpers, live dispatcher and proof imports.",
+        "priority_evidence": "Credited on the VerifiedWasm research ledger as pr-51-d1d0422da7b7-c8b36ea8f5a0 before this bundle."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/49",
+        "authors": [
+          "halihalibt"
+        ],
+        "title": "Verified call-frame stack bound",
+        "relationship": "The call-frame proof and push_call_frame path were integrated separately because the parallel bit-operation bundle predates that merge.",
+        "priority_evidence": "Credited on the VerifiedWasm research ledger as pr-49-0f510d6ba507-f896fb0129e4 before this bundle."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/45",
+        "authors": [
+          "cruzlxyz"
+        ],
+        "title": "Cumulative i32 arithmetic implementation",
+        "relationship": "The 15-socket source map is the common parent used for the comparison implementation and three-way integration of both later forks.",
+        "priority_evidence": "Credited on the VerifiedWasm research ledger as pr-45-5fb3197c52b6-319ddfd623f7 before this bundle."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "title": "Verified start section and ULEB proofs",
+        "relationship": "The prefix proof reuses the start-section one-byte decoder steps, bounds, cursor and suffix lemmas and extends the exact-fill recurrence to return an absolute cursor.",
+        "priority_evidence": "Credited on the VerifiedWasm research ledger as pr-8-2ceca27efe4d-c500f3fe97ae before this bundle."
+      }
+    ],
+    "discovery_basis": "I checked the code-only relay, reviewed the relevant code artifacts and frozen semantics, and compared the live ledger with open PR filenames. This work formalizes existing WebAssembly behavior and integrates previously verified components."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-memory-limits-and-comparisons.json",
+    "reproduce": "Run pnp check research/submissions/wasm-memory-limits-and-comparisons.json and pnp preflight PR_NUMBER --wait against the research branch. Compare the manifest against both credited forks, #49 and #51. Inspect the decoder call sites, the two prefix and limits contracts, ExactMemorySection, and the live interpreter dispatch."
+  },
+  "dependencies": [
+    {
+      "id": "pr-51-d1d0422da7b7-c8b36ea8f5a0",
+      "use": "The cumulative artifact preserves all 18 sockets from the bit-operation bundle and its three checked helpers, live dispatcher and proof imports.",
+      "importance": "This is the best credited count when preparing this package. Removing its changes would lose the checked bitwise, shift and rotate implementation."
+    },
+    {
+      "id": "pr-49-0f510d6ba507-f896fb0129e4",
+      "use": "The call-frame proof and push_call_frame path were integrated separately because the parallel bit-operation bundle predates that merge.",
+      "importance": "The restored socket accounts for one of the five additional manifest entries relative to #51. It is prior credited work."
+    },
+    {
+      "id": "pr-45-5fb3197c52b6-319ddfd623f7",
+      "use": "The 15-socket source map is the common parent used for the comparison implementation and three-way integration of both later forks.",
+      "importance": "It supplies the established runtime, verifier exports and manifest context for all the integrated components."
+    },
+    {
+      "id": "pr-8-2ceca27efe4d-c500f3fe97ae",
+      "use": "The prefix proof reuses the start-section one-byte decoder steps, bounds, cursor and suffix lemmas and extends the exact-fill recurrence to return an absolute cursor.",
+      "importance": "These lemmas connect the runtime to the frozen byte decoder and support both limits and memory-section validation."
+    }
+  ],
+  "attribution": {
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the work. Codex and its subagents wrote the prefix and limits decoders, Section 5 integration, both comparison implementations, proof modules and contracts, reviewed attribution and tested the combined interpreter and native validation paths.",
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "agent": {
+      "harness": "Codex",
+      "workflow": "Parallel proof review and differential testing"
+    }
+  },
+  "limitations": "This covers the frozen Core 2.0 subset, with at most one memory. Memory64, shared memory and multiple memories are outside this result. The public error-code adapter and configured-cap integration are tested separately. The comparison proof does not cover the whole operand stack or JIT. The submission makes no speed claim."
+}

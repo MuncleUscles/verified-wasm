@@ -1,0 +1,68 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas validator algebra bundle: 8 modules, check_seq/pop_any/export/local/call/memory/float exact fibers (15 -> 24)",
+  "claim": "Adds eight new VerifiedWasmLemmas modules by mariyakho35-bot, advancing verified_shared_lemmas 15 -> 24 by packing the union of all credited lemma modules (Day-0 four, swarm six, UlebPrefix/IndexVector/IndexSection, UlebBound, LocalRuns, FuncSignatureResolution) plus the eight new modules, preserving every credited module. InstrSeqAppend defines append_seq/seq_length with identity, associativity, length-additivity and empty-concatenation laws. SeqCheckCompose proves the check_seq homomorphism over append_seq by structural induction, with failure propagation, exact-intermediate-state composition and exact-state TypedInstrs composition (the unrestricted TypedInstrs form is false because finish_frame tolerates a polymorphic stack). PopAnyAlgebra gives the exact pop_any fiber (concrete head, failure exactly on empty non-polymorphic stack, polymorphic absorption, flag preservation, push/pop inverse) and drop typing including drop-after-push identity; check_select is deliberately not re-proved. ExportValidAlgebra pins each export kind to its exact index bound, name/type/data-section irrelevance, and func-append preservation. LocalGlobalTyping, CallTyping and MemoryInstrTyping give exact check_instr fibers for local.get/set/tee, global.get/set (including the immutability gate), call, call_indirect (table gate, index pop, signature step), br_if, memory.size/grow and mem_load/mem_store gates. SeqFloatsAppend proves seq_floats_ok over append_seq is the conjunction of the pieces, with both projections and block/float-const gate fibers. Zero axioms, zero holes, dual-kernel AnTT checked (antt check -j 4 src exit 0, 24 manifest modules). This supersedes PR #98, whose identical SeqCheckCompose/InstrSeqAppend modules were stopped only because the live best reached 15 while queued; no merit decision was made on them.",
+  "novelty": "No credited or open lemma module covers these contracts: StackPolyAlgebra gives pop_one/pop_list/push_list algebra only, typed-select PRs cover check_select only, LimitsAlgebra covers limits_valid only, and FloatGate covers single-instruction float gating only. Full PR/issue search on 2026-12-22 found pop_any, export_valid, local_get, call_indirect and seq_floats_ok composition at 0 hits. Downstream consumers are named per module: s1-typecheck-control-calls, s1-ctrl-label-stack, s2-ctrl-block-if/loop-br (sequence composition), parametric-ops/poly-operand-stack (pop_any/drop), export-section validation (export_valid), locals/globals validator sockets, s2-tables-call-indirect, br_if lowering, memory load/store/grow validator sockets, and float-gated body assembly. Nothing is a width clone or parameter substitution of a credited proof; each module anchors on a distinct frozen spec function.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/98",
+      "relationship": "Own prior PR with SeqCheckCompose+InstrSeqAppend (11 -> 15), stopped invalid 0 points solely because live best reached 15 while queued (worker error: metric 15 does not beat live best 15); those two modules are resubmitted here unchanged inside the larger bundle, no merit verdict was reached."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+      "relationship": "Credited StackPolyAlgebra pop/push algebra; preserved cumulatively. PopAnyAlgebra covers pop_any/drop, which it does not."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/95",
+      "relationship": "Credited 15-module frontier (LocalRuns, FuncSignatureResolution); both modules preserved in the union pack."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/77",
+      "relationship": "Credited UlebBound (wasm-intbounds); preserved in the union pack."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+      "relationship": "Frozen validation specification defining check_seq, check_instr, pop_any, export_valid, seq_floats_ok; unchanged."
+    }
+  ],
+  "research_direction": "Reusable AnTT validator lemma library: exact typing fibers and composition laws for the frozen Wasm checker.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+        "title": "VerifiedWasmLemmas.StackPolyAlgebra (PR #68)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Prior credited lemma library extended cumulatively; split/continue proof pattern follows its style, no theorem reused.",
+        "priority_evidence": "Merged research PR #68."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+        "title": "Frozen validation specification",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Defines every function whose exact contract is proved here.",
+        "priority_evidence": "Frozen spec in repository."
+      }
+    ],
+    "discovery_basis": "Inspected frozen Validation/Semantics spec and all credited/open lemma modules (artifact-level exports of open PRs #92-#106); identified uncovered exact-fiber families (pop_any, export_valid, local/global/call/memory check_instr arms, seq_floats_ok composition, check_seq composition) and verified 0-hit PR/issue search for each anchor before writing."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-validator-algebra-bundle.json",
+    "reproduce": "./pnp-wasm sync --target verified-wasm-lemmas; add the eight lemmas/src/*.antt modules and register in lemmas/src/Lib.antt + lemmas/manifest.json on the credited union; cd lemmas && antt check -j 4 src (exit 0, 24 modules); ./pnp-wasm pack wasm-lemma-validator-algebra-bundle --target verified-wasm-lemmas; pnp check research/submissions/wasm-lemma-validator-algebra-bundle.json; pnp preflight PR_NUMBER --wait.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFFc4dF0699432CE147477b188a207EA393Cb4CF9",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Authored the eight new lemma modules (InstrSeqAppend, SeqCheckCompose, PopAnyAlgebra, ExportValidAlgebra, LocalGlobalTyping, CallTyping, MemoryInstrTyping, SeqFloatsAppend; 41 exported theorems), registered them in Lib/manifest (author mariyakho35-bot, proved_swarm), preserved all credited modules in the union pack, verified with antt check and packed the artifact."
+  },
+  "limitations": "Exact fibers are stated for the frozen check_instr/check_seq/pop_any/export_valid/seq_floats_ok model only. check_select, step_sig composition and unwind algebra are deliberately excluded (covered by other open PRs). TypedInstrs composition requires the exact pushed intermediate state. append_seq is a new lemma-module definition, not a spec change."
+}

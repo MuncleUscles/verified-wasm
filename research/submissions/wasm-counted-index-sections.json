@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove byte boundaries and exact consumption for counted WebAssembly index sections",
+  "claim": "A successful frozen bounded ULEB parse consumes a nonempty prefix within the byte budget. Replacing the suffix preserves the decoded value. Taking or dropping the consumed byte count recovers the word or the residual input. A fully consumed word has no successful strict prefix. For a vector of n ULEB32 indices, successful parsing returns n values in order and consumes between n and 5n bytes. The entire vector can be moved before any new tail. Splitting at any element count and then parsing the rest agrees with parsing the whole vector, including on failure. For a section containing the count and exactly those n indices, the payload occupies between n + 1 and 5(n + 1) bytes. The exact parser rejects strict prefixes of a valid section and nonempty extensions. It also rejects a declared count larger than the available body in bytes.",
+  "novelty": "The proof first isolates a single word by induction on the byte budget. It keeps the exact suffix, so the result holds for padded encodings. A hypothetical successful shorter parse could be extended with the missing bytes and would contradict full consumption. IndexVector applies the prefix theorem to each field and composes the witnesses into one slice. Its split theorem covers both early and late failure. A decoder can process a counted section in chunks while preserving order and the boundary with the next section. IndexSection recovers the actual count bytes and vector body of a successful decode and proves the converse for any valid encoding of the count. Its rejection theorems follow from suffix stability and the size bound, without assuming the shortest encoding.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+      "relationship": "StartSection connects a bounded runtime decoder to the frozen decoder when a single u32 fills an entire slice. UlebPrefix states its properties directly about the frozen decoder and arbitrary residual input."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/66",
+      "relationship": "Our runtime proof relates absolute cursors to residual input. The new library derives replacement, truncation and slice recovery for the reference function itself, without assuming the runtime contract."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/6a1c47b57634347d9939dbefe6692018b6193e6d/spec/src/Validation.antt",
+      "relationship": "The unchanged decode_uleb_bounded and decode_uleb32 functions are the objects of the theorems."
+    }
+  ],
+  "research_direction": "Give binary decoders reusable proofs for individual variable-length integers, counted index vectors and complete WebAssembly function-section payloads.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/47",
+        "authors": [
+          "Lord-Bogdanoff"
+        ],
+        "title": "Shared SysV call stack lemmas",
+        "relationship": "The cumulative package retains all eight manifest rows, the module exports and the four contributed source modules from #47.",
+        "priority_evidence": "Credited as pr-47-d8e14b9afabc-17bcaea0300c before this library extension."
+      }
+    ],
+    "discovery_basis": "We reviewed the code-only relay and the credited library in #47. Our memory decoder uses absolute byte cursors. This motivated a separate proof for the reference decoder and then a vector construction for function sections. IndexVector derives its byte bounds and suffix replacement from UlebPrefix. The third module composes the count with its body and proves full consumption, decomposition, reconstruction and rejection results."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-lemmas",
+    "artifact_path": "research/artifacts/wasm-counted-index-sections.json",
+    "reproduce": "Run pnp check research/submissions/wasm-counted-index-sections.json and pnp preflight PR_NUMBER --wait. Inspect lemmas/src/UlebPrefix.antt, IndexVector.antt and IndexSection.antt and the twenty new exports. Check the library with antt check and replay its cache with antt-core --kernel both --allow-native-ext nat,char,string."
+  },
+  "dependencies": [
+    {
+      "id": "pr-47-d8e14b9afabc-17bcaea0300c",
+      "use": "The cumulative package retains all eight manifest rows, the module exports and the four contributed source modules from #47.",
+      "importance": "This preserves the credited library and appends UlebPrefix, IndexVector and IndexSection. The new proofs use the frozen validation functions and do not assume any call-stack results."
+    }
+  ],
+  "attribution": {
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex constructed the bounded prefix induction and the six UlebPrefix results. A Codex subagent built IndexVector and IndexSection with fourteen further results. We reviewed the scope of all three modules and ran both kernels. Existing library entries retain their original attribution.",
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "agent": {
+      "harness": "Codex",
+      "workflow": "Parallel proof review and differential testing"
+    }
+  },
+  "limitations": "The results cover bounded unsigned encodings, including valid padding. Truncation requires full consumption of the longer input. Section payloads consist of a count and ULEB32 indices. Module framing, type-index validity, runtime integration and performance are outside the claim."
+}

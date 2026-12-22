@@ -1,0 +1,93 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove bounded local expansion and function signature lookup for WebAssembly bodies",
+  "claim": "Two new modules extend the combined library to 15 modules, including four Day 0 modules. LocalRuns proves that the expanded length plus the remaining budget equals the initial budget. It also recovers the exact byte boundaries of run-length encoded function locals under a supplied type-byte policy. FuncSignatureResolution shows that the type indices carried by function bodies determine the frozen signature resolution result. It relates each successful lookup to its type and gives a body position with an out-of-range type index on failure.",
+  "novelty": "Even a group with zero repetitions consumes a length prefix and a type byte. The split theorem passes the remaining expansion budget and bytes to the next part and covers failure on either side. A successful parse yields a prefix that can be replayed before any new suffix with exactly the same local types and budget. A separate pair of results characterizes failed signature resolution by the existence of an out-of-range type index and constructs a witness to that failure.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/74",
+      "relationship": "Our earlier library proved cuts for unsigned LEB128 and counted type-index vectors. LocalRuns uses the ULEB cut theorem. It must also consume one type byte per group and enforce a limit on the expanded vector."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/6a1c47b57634347d9939dbefe6692018b6193e6d/spec/src/Validation.antt",
+      "relationship": "The frozen Validation module defines decode_uleb32, resolve_func_sigs and validate_func. The lookup proofs use resolve_func_sigs itself, so the failure witness identifies a function body in the original input."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/63",
+      "relationship": "The library includes Lord-Bogdanoff's credited FuelTraceAlgebra module and original manifest registration. Neither new module depends on a fuel theorem."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+      "relationship": "Lord-Bogdanoff's credited library adds StackPolyAlgebra and retains FuelTraceAlgebra. Both modules, their exports and their author records are preserved unchanged."
+    }
+  ],
+  "research_direction": "Connect WebAssembly function declarations and local vectors to the types used when validating a function body.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/74",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "title": "Prove byte boundaries and exact consumption for counted WebAssembly index sections",
+        "relationship": "Our earlier library proved cuts for unsigned LEB128 and counted type-index vectors. LocalRuns uses the ULEB cut theorem. It must also consume one type byte per group and enforce a limit on the expanded vector.",
+        "priority_evidence": "Earlier research contribution pr-74-13ee6ba93022-937740f28c1f supplies the ULEB prefix theorem."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/63",
+        "authors": [
+          "Lord-Bogdanoff"
+        ],
+        "title": "Fuel trace algebra",
+        "relationship": "The library includes Lord-Bogdanoff's credited FuelTraceAlgebra module and original manifest registration. Neither new module depends on a fuel theorem.",
+        "priority_evidence": "Preserved from pr-63-e15971272de4-e85c75d48409."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+        "relationship": "Lord-Bogdanoff's credited library adds StackPolyAlgebra and retains FuelTraceAlgebra. Both modules, their exports and their author records are preserved unchanged.",
+        "authors": [
+          "Lord-Bogdanoff"
+        ],
+        "title": "Stack polymorphism algebra",
+        "priority_evidence": "Included from pr-68-99100dc1242c-aaa59ef89da6 after its credit on the research branch."
+      }
+    ],
+    "discovery_basis": "We inspected the code-only relay and compared declaration parsing in decoder.rt with function validation in Validation.antt. A group can consume bytes without adding locals. A type index can decode successfully and still fail when the validator looks up the signature. These observations led to separate proofs about byte consumption, expansion budgets and type lookup."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-lemmas",
+    "artifact_path": "research/artifacts/wasm-function-locals-and-signatures-library.json",
+    "reproduce": "Run pnp check research/submissions/wasm-function-locals-and-signatures-library.json and pnp preflight PR_NUMBER --wait. Check lemmas/src with antt and replay the cache with antt-core --kernel both --allow-native-ext nat,char,string. Inspect the six LocalRuns and five FuncSignatureResolution theorem exports, including local_runs_cut and missing_type_witness."
+  },
+  "dependencies": [
+    {
+      "id": "pr-74-13ee6ba93022-937740f28c1f",
+      "use": "LocalRuns imports UlebPrefix.uleb_prefix_cut and adapts the split and replay approach of IndexVector. All three original modules are included.",
+      "importance": "The ULEB cut isolates the one-to-five-byte repetition prefix so that the type byte can be read from its exact remainder. The new proofs bound the expanded vector and identify the unconsumed suffix after all declared groups."
+    },
+    {
+      "id": "pr-63-e15971272de4-e85c75d48409",
+      "use": "Preserve FuelTraceAlgebra, its manifest row and export in the combined shared library.",
+      "importance": "Keeps the independently credited fuel library intact alongside the counted-index modules."
+    },
+    {
+      "id": "pr-68-99100dc1242c-aaa59ef89da6",
+      "use": "Preserve StackPolyAlgebra with its original author and exports.",
+      "importance": "Keeps the latest credited library available together with the counted-index results and two new function-body modules."
+    }
+  ],
+  "attribution": {
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex constructed the bounded local-run parser and its proofs. A Codex subagent wrote the function signature resolution module. The library retains prior contributors' source and attribution.",
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "agent": {
+      "harness": "Codex",
+      "workflow": "Parallel proof review and differential testing"
+    }
+  },
+  "limitations": "LocalRuns takes a type-byte policy and an expansion budget as inputs. It starts after the declaration count and leaves the instructions unparsed. The lookup proofs cover the frozen resolver over defined bodies. A complete module validator, a calling convention and an executable decoder are outside the claim."
+}

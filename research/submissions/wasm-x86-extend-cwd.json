@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove x86 movsxd, movzx eax al, cdq and cqo encoders (s3-x86-enc-extend-cwd, proved_sockets 29 -> 30)",
+  "claim": "This proves s3-x86-enc-extend-cwd and raises proved_sockets from 29 to 30 on the merged 29-socket incumbent (PR #80). emit_movsxd appends exactly REX.W 63 with ModRM 0xC0+8*dst+src for all eight low registers in both positions, preserving the buffer prefix, and the appended bytes decode on x86-model (both vendors, any APX flag, any trailing bytes) to x86_movsxd dst src and fetch at the actual RIP. emit_movzx_eax_al appends 0F B6 C0 decoding to x86_movzx_eax_al, emit_cdq appends 99 decoding to x86_cdq, and emit_cqo appends 48 99 decoding to x86_cqo, each with the same stream and fetch guarantees. Live JIT call sites for movzx, cdq, cqo and movsxd (via emit_movsxd_64_32) route through these proved emitters.",
+  "novelty": "The four encoders existed as unproved extend_from_slice stubs. ExtendCwd.ExtendStream pins the complete new buffer, exact canonical bytes, universal x86-model decode of the actual appended suffix in any larger stream, and fetch_decode_at_rip in a larger code image; ExtendCwdProofs discharges all four Rattle return goals from the checked ModRM byte and extend_from_bytes append contract, reusing the credited DivEnc stream lemmas and the frozen decode_movsxd, decode_movzx_eax_al, decode_cdq and decode_cqo theorems, with zero axioms and zero holes.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/80",
+      "relationship": "Cumulative 29-socket incumbent merged to research. All 29 previously proved sockets, proofs, lemmas and manifest attributions are preserved intact; only s3-x86-enc-extend-cwd transitions to proved_swarm."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/42",
+      "relationship": "Our credited s3-x86-le-imm brick, included in the incumbent overlay."
+    }
+  ],
+  "research_direction": "Stage 3 x86-64 sign and zero extension and convert-doubleword encoder proofs against x86-model",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/80",
+        "title": "Verified JIT divrem lowering bundle",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Cumulative 29-socket artifact overlaid as the base; preserved intact.",
+        "priority_evidence": "Credited on the VerifiedWasm research ledger as pr-80-7868b125a147-d320158a9ac2 before this submission."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and x86-model",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "Pinned Rattle verifier, Dual-Kernel AnTT checker and x86-model decoder.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Duplicate-checked GitHub PRs and research manifest on 2026-12-22: no PR claimed s3-x86-enc-extend-cwd, status open_bounty, inFlightPRs empty. Inspected the frozen manifest contract, live JIT call sites and frozen X86EncoderProofs decode theorems."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-x86-extend-cwd.json",
+    "reproduce": "Run pnp check research/submissions/wasm-x86-extend-cwd.json and the hosted preflight against research. Overlay the artifact on the baseline with the pinned SDK and run the full verifier.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "Cumulative artifact preserves all 29 sockets from the merged incumbent, including DivEnc stream lemmas reused by ExtendCwdProofs.",
+      "importance": "Frontier base; removing it would lose 29 proved sockets and drop below the live best."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x8A1Ab975A73F1AD2393Fdd5D788a2fEe6959BAC3",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "akwayi20 and Muse implemented emit_movsxd and proved emit_movzx_eax_al, emit_cdq and emit_cqo in ExtendCwd.antt and ExtendCwdProofs.antt, preserving all 29 inherited sockets from origin/research."
+  },
+  "limitations": "Covers byte-level encoding, x86-model decoding and RIP fetch for movsxd r64 r32 over the eight low registers, movzx eax al, cdq and cqo. Whole-function lowering simulation belongs to downstream sockets. Rattle and AnTT are research previews. No speedup is claimed."
+}

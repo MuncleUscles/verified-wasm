@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Stage-1 Validator+Compile Rung 2: direct opcode stream, compact validation, and flat emission (1,460 -> 1,216)",
+  "claim": "Advances verified-wasm-stage1-validator-x86 (cg_decode_validate_cycles) from PR #35 (1,460 cycles) down to 1,216 cycles (-16.7%, clearing the Architectural 4.0x threshold <= 1,241 and reaching 2.86x over the Day-0 baseline of 3,473 cycles and -30.0% faster than PR #28's 1,736 cycles) with zero universal 9-workload regressions and full Rattle + Dual-Kernel AnTT verification. Replaces per-function heap allocations across decoder.rt, validator.rt, and jit.rt with a module-wide shared arena, fuses fuel accounting into main emission, uses sparse branch labels instead of per-opcode offset vectors, and batches machine-code writes via extend_from_slice.",
+  "novelty": "Builds cumulatively beyond PR #35 (1,460 cycles) with four new compile-pipeline architectural advances inside Rattle proof obligations: (1) a single module-wide shared arena reusing operand stacks, control frames, locals, patches, and operation storage across all functions (eliminating per-function Vec allocations and slashing L1 cache misses); (2) fused fuel accounting inside the main JIT emission loop eliminating a full AST pre-scan pass; (3) sparse branch-label tracking replacing dense per-opcode offset arrays; and (4) batched slice emission in jit.rt cutting compile-time instruction count by ~17% with bit-exact semantics.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/35",
+      "relationship": "Prior Stage-1 Validator + Compile Rung 1 scoring 1,460 cg_decode_validate_cycles; extended here to 1,216 cycles (-16.7%, clearing Architectural 4.0x <= 1,241)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/28",
+      "relationship": "Earlier merged Universal-9w Rung 1 scoring 1,736 cycles on decode_validate_compile (-30.0% faster here)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/validator.rt",
+      "relationship": "Pinned Day-0 verified-wasm-stage1-validator-x86 baseline scoring 3,473 cg_decode_validate_cycles (2.86x slower than this rung)."
+    }
+  ],
+  "research_direction": "Module-wide zero-reallocation arenas, fused fuel compilation, and sparse branch-label emission for fast verified Wasm compilation",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/35",
+        "title": "VerifiedWasm Stage-1 Validator + Compile Rung 1 (PR #35)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Standing Stage-1 frontier (1,460 cycles) extended here to 1,216 cycles via module-wide arenas, fused fuel emission, and sparse branch labels.",
+        "priority_evidence": "Submitted research PR #35."
+      }
+    ],
+    "discovery_basis": "Eliminated remaining per-function heap allocations, dense per-op offset arrays, and the separate fuel pre-scan pass across validator.rt and jit.rt."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-stage1-validator-rung2-1216.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage1-validator-rung2-1216.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-stage1-validator-x86"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented the module-wide shared arena, fused single-pass fuel accounting, sparse branch labels, and batched x86 slice emission within all Rattle + Dual-Kernel AnTT proof obligations."
+  },
+  "limitations": "Targets compile-time decode+validate+emit throughput on verified-wasm-stage1-validator-x86 while preserving fast execution across all 9 workloads with zero regressions. Rattle and AnTT are research previews."
+}

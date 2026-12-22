@@ -1,0 +1,143 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Verify Wasm bit counts, conversions, sign extension and wrapping i64 arithmetic",
+  "claim": "The cumulative implementation proves 42 sockets. The credited branches in #94, #75 and #64 together supply 37. The five new Stage 2 sockets cover bit counts at both widths, integer width conversions, sign extension and wrapping i64 arithmetic. For all six count operations and three wrapping i64 operations, the helper contracts prove the frozen result and exact exec_instr stack-step equation above an arbitrary stack suffix. The interpreter, validator and JIT now handle the five narrow sign extensions. Their proofs cover the bitvector results and machine register steps.",
+  "novelty": "For trailing zeros, we prove the model scan misses every position below the first set bit and returns the full width for zero. For population counts, an induction connects the model's filtered bit positions to the SDK count_ones recurrence. These arguments work at both widths. An adapted logarithm proof handles leading zeros. For bit counts and wrapping i64 arithmetic each helper pairs its value with the frozen exec_instr transition, preserving the store, frame fields, remaining instructions and arbitrary lower operands. Signed widening has its own stack-step proof. The wrapping i64 ADD, SUB and IMUL proofs check instruction fetch at an arbitrary offset in a fitting code buffer and determine the next address, register values, memory and access trace. MOVSX and MOVSXD proofs cover the register operation for each narrow extension. Three signed 32-to-64-bit paths in the JIT call the credited MOVSXD encoder directly. Validation reports invalid alignment before a malformed offset, preserving error order.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/66",
+      "relationship": "Our #66 decoder and comparisons are retained with the #70 typecheckers. The #94 memory guard and 32-bit access lowerings are separate work by the same account."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/15",
+      "relationship": "Our earlier source contribution introduced LogicalOps.WritesRax and flag_cases. Arith64Window reuses the register contract, and Multiply uses its flag case analysis. That source merge earned no research credit."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/17",
+      "relationship": "Our prior direct source contribution established isolated IMUL behavior. The new instruction proof reuses its execution argument and handles fetching from a larger buffer. That earlier merge did not earn research credit."
+    },
+    {
+      "reference": "https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/backend/refinement/model/arithmetic/src/Proofs/Logarithm.antt",
+      "relationship": "Leading.antt adapts the Rattle SDK logarithm invariant from Anthropic PBC under Apache-2.0 to the available Words imports and frozen leading-zero model. Population.antt uses the SDK count_ones specification directly. The original source and license notices are retained."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+      "relationship": "Keep the credited library in #68 (pr-68-99100dc1242c-aaa59ef89da6), including Lord-Bogdanoff's StackPolyAlgebra and FuelTraceAlgebra from #63 (pr-63-e15971272de4-e85c75d48409). Their original exports, sources and registrations are unchanged."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/47",
+      "relationship": "Keep the SysV call stack entries from #47 (pr-47-d8e14b9afabc-17bcaea0300c). The integer theorems do not require stack-layout lemmas."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/64",
+      "relationship": "cruzlxyz contributed these proofs. The two canonical NaN proofs in the parallel #64 artifact are retained with their original attribution. Both interpreter result paths keep the canonicalization step."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/95",
+      "relationship": "Preserve the library from #95 (pr-95-f97e324e70c8-83b6e07865ea) and the earlier counted-index proofs from #74 (pr-74-13ee6ba93022-937740f28c1f). Also preserve keyneszeng's UlebBound from #77 (pr-77-d61792d3af48-f4dfd20b65b5)."
+    }
+  ],
+  "research_direction": "Connect integer primitives in the running interpreter to Wasm stack steps and to the individual instructions used by the x86 backend.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/45",
+        "authors": [
+          "cruzlxyz"
+        ],
+        "title": "Wrapping i32 arithmetic",
+        "relationship": "The wrapping i64 selector and modular arithmetic witnesses adapt the credited i32 structure in #45. This package adds arbitrary-suffix execution steps and x86 instruction proofs inside a larger code buffer.",
+        "priority_evidence": "Credited as pr-45-5fb3197c52b6-319ddfd623f7 before this i64 implementation."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/71",
+        "authors": [
+          "cruzlxyz"
+        ],
+        "title": "Module framing and section ordering",
+        "relationship": "Preserve cruzlxyz's three credited section framing proofs, their live decoder calls and manifest rows.",
+        "priority_evidence": "Credited as pr-71-e11bc48b9709-bd4ba538732b before the integration."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/80",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "title": "x86 integer division and remainder lowering",
+        "relationship": "Keep all four credited division and remainder lowerings with their full proof modules. The JIT now dispatches sign extension beside those lowerings.",
+        "priority_evidence": "Credited as pr-80-7868b125a147-d320158a9ac2 before integration."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/75",
+        "authors": [
+          "akwayi20"
+        ],
+        "title": "x86 sign and zero extension encoders",
+        "relationship": "Keep the verified MOVSXD, MOVZX, CDQ and CQO encoders. Use the MOVSXD encoder for the new i64.extend32_s dispatch in addition to the signed load and widening paths.",
+        "priority_evidence": "Credited as pr-75-b2c4f08d1d0a-b40f2b2218c0 before integration."
+      }
+    ],
+    "discovery_basis": "We compared the code-only relay and credited runtime with the frozen semantics at zero and signed extremes. Integration exposed a memory validation diagnostic difference. We checked the fix and integer behavior against V8 and metered native calls."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-integer-steps-on-guarded-memory-backend.json",
+    "reproduce": "Run pnp check research/submissions/wasm-integer-steps-on-guarded-memory-backend.json and pnp preflight PR_NUMBER --wait. Compare the manifest against the union of #94, #75 and #64. Inspect the live bitcounts, arith64 and word_convert calls, the BitCounts, Leading, Trailing, Population and WordConversions proofs and the SignMoves and Arith64Window machine steps."
+  },
+  "dependencies": [
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "Keep the verified address guard, 32-bit memory access lowerings and framing from #94. Integrate the integer dispatch and #75 encoder at the other JIT call sites.",
+      "importance": "Preserves both memory proofs and the call sites the integer work shares with #94. Its load and store lowerings are prior work."
+    },
+    {
+      "id": "pr-75-b2c4f08d1d0a-b40f2b2218c0",
+      "use": "Keep the verified MOVSXD, MOVZX, CDQ and CQO encoders. Use the MOVSXD encoder for the new i64.extend32_s dispatch in addition to the signed load and widening paths.",
+      "importance": "The i64.extend32_s step uses the instruction established by the MOVSXD encoder. The verified CDQ and CQO helpers are preserved. The division path from #80 emits their bytes directly."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "Keep all four credited division and remainder lowerings with their full proof modules. The JIT now dispatches sign extension beside those lowerings.",
+      "importance": "Preserves the integer backend while integrating arithmetic, conversions and count operations. The five new results concern separate Stage 2 sockets."
+    },
+    {
+      "id": "pr-71-e11bc48b9709-bd4ba538732b",
+      "use": "Preserve cruzlxyz's three credited section framing proofs, their live decoder calls and manifest rows.",
+      "importance": "The magic header, next section and order checks remain active when decoding each test module."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "Integrate both credited typecheckers. Narrow sign extensions pop and push the indicated type on the same operand stack. Load and store shapes supply the alignment limit.",
+      "importance": "Retains the validation of locals, arithmetic and memory in the new interpreter branch. Checking memory presence and alignment before the offset restores the original error ordering."
+    },
+    {
+      "id": "pr-64-6bba9da7976d-fe329a90cec3",
+      "use": "The two canonical NaN proofs in the parallel #64 artifact are retained with their original attribution. Both interpreter result paths keep the canonicalization step.",
+      "importance": "The independent 20-socket artifact includes two credited sockets absent from #66. This package preserves them when integrating the new interpreter operations."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "Retain our credited memory section, limits and comparisons as the common base of the framing and typechecker branches.",
+      "importance": "Combines the two decoder and validator branches without removing their shared runtime support or proof registrations."
+    },
+    {
+      "id": "pr-45-5fb3197c52b6-319ddfd623f7",
+      "use": "The wrapping i64 selector and modular arithmetic witnesses adapt the credited i32 structure in #45. This package adds arbitrary-suffix execution steps and x86 instruction proofs inside a larger code buffer.",
+      "importance": "The arithmetic helpers follow the i32 selector and proof pattern. The new stack and instruction results connect that pattern to the wider operations."
+    }
+  ],
+  "attribution": {
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and subagents implemented the integer operations, proofs and tests. The i32 pattern comes from #45. Leading.antt adapts Anthropic's Apache-2.0 SDK argument. The separate #75, #80 and #94 work keeps its attribution.",
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "agent": {
+      "harness": "Codex",
+      "workflow": "Parallel proof review and differential testing"
+    }
+  },
+  "limitations": "The arbitrary-suffix Wasm steps cover integer counts, signed widening and wrapping i64 arithmetic. The other conversion results are bitvector equalities. The machine proofs concern individual register instructions. MOVSX and MOVSXD preserve the flags. The ADD, SUB and IMUL results leave flags unspecified. These proofs exclude surrounding stack accesses, full lowering and fuel accounting. We make no speed claim. The previous DataCount limitation remains."
+}

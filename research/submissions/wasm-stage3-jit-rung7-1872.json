@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Stage-3 Core JIT Rung 7: 12-GPR straight-line register cache, prepaid counted-loop fuel, and in-place rotates (2,238 -> 1,872, 4.0x)",
+  "claim": "Advances verified-wasm-stage3-core-jit-x86 (cg_seed_core_4w_cycles) from PR #72 (2,238 cycles) down to 1,872 cycles (-16.4%, clearing Architectural 4.0x <= 1,901, beating Wasmtime Cranelift 2,798 by 33.1%, and achieving a 14.94x speedup over Day-0 27,972) with full Rattle + Dual-Kernel AnTT + 10,000-fuzz verification and only +19,344 B binary-size delta (well within +32,768 B). Upgrades jit_loops.rt, jit_emit.rt, and jit_sfi.rt with a 12-GPR straight-line local register cache with single-register eviction, direct register ADD/XOR/ROR/ROL lowering, prepaid counted-loop fuel with checked fallback, hoisted 64-bit literals, and compact short backedges (int_alu_loops 1,743, blake2s_rot_spill 1,659, sfi_mem_streaming 1,880, call_frames_recursion 2,206).",
+  "novelty": "Extends PR #72 with four compounding verified compiler optimizations within +19.3 KiB ELF delta: (1) 12-GPR straight-line register allocation with eviction and copy-free ADD/XOR/ROR/ROL slashing blake2s_rot_spill from 2,451 to 1,659 (-32.3%); (2) exact prepaid counted-loop fuel debit with checked-loop fallback slashing int_alu_loops to 1,743 and sfi_mem_streaming to 1,880; (3) hoisted loop-invariant 64-bit literals and fused masked select conditions; and (4) compact rel8 loop backedges.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/72",
+      "relationship": "Prior Stage-3 Core JIT Rung 6 scoring 2,238 cg_seed_core_4w_cycles; extended here to 1,872 cycles (-16.4%, Architectural 4.0x <= 1,901)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/60",
+      "relationship": "Earlier Stage-3 Core JIT Rung 5 scoring 3,466 cg_seed_core_4w_cycles (-46.0% faster here)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "Pinned Day-0 baseline JIT scoring 27,972 cg_seed_core_4w_cycles (14.94x slower)."
+    }
+  ],
+  "research_direction": "12-GPR straight-line register caching, prepaid counted-loop fuel accounting, and copy-free x86-64 rotate/ALU lowering for verified Wasm JITs",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/72",
+        "title": "VerifiedWasm Stage-3 Core JIT Rung 6 (PR #72)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Prior 2,238-cycle Stage-3 rung extended here to 1,872 cycles.",
+        "priority_evidence": "Submitted research PR #72."
+      }
+    ],
+    "discovery_basis": "Profiling PR #72 showed straight-line local spills in blake2s_rot_spill (2,451) and per-iteration fuel checks in alu/sfi loops dominated; adding 12-GPR caching and prepaid loop fuel cut core4 by another 16.4%."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-stage3-jit-rung7-1872.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage3-jit-rung7-1872.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-stage3-core-jit-x86"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented 12-GPR straight-line register caching, prepaid loop fuel, and copy-free rotate/ALU lowering within all Rattle + Dual-Kernel AnTT + 10,000-fuzz obligations."
+  },
+  "limitations": "Focuses on the proved Stage-3 Core JIT integer/SFI/call-frame subset within all LOC and +32 KiB ELF caps. Rattle and AnTT are research previews."
+}

@@ -1,0 +1,95 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the JIT's guarded i32.load and i32.store and their bounds check on the x86 model (s3-sfi-bounds-lowering + s3-lower-mem-load32-store32, 29 -> 34)",
+  "claim": "Proves the open sockets `s3-sfi-bounds-lowering` and `s3-lower-mem-load32-store32`. These two are the new work. The artifact goes from 29 to 34 proved sockets on the merged incumbent (#80), because it also carries three sockets that were proved before.\n\nCarried forward, not claimed: `s1-magic-version`, `s1-section-framing` and `s1-section-ordering` were proved by cruzlxyz in `pr-71-e11bc48b9709-bd4ba538732b`. #80 was built in parallel with #71 and displaced them from the live tree when it merged. This pack restores their code, proofs and manifest entries unchanged.\n\nThe contracts speak about the bytes that the live emitters append to the code buffer, run on x86-model at any offset of a larger image, with the recorded trap jump linked to an exit. For every guest memory, every address and every static offset:\n- `emit_sfi_check`, for any width up to 16. If the frozen `mem_load_bytes` succeeds, every finishing run falls through with the 64-bit effective address in RAX and the memory's address in RDX, and an access of that width at their sum is inside the sandbox. If it traps, every finishing run is at the out-of-bounds exit. Memory is unchanged in both cases.\n- `lower_i32_load`. If the frozen `exec_instr` gives a value for `i32.load`, it is in RAX at the end of the chunk, zero-extended, and memory is unchanged. If it traps, the run is at the exit with memory unchanged.\n- `lower_i32_store`. If `exec_instr` succeeds for `i32.store`, the guest memory at the end of the chunk is the interpreter's and no byte outside it has changed. If it traps, the run is at the exit with memory unchanged.\n- In all cases a finishing run exists, no run faults, every access stays in the sandbox, and all general registers except RAX, RDX and RDI are unchanged. The model may cut a 4-byte access into pieces and reorder them; the proofs cover every such choice.\n\nNo run, trace or access list is supplied: the statements quantify over all executions through the frozen `SimulatesChunkOnModel`.\n\nThe functions are live. `compile_internal_func` in src/jit.rt calls the two lowerings for `i32.load` and `i32.store`, and `emit_sfi_check` for the other integer loads and stores. The former inline guard is removed. On 117 test modules (all integer loads and stores at six offsets, constants and a mixed function) the emitted code is byte-identical to the incumbent's.",
+  "novelty": "To our knowledge these are the first sockets proved in this repository in which the live JIT's memory accesses are run on x86-model. The credited encoder proof (#25) decodes the `[rdx + rax]` load; here the guard, its jump, the two context loads and the access are executed together and compared with the frozen interpreter, for all memories and addresses.\n\nThe new difficulty is that x86-model may tear an access that is not aligned and order the pieces freely. SfiPieces.antt, SfiLoads.antt and SfiStores.antt show that whatever the cuts and the order, a 4-byte load gives the four bytes and a 4-byte store writes them and nothing else. SfiQuiet.antt gives rules for trees of machine requests that only choose, translate and load.\n\nParts that the other load and store sockets can use: `emit_sfi_check` and its contract, which already hold for every width up to 16, `ReachesFromGuestAccess` and `SimulatesMemoryChunkOnX86Model` in specs/SfiLowering.antt, and the rules for guest memory in SfiGuest.antt and SfiPlaces.antt.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/X86JitSpec.antt",
+      "relationship": "The frozen execution relation `SimulatesChunkOnModel` and the sandbox definitions on which the statements are built. `mem_load_bytes` and `exec_instr` in Semantics.antt are the other side."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/jit_proofs/src/LoweringProofs.antt",
+      "relationship": "Supplies `prove_chunk_sim_via_wp`, `model_wp_mono` and `accesses_contained_append`, which are imported. Decoding lemmas come from X86EncoderProofs.antt, and `lemma_guest_sfi_contained` from lemmas/src/SfiBounds.antt."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/verifier/nonvacuity/AddFuncWitness.antt",
+      "relationship": "The evaluation list and the rule for aligned context loads in SfiMachine.antt follow this whole-function witness, restated for any code image."
+    },
+    {
+      "reference": "https://github.com/anthropics/rattle",
+      "relationship": "Rattle, AnTT and x86-model. The rules in SfiQuiet.antt follow the shape of the execution library in Rattle's compiler (compiler/backend/refinement/model/execution), restated for `ProgWp`."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/80",
+      "relationship": "Lowering of division and remainder. Its rules for runs, jumps and linking are imported; see dependencies."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/25",
+      "relationship": "Credited proof that the live `[rdx + rax]` 32-bit load encoder decodes as expected. Related, not imported: the lowerings here append their access bytes directly."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/31 and /37",
+      "relationship": "Credited lemma modules JitSfiCompose and SandboxPerm on access traces and sandbox permissions. Related, not imported."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/71",
+      "relationship": "Credited proofs of the magic header, section framing and section ordering (record pr-71-e11bc48b9709-bd4ba538732b). Carried forward unchanged to restore them to the live tree. Not claimed here and not imported by the new proofs."
+    }
+  ],
+  "research_direction": "Stage 3 verified x86-64 JIT: sandboxed guest memory accesses simulated on x86-model against the frozen WebAssembly interpreter",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/80",
+        "title": "VerifiedWasm cumulative 29-socket artifact (wasm-s3-lower-divrem)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The live bricks artifact that this one extends. Its 29 proved sockets are carried along and its run and linking rules are used.",
+        "priority_evidence": "Pull request #80 to the research branch, merged as 91b2cbd on 22 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/71",
+        "title": "VerifiedWasm cumulative 26-socket artifact (wasm-framing-bundle)",
+        "authors": [
+          "cruzlxyz"
+        ],
+        "relationship": "Source of the three framing sockets that are carried forward unchanged and not claimed.",
+        "priority_evidence": "Pull request #71 to the research branch, merged as bd59484 on 22 Dec 2026."
+      }
+    ],
+    "discovery_basis": "Both sockets were OPEN_IMPL in bricks/manifest.json of the incumbent. The titles of the pull requests open on the research branch on 22 Dec 2026 name neither. No search was made for proofs of sandboxed memory accesses in other verified compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s3-sfi-guard-load32-store32.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. Code: src/jit_sfi.rt, called from src/jit.rt. Statements: specs/SfiLowering.antt. Proofs: the 15 new modules proofs/Sfi*.antt, ending in SfiContracts.antt. All are in crates/verified_wasm_core."
+  },
+  "dependencies": [
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "The Sfi proofs import the run rules of #80: `one`, `regs_at`, `Runs` and `Frame` from DivRemProgram.antt, `jump_taken` and `jump_not_taken` from DivRemSteps.antt, `reaches`, `drop_in` and `still_user` from DivRemArrive.antt, `rel32` from DivRemLower.antt, `patch` and `patch_in` from DivRemLink.antt. The code uses its types `JitFuncState`, `TrapReloc` and `TrapPadKind`.",
+      "importance": "These rules fetch and run each instruction inside a larger image and treat linked trap jumps. The memory proofs add the instructions that access memory on top of them. Without #80 this layer would have to be built first."
+    },
+    {
+      "id": "pr-42-2d69fd4a395a-8b3e9156e6a0",
+      "use": "SfiStep.antt imports `le32_bytes` and `le32_is_toBytes` from proofs/LeImmProofs.antt.",
+      "importance": "They identify the four emitted bytes of the static offset and of the width with the little-endian immediate that the model decodes. This is a small but necessary step for offsets and widths that are not fixed numbers."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x8562799a4d8AC66F732fd47aF5c20018FF509f8F",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "Claude Code"
+    },
+    "contributions": "The guard and the two lowerings in src/jit_sfi.rt, their use in src/jit.rt, the statements in specs/SfiLowering.antt and the 15 proof modules proofs/Sfi*.antt other than SfiSibEncoderProofs.antt. In jit.rt `f32.const` now emits its opcode byte and calls `emit_u32_le` directly instead of through `emit_mov_imm32`, with the same bytes. Everything else in the artifact is carried from merged submissions, including the three framing sockets of #71, apart from module lists and the manifest. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "These theorems are about predicates defined in this submission, under the names the manifest gives. They do not inhabit the frozen record `Stage3MemLoad32Socket`, which requires both outcomes to end at one address with the trap code stored; the live code instead jumps to a shared trap pad, whose contents are not proved here. This is not a refutation of that record.\n\nThe guard's predicate has one argument more than the manifest text: the length of the code before the chunk. The recorded jump position is absolute, so it cannot be stated without it. `TrapPatch` in the manifest is the type `TrapReloc` here.\n\nThe statements assume the frozen user-mode register state, a valid sandbox, and RBX pointing to an 8-aligned context in scratch whose first two words are the address and length of guest memory. That the live code keeps this between instructions is not proved. The trap exits are any offsets from the end of the chunk to the end of the image, below 2^31. The live `patch_rel32` loop is meant to link them so, but has no contract.\n\nNot covered: contents of the trap pads, operand pops and pushes, the fuel check, the accesses of other widths after the guard, and ill-typed operands. `i64.load32_u` and `i64.store32` use the same emitters, but nothing is claimed for them.\n\nThe equivalence is with the frozen subset specification and x86-model, both research previews, not with the W3C text or hardware."
+}

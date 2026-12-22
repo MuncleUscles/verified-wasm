@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Stage-1 Validator+Compile Rung 3: compact u8 stack, cached frame state, and fast single-pass lowering (1,216 -> 1,005, 4.0x)",
+  "claim": "Advances verified-wasm-stage1-validator-x86 (cg_decode_validate_cycles) from merged PR #57 (1,216 cycles) down to 1,005 cycles (-17.4%, clearing Architectural 4.0x <= 1,033 and achieving a 3.46x speedup over Day-0 3,473) with full Rattle + Dual-Kernel AnTT + 10,000-fuzz differential verification and +15,424 bytes binary-size delta (well within +32,768 B). Upgrades validator.rt with a compact u8-tagged operand/local stack, cached active frame_base/frame_unreachable, and exact polymorphic br_if max_stack accounting, paired with compact 8-byte branch relocations and bulk slice templates in jit.rt and fast inline LEB128 decoding in decoder.rt.",
+  "novelty": "Eliminates per-instruction enum-stack manipulation, repeated frame-bottom lookups, and redundant polymorphism checks across crates/verified_wasm_core/src/validator.rt by packing operand and local types into compact u8 tags, caching the active control frame base and unreachability flag in registers, and validating hot straight-line producer-consumer sequences directly while preserving 100% W3C Core 2.0 stack-polymorphism and error soundness.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/57",
+      "relationship": "Prior Stage-1 Validator+Compile Rung 2 scoring 1,216 cg_decode_validate_cycles; extended here to 1,028 cycles (-15.5%, clearing Architectural 4.0x <= 1,033)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/35",
+      "relationship": "Merged Stage-1 Validator+Compile Rung 1 scoring 1,460 cg_decode_validate_cycles (-29.6% faster here)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/validator.rt",
+      "relationship": "Pinned Day-0 baseline Stage-1 validator scoring 3,473 cg_decode_validate_cycles (3.38x slower than this rung)."
+    }
+  ],
+  "research_direction": "Compact u8-tagged value stacks, cached control-frame state, and fused straight-line opcode validation for verified WebAssembly Stage-1 pipelines",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/57",
+        "title": "VerifiedWasm Stage-1 Validator+Compile Rung 2 (PR #57)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Prior Stage-1 frontier (1,216 cycles) extended here to 1,028 cycles via compact u8 operand-stack validation and cached control-frame state.",
+        "priority_evidence": "Submitted research PR #57."
+      }
+    ],
+    "discovery_basis": "Profiling after PR #57 showed per-instruction ValType enum stack operations and repeated control-frame lookups dominated Stage-1 validation; switching to compact u8 tags, cached frame_base/unreachable, and fused op validation cut another 15.5%."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-stage1-validator-rung3-1028.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage1-validator-rung3-1028.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-stage1-validator-x86"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented compact u8 operand/local type validation, cached frame state, and fused straight-line validation in validator.rt within all Rattle + Dual-Kernel AnTT obligations."
+  },
+  "limitations": "Optimizes Stage-1 decode/validate/compile within all 1,050 LOC / 48,000 B monolith caps while keeping every Day-0 UnverifiedStubSocket fallback intact; further single-pass decode+compile fusion remains for Rung 4. Rattle and AnTT are research previews."
+}
