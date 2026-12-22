@@ -1,0 +1,81 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the JIT's System V entry prologue on the x86 model (s3-sysv-prologue-epilogue)",
+  "claim": "Proves the open socket `s3-sysv-prologue-epilogue`, and only that one.\n\nThe trampoline emitter in `compile_module_x86_64` appended the prologue bytes through an unproved helper. This replaces it with a sealed `emit_entry_prologue(buf)` whose contract is stated through the frozen `EncodesX86Seq`, and proves two things about every call, on any buffer: the bytes it appends decode on the x86 model as exactly `push rbx; push rbp; mov rbx, rdi`, in that order, and whatever the buffer already held still decodes as what it decoded as before.",
+  "novelty": "The repository's `jit_proofs/src/LoweringProofs.antt` already proves that the five literal bytes decode as those three instructions. What is not proved anywhere is the emitter: that appending them to a buffer under construction yields a buffer whose tail decodes that way and whose head is undisturbed. That is the clause a caller in `compile_module_x86_64` actually needs, since it emits the prologue into a buffer that already holds every earlier trampoline, and it is stated here buffer-relatively through `List.drop (length before) after` and `List.take (length before) after` rather than about a byte literal.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/jit_proofs/src/LoweringProofs.antt",
+      "relationship": "Supplies `prologue_decodes_on_x86_model`, the decode of the five literal prologue bytes, which this proof cites rather than reproves. The new content is the emitter contract and the append framing around it."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/jit_proofs/src/X86EncoderProofs.antt",
+      "relationship": "Supplies `as_bytes`, `x86_push64` and `x86_mov64`, the encoder proof conventions the contract is stated in."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "The trampoline loop whose unproved `emit_sysv_prologue` call this submission replaces with the sealed function."
+    }
+  ],
+  "research_direction": "Stage 3 JIT: the System V entry prologue proved on the x86 model, as an append to a buffer under construction",
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s3-sysv-prologue-epilogue.json",
+    "reproduce": "Run pnp check research/submissions/wasm-s3-sysv-prologue-epilogue.json. Overlay the artifact files on the VerifiedWasm baseline with the pinned SDK, run bazel build //crates/verified_wasm_core:verified_wasm_core, then python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/X86JitSpec.antt",
+        "title": "VerifiedWasmSpec.X86JitSpec",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The frozen `EncodesX86Seq` both clauses of the contract are stated through.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/jit_proofs/src/LoweringProofs.antt",
+        "title": "VerifiedWasmJitProofs.LoweringProofs",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Reused: `prologue_decodes_on_x86_model`. Royalty due to its author.",
+        "priority_evidence": "Merged in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/research/artifacts/wasm-bounded-sections-calls-and-typed-lowerings.json",
+        "title": "VerifiedWasm cumulative bricks artifact",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The artifact whose proved sockets are carried along and whose build and linking rules are used.",
+        "priority_evidence": "Merged at research cbf2bb81, 76 proved sockets."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and the Dual-Kernel AnTT checker",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "Provides the pinned Rattle verifier, the AnTT checker and the Vec extend_from_slice contract the emitter is proved against.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Read bricks/manifest.json on the cumulative frontier artifact and took s3-sysv-prologue-epilogue, which is open_bounty there. Screened every open and merged PR's own manifest for the socket, and read the unproved `emit_sysv_prologue` call in the trampoline loop of compile_module_x86_64."
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "crates/verified_wasm_core/src/sysv_frame.rt (new file: the sealed `emit_entry_prologue` and its contract clause). crates/verified_wasm_core/specs/SysVFrame.antt (new file: `SimulatesSysVPrologueEpilogueOnX86Model`, both clauses through the frozen `EncodesX86Seq`). crates/verified_wasm_core/proofs/SysVFrame.antt (new file: the `drop_app` and `take_app` framing lemmas and the goal proof). One registry line each in src/lib.rt, specs/Lib.antt and proofs/Lib.antt, and the one-line replacement of the unproved `emit_sysv_prologue` call in src/jit.rt. Royalty is due on VerifiedWasmJitProofs.LoweringProofs for `prologue_decodes_on_x86_model`; impl author PowerVANO, 2000 bps cross-layer.",
+    "agent": {
+      "harness": "claude-code"
+    }
+  },
+  "limitations": "One brick, one function. Stated plainly: the byte-level decode of the prologue is the pre-existing `prologue_decodes_on_x86_model`, and this submission does not reprove it. What is new is the sealed emitter, the buffer-relative framing (`drop_app`, `take_app`) and the non-disturbance clause, which together are what the socket's contract asks for and what the caller in `compile_module_x86_64` needs.\n\nThe socket's name says prologue and epilogue; the contract proved here is the entry prologue only, which is the function the manifest's sealed signature names (`emit_entry_prologue(buf: &mut Vec<u8>)`). The matching return sequence is emitted elsewhere in the trampoline and is not covered.\n\nThe proof says what the appended bytes decode as, not that the machine state after running them is the System V frame the ABI requires; the register and stack effect belongs to the frame-invariant sockets.\n\nRattle and AnTT are research previews."
+}
