@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the eight WebAssembly i64 logical, shift and rotate instructions in the interpreter",
+  "claim": "For all pairs of 64-bit words, the results of i64_and, i64_or, i64_xor and each of the five valid i64_shift branches agree with VerifiedWasmSpec.Semantics.eval_i64_binop on the original operands. The live eval_i64_bin dispatch calls these helpers for and, or, xor, shl, shr_s, shr_u, rotl and rotr. This proves s2-i64-bitwise-shifts and moves the cumulative count from 8 to 9.",
+  "novelty": "The shift helper reduces the full count modulo 64 before narrowing. For shr_s the proof relates a signed cast, floor division by the masked power of two and conversion back to the word. The rotation proofs identify the input bit for each output position, handle a count of zero and show that rotl followed by rotr with the same count recovers the original word. The eight arithmetic refinements supply both the Stage2Alu64Socket witnesses and the proofs of the eight interpreter return paths.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/eee63cdcf007c05d09dd073fcd5281187c595ccb/crates/verified_wasm_core/src/interp.rt",
+      "relationship": "The seed interpreter executes these eight operations inline. This contribution extracts four total helpers with exact result contracts and connects them to that dispatch."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/78c368fea51b09e2866a961b675703c0cf53621b/research/artifacts/wasm-i64-signed-divrem.json",
+      "relationship": "The cumulative package preserves the existing start-section and signed and unsigned division proofs with their original attribution. Their code shows the project pattern for connecting a socket to the interpreter."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/78c368fea51b09e2866a961b675703c0cf53621b/research/artifacts/wasm-s2-i32-div-s.json",
+      "relationship": "The cumulative artifact carries forward brilliantnodes’ i32.div_s implementation from PR #20 and the shared lemmas it includes. Their original attribution is preserved. The new i64 proofs are independent of these division lemmas."
+    },
+    {
+      "reference": "https://github.com/anthropics/rattle",
+      "relationship": "The Rattle SDK provides the underlying word, integer and shift laws. Its arithmetic Proofs/Shifts.antt is a reference for rotation arithmetic. Here splice64 uses individual bits and the two source-position lemmas give the inverse law."
+    }
+  ],
+  "research_direction": "Stage 2 interpreter correctness for WebAssembly i64 bit operations",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/eee63cdcf007c05d09dd073fcd5281187c595ccb/spec/src/Semantics.antt",
+        "title": "VerifiedWasmSpec.Semantics",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The result contracts refine the unchanged eval_i64_binop definition. The proof imports lemmas from RattleX86Words, RattleIntegers and RattleLemmas.",
+        "priority_evidence": "The project specification and the pinned SDK predate this submission."
+      }
+    ],
+    "discovery_basis": "Inspected the code-only relay, frozen semantics and sockets, open implementation list, current standings and cumulative code artifacts. The new proof covers the interpreter helpers and their corresponding model operations."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-i64-bitwise-shifts.json",
+    "reproduce": "Run pnp check research/submissions/wasm-i64-bitwise-shifts.json. Overlay the artifact files on the supplied VerifiedWasm baseline with the pinned SDK and run python3 verifier/verify_submission.py --mode full --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Request the isolated hosted check with pnp preflight PR_NUMBER --wait.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x8d594416821aca329a18C9C9a25f8B1DE6f3e297",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "GPT-6",
+      "harness": "Codex"
+    },
+    "contributions": "evgk and Codex implemented and checked the four Rattle helpers, dispatch integration, result predicates, arithmetic and per-bit lemmas, eight socket witnesses and eight return-site proofs. Earlier contributors retain attribution for the inherited code, proofs and specification."
+  },
+  "limitations": "The proof covers these eight i64 operations in the interpreter. The shift selector must be in 0 through 4. The full dispatch loop, JIT lowering and host FFI are outside the proof. Rattle and AnTT are research previews. No speed improvement is claimed."
+}

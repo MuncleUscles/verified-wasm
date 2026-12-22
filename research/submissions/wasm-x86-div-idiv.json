@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove that the x86 DIV and IDIV emitter preserves surrounding code and decodes at the expected offset",
+  "claim": "This proves s3-x86-enc-div-idiv and raises proved_sockets from 9 to 10. For any incoming code buffer, width, signedness and one of the eight baseline registers, emit_div appends exactly the canonical F7 /6 or /7 register encoding, with REX.W precisely for 64-bit operands. For every modeled CPU and APX setting, the x86 decoder reads the requested instruction from the added bytes and leaves any continuation untouched. At the corresponding instruction pointer, fetch_decode_at_rip returns the same instruction and a length of two or three bytes. The six live JIT call sites use this emitter for all eight i32 and i64 division and remainder operations.",
+  "novelty": "The existing proofs decode isolated byte literals. Here x86_enc-emit_div-returns derives the byte list from the actual register, checked ModR/M result and Vec mutation. The generic feed_suffix lemma extends any exact Parser-feed result to an arbitrary continuation. The fetch_chunk lemma turns DecodesX86 on any nonempty instruction into a fetch theorem at the end of any prefix. The encodes_emit lemma composes a buffer update with EncodesX86Seq on both sides. The division instantiation recovers the manifest’s single-instruction contract in decode_added_div and uses it in div_jit_bytes to certify the local instruction sequences for all eight width, sign and quotient or remainder combinations. These reusable steps let subsequent encoders connect their own byte proofs to fetch and sequence boundaries.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/92c0e6ea8b0cec988e594a719d29f0210ee3b597/jit_proofs/src/X86EncoderProofs.antt",
+      "relationship": "The project already has LowGpr, the four DIV and IDIV byte decoders and universal_decode. This proof imports them. The seed byte patterns and x86 instruction definitions are prior work."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/92c0e6ea8b0cec988e594a719d29f0210ee3b597/crates/verified_wasm_core/src/x86_enc.rt",
+      "relationship": "The seed has four separate emitters and modrm_checked. This contribution unifies their implementation, proves register coding, and adds total buffer and decoder contracts to the common emitter and all four adapters."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/92c0e6ea8b0cec988e594a719d29f0210ee3b597/jit_proofs/src/LoweringProofs.antt",
+      "relationship": "The sequence composition proof uses the existing encodes_append and encodes_single lemmas."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/92c0e6ea8b0cec988e594a719d29f0210ee3b597/jit_proofs/src/RelativeJump.antt",
+      "relationship": "The project has a jump-specific fetch proof on main. The new fetch_chunk proof works for any nonempty exactly decoded instruction and uses a parser induction independent of the opcode."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/b70166607a897bb88fb0285c05d6d8f803e00caf/research/artifacts/wasm-i64-bitwise-shifts.json",
+      "relationship": "The cumulative package preserves the complete nine-socket incumbent from PR #21, including the earlier interpreter, validator and shared lemma attributions. Only the Stage 3 division encoder changes implementation status."
+    }
+  ],
+  "research_direction": "Stage 3 x86-64 encoder correctness and composition of instruction fetch proofs",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/92c0e6ea8b0cec988e594a719d29f0210ee3b597/spec/src/X86JitSpec.antt",
+        "title": "VerifiedWasmSpec.X86JitSpec",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The postcondition uses the frozen x86_64_user_dialect and fetch_decode_at_rip. The composition results use DecodesX86 and EncodesX86Seq.",
+        "priority_evidence": "The frozen definitions are present in the verifier baseline."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and x86-model",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "The pinned SDK supplies the Vec contracts, parser, dialect machinery and x86 ISA model.",
+        "priority_evidence": "The SDK is a dependency of the original project."
+      }
+    ],
+    "discovery_basis": "Checked the code-only relay, open implementation list, active research PRs, latest credited code artifact, seed encoder, JIT call sites and published decoder and lowering proof code. The new work concerns the live emitted buffer, instruction boundaries and composition."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-x86-div-idiv.json",
+    "reproduce": "Run pnp check research/submissions/wasm-x86-div-idiv.json. Overlay the artifact files on the supplied VerifiedWasm baseline with the pinned SDK and run python3 verifier/verify_submission.py --mode full --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Request the isolated hosted check with pnp preflight PR_NUMBER --wait.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x8d594416821aca329a18C9C9a25f8B1DE6f3e297",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "evgk and Codex implemented the common Rattle emitter, connected its six JIT call sites, and proved the register, mutation, decoder, fetch and sequence results. Parallel Codex agents contributed the decoder lemmas, sequence composition and independent assembler comparisons. Existing contributors retain attribution for the seed implementation, decoder theorems, frozen specifications and inherited artifacts."
+  },
+  "limitations": "The result concerns instruction bytes and boundaries for the eight low registers exposed by the baseline JIT. The sequence examples describe the local code on paths that emit a divide. Execution, branch and trap semantics, memory operands, extended registers and end-to-end WebAssembly lowering remain outside this proof. Rattle and AnTT are research previews. No speedup is claimed."
+}

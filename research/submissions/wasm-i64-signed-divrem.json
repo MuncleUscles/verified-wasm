@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove WebAssembly i64.div_s and i64.rem_s in the interpreter",
+  "claim": "For every pair of 64-bit words, exec_i64_div_s and exec_i64_rem_s agree with VerifiedWasmSpec.Semantics.eval_i64_binop on the result word or the precise trap. Both trap with DivByZero on a zero divisor. For the least signed i64 and divisor -1, division traps with IntegerOverflow and remainder returns zero. The live eval_i64_bin dispatch calls both total functions. This proves s2-i64-div-rem-s and advances the cumulative count from 6 to 7.",
+  "novelty": "The proof relates the Rattle signed casts and integer operations to the frozen two’s-complement semantics. The identities divmag and remmag work for arbitrary magnitudes, including zero. The quotient uses both signs and truncates toward zero. The remainder takes its sign from the dividend. A conversion through modulo 2^64 gives both Stage2Alu64Socket witnesses and connects the six interpreter return paths to their contracts.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/4bd26e01b80bd7638741ef21b84dd5f6d13d17fa/crates/verified_wasm_core/src/interp.rt",
+      "relationship": "The seed interpreter handled both signed operations inline. This contribution extracts total helpers, proves their contracts and wires them into the same dispatch."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/0b942b910d86b1a3b431b75ca3cb58edcbe37f6a/research/artifacts/wasm-i64-unsigned-divrem.json",
+      "relationship": "The cumulative artifact carries forward the start-section and unsigned i64 proofs with their original attribution. The unsigned helpers in PR #16 give the integration pattern. Their arithmetic does not cover signed casts, signed overflow or the sign of the remainder."
+    }
+  ],
+  "research_direction": "Stage 2 interpreter correctness for signed WebAssembly i64 arithmetic",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/4bd26e01b80bd7638741ef21b84dd5f6d13d17fa/spec/src/Semantics.antt",
+        "title": "VerifiedWasmSpec.Semantics",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The signed helpers refine the unchanged definitions of wasm_sdiv and wasm_srem in eval_i64_binop. The proof uses the RattleIntegers integer and modulo libraries and RattleX86Words bit-vector lemmas.",
+        "priority_evidence": "The pinned project semantics and toolchain libraries predate this proof."
+      }
+    ],
+    "discovery_basis": "Inspected the code-only relay, the frozen specification and sockets, the open implementation list, live standings and the merged code artifacts. The contribution establishes refinement for these interpreter functions."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-i64-signed-divrem.json",
+    "reproduce": "Run pnp check research/submissions/wasm-i64-signed-divrem.json. For the full local check, overlay the artifact files on the supplied VerifiedWasm baseline and run python3 verifier/verify_submission.py --mode full --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000 with the pinned SDK. Request the isolated hosted check with pnp preflight PR_NUMBER --wait.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x8d594416821aca329a18C9C9a25f8B1DE6f3e297",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "GPT-6",
+      "harness": "Codex"
+    },
+    "contributions": "evgk and Codex implemented and checked the two signed Rattle helpers, the result predicate, the sign and magnitude lemmas, both socket witnesses and all six return-site proofs. Prior contributors retain attribution for the inherited code, proofs and specification."
+  },
+  "limitations": "The proof covers i64.div_s and i64.rem_s on all input words in the interpreter. It does not establish correctness of the entire dispatch loop, JIT lowering, host FFI or unverified runtime components. Rattle and AnTT are research previews. No speed improvement is claimed."
+}

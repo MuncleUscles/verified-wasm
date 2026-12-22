@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas.SysVCallStack: inductive nested-call ABI chains, variable-stride frame isolation, and x86 encoding split (7 -> 8)",
+  "claim": "Adds reusable shared AnTT proof module VerifiedWasmLemmas.SysVCallStack (lemmas/src/SysVCallStack.antt, 134 LOC) cumulatively on top of PR #31 (JitSfiCompose), PR #37 (SandboxPerm), and PR #39 (ExecModelProps), advancing verified-wasm-lemmas (verified_shared_lemmas) from 7 to 8 with zero axioms and zero proof holes under Dual-Kernel AnTT. Exports six non-trivial inductive and compositional theorems over VerifiedWasmSpec.X86JitSpec: balanced_nested_call, sysv_call_chain_return (induction over arbitrary n-call chains), ordered_frame_bounds (non-overlapping half-open frame intervals for variable strides), sandbox_frame_access (canonicality plus simultaneous separation from both code and linear-memory arenas), split_call_encoding (inductive byte-boundary recovery for variable-length EncodesX86Seq sequences), and extend_call_trace (composing ModelWp, ExecutesOnModel, AllAccessesContained, and SysVReturnPreserved across multi-step calls).",
+  "novelty": "Resolves four recurring proof obstacles in Stage-3 call-frame and multi-instruction JIT lowering that prior single-step lemmas did not cover: (1) inductive composition of arbitrary-length nested SysV call chains via balanced push/callee-save/ret contracts; (2) variable-stride multi-frame scratch-arena separation establishing simultaneous disjointness from both code and guest-memory regions; (3) inductive byte-slice factorization of variable-length x86-64 EncodesX86Seq instruction lists; and (4) end-to-end ModelWp-to-ExecutesOnModel trace extension directly composing VerifiedWasmLemmas.SandboxPerm and VerifiedWasmLemmas.ExecModelProps.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/39",
+      "relationship": "Prior verified-wasm-lemmas rung (6 -> 7) adding ExecModelProps; preserved cumulatively here and directly imported via all_accesses_contained_append."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/37",
+      "relationship": "Prior verified-wasm-lemmas rung (5 -> 6) adding SandboxPerm; preserved cumulatively here and directly imported via sysv_return_preserves_after_callee_saved."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/spec/src/X86JitSpec.antt",
+      "relationship": "Frozen specification defining SysVCalleeSavedPreserved, SysVReturnPreserved, ValidSandbox, EncodesX86Seq, ModelWp, and ExecutesOnModel."
+    }
+  ],
+  "research_direction": "Inductive SysV call-chain ABI preservation, multi-frame scratch-arena isolation, and variable-length x86 encoding decomposition for Stage-3/4 JIT verification",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/39",
+        "title": "VerifiedWasmLemmas.ExecModelProps (PR #39)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Standing 7-module lemma library extended cumulatively to 8 modules with VerifiedWasmLemmas.SysVCallStack.",
+        "priority_evidence": "Merged research PR #39."
+      }
+    ],
+    "discovery_basis": "Stage-3 call lowering and prologue/epilogue proofs require inductive call-chain ABI chaining, multi-frame scratch isolation, and variable-length x86 byte-prefix splitting; factored all six theorems into VerifiedWasmLemmas.SysVCallStack."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-sysv-call-stack.json",
+    "reproduce": "Run pnp check research/submissions/wasm-lemma-sysv-call-stack.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode static-and-antt.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex authored VerifiedWasmLemmas.SysVCallStack with six zero-axiom inductive Dual-Kernel AnTT theorems extending VerifiedWasmLemmas from 7 to 8 modules."
+  },
+  "limitations": "Adds one shared lemma module (7 -> 8) without modifying runtime .rt files; downstream Stage-3 call-frame and prologue/epilogue proofs can import VerifiedWasmLemmas.SysVCallStack directly. Rattle and AnTT are research previews."
+}

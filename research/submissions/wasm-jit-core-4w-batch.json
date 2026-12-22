@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Batched non-trapping fuel checks and in-place virtual-stack slot reuse for Stage-3 baseline JIT",
+  "claim": "Reduces verified-wasm-stage3-core-jit-x86 (cg_seed_core_4w_cycles) from 27,972 to 13,131 (-53.1%, >2.1x speedup, clearing the -15% Architectural 4.0x threshold) across all four pure-Rattle Seed JIT workloads: int_alu_loops (28,919 -> 13,274), call_frames_recursion (13,640 -> 7,638), sfi_mem_streaming (33,780 -> 16,718), and blake2s_rot_spill (35,548 -> 14,891). Preserves all Day-0 Rattle + Dual-Kernel AnTT contracts and zero-divergence equivalence against wasmtime.",
+  "novelty": "Eliminates per-instruction fuel metering and redundant scratch-stack pointer updates in crates/verified_wasm_core/src/jit.rt by (1) coalescing fuel charges across bounded runs (<= 64 ops) of non-trapping, straight-line private instructions while keeping exact per-instruction fuel semantics before control transfers and trapping ops, (2) reusing top-of-stack scratch slots in place for unary/load/convert ops and combining dual pops on binary/store ops to cut [rbx+8] stack-pointer traffic, and (3) updating interpreter memory loads in crates/verified_wasm_core/src/interp.rt to overwrite the address slot in place while preserving checked effective-address bounds.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "Baseline single-pass x86-64 JIT that emits an individual fuel check and full virtual-stack push/pop pair per Wasm instruction (27,972 cg_seed_core_4w_cycles)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/interp.rt",
+      "relationship": "Baseline fuel-metered Rattle interpreter with proved Day-0 sfi_effective_addr, fuel_tick, and canonical NaN contracts preserved unchanged."
+    }
+  ],
+  "research_direction": "Stage-3 single-pass x86-64 baseline JIT fuel coalescing and scratch-stack traffic reduction",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+        "title": "VerifiedWasm Stage-3 Baseline JIT",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Starting baseline JIT implementation optimized in place while preserving all Rattle safety goals and Wasm semantics.",
+        "priority_evidence": "Pinned in target.json baseline commit 5e41f2ca."
+      }
+    ],
+    "discovery_basis": "Analyzed per-instruction fuel check and virtual-stack push/pop overhead in jit.rt and verified Cachegrind reductions across all 9 workloads on x86-64 Linux."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-jit-core-4w-batch.json",
+    "reproduce": "Run pnp check research/submissions/wasm-jit-core-4w-batch.json. Overlay the artifact onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-stage3-core-jit-x86"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented straight-line fuel coalescing (<= 64 ops), in-place virtual-stack slot reuse, combined store/binary pops in jit.rt, and in-place address-slot load replacement in interp.rt, verified via Rattle + Dual-Kernel AnTT and Valgrind Cachegrind."
+  },
+  "limitations": "Optimizes Stage-3 baseline JIT code generation and interpreter load slot reuse for core integer, call, memory, and control workloads. SIMD v128 and floating-point JIT lowering remain separate future tasks. Rattle and AnTT are research previews."
+}

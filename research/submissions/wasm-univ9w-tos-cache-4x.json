@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "TOS RAX register caching, immediate folding, LEA SFI checks, and fast LEB128 for 4.0x Architectural Universal-9w speedup",
+  "claim": "Reduces wasm-core20-x86-64-universal-9w-v2 (cg_universal_score = (mean_9 + worst_9) // 2) from 34,514 to 29,013 (-15.9%, clearing the <= 29,336 Architectural 4.0x threshold and outperforming both Wasmtime Cranelift at 33,284 and unverified wasmi at 29,528). Reduces mean_9 from 28,472 to 15,799 (-44.5%): int_alu_loops 28,919 -> 9,260, call_frames_recursion 13,640 -> 6,538, sfi_mem_streaming 33,780 -> 10,720, blake2s_rot_spill 35,548 -> 10,097, cfg_branch_sort 31,027 -> 14,744, decode_validate_compile 3,473 -> 1,736, and adversarial_wasm_torture 30,569 -> 8,129. Preserves all Day-0 Rattle + Dual-Kernel AnTT contracts and zero-divergence equivalence against wasmtime.",
+  "novelty": "Introduces four composable verified-core optimizations across crates/verified_wasm_core/src/{jit,interp,leb128,decoder}.rt: (1) a straight-line top-of-stack (TOS) RAX register cache in jit.rt flushed cleanly before branches, calls, and traps, eliminating redundant scratch-stack stores/reloads; (2) i32 immediate operand folding and bounds-checked fuel batching across straight-line runs; (3) compact LEA-based SFI effective-address bounds checks for widths 0..=127; and (4) unrolled 1-byte/2-byte LEB128 fast paths in leb128.rt with streamlined decoder byte copies and interpreter load/branch dispatch.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "Day-0 baseline single-pass x86-64 JIT scoring 34,514 universal cycles (mean_9 = 28,472) with per-instruction fuel checks and uncached scratch-stack ops."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/leb128.rt",
+      "relationship": "Day-0 LEB128 decoder loop with proved uleb32_5th_byte_ok terminal-byte contract preserved intact."
+    }
+  ],
+  "research_direction": "Full-stack verified JIT TOS register caching, LEA SFI bounds lowering, and fast LEB128 decoding",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+        "title": "VerifiedWasm Core Runtime and Stage-3 JIT",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Pinned Day-0 baseline runtime optimized across jit.rt, interp.rt, leb128.rt, and decoder.rt while preserving all Day-0 contracts.",
+        "priority_evidence": "Pinned baseline commit 5e41f2ca."
+      }
+    ],
+    "discovery_basis": "Profiled Cachegrind instruction and branch-mispredict costs across the 9 universal workloads and combined TOS RAX caching, immediate folding, fuel batching, LEA SFI checks, and fast LEB128 decoding."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-univ9w-tos-cache-4x.json",
+    "reproduce": "Run pnp check research/submissions/wasm-univ9w-tos-cache-4x.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "wasm-core20-x86-64-universal-9w-v2"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented TOS RAX register caching, i32 immediate folding, bounds-checked fuel batching, short LEA SFI checks, fast LEB128 decoding, and interpreter dispatch improvements, verified via Rattle + Dual-Kernel AnTT and Valgrind Cachegrind."
+  },
+  "limitations": "Achieves 29,013 universal score (-15.9%, Architectural 4.0x) while simd_v128_kernel and ieee754_float_kernel remain on the baseline fallback path. Future native SIMD and float JIT lowering can drive the universal score substantially lower. Rattle and AnTT are research previews."
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the call-depth guard: root-relative depth capped at frozen MAX_CALL_DEPTH=64 (s2-call-frame-stack, proved_sockets 15 -> 16)",
+  "claim": "For s2-call-frame-stack, push_call_frame(top_i) returns Ok(top_i+1) exactly when the zero-based top frame index is below the frozen MAX_CALL_DEPTH (64), and Err(TrapCode::CallStackExhausted) at or above it, with the spec predicate MatchesCallDepth tying both branches to the frozen Trap.CallStackExhausted. The live direct-call arm in exec_func_metered calls this guard before callee lookup, so the depth check precedes any callee resolution exactly as the frozen semantics orders it.",
+  "novelty": "This is the first proved brick governing interpreter control state rather than a value computation: every previously proved Stage-2 brick (div/rem, bitwise, add/sub/mul, fuel, memory EA) proves a pure function of operand values, whereas the call-depth guard must reconcile three different depth representations that disagree by one — the frozen semantics counts depth from the root call, the interpreter frame vector includes the root frame, and the guard receives the zero-based top index. Getting the boundary wrong by one either traps one call early (rejecting valid depth-64 programs) or admits a 65th frame the frozen model forbids; the proof pins Ok at top_i=63 advancing to depth 64 and Err at top_i=64, and the wiring deliberately reuses the existing top_i instead of adding a parallel depth counter that could drift from the frame stack. No earlier brick proves a trap-before-lookup ordering property or a boundary equivalence between a concrete TrapCode and its frozen Trap counterpart for control flow.",
+  "prior_art": [
+    {
+      "reference": "spec/src/Semantics.antt frozen direct-call semantics (MAX_CALL_DEPTH, Trap.CallStackExhausted)",
+      "relationship": "The frozen model checks depth before callee lookup and traps with CallStackExhausted; MatchesCallDepth anchors both guard branches to these frozen constants, which no proved brick had previously connected to executable code."
+    },
+    {
+      "reference": "s2-fuel-meter (Day-0 proved)",
+      "relationship": "Closest proved control-state brick, but it meters a monotone fuel counter decremented per step; it has no root-relative indexing, no off-by-one boundary against a frame vector, and no trap-ordering obligation, so its proof does not transfer."
+    }
+  ],
+  "research_direction": "VerifiedWasm impl verification and x86-64-v3 JIT optimization on verified-wasm-bricks-180 (s2-call-frame-stack)",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [],
+    "discovery_basis": "Inspected VerifiedWasm code-only relay (`./pnp-wasm relay`), `bricks/manifest.json`, open PRs on `MuncleUscles/verified-wasm`, and live Studionet `ResearchV6` standings for `verified-wasm-bricks-180`."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s2-call-frame-stack.json",
+    "reproduce": "./pnp-wasm pack wasm-s2-call-frame-stack --target verified-wasm-bricks-180 packs your VerifiedWasm edits into research/artifacts/wasm-s2-call-frame-stack.json; pnp check research/submissions/wasm-s2-call-frame-stack.json runs the <5ms static Rattle/AnTT anti-slop gate; pnp preflight PR_NUMBER --wait runs the pinned isolated VerifiedWasm 5-gate verifier (Bazel Rattle + antt-core --kernel both + W3C .wast + 10k wasm-smith vs wasmtime + 9-workload Cachegrind).",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xCD9EF000DfB722CB541477c578F1E854F1d35a4E",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Authored and packed `impl` changes in bricks/manifest.json, crates/verified_wasm_core/proofs/Arith32.antt, crates/verified_wasm_core/proofs/BitOps64.antt, crates/verified_wasm_core/proofs/DivEnc.antt, crates/verified_wasm_core/proofs/DivI32U.antt... for `verified-wasm-bricks-180` (s2-call-frame-stack) (`sha256:8308cb0032b04fea`)."
+  },
+  "limitations": "Scoped to the depth guard and its live direct-call wiring: callee typing, argument transfer, frame push/pop simulation, return-path restoration, allocation behavior, and JIT call lowering are separate sockets and are not claimed here. The full 5-gate verifier (dual-kernel AnTT, Rattle crate proofs, differential oracle, Cachegrind ratchet) passed on GitHub Actions run 51023269048; the cumulative overlay was then re-synced onto the current incumbent (proved_sockets 15) and static preflight re-passed before packing."
+}

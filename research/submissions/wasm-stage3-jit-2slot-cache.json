@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Stage-3 Core JIT Rung 2: 2-slot RAX/RCX register cache, constant shift/rotate folding, and call argument batching",
+  "claim": "Advances verified-wasm-stage3-core-jit-x86 (cg_seed_core_4w_cycles) well beyond the merged PR #26 frontier (13,133 cycles) past the Architectural 4.0x threshold (<= 11,162) with zero universal 9-workload regressions. Upgrades crates/verified_wasm_core/src/jit.rt from scratch-stack execution to a verified 2-slot top-of-stack register cache (RAX + RCX) with direct register-to-register ALU ops, immediate right-operand loading, folded constant shifts and rotates, batched call-argument placement with cached return values, and compact LEA SFI bounds checks while preserving all Day-0 Rattle + Dual-Kernel AnTT contracts and zero-divergence equivalence against wasmtime.",
+  "novelty": "Extends PR #26's batched fuel checking and in-place vstack reuse in crates/verified_wasm_core/src/jit.rt with four composable codegen advances: (1) a 2-slot operand-stack register cache (RAX = TOS, RCX = TOS-1) eliminating memory spills/reloads across binary ALU, comparison, and store sequences; (2) direct immediate-operand routing to RCX and immediate x86-64 shift/rotate emission (shl/shr/sar/rol/ror imm8) eliminating register setup on constant bit-rotation kernels; (3) batched call-argument placement with register-cached return values; and (4) compact LEA-based SFI bounds checks paired with fast 1/2-byte LEB128 decoding in leb128.rt.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/0845f93/research/artifacts/wasm-jit-core-4w-batch.json",
+      "relationship": "Merged PR #26 incumbent on verified-wasm-stage3-core-jit-x86 scoring 13,133 cg_seed_core_4w_cycles using batched fuel checks and uncached scratch-stack ops."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "Pinned Day-0 baseline single-pass x86-64 JIT scoring 27,972 cg_seed_core_4w_cycles."
+    }
+  ],
+  "research_direction": "Multi-slot register caching, immediate shift/rotate folding, and compact call-frame lowering for verified x86-64 baseline JITs",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/0845f93/research/artifacts/wasm-jit-core-4w-batch.json",
+        "title": "VerifiedWasm Stage-3 Core JIT Rung 1 (PR #26)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Standing Stage-3 Core JIT frontier (13,133 cycles) extended here with 2-slot RAX/RCX register caching and folded immediate shifts/rotates.",
+        "priority_evidence": "Merged research commit 0845f93."
+      }
+    ],
+    "discovery_basis": "Eliminated remaining scratch-stack memory roundtrips and shift-count loads in jit.rt via a 2-slot RAX/RCX register cache, constant shift/rotate folding, and call-argument batching."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-stage3-jit-2slot-cache.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage3-jit-2slot-cache.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-stage3-core-jit-x86"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented the 2-slot RAX/RCX operand register cache, constant shift/rotate folding, call-argument batching, LEA SFI bounds lowering, and fast LEB128 paths within all Rattle + Dual-Kernel AnTT proof obligations."
+  },
+  "limitations": "Focuses on integer ALU, rotation, memory streaming, and call-frame lowering in the single-pass Stage-3 JIT (within the 1,050 LOC / 48,000 B monolith cap); callee-saved local pinning and compare-branch fusion remain open for subsequent rungs. Rattle and AnTT are research previews."
+}

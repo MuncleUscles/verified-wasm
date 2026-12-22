@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove SFI [rdx + rax] 32-bit guest linear-memory load encoder against x86-model",
+  "claim": "This proves s3-x86-enc-sfi-sib and raises proved_sockets from 10 to 11. For any incoming code buffer, emit_sfi_load32 preserves the existing prefix bytes and appends exactly the 3-byte SIB-encoded x86-64 instruction [0x8B, 0x04, 0x02] (mov eax, [rdx + rax]). For every modeled Intel and AMD CPU and APX setting, the x86-model decoder parses the added bytes as Move.mov Size.b32 (Reg.low Gpr.rax) (RegMemImm.mem sfi_guest_addr) with empty remainder. Both live JIT 32-bit guest load sites (I32Load/I64Load32U and I64Load32S) call emit_sfi_load32 directly, and emit_sfi_load32_eax delegates to it.",
+  "novelty": "Existing X86EncoderProofs.decode_sfi_load32 decodes the isolated 3-byte literal [0x8B, 0x04, 0x02]. Here SfiSibEncoder.DecodesOnX86ModelSfiLoad32 and SfiSibEncoderProofs.x86_enc-emit_sfi_load32-returns connect Vec::extend_from_bytes buffer mutation directly to List.take prefix preservation and universal x86-model decoding of List.drop (List.length buf.old) buf.new across all modeled CPU vendors and APX settings, with zero axioms and zero holes.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/92c0e6ea8b0cec988e594a719d29f0210ee3b597/jit_proofs/src/X86EncoderProofs.antt",
+      "relationship": "Supplies decode_sfi_load32, sfi_guest_addr, as_bytes, and universal_decode for the isolated [0x8B, 0x04, 0x02] encoding."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/148c81ef94d3b0b8197dc87cf7c99f2c77510b15/research/artifacts/wasm-x86-div-idiv.json",
+      "relationship": "Cumulative 10-socket incumbent on research (PR #22). All 10 previously proved sockets, proofs, lemmas, and manifest attributions are preserved intact; only s3-x86-enc-sfi-sib transitions to proved_swarm."
+    }
+  ],
+  "research_direction": "Stage 3 x86-64 SFI SIB memory-operand instruction encoding proofs against x86-model",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/92c0e6ea8b0cec988e594a719d29f0210ee3b597/spec/src/X86JitSpec.antt",
+        "title": "VerifiedWasmSpec.X86JitSpec",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Provides the frozen DecodesX86 and x86_64_user_dialect definitions anchored by SfiSibEncoder.DecodesOnX86ModelSfiLoad32.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and x86-model",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "Provides the pinned Rattle verifier, Dual-Kernel AnTT checker, Vec contracts, and x86-model decoder.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Inspected origin/research merged artifacts, open Layer-2 OPEN_IMPL sockets, jit_proofs/src/X86EncoderProofs.antt, and live JIT call sites in crates/verified_wasm_core/src/jit.rt."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-x86-sfi-sib.json",
+    "reproduce": "Run pnp check research/submissions/wasm-x86-sfi-sib.json. Overlay the artifact files on the VerifiedWasm baseline with the pinned SDK and run python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented emit_sfi_load32, connected both live JIT call sites, proved prefix preservation and universal x86-model decoding in SfiSibEncoder.antt and SfiSibEncoderProofs.antt, and preserved all 10 inherited sockets from origin/research."
+  },
+  "limitations": "Covers byte-level encoding, buffer prefix preservation, and universal x86-model decoding of the 3-byte SFI [rdx + rax] 32-bit load instruction. Bounds-check lowering, trap semantics, and full memory-load simulation belong to downstream socket s3-lower-mem-load32-store32. Rattle and AnTT are research previews. No speedup is claimed."
+}

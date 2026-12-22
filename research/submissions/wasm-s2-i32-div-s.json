@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "VerifiedWasm i32.div_s: the interpreter returns exactly the frozen result, and that result is W3C signed division at every width",
+  "claim": "Dissolves the open socket `s2-i32-div-s`, so `proved_sockets` goes from 7 to 8. The overlay keeps the credited work of PR #8 (start section), PR #16 (unsigned 64-bit division) and PR #18 (signed 64-bit division) as it is, and only this socket is new. Everything below is machine-checked in Rattle and AnTT with no axioms, for all inputs.\n\n1. Code. `exec_i32_div_s(a: u32, b: u32)` has the manifest's `ensures`, `MatchesSpecResult (eval_i32_binop I32BinOp.div_s (a # 32) (b # 32)) result`, and no precondition. (`interp.rt` imports it as `MatchesSpec`, because PR #16 uses the same name there.) It returns `Ok v` if and only if the frozen specification gives the word `v`. It returns a trap if and only if the specification traps with that same trap, for each of the eight traps. The specification always gives one of the two, so the contract leaves one possible result for each input. For example, -7 / 2 gives -3, 1 / 0 traps with DivByZero, and -2^31 / -1 traps with IntegerOverflow. `eval_i32_bin`, which the interpreter's loop calls, now carries the same contract for `DivS`.\n\n2. The specification itself. The frozen `wasm_sdiv` divides magnitudes and then fixes the sign bit. The W3C text (Core 2.0, 4.3.2, `idiv_s`) speaks of integers rounded toward zero. The new shared lemma module `VerifiedWasmLemmas.SignedDivision` proves that the two agree for words of any width N >= 1. With j1 and j2 the signed readings: the result is the word q iff j2 is not 0 and q reads as trunc(j1 / j2) (`sdiv_ok`); it is DivByZero iff j2 = 0 (`sdiv_by_zero`); it is IntegerOverflow iff that quotient is 2^(N-1) (`sdiv_overflow`), which happens only for the least value divided by -1 (`overflow_corner`).\n\n3. The remainder. `VerifiedWasmLemmas.SignedRemainder` proves the same for the frozen `wasm_srem` and `irem_s`: the result is the word r iff j2 is not 0 and r reads as j1 - j2 * trunc(j1 / j2) (`srem_ok`), and quotient and remainder fit together (`div_rem`).\n\nThe proof of the code goes through part 2: Rattle's integers and the specification's bit vectors meet at the signed reading.",
+  "novelty": "First proof of this socket. The manifest's postcondition names `MatchesSpecResult`. This work defines it for every width as an equivalence in both directions, value by value and trap by trap, anchored to the frozen `Result` and `Trap`. The Day-0 repository checked signed division against the W3C text at one point only (`i32_div_s_int_min_neg1_traps`), and PR #18 gives an integer reading at 64 bits, modulo 2^64. Now the frozen formula is proved equal to the W3C integer definition for all words at all widths, for quotient and remainder, so an error in the frozen transcription would have shown here. The two lemma modules and `MatchesSpecResult` are made for reuse: `s2-i32-rem-s` can use them at 32 bits, and `s3-lower-i32-div-s` needs the same facts about `idiv`. `matches_ok` and `matches_trap` turn one equation into the whole contract for any later numeric socket.",
+  "prior_art": [
+    {
+      "reference": "W3C WebAssembly Core Specification 2.0, section 4.3.2 (integer operations idiv_s and irem_s)",
+      "relationship": "The definition that the lemma modules state in integers and prove equal to the frozen AnTT transcription."
+    },
+    {
+      "reference": "MuncleUscles/verified-wasm PR #8, `s1-start-section` (credited, same author)",
+      "relationship": "An earlier rung. This overlay carries its files over. Four of them also hold changes of this work: `bricks/manifest.json`, `interp.rt` and the two `Lib.antt` indexes. The proofs here do not use it, and no credit is claimed for it."
+    },
+    {
+      "reference": "MuncleUscles/verified-wasm PR #16, `s2-i64-div-rem-u` (credited, by evgk)",
+      "relationship": "An earlier rung, carried over in the same way. It is independent work on the unsigned 64-bit operations. Its own `MatchesSpecResult` is for 64-bit words, and its error case allows only DivByZero. The predicate here is for every width and all eight traps, and signed division also needs IntegerOverflow. That work does not treat signed readings or the W3C rounding rule. Nothing from it is used here, and no credit is claimed for it."
+    },
+    {
+      "reference": "MuncleUscles/verified-wasm PR #18, `s2-i64-div-rem-s` (credited, by evgk)",
+      "relationship": "The rung below this one, carried over in the same way. It proves signed 64-bit division and remainder in the interpreter, and gives both an integer reading at 64 bits, modulo 2^64 (`div_exact`, `rem_exact`). The lemmas here hold at every width, state the quotient and the remainder exactly with no modulus, and derive the overflow trap from the W3C condition on the quotient. The two works were made at the same time. Nothing from it is used here, and no credit is claimed for it."
+    },
+    {
+      "reference": "MuncleUscles/verified-wasm Day-0: spec/src/Semantics.antt (`wasm_sdiv`, `wasm_srem`, `i32_div_s_int_min_neg1_traps`, `i32_rem_s_int_min_neg1_zero`) and jit_proofs (`proved_socket_s2_i32_div_s`)",
+      "relationship": "The frozen specification, two single-point checks of it, and a model function that equals it by definition. None of them speaks of the compiled Rattle code or of the quotient as an integer. This work changes none of them."
+    },
+    {
+      "reference": "Rattle SDK, compiler/backend (lemmas on `idiv` for its instruction selection, such as Rules/Wide.antt)",
+      "relationship": "The compiler proves that its own lowering of signed division to `idiv` is right on its x86 model. That says nothing about the WebAssembly specification, its traps or this contract. This work relies on the compiler's guarantee and does not repeat it."
+    },
+    {
+      "reference": "Lean 4 core library, theorems on `BitVec.sdiv` and `BitVec.toInt`",
+      "relationship": "Known results of the same kind for Lean's own bit-vector division. The mathematics is not new. The statement about the WebAssembly specification with its traps, in AnTT, is."
+    }
+  ],
+  "research_direction": "Verified WebAssembly execution: exact correspondence of numeric instructions with the frozen specification and with the W3C text",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [],
+    "discovery_basis": "I read bricks/manifest.json on main eee63cd and research 3c4e422 (`s2-i32-div-s` is OPEN_IMPL with no in-flight pull request), the files of all nineteen pull requests of this repository up to 01:12 UTC on 22 Dec 2026 and the published evidence index. None works on this socket. PR #16 and PR #18 came while this proof was being checked. They are listed under prior art. I also searched the pinned Rattle SDK (x86 model, core library, compiler backend). It has lemmas about `idiv` for its own instruction selection, listed under prior art, and none about WebAssembly's division. I did not search for Rattle or AnTT proofs outside these two."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s2-i32-div-s.json",
+    "reproduce": "Overlay the artifact's `files` on the checkout and run the documented build and `python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`, or `pnp preflight PR_NUMBER --wait`, which runs the pinned isolated verifier. Contract: crates/verified_wasm_core/specs/SpecResult.antt. Code: `exec_i32_div_s` and `eval_i32_bin` in src/interp.rt. Proof: crates/verified_wasm_core/proofs/I32DivS.antt. Lemmas: lemmas/src/SignedDivision.antt and lemmas/src/SignedRemainder.antt.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x61A20910667331e7507e2c3B7442816D82446601",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code",
+      "effort": "xhigh"
+    },
+    "contributions": "Contract, proof and lemma modules: `SpecResult.antt`, `I32DivS.antt`, `SignedDivision.antt`, `SignedRemainder.antt`, and the split of `exec_i32_div_s` out of `eval_i32_bin`. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "The division code is the Day-0 code, moved into a function of its own. The run-time behaviour does not change; what is new is the proof. Not proved, only tested by the differential checks: that the interpreter's loop takes the two operands from the stack in the right order and pushes the result, and anything about the JIT, which lowers `i32.div_s` by itself. The manifest writes the error type as `WasmTrap`; the repository has no such type, so the contract uses its trap enum `TrapCode`, and the specification's `IndirectCallMismatch` corresponds to `TrapCode::IndirectCallFault`. The W3C side is stated through `trunc_div`, four lines that this work adds, so a reader has to agree that they are `trunc(j1 / j2)`. The remainder lemmas are not used by code yet. Rattle and AnTT are a research preview, and the host FFI wrapper and `wx_runner.c` stay trusted."
+}

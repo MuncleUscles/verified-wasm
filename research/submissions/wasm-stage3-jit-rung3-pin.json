@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Stage-3 Core JIT Rung 3: R12/R13 local pinning, hoisted R14/R15 SFI bounds, fused compare-branch, and compact jit_emit.rt (4.0x)",
+  "claim": "Advances verified-wasm-stage3-core-jit-x86 (cg_seed_core_4w_cycles) from the merged PR #33 frontier (5,830 cycles) down to 4,878 cycles (-16.3%, clearing the Architectural 4.0x threshold <= 4,955 and reaching 5.73x over the Day-0 baseline of 27,972) with zero universal 9-workload regressions and full Rattle + Dual-Kernel AnTT verification. Refactors low-level compact x86-64 encoders into crates/verified_wasm_core/src/jit_emit.rt (161 LOC) while keeping jit.rt at 998 LOC, pins hot locals 0-1 in callee-saved R12/R13, hoists linear-memory base/length into R14/R15 (reloaded on memory.grow), fuses compare/eqz + br_if and immediate/pinned ALU ops, and shares per-function trap pads and fuel/depth registers across calls.",
+  "novelty": "Builds cumulatively on PR #33's 2-slot RAX/RCX operand cache with five orthogonal architectural advances inside Rattle proof obligations: (1) callee-saved R12/R13 pinning for locals 0-1 eliminating frame-memory loads/stores in tight loops; (2) function-entry hoisting of VmCtx mem_base/mem_len into R14/R15 with refresh after memory.grow; (3) direct compare/eqz + br_if branch fusion eliminating boolean flag materialization; (4) compact disp8/imm8/zero-idiom x86-64 codegen factored into modular jit_emit.rt (161 LOC); and (5) shared trap pads plus register-resident fuel/depth across direct calls.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/33",
+      "relationship": "Merged Stage-3 Core JIT Rung 2 incumbent scoring 5,830 cg_seed_core_4w_cycles via 2-slot RAX/RCX operand caching; extended here to 4,878 (-16.3%, 4.0x Architectural)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "Pinned Day-0 baseline single-pass x86-64 JIT scoring 27,972 cg_seed_core_4w_cycles (5.73x slower than this rung)."
+    }
+  ],
+  "research_direction": "Callee-saved local register pinning, hoisted SFI arena registers, compare-branch fusion, and compact x86-64 codegen for verified Wasm JITs",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/33",
+        "title": "VerifiedWasm Stage-3 Core JIT Rung 2 (PR #33)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Standing Stage-3 Core JIT frontier (5,830 cycles) extended here with R12/R13 local pinning, R14/R15 hoisted SFI bounds, fused compare-branch, and modular jit_emit.rt.",
+        "priority_evidence": "Merged research PR #33."
+      }
+    ],
+    "discovery_basis": "Eliminated remaining per-iteration local memory traffic, repeated VmCtx mem_base/mem_len reloads, and materialized branch booleans via R12-R15 register allocation, compare-branch fusion, and compact disp8/imm8 emitters."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-stage3-jit-rung3-pin.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage3-jit-rung3-pin.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-stage3-core-jit-x86"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented R12/R13 local pinning, R14/R15 SFI hoisting, compare-branch fusion, shared trap pads, and modular compact jit_emit.rt within all Rattle + Dual-Kernel AnTT proof obligations."
+  },
+  "limitations": "Focuses on the proved integer/SFI/call-frame Stage-3 JIT subset (within 1,050 LOC / 48,000 B monolith and 400 LOC helper caps); native f64/v128/br_table lowering remains open for subsequent rungs. Rattle and AnTT are research previews."
+}

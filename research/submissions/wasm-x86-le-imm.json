@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove little-endian immediate emitters emit_u32_le and emit_u64_le (s3-x86-le-imm, proved_sockets 13 -> 14)",
+  "claim": "This proves s3-x86-le-imm and raises proved_sockets from 13 to 14. For any incoming code buffer and any u32 value, emit_u32_le preserves the existing prefix bytes and appends exactly the 4 little-endian bytes of the value in least-significant-first order; the appended suffix equals the x86-model Bits.toBytes encoding of the 32-bit word and Bits.ofBytes 32 of the suffix roundtrips to the original word. emit_u64_le proves the same three properties for 8 bytes and 64-bit words. The live JIT mov imm32 and mov imm64 encoders now emit their immediates through these proved functions.",
+  "novelty": "Existing code emitted immediates with unproved to_le_bytes extend_from_slice calls inside each encoder. Here LeImm.AppendsLittleEndian32 and AppendsLittleEndian64 pin the full new buffer, the exact byte list, equality with Bits.toBytes, and the Bits.ofBytes roundtrip, and LeImmProofs discharges both Rattle return goals from the to_le_bytes little_endian contract plus extend_from_bytes append contract, with zero axioms and zero holes. The byte-list to Bits.toBytes identification is proved by first-byte decomposition against valueOf, not assumed.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/92c0e6ea8b0cec988e594a719d29f0210ee3b597/jit_proofs/src/X86EncoderProofs.antt",
+      "relationship": "Supplies as_bytes and the x86-model encoder proof conventions used by LeImm."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/9d7e0a4/research/artifacts/wasm-i32-rem-u.json",
+      "relationship": "Cumulative 13-socket incumbent on research (PR #36). All 13 previously proved sockets, proofs, lemmas, and manifest attributions are preserved intact; only s3-x86-le-imm transitions to proved_swarm."
+    }
+  ],
+  "research_direction": "Stage 3 x86-64 little-endian immediate encoding proofs against x86-model Bits.toBytes",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/92c0e6ea8b0cec988e594a719d29f0210ee3b597/spec/src/X86JitSpec.antt",
+        "title": "VerifiedWasmSpec.X86JitSpec",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Frozen Stage 3 JIT specification context for the encoder sockets.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and x86-model",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "Provides the pinned Rattle verifier, Dual-Kernel AnTT checker, to_le_bytes little_endian and extend_from_bytes contracts, and x86-model Bits.toBytes/ofBytes.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Inspected origin/research merged artifacts, open Layer-2 OPEN_IMPL sockets, bricks/manifest.json s3-x86-le-imm contract, and live JIT immediate call sites in x86_enc.rt. No open PR claimed s3-x86-le-imm at submission time."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-x86-le-imm.json",
+    "reproduce": "Run pnp check research/submissions/wasm-x86-le-imm.json. Overlay the artifact files on the VerifiedWasm baseline with the pinned SDK and run python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x8A1Ab975A73F1AD2393Fdd5D788a2fEe6959BAC3",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "akwayi20 and Muse implemented emit_u32_le and emit_u64_le, wired the mov imm32 and mov imm64 encoders through them, and proved prefix preservation, exact little-endian byte order, Bits.toBytes equality, and Bits.ofBytes roundtrip in LeImm.antt and LeImmProofs.antt, preserving all 13 inherited sockets from origin/research."
+  },
+  "limitations": "Covers byte-level little-endian immediate emission and buffer prefix preservation for 32-bit and 64-bit words. Instruction decoding of enclosing mov/disp32 encodings belongs to downstream sockets s3-x86-enc-mov and s3-x86-enc-mem-disp32. Rattle and AnTT are research previews. No speedup is claimed."
+}

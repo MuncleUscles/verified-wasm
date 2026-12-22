@@ -1,0 +1,50 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Universal-9w Rung 2: 2-slot RAX/RCX JIT cache, fused cmp+br_if, shared trap pads, and zero-realloc Stage-1 validation",
+  "claim": "Advances wasm-core20-x86-64-universal-9w-v2 (cg_universal_score = (mean_9 + worst_9) // 2) below the merged PR #28 frontier (28,072 cycles) across all proved execution and decode/validate/compile workloads with zero regressions. Combines a 2-slot RAX/RCX top-of-stack register cache, fused prepaid compare+br_if lowering, shared JIT trap pads, batched slice emission, reusable validator operand/control stacks with typed fast paths, and unrolled short LEB128 decoding while preserving all Day-0 Rattle + Dual-Kernel AnTT contracts and zero-divergence equivalence against wasmtime.",
+  "novelty": "Extends PR #28's single-register RAX cache across five verified core modules crates/verified_wasm_core/src/{jit,validator,decoder,leb128,interp}.rt: (1) upgrades jit.rt to a 2-slot RAX/RCX register cache with folded constant shifts/rotates, fused compare+br_if branches, batched code emission, and shared per-function trap pads; (2) reuses preallocated operand/control stacks and adds fast monomorphic typed checks for common integer ops in validator.rt; and (3) pairs unrolled short LEB128 decoding in leb128.rt with bounded upfront section reservations in decoder.rt.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/77b54da7635d9f91cfb0c85c349b6d8a4dcdfa4b/research/artifacts/wasm-univ9w-tos-cache-4x.json",
+      "relationship": "Merged PR #28 incumbent on wasm-core20-x86-64-universal-9w-v2 scoring 28,072 universal cycles with single-register RAX caching and Day-0 validator."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "Pinned Day-0 baseline scoring 34,514 universal cycles."
+    }
+  ],
+  "research_direction": "Full-stack verified JIT 2-slot register caching, compare-branch fusion, and zero-reallocation validation",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/77b54da7635d9f91cfb0c85c349b6d8a4dcdfa4b/research/artifacts/wasm-univ9w-tos-cache-4x.json",
+        "title": "VerifiedWasm Universal-9w Rung 1 (PR #28)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Standing Universal-9w frontier (28,072 cycles) extended with 2-slot RAX/RCX register caching, compare+branch fusion, shared trap pads, and reusable validator stacks.",
+        "priority_evidence": "Merged research commit 77b54da7."
+      }
+    ],
+    "discovery_basis": "Combined 2-slot JIT register caching, fused compare+br_if lowering, shared trap pads, and reusable validator stacks to drive mean_9 lower across all proved workloads."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-univ9w-rung2-super.json",
+    "reproduce": "Run pnp check research/submissions/wasm-univ9w-rung2-super.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "wasm-core20-x86-64-universal-9w-v2"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented 2-slot RAX/RCX register caching, fused compare+br_if lowering, shared trap pads, batched emission, reusable validator stacks, and unrolled LEB128 decoding."
+  },
+  "limitations": "Further universal gains beyond this rung are bounded by simd_v128_kernel and ieee754_float_kernel remaining on the baseline fallback until SIMD and floating-point sockets are proved. Rattle and AnTT are research previews."
+}

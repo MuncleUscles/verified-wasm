@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove WebAssembly i64.div_u and i64.rem_u in the interpreter",
+  "claim": "For all unsigned 64-bit operands a and b, exec_i64_div_u and exec_i64_rem_u return exactly the result of VerifiedWasmSpec.Semantics.eval_i64_binop for their respective operations. When b is zero both return the interpreter trap DivByZero. Otherwise they return the exact quotient and remainder as 64-bit words. The live eval_i64_bin dispatch calls these total functions. This proves one additional brick, s2-i64-div-rem-u, bringing the cumulative count from 5 to 6.",
+  "novelty": "The interpreter already computed these operations inline. This change attaches an exact contract to each return site. Two Stage2Alu64Socket witnesses reduce the bit-vector semantics to guarded arithmetic on naturals. The proof uses the compiler-provided ranges of both operands to transport the arithmetic back to 64-bit words without losing their high bits. The error case specifies both the concrete trap code and the model trap.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/669dadd94b5da1905663eeabc2b5f2c057a6a2ce/crates/verified_wasm_core/src/interp.rt",
+      "relationship": "The seed interpreter contained the unsigned operations inside eval_i64_bin without a functional refinement proof for this brick."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/tree/eaa59601efca6dc8258035bc7c91781dfdb41db1/research/artifacts",
+      "relationship": "The cumulative artifact preserves earlier community contributions and their attribution. The new proof is independent of the earlier start-section proof."
+    }
+  ],
+  "research_direction": "Stage 2 interpreter correctness for the WebAssembly unsigned 64-bit integer instructions",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/669dadd94b5da1905663eeabc2b5f2c057a6a2ce/spec/src/Semantics.antt",
+        "title": "VerifiedWasmSpec.Semantics",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The implementation refines the frozen definitions of div_u and rem_u in eval_i64_binop. The proof imports those definitions unchanged.",
+        "priority_evidence": "The pinned project specification and unsigned interpreter arithmetic predate this contribution."
+      }
+    ],
+    "discovery_basis": "Checked the project relay, the frozen sockets and semantics, the public claim radar, and the merged implementation artifacts. The contribution is a project-specific refinement proof. No claim of first discovery of unsigned division or remainder is made."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-i64-unsigned-divrem.json",
+    "reproduce": "Run pnp check research/submissions/wasm-i64-unsigned-divrem.json. For the full local check, overlay the artifact files on the supplied VerifiedWasm baseline and run python3 verifier/verify_submission.py --mode full --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000 with the pinned SDK. Request the isolated hosted verification with pnp preflight PR_NUMBER --wait.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x8d594416821aca329a18C9C9a25f8B1DE6f3e297",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "GPT-6",
+      "harness": "Codex"
+    },
+    "contributions": "evgk and Codex implemented and checked the two total Rattle functions, the result predicate, both socket witnesses and the four return-site proofs. The inherited community code and frozen specification retain their original attribution."
+  },
+  "limitations": "This result covers the two unsigned i64 interpreter operations and their zero-divisor traps. Signed arithmetic, the Stage 3 JIT lowering, host FFI and the rest of the runtime are outside this claim. Rattle and AnTT are research previews. No speed improvement is claimed."
+}
