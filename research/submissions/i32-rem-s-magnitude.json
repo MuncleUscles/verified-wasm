@@ -1,0 +1,85 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Relate the interpreter’s signed i32 remainder to truncation through divisor magnitude",
+  "claim": "For every pair of 32-bit words, exec_i32_rem_s agrees with the frozen VerifiedWasmSpec.Semantics.eval_i32_binop I32BinOp.rem_s result or trap. A zero divisor traps with DivByZero; INT_MIN % -1 returns zero without evaluating an overflowing quotient. The live interpreter dispatcher routes RemS through the proved helper. This targets s2-i32-rem-s and carries forward the 14 current incumbent socket proofs; hosted preflight must confirm the live 14 → 15 frontier.",
+  "novelty": "The change extracts the live signed i32 remainder path into a total helper with a frozen-specification postcondition, proves the magnitude/truncation bridge including both negative-divisor cases, and handles INT_MIN % -1 without computing the overflowing quotient. It preserves the latest incumbent additions for unsigned i32 division/remainder, SFI/SIB and little-endian x86 immediates while adding the RemS proof.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/20",
+      "relationship": "Adapts the i32 division proof structure, cast lemmas and result constructors. Uses the existing SignedDivision and SignedRemainder modules for mathematical truncation and the specification of signed remainder."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/18",
+      "relationship": "The 64-bit implementation already handles signed remainder. This candidate uses the 32-bit cast bridge and a common magnitude lemma for the two negative-divisor cases."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/22",
+      "relationship": "Retains the incumbent artifact and prior attributions. The original inline RemS branch already handled zero and the overflow corner."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "Supplies eval_i32_binop and wasm_srem. The arithmetic rule and trap behavior are existing specifications."
+    }
+  ],
+  "research_direction": "Stage 2 interpreter correctness for signed arithmetic and trap behavior",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/20",
+        "title": "Signed i32 division and shared arithmetic lemmas",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Adapts the i32 division proof structure, cast lemmas and result constructors. Uses the existing SignedDivision and SignedRemainder modules for mathematical truncation and the specification of signed remainder.",
+        "priority_evidence": "Public project source predating this candidate, linked above."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/18",
+        "title": "Signed i64 division and remainder",
+        "authors": [
+          "evgk"
+        ],
+        "relationship": "The 64-bit implementation already handles signed remainder. This candidate uses the 32-bit cast bridge and a common magnitude lemma for the two negative-divisor cases.",
+        "priority_evidence": "Public project source predating this candidate, linked above."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/22",
+        "title": "Cumulative ten-socket implementation",
+        "authors": [
+          "evgk"
+        ],
+        "relationship": "Retains the incumbent artifact and prior attributions. The original inline RemS branch already handled zero and the overflow corner.",
+        "priority_evidence": "Public project source predating this candidate, linked above."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+        "title": "Frozen WebAssembly semantics",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Supplies eval_i32_binop and wasm_srem. The arithmetic rule and trap behavior are existing specifications.",
+        "priority_evidence": "Public project source predating this candidate, linked above."
+      }
+    ],
+    "discovery_basis": "Compared the relay and incumbent manifest with the interpreter, signed arithmetic modules and existing i32 division proof. Selected the unproved i32 remainder contract."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/i32-rem-s-magnitude.json",
+    "reproduce": "Run `pnp check research/submissions/i32-rem-s-magnitude.json`, then `pnp preflight 27 --wait` against the live frontier. The local Rattle/AnTT core target build completed successfully (74/74 Bazel actions); the hosted preflight is the authoritative cumulative check.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xdf951C890dC37866a752306B5164924cae3334B7",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Codex prepared the i32 remainder extraction, dispatcher contract and candidate proof for pao2c1. Earlier authors retain credit for the seed algorithm, specification, proof infrastructure and inherited modules."
+  },
+  "limitations": "The local Rattle/AnTT core target build completed successfully, including the I32DivS proof module, and the Rust release builds and ratchet runner compiled. Hosted cumulative PNP preflight and the GenLayer Studionet wallet-intake transaction remain pending. No performance improvement is claimed."
+}
