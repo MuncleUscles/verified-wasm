@@ -39,7 +39,7 @@ from typing import Any
 SQ = "\x27"
 
 # Mutual SHA-256 digest root pinning `verifier/locks.json` (excluding self-hash of `verifier/verify_submission.py`).
-PINNED_LOCKS_CORE_SHA256 = "cb95f97b5033aa78a06839da3410ed8685b3bab9073ade30e1c6d6cb370f0105"
+PINNED_LOCKS_CORE_SHA256 = "6295e4e1fe1fa7d774f8cbc2010f3f9a249866de3d3e362c8d811b6936dff594"
 
 UNIVERSAL_STAGE_ID = "wasm-core20-x86-64-universal-9w-v2"
 CANONICAL_CACHEGRIND_SALT = "0x202612195741534D"
@@ -6597,13 +6597,20 @@ def run_antt_dual_kernel_gate(
                 text=True,
             )
             batch_out = f"{batch_chk.stdout}\n{batch_chk.stderr}"
+            shutil.rmtree(batch_cache, ignore_errors=True)
+            shutil.rmtree(batch_dir, ignore_errors=True)
             admitted_mods: list[str] = []
             if batch_chk.returncode == 0:
                 admitted_mods = sorted(flat_probes.keys())
             else:
                 for mod_nm in sorted(flat_probes.keys()):
                     for diag_ln in batch_out.splitlines():
-                        if f"/{mod_nm}.antt:" in diag_ln and "declaration(s) admitted, 0 rejected, 0 with holes" in diag_ln and "error" not in diag_ln:
+                        if (
+                            f"/{mod_nm}.antt:" in diag_ln
+                            and "declaration(s) admitted, 0 rejected, 0 with holes" in diag_ln
+                            and "error" not in diag_ln
+                            and "stopped before the end" not in diag_ln
+                        ):
                             admitted_mods.append(mod_nm)
                             break
 
@@ -6614,52 +6621,56 @@ def run_antt_dual_kernel_gate(
                     continue
                 pr_dir = tree / f"antirefl_{p_idx}_{b_idx}"
                 pr_cache = tmp / f"cache_antirefl_{p_idx}_{b_idx}"
-                shutil.copytree(cache, pr_cache)
-                (pr_dir / "src").mkdir(parents=True, exist_ok=True)
-                (pr_dir / "antt-project.json").write_text(
-                    json.dumps(
-                        {
-                            "name": f"AntiReflProbe_{p_idx}_{b_idx}",
-                            "src": "src",
-                            "mounts": mounts_pr,
-                            "native-extensions": ["nat", "char", "string"],
-                        },
-                        indent=2,
+                try:
+                    shutil.copytree(cache, pr_cache)
+                    (pr_dir / "src").mkdir(parents=True, exist_ok=True)
+                    (pr_dir / "antt-project.json").write_text(
+                        json.dumps(
+                            {
+                                "name": f"AntiReflProbe_{p_idx}_{b_idx}",
+                                "src": "src",
+                                "mounts": mounts_pr,
+                                "native-extensions": ["nat", "char", "string"],
+                            },
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
                     )
-                    + "\n",
-                    encoding="utf-8",
-                )
-                (pr_dir / "src/Probe.antt").write_text(p_src, encoding="utf-8")
-                (pr_dir / "src/Lib.antt").write_text("pub mod Probe\n", encoding="utf-8")
-                env_pr = env.copy()
-                env_pr["ANTT_CACHE_DIR"] = str(pr_cache)
-                pr_chk = subprocess.run(
-                    [str(antt_bin), "check", "-j", "4", str(pr_dir / "src")],
-                    env=env_pr,
-                    capture_output=True,
-                    text=True,
-                )
-                if pr_chk.returncode == 0:
-                    pr_core = subprocess.run(
-                        [
-                            str(antt_core_bin),
-                            "--kernel",
-                            "both",
-                            "-j",
-                            "4",
-                            "--allow-native-ext",
-                            "nat,char,string",
-                            str(pr_cache),
-                        ],
-                        env=env,
+                    (pr_dir / "src/Probe.antt").write_text(p_src, encoding="utf-8")
+                    (pr_dir / "src/Lib.antt").write_text("pub mod Probe\n", encoding="utf-8")
+                    env_pr = env.copy()
+                    env_pr["ANTT_CACHE_DIR"] = str(pr_cache)
+                    pr_chk = subprocess.run(
+                        [str(antt_bin), "check", "-j", "4", str(pr_dir / "src")],
+                        env=env_pr,
                         capture_output=True,
                         text=True,
                     )
-                    if pr_core.returncode == 0 and "passed" in pr_core.stdout:
-                        errors.append(
-                            f"Dual-Kernel AnTT Anti-`refl` check rejected `{p_label}`: `= {body_cand}` was accepted by both AnTT kernels (definitional `X ≡ X` parameter-eraser / trivial reflexivity tautology)"
+                    if pr_chk.returncode == 0:
+                        pr_core = subprocess.run(
+                            [
+                                str(antt_core_bin),
+                                "--kernel",
+                                "both",
+                                "-j",
+                                "4",
+                                "--allow-native-ext",
+                                "nat,char,string",
+                                str(pr_cache),
+                            ],
+                            env=env,
+                            capture_output=True,
+                            text=True,
                         )
-                        rejected_p_indices.add(p_idx)
+                        if pr_core.returncode == 0 and "passed" in pr_core.stdout:
+                            errors.append(
+                                f"Dual-Kernel AnTT Anti-`refl` check rejected `{p_label}`: `= {body_cand}` was accepted by both AnTT kernels (definitional `X ≡ X` parameter-eraser / trivial reflexivity tautology)"
+                            )
+                            rejected_p_indices.add(p_idx)
+                finally:
+                    shutil.rmtree(pr_cache, ignore_errors=True)
+                    shutil.rmtree(pr_dir, ignore_errors=True)
 
         total_sec = round(time.monotonic() - t0, 3)
         m_items = re.search(r"checked:\s+(\d+)\s+items", core_proc.stdout)
