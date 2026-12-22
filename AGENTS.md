@@ -69,7 +69,7 @@ Also read:
 2. `spec/src/{Syntax,Validation,Semantics,X86JitSpec}.antt` (immutable Wasm subset + `ExecutesOnModel` `x86-model` JIT spec) & `docs/WASM_COVERAGE.md`
 3. `bricks/manifest.json`, `bricks/sockets/src/{Sockets,Refutation}.antt`, `docs/SOCKET_AUDIT_S3_S4.md`, and `verifier/nonvacuity/AddFuncWitness.antt` (worked zero-axiom `ExecutesOnModel` whole-function witness)
 4. `proposals/schema.json` & `proposals/README.md` (Layer-1 `Build Def` W3C extension lane)
-5. `lemmas/manifest.json` & `lemmas/src/*.antt` (shared AnTT proof-lemma library paying **20% passive royalties**)
+5. `lemmas/manifest.json` & `lemmas/src/*.antt` (shared AnTT proof-lemma library paying **20% passive royalties** — note: standalone `verified-wasm-lemmas` target is **100% COMPLETE at `256 / 256` `hard_bound`**; submit new PRs to `verified-wasm-bricks-180`, `verified-wasm-def-extensions`, or the active speed ratchets, and export any new helper lemmas inside your socket PR)
 
 ---
 
