@@ -1,0 +1,83 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add twelve VerifiedWasmLemmas modules: exec-dispatch faces + step consumer, validator faces (256 -> 268)",
+  "claim": "Twelve new VerifiedWasmLemmas modules on the standing 256-module credited union (PR #165 frontier, preserved verbatim, including our twelve PR #126 credited modules), advancing verified_shared_lemmas 256 -> 268. Flagship downstream consumer ExecStepConsumer, verbatim: `run_const_drop_returned_exact : (m : WasmModule) (f : Nat) (v : U32) (s : Store) (fr : Frame) (tl : List WasmVal) -> fr.ctrls ≡ [] -> fr.stack ≡ tl -> run_steps 3 m (suc (suc f)) s fr (InstrSeq.scons (Instr.i32_const v) (InstrSeq.scons Instr.drop InstrSeq.snil)) ≡ record { result = Result.ok (List.reverse tl); store = s; rem_fuel = f }` (equality and list notation as in source), plus step-layer Running/Trapped faces for nop, i32_const, drop, unreachable and local_get assembled from the dispatch modules below. Exec-dispatch exact faces: ExecConstDropAlgebra (nop identity, unreachable fail, drop cons/empty, five constant pushes), ExecSelectFaceAlgebra (nonzero/zero/short/bad-condition select), ExecAluDispatchAlgebra (i32/i64 unop/binop ok+trap/relop dispatch), ExecFloatSimdDispatchAlgebra (f32/f64/v128 binop dispatch), ExecLocalGlobalDispatchAlgebra (local/global get/set/tee some/none/empty faces), ExecMemDispatchAlgebra (load/store ok+trap dispatch, memory_size), ExecCallEntryAlgebra (call entry frame installation, unknown func/type, depth cap, call_indirect mismatch), ExecReturnUnwindAlgebra (return empty/unwind/no-function-frame faces). Validator faces: CheckStructuredFaceAlgebra (empty block/loop identity, val-block const, if_else condition and unknown-type rejection), CheckAluSigFaceAlgebra (concrete ALU/float/SIMD signature faces and mismatch rejection), ValidateCfgFaceAlgebra (validate_module_cfg component split, over-cap rejection, reassembly intro). Credit rests on these twelve new modules only; the 256 previously credited modules are preserved unchanged solely so the ratchet does not regress. Zero axioms, zero holes; local Dual-Kernel AnTT check over all modules passes with 0 rejected, 0 holes.",
+  "novelty": "First exact exec_instr dispatch-face library for the frozen interpreter (const/drop/select/ALU/float/SIMD/local/global/memory/call/return faces with success, trap-propagation and invalid-module classification per opcode) assembled into a step/run_steps downstream consumer, plus structured-instruction and ALU signature validator faces and the validate_module_cfg component split. Credited predecessors prove eval-level identities, validator stack effects for nop/drop/const, roundtrips and invariants, but no credited module in the 256-module union gives the per-opcode InstrOutcome dispatch equations or the assembled metered-run consumer.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/165",
+      "relationship": "Merged live-best 256-module lemma rung credited 900 points; its modules and full credited union preserved unchanged, no credit claimed for them."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/126",
+      "relationship": "Our merged 139-module rung credited 650 points; its twelve modules preserved unchanged inside the cumulative union."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/109",
+      "relationship": "Merged 127-module rung inside the preserved union; unchanged."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "Frozen spec defining exec_instr, step and run_steps, whose dispatch faces and assembled consumer are proved here."
+    }
+  ],
+  "research_direction": "Stage-2 interpreter exec-dispatch exact-face lemma library with metered step/run consumer plus validator structured/signature faces",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/165",
+        "title": "VerifiedWasmLemmas union, frontier 256 (PR #165)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Live-best 256-module lemma frontier preserved cumulatively; new credit rests on the twelve new modules.",
+        "priority_evidence": "Merged and credited on research as pr-165-8c3e5f421830-98250fdc3abc."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/126",
+        "title": "Run composition + consumer, validator/semantics algebra, frontier 139 (PR #126)",
+        "authors": [
+          "fretheimkariotis340387-hash"
+        ],
+        "relationship": "Our credited twelve modules preserved inside the cumulative union.",
+        "priority_evidence": "Merged and credited on research as pr-126-44d9af13736a-30f33fe17960."
+      }
+    ],
+    "discovery_basis": "Stage-2 socket proofs dispatch on InstrOutcome per opcode, but the credited union gives eval identities, invariants and roundtrips rather than the exact exec_instr outcome equation per face, and no assembled step/run_steps consumer for dispatched instructions; validator structured/ALU faces and the config-validity split were likewise missing."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-exec-dispatch-frontier268.json",
+    "reproduce": "Run pnp check research/submissions/wasm-lemma-exec-dispatch-frontier268.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode static-and-antt; local antt check --no-cache lemmas/src passes over all modules.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [
+    {
+      "id": "pr-165-8c3e5f421830-98250fdc3abc",
+      "use": "Preserved its credited modules and the full 256-module credited union unchanged.",
+      "importance": "Without preserving the PR #165 live-best 256 rung the bundle metric would not beat the live best and the twelve new modules could not be credited on this ratchet."
+    },
+    {
+      "id": "pr-126-44d9af13736a-30f33fe17960",
+      "use": "Preserved our twelve credited run-composition/validator-algebra modules unchanged inside the cumulative union.",
+      "importance": "Keeps the cumulative frontier intact so no credited module is dropped."
+    },
+    {
+      "id": "pr-109-b00ac5cd96a3-bc8c318e301b",
+      "use": "Preserved its credited modules unchanged inside the cumulative union.",
+      "importance": "Keeps the cumulative frontier intact so no credited module is dropped."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x33455e66A9072A680c89c99fd6B466dCA124120e",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "claude-code"
+    },
+    "contributions": "fretheimkariotis340387-hash and Muse authored twelve new VerifiedWasmLemmas modules (ExecConstDropAlgebra, ExecStepConsumer, ExecSelectFaceAlgebra, ExecAluDispatchAlgebra, ExecFloatSimdDispatchAlgebra, ExecLocalGlobalDispatchAlgebra, ExecMemDispatchAlgebra, ExecCallEntryAlgebra, ExecReturnUnwindAlgebra, CheckStructuredFaceAlgebra, CheckAluSigFaceAlgebra, ValidateCfgFaceAlgebra); the 256 previously credited modules are preserved unchanged."
+  },
+  "limitations": "Adds twelve shared lemma modules on the preserved credited union (256 -> 268) without modifying runtime .rt files or the frozen spec; downstream Stage-2 socket proofs import the new modules directly. Rattle and AnTT are research previews."
+}
