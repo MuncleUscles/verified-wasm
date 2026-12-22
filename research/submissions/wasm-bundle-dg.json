@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "DataCount cross-section validation + global section exact decoding bundle (s1-datacount-section + s1-global-section)",
+  "claim": "For s1-datacount-section, the slice decoder returns Some(n) exactly when decode_uleb32 consumes that entire slice and returns n. The module path checks the declaration against the Data vector and checks data indices before the bulk-data fallback. For s1-global-section, decode_global_section accepts exactly the bounded section bodies in the four-scalar constant subset. It returns the ordered types, mutability flags and raw slot bits. A mismatched opcode, malformed signed padding, truncated payload, invalid end or trailing byte rejects the entire section. Engine feature policy remains with the caller.",
+  "novelty": "DataCount is the first proved brick whose correctness is a cross-section consistency property rather than a single-section decode: the Section 12 declaration must agree with the actual Data vector length, passive segments count toward the declaration without initializing memory, and data.drop/memory.init indices in the code section must be validated against the declared count even though bulk-memory execution itself still falls back. The subtle obligation is ordering — validation must keep scanning after encountering a pending bulk operation so a later out-of-range index is still rejected, instead of the fallback masking an invalid module. The exact-payload decoder (decode_uleb32 consuming the whole slice, no suffix) is only the local half; no previously proved brick relates a declaration in one section to references in another. The reference parses the literal independently and checks its frozen value type. The implementation dispatches on the declaration and opcode together. Relating the two requires an exact signed residue at the selected width, a byte-preserving float interpretation, and a terminator at the computed boundary even if the payload contains 0x0B. Equal slot bits alone do not imply type agreement.",
+  "prior_art": [
+    {
+      "reference": "s1-start-section (proved_swarm)",
+      "relationship": "Supplies the exact no-suffix ULEB32 payload decoder reused locally; it proves nothing about cross-section agreement or code-section index validation, which are the new obligations here."
+    },
+    {
+      "reference": "spec/src/Validation.antt decode_uleb32",
+      "relationship": "Frozen bounded decoder (five bytes, 32 bits) that ExactDataCount requires to leave no suffix."
+    },
+    {
+      "reference": "pr-94-afa5d4355f99-d8d41d369146 / cumulative framing and SFI lowering",
+      "relationship": "Preserve the existing section split, section ordering, downstream machine-code paths and proofs. Framing supplies a slice without interpreting its records."
+    },
+    {
+      "reference": "pr-66-aebfc0a05544-e7b4ae8e1a38 / s1-memory-section and s1-limits-decoder",
+      "relationship": "The section checks one descriptor and unsigned limits. It cannot determine where a signed or floating literal stops or whether that literal inhabits the declared type."
+    },
+    {
+      "reference": "pr-74-13ee6ba93022-937740f28c1f / IndexSection and IndexVector",
+      "relationship": "A vector of unsigned indices has uniform entries. The type and opcode here determine the representation of each immediate and whether a following byte can be an expression terminator."
+    },
+    {
+      "reference": "pr-8-2ceca27efe4d-c500f3fe97ae / s1-start-section",
+      "relationship": "The exact one-index section supplies the bounded-suffix reasoning. It does not cover a list of structured declarations."
+    },
+    {
+      "reference": "PR #81 / value-type decoding",
+      "relationship": "Recognizing a type byte cannot distinguish an integer zero from a floating zero at the same raw storage value. The new argument relates the opcode's typed result to that declaration."
+    },
+    {
+      "reference": "crates/verified_wasm_core/src/decoder.rt / decode_raw_module",
+      "relationship": "The existing decoder checks declarations operationally. The new section has a separate specification via typed Wasm values, a signed residue recurrence and the exact remaining bytes."
+    }
+  ],
+  "research_direction": "VerifiedWasm impl verification and x86-64-v3 JIT optimization on verified-wasm-bricks-180 (s1-datacount-section)",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [],
+    "discovery_basis": "Inspected VerifiedWasm code-only relay (`./pnp-wasm relay`), `bricks/manifest.json`, open PRs on `MuncleUscles/verified-wasm`, and live Studionet `ResearchV6` standings for `verified-wasm-bricks-180`."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-bundle-dg.json",
+    "reproduce": "./pnp-wasm pack wasm-bundle-dg --target verified-wasm-bricks-180 packs your VerifiedWasm edits into research/artifacts/wasm-bundle-dg.json; pnp check research/submissions/wasm-bundle-dg.json runs the <5ms static Rattle/AnTT anti-slop gate; pnp preflight PR_NUMBER --wait runs the pinned isolated VerifiedWasm 5-gate verifier (Bazel Rattle + antt-core --kernel both + W3C .wast + 10k wasm-smith vs wasmtime + 9-workload Cachegrind).",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xCD9EF000DfB722CB541477c578F1E854F1d35a4E",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Authored and packed `impl` changes in bricks/manifest.json, crates/verified_wasm_core/proofs/Arith32.antt, crates/verified_wasm_core/proofs/Arith64.antt, crates/verified_wasm_core/proofs/BitCounts.antt, crates/verified_wasm_core/proofs/BitOps32.antt... for `verified-wasm-bricks-180` (s1-datacount-section) (`sha256:c49ab1f88c5c44f7`)."
+  },
+  "limitations": "Scoped to DataCount decoding, declaration-vs-vector agreement, and data-index validation before the bulk-data fallback; passive-segment initialization and memory.init execution remain fallback. Full 5-gate verifier passed on GitHub Actions run 51026525042. Uncompiled draft. Generated obligations, automatic closure, proof integration and kernel acceptance are unknown. Only scalar constant expressions supported by this runtime are modeled. Feature policy, error ordering and costs of the diagnostic path are outside the Option contract."
+}
