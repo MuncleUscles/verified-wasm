@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the decoder of f32.const and f64.const against the frozen syntax (s1-instr-float-decoder)",
+  "claim": "Proves the open socket `s1-instr-float-decoder`, and only that one.\n\nThe validator read the two floating-point constants with the contract-free `read_u32_le` and `read_u64_le`. This seals the read as `decode_float_opcode(op, bytes, pos)` and proves, for every opcode byte, every input and every position, that the instruction it returns is the frozen `Instr.f32_const` or `Instr.f64_const` of exactly the little-endian window the opcode names — four bytes after `0x43`, eight after `0x44`, read with the same `Bits.ofBytes` the frozen memory loads use — and that it returns nothing for any other opcode and for a window that would run past the end of the input.",
+  "novelty": "The frozen specification carries no binary decoder, so a decoding socket cannot be stated as agreement with a frozen decoder. This one is stated by mapping the engine's own instruction back into the frozen syntax and comparing it with the window: the contract is a single equation on `Option (Instr × ℕ)`, so the refusals are pinned as tightly as the successes and a decoder that accepted an out-of-range window, or returned a float instruction for some third opcode, would fail it.\n\nThe two constants are the only instructions in the subset whose payload is raw little-endian bytes rather than a LEB128 number, so none of the merged LEB128 decoding sockets covers them, and the proof cannot reuse their machinery: the bytes are combined digit by digit here because the shared readers carry no contract to appeal to.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Syntax.antt",
+      "relationship": "The frozen `Instr.f32_const` and `Instr.f64_const` the decoded instruction is compared at."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/crates/verified_wasm_core/src/validator.rt",
+      "relationship": "The two Day-0 arms, `0x43` and `0x44`, whose contract-free `read_u32_le` / `read_u64_le` reads this submission replaces with the sealed decoder."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/crates/verified_wasm_core/specs/Loads.antt",
+      "relationship": "The merged memory-load contracts, which read a little-endian window with the same `Bits.ofBytes`. Prior art for the window convention; no proof is reused from them, because a load window is addressed in linear memory and this one is a cursor into the code section."
+    }
+  ],
+  "research_direction": "Stage 1 decoder: the two raw little-endian constant opcodes proved against the frozen instruction syntax",
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s1-instr-float-decoder.json",
+    "reproduce": "Run pnp check research/submissions/wasm-s1-instr-float-decoder.json. Overlay the artifact files on the VerifiedWasm baseline with the pinned SDK, run bazel build //crates/verified_wasm_core:verified_wasm_core, then python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Syntax.antt",
+        "title": "VerifiedWasmSpec.Syntax",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The frozen instruction syntax the contract is anchored to.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/research/artifacts/wasm-bounded-sections-calls-and-typed-lowerings.json",
+        "title": "VerifiedWasm cumulative bricks artifact",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The artifact whose proved sockets are carried along and whose build and linking rules are used.",
+        "priority_evidence": "Merged at research cbf2bb81, 76 proved sockets."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and the Dual-Kernel AnTT checker",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "Provides the pinned Rattle verifier, the AnTT checker, the slice indexing contracts and `Bits.ofBytes`.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Read bricks/manifest.json on the cumulative frontier artifact and took s1-instr-float-decoder, which is open_bounty there. Screened every open and merged PR's own manifest for the socket, and read the two contract-free float arms of validate_one_func."
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "crates/verified_wasm_core/src/float_decode.rt (new file: the sealed `decode_float_opcode` and its contract clause). crates/verified_wasm_core/specs/FloatDecode.antt (new file: `FloatOpcodeEncoding`, the window equation against the frozen syntax, and `ValidFloatOpcode`, the bridge from the engine's instruction). crates/verified_wasm_core/proofs/FloatDecode.antt (new file: the goal proofs and their window lemmas). One registry line each in src/lib.rt, specs/Lib.antt and proofs/Lib.antt, and the routing of the validator's `0x43` and `0x44` arms through the sealed decoder. Impl author PowerVANO; no lemma-module royalty is due, the proof appeals only to the frozen syntax and the core library.",
+    "agent": {
+      "harness": "claude-code"
+    }
+  },
+  "limitations": "One brick, two opcodes, one function. The contract says which frozen instruction the bytes name and how far the cursor advances. It does not say what the float value means: `Bits.ofBytes` gives the bit pattern, and whether that pattern is a NaN, and which NaN, belongs to the canonicalization sockets.\n\nThe refusals it pins are the ones a decoder can get wrong at this layer — a third opcode, and a window past the end of the input. It does not speak about a `pos` beyond the input length together with an opcode that is neither, because both refusals already give nothing.\n\nThe engine's instruction type carries its float payload as raw bits, so the bridge `ValidFloatOpcode` maps `F32Const`/`F64Const` to the frozen constructors and every other engine instruction to nothing; a decoder returning some unrelated instruction therefore fails the contract rather than satisfying it vacuously.\n\nRattle and AnTT are research previews."
+}
