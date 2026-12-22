@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove f32/f64 copysign sign-bit operations (s2-f32-abs-neg-copysign + s2-f64-abs-neg-copysign bundle, proved_sockets 19 -> 21)",
+  "claim": "Proves Stage-2 sockets s2-f32-abs-neg-copysign and s2-f64-abs-neg-copysign as a single family bundle (+2) on the cumulative research incumbent (union of the merged 18-socket i32-bitops bundle and s2-call-frame-stack, 19 distinct proved sockets). f32_copysign_bits and f64_copysign_bits return exactly the frozen VerifiedWasmSpec eval_f32_binop/eval_f64_binop FloatBinOp.copysign result: magnitude bits from the first operand, sign bit from the second, every result bit pinned. f32.abs/f64.abs are copysign with a positive sign source.",
+  "novelty": "No proved float sign-bit operation existed; canon_f32_bits/canon_f64_bits only normalize NaNs. MatchesIeee754F32Copysign/MatchesIeee754F64Copysign pin results to eval_f32_binop/eval_f64_binop copysign, discharged in FloatSign.antt from toNat-and/toNat-or word lemmas with zero axioms and zero holes. Cumulative overlay preserves all previously proved sockets including s2-call-frame-stack and the i32 bitops bundle; only the two float sign sockets transition to proved_swarm.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/103953c/research/artifacts/wasm-i32-bitops-bundle.json",
+      "relationship": "Cumulative incumbent overlay preserved and extended; its BitOps32 word-lemma pattern is adapted to float sign masks."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/103953c/research/artifacts/wasm-s2-call-frame-stack.json",
+      "relationship": "Merged s2-call-frame-stack overlay unioned in so its proved socket and callframe wiring are preserved."
+    }
+  ],
+  "research_direction": "Stage 2 deterministic interpreter IEEE-754 float sign-bit operations against VerifiedWasmSpec eval_f32_binop/eval_f64_binop",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/103953c/spec/src/Semantics.antt",
+        "title": "VerifiedWasmSpec.Semantics",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Frozen eval_f32_binop/eval_f64_binop copysign definitions.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and x86-model",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "Pinned Rattle verifier, Dual-Kernel AnTT checker, toNat-and/or word lemmas.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Inspected origin/research merged artifacts and open PRs; no open PR claimed s2-f32-abs-neg-copysign or s2-f64-abs-neg-copysign at submission time. Earlier s2-i32-bitwise attempt was superseded by merged PR #51 bundle, so a different unclaimed family was chosen."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-float-copysign-bundle.json",
+    "reproduce": "Run pnp check research/submissions/wasm-float-copysign-bundle.json. Overlay the artifact files on the VerifiedWasm baseline with the pinned SDK and run python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x06bC65E6B18F6874Cb01B55B5c2473682b66E4DC",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "Umarkhamis44 and Muse implemented f32_copysign_bits/f64_copysign_bits in floatsign.rt with MatchesIeee754F32Copysign/MatchesIeee754F64Copysign specifications and Dual-Kernel AnTT proofs in FloatSign.antt, unioning the merged i32-bitops and call-frame cumulative overlays."
+  },
+  "limitations": "Covers copysign sign-bit selection at f32/f64 widths (abs is the positive-sign case); float arithmetic, comparisons and NaN canonicalization belong to sibling sockets. Rattle and AnTT are research previews. No speedup is claimed. Local full Bazel proof build could not complete in this environment (toolchain download blocked); CI preflight is the verification gate."
+}
