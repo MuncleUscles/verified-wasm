@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the load/store memory-argument prefix decoder against the W3C ULEB128 grammar (s1-memarg-decoder, 37 -> 38)",
+  "claim": "Proves Stage-1 socket s1-memarg-decoder and advances verified-wasm-bricks-180 (proved_sockets) from 37 to 38 on top of the cumulative 37-socket overlay. The new module crates/verified_wasm_core/src/memarg.rt reads the alignment exponent and the static offset of every load and store through the already verified prefix::uleb_prefix, this socket's declared dependency s1-leb128-u32, and its contract ValidMemArg composes that brick's frozen UlebPrefix twice: the parsed pair and the whole remaining byte slice at the reported cursor must equal what the frozen VerifiedWasmSpec.Validation.decode_uleb32 yields at that cursor, on failure as well as on success, with an alignment above the instruction's bound rejected. The validator no longer parses the prefix with its own uncontracted reader.",
+  "novelty": "The memory-argument prefix was the last Stage-1 field still read by an uncontracted helper inside validator.rt, where the merged limits and section decoders had already moved to verified modules. Isolating it into a 24-line module and stating its contract in the shape of the merged ValidSpecLimits - suffix comparison at the reported cursor, failure included - turns the two LEB128 reads that every load and store performs into a consequence of the s1-leb128-u32 brick rather than of a hand-written loop.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/97",
+      "relationship": "Cumulative 37-socket incumbent preserved verbatim and extended to 38 proved sockets with s1-memarg-decoder."
+    },
+    {
+      "reference": "crates/verified_wasm_core/specs/Prefix.antt",
+      "relationship": "ValidSpecLimits is the merged contract shape this filing follows, and uleb_prefix is the verified reader it composes."
+    }
+  ],
+  "research_direction": "Stage-1 verified W3C WebAssembly binary decoding sockets in modular Rattle + Dual-Kernel AnTT bricks",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/97",
+        "title": "VerifiedWasm cumulative 37-socket artifact (PR #97)",
+        "authors": [
+          {
+            "handle": "swarm contributors",
+            "role": "prior merged submissions"
+          }
+        ],
+        "relationship": "Direct ancestor overlay extended to 38 proved sockets with s1-memarg-decoder.",
+        "priority_evidence": "PR #97 merged cumulative overlay at origin/research f2c828d."
+      }
+    ],
+    "discovery_basis": "Dissolved the open Stage-1 socket s1-memarg-decoder by composing the verified prefix::uleb_prefix twice under a contract stated in frozen terms, and rewired the validator's two load/store call sites onto it."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s1-memarg-decoder.json",
+    "reproduce": "Run pnp check research/submissions/wasm-s1-memarg-decoder.json. Overlay the artifact onto the pinned baseline, then run bazel build //crates/verified_wasm_core:verified_wasm_core and python3 verifier/verify_submission.py --mode full --target-brick s1-memarg-decoder.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "claude-code"
+    },
+    "contributions": "PowerVANO wrote crates/verified_wasm_core/src/memarg.rt, the ValidMemArg contract in crates/verified_wasm_core/specs/MemArgDecode.antt and the WasmMemArg record, and rewired the validator's prefix reader. The contract is discharged by Rattle's own prover over the merged uleb_prefix brick; no new lemma module is claimed, and every lemma module carried in the artifact belongs to its earlier author."
+  },
+  "limitations": "Proves the memory-argument prefix only: the alignment bound is a parameter, and the validator still passes the widest u32 exponent at its two call sites because check_mem_instr judges the alignment against the width of the particular instruction a few lines later. That later check is unchanged and unproved, and remains part of the open s1-module-validator socket. Where the legacy reader distinguished an unexpected end of input from an overlong field, the Option-shaped reader reports only that the prefix did not parse; the sealed socket signature is Option-shaped, so no caller observes the difference beyond the error code."
+}
