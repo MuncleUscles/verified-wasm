@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add NumericDropSeqCompose + MemGrowDropSeqCompose on complete public union (256 -> 411)",
+  "claim": "verified-wasm-lemmas 256 (credited #165) -> 411: complete public union frontier256+#156/#159(preflight-passed)+#162/#164/#167/#171 (=409, deduped by name, conflicts to frontier/passed, original authors, NO discovery credit for those 409 incl. own earlier NumericCheck/ConstExec inside) + 2 NEW own modules NumericDropSeqCompose + MemGrowDropSeqCompose (rojinasharkar55-eng, 12 pub theorems, exact faces below; R=run_steps budget/fuel, F(tl)=frame with stack tl, charges exact).\nNumericDropSeqCompose (proof: unfolding run_steps step exec_instr apply_fuel, let-bound refl faces): i32_relop_drop_run_cancel: R[suc2](F(v32c::v32a::tl),[i32_relop op,drop])=R(F(tl),rest) and nop-prefixed suc3 form; i64_relop_drop_run_cancel: R[suc2](F(v64c::v64a::tl),[i64_relop op,drop])=R(F(tl),rest), R[suc2](F(v64a::tl),[i64_const c,i64_relop op])=R(F(v32(eval_i64_relop op a c)::tl),rest); int_unop_drop_run_cancel: i32_unop/i64_unop then drop each =R(F(tl),rest); float_binop_drop_run_cancel: f32_binop on vf32c::vf32a::tl and f64_binop on vf64y::vf64x::tl then drop =R(F(tl),rest); simd_binop_drop_run_cancel: simd_binop on vv128c::vv128a::tl then drop =R(F(tl),rest), [v128_const c,simd_binop op] on vv128a::tl =R(F(vv128(eval_simd_binop op a c)::tl),rest); relop_eqz_short_stack_run_faces: [i32_relop op,i32_eqz]=R(F(v32(ofBool32(eval_i32_relop op a c==0))::tl),rest), relop on [v32a] =record{result=trap InvalidModule;store=s;rem_fuel=f}.\nMemGrowDropSeqCompose (cap h:(len s.mem/65536+toNat delta<=b s.max_pages); proof rw h/(h,h) (refl,refl), trap faces let-refl): mem_grow_drop_success_run_cancel: h=true -> [memory_grow,drop] on v32delta::tl =R(store mem=s.mem++zero_bytes(toNat delta*65536),F(tl),rest) + nop form; mem_grow_drop_refused_run_cancel: h=false -> [memory_grow,drop]=R(s,F(tl),rest), [i32_const delta,memory_grow,drop] on tl identity; const_mem_grow_drop_success_run_compose: h=true -> const-fed grow/drop =grown store F(tl), [grow,drop,memory_size]=grown store F(v32(ofNat32(len grown/65536))::tl); mem_grow_drop_twice_refused_run_cancel: h=false -> [grow,drop,grow,drop] identity, [grow,i32_eqz]=F(v32(ofBool32(0xFFFFFFFF==0))::tl); mem_grow_bad_stack_trap_absorbs: grow on [] and on v64x::tl =record{trap InvalidModule;s;f}; mem_grow_step_outcome_faces: h=true -> step/exec_instr grow =Running/Next grown store F(v32(ofNat32(len s.mem/65536))::tl).\nVerified: antt check -j4 buildMax/tree/lemmas/src exit0 (412 mod incl Lib,4368 decl,0 rejected/holes); both new modules --no-cache exit0; no axiom/sorry, max line<=320.",
+  "novelty": "New increment is only the 2 modules above (12 theorems, statements+proof terms in claim; full text in artifact). They fill the trap-free numeric drop-erasure family (relop/unop/float/SIMD binop + drop, const-fed relop/SIMD, relop-eqz, short-stack trap) and the memory.grow composition family (success/refused/const-fed/twice grow+drop, grow+size, bad-stack trap, step faces), anchored on frozen exec_instr/run_steps/step/eval_*; peephole, simulation and memory sockets cite them instead of re-unfolding the interpreter per pair. Union: frontier256+#156(+40)+#171(+113)=409 exactly (#159/#162/#164/#167 add 0 names; all other open lemma PRs name-subsets); 46 same-name conflicts to frontier>preflight-passed>#171, none dropped. Three-gate dedup 2026-12-23 for both new names: evidence-branch index 0 hits, bricks/manifest 0 hits, all 171 PR titles/bodies incl closed 0 hits; themes absent from the 409 module set. Honest limitation: the 409 carry-forward is original authors' work, same shape merit-rejected in PR150; credit only the 2 new modules plus union assembly/verification. Downstream gets one 411-module library instead of mutually exclusive race bundles.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/153",
+      "relationship": "Credited 191 frontier (150 pts); artifact carried verbatim, two new modules disjoint from its six invariants."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/150",
+      "relationship": "Own merit-rejected 180 bundle; sixteen modules already credited inside 191, not re-claimed. Only credited carry-forward; every new statement/proof exposed in claim/novelty."
+    }
+  ],
+  "research_direction": "Numeric drop-erasure and memory.grow composition laws on complete 411-module public lemma union",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/153",
+        "title": "Credited 191-module lemma frontier",
+        "authors": [
+          "Lachesis44"
+        ],
+        "relationship": "Credited frontier extended by two modules, carried verbatim.",
+        "priority_evidence": "Merged PR #153, credited 150 pts (pr-153-236eb000c29a-fea01cc2a86b)."
+      }
+    ],
+    "discovery_basis": "Socket proofs re-expand check_instr numeric arms and exec_instr constant arms; factored into shared exact-face modules. Dedup evidence/bricks/165 PRs 0 hits; 191 name-diff only two new."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-maxunion-411.json",
+    "reproduce": "Overlay artifact; antt check -j 4 lemmas/src exit 0 (412 mod incl Lib, 4368 decl, 0 rejected/holes); pnp check research/submissions/wasm-lemma-maxunion-411.json; Open-Mathematics-Check preflight.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [
+    {
+      "id": "pr-153-236eb000c29a-fea01cc2a86b",
+      "use": "Credited 191 frontier carried verbatim, extended to 193.",
+      "importance": "Standing frontier; royalty attribution."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x1cCF32BeF7Dca3fA4446e51935f2070c478ffA8E",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "rojinasharkar55-eng authored NumericDropSeqCompose + MemGrowDropSeqCompose (12 exports) in this submission; the other 409 modules are carry-forward under their original manifest authors with no discovery credit claimed."
+  },
+  "limitations": "Lemma ratchet only, frozen semantics. New faces pin exact run/step outcomes for the stated stack shapes and cap hypotheses; other stack shapes follow the credited single-step modules. Union carry-forward disclosed in claim/novelty."
+}
