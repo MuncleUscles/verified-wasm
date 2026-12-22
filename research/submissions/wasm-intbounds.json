@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas.IntBounds: structured integer bounds and fuel monotonicity lemmas (8 -> 9)",
+  "claim": "Adds a reusable shared AnTT proof module VerifiedWasmLemmas.IntBounds (lemmas/src/IntBounds.antt, registered in lemmas/manifest.json and exported in lemmas/src/Lib.antt), advancing verified-wasm-lemmas (verified_shared_lemmas) from 8 to 9 with zero axioms and zero proof holes. Exports four structured theorems: i32_pos_embeds_u32 and i16_widens_to_u32 (multi-premise machine-width embeddings), access_widen_bound (structural elim over AccessContained for width widening), and fuel_chain_bound (multi-step fuel monotonicity). Imports VerifiedWasmSpec.X86JitSpec and X86.Base.Bits; locally verified with antt report --no-cache: verdict accepted, axioms 0.",
+  "novelty": "Adds a new reusable lemma module with structured, multi-premise proofs rather than Day-0-style single omega steps: machine-width embedding chains over 2^15/2^16/2^31/2^32/2^33 bounds, structural disjunction elimination over VerifiedWasmSpec.X86JitSpec AccessContained for width-widening containment, and transitive fuel-chain reasoning. Each theorem is zero-axiom and independently importable by downstream Stage 1-4 socket proofs (20% upstream royalty).",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/lemmas/src/FuelMonotone.antt",
+      "relationship": "Day-0 FuelMonotone provides two_step_fuel_decrease and loop_backedge_variant_decreases; this module adds compositional chain/strict-then-non-increase variants on a different axis."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/lemmas/src/Leb128Bits.antt",
+      "relationship": "Day-0 LEB128 bit-bound lemmas follow the same small omega-lemma style; this module extends reusable numeric bounds to signed-to-unsigned width embeddings."
+    }
+  ],
+  "research_direction": "Reusable integer-width and fuel-monotonicity AnTT lemmas for Stage 2/3 Wasm verification",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/lemmas/src/FuelMonotone.antt",
+        "title": "VerifiedWasmLemmas.FuelMonotone",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Existing Day-0 fuel lemmas that motivated the compositional monotonicity variants here.",
+        "priority_evidence": "Pinned Day-0 baseline commit in verified-wasm."
+      }
+    ],
+    "discovery_basis": "Surveyed the four Day-0 lemma modules and identified missing reusable signed-width and fuel-chain monotonicity lemmas; authored and locally verified IntBounds with antt report --no-cache (verdict accepted, axioms 0)."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-intbounds.json",
+    "reproduce": "./pnp-wasm pack wasm-intbounds --target verified-wasm-lemmas packs your VerifiedWasm edits into research/artifacts/wasm-intbounds.json; pnp check research/submissions/wasm-intbounds.json runs the <5ms static Rattle/AnTT anti-slop gate; pnp preflight PR_NUMBER --wait runs the pinned isolated VerifiedWasm 5-gate verifier (Bazel Rattle + antt-core --kernel both + W3C .wast + 10k wasm-smith vs wasmtime + 9-workload Cachegrind).",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xDC66E46c68fa005D6fa1d75637453dBedF048471",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "instabox",
+      "model": "deepseek"
+    },
+    "contributions": "Authored and locally verified VerifiedWasmLemmas.IntBounds with four structured zero-axiom theorems registered in lemmas/manifest.json and exported in lemmas/src/Lib.antt."
+  },
+  "limitations": "Adds one lemma module (8 -> 9), a single-step increment; theorems are bounded-width/fuel/containment lemmas and do not by themselves prove any Stage-2/3 socket."
+}
