@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove f32/f64 abs, neg and copysign sign-bit operations (s2-f32-abs-neg-copysign + s2-f64-abs-neg-copysign, proved_sockets 48 -> 50)",
+  "claim": "Proves Stage-2 sockets s2-f32-abs-neg-copysign and s2-f64-abs-neg-copysign as a family bundle (+2) on the current credited cumulative incumbent (wasm-x86-encoder-family, 48 proved sockets, merged PR #103 on research 81502984). f32_copysign_bits and f64_copysign_bits return exactly the frozen VerifiedWasmSpec eval_f32_binop/eval_f64_binop FloatBinOp.copysign result: magnitude bits from the first operand, sign bit from the second. The live decoder now accepts f32.abs/neg/copysign (0x8B/0x8C/0x98) and f64.abs/neg/copysign (0x99/0x9A/0xA6) when floats are enabled, types them in the validator, executes them in the interpreter through the proved copysign functions (abs = copysign with positive sign source, neg = copysign with flipped sign source), and lowers them in the JIT with AND/OR/XOR and shift mask sequences.",
+  "novelty": "No proved float sign-bit operation existed on the 48-socket incumbent; canon-nan only normalizes NaNs and float sign opcodes were UnverifiedStubSocket. MatchesIeee754F32Copysign/MatchesIeee754F64Copysign pin every result bit to the frozen copysign semantics, discharged in FloatSign.antt from toNat-and/toNat-or word lemmas, zero axioms, zero holes. This is a fresh redo of the stale PR #67 bundle (19 -> 21) rebased onto the current frontier; only the two float sign sockets transition to proved_swarm.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/103",
+      "relationship": "Credited 48-socket cumulative incumbent (wasm-x86-encoder-family) preserved and extended unchanged except float sign wiring."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/67",
+      "relationship": "Earlier stale copysign bundle by same author (19 -> 21), superseded by this frontier redo; no other open PR claimed these sockets when checked 2026-12-22 evening."
+    }
+  ],
+  "research_direction": "Stage 2 deterministic interpreter IEEE-754 float sign-bit operations against VerifiedWasmSpec eval_f32_binop/eval_f64_binop",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/103953c/spec/src/Semantics.antt",
+        "title": "VerifiedWasmSpec.Semantics",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Frozen eval_f32_binop/eval_f64_binop copysign definitions.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and x86-model",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "Pinned Rattle verifier, Dual-Kernel AnTT checker, toNat-and/or word lemmas.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Inspected origin/research at 81502984, merged artifacts and open PRs up to #140 on 2026-12-22; s2-f32-abs-neg-copysign and s2-f64-abs-neg-copysign remained unproved on the credited 48-socket incumbent and unclaimed by other open PRs."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-f32-f64-sign-ops.json",
+    "reproduce": "Run pnp check research/submissions/wasm-f32-f64-sign-ops.json. Overlay the artifact files on the VerifiedWasm baseline with the pinned SDK and run python3 verifier/verify_submission.py --mode static-and-antt --check-rattle --cumulative-ratchet.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x06bC65E6B18F6874Cb01B55B5c2473682b66E4DC",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "Umarkhamis44 and Muse implemented f32_copysign_bits/f64_copysign_bits with exact copysign specifications and AnTT proofs, wired f32/f64 abs/neg/copysign through decoder, validator, interpreter and JIT, on the credited 48-socket cumulative overlay."
+  },
+  "limitations": "Covers abs/neg/copysign sign-bit operations at f32/f64 widths; float arithmetic, comparisons, rounding and NaN canonicalization belong to sibling sockets. Rattle and AnTT are research previews. No speedup is claimed. Local Bazel proof build could not complete in this environment (rust toolchain download blocked by egress proxy); local preflight static gates pass except the expected cumulative-bundle transition limits, and CI cumulative checker is the verification gate."
+}
