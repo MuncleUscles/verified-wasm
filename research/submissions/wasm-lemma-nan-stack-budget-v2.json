@@ -1,0 +1,84 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas FloatNanClosureAlgebra + StackLengthAlgebra + RunBudgetAlgebra invariants on credited union (46 -> 49)",
+  "claim": "Adds three new invariant lemma modules by mariyakho35-bot, packing the union of all 46 credited lemma modules (including the PR #118 export/sleb/data/table/fuel bundle, the PR #97 sext/zext bundle and the eight PR #107 validator-algebra modules) plus the three new modules, verified_shared_lemmas 46 -> 49. The new work is three invariants, not instruction-arm equations: (1) FloatNanClosureAlgebra proves the canonical-NaN closure invariant of the frozen float semantics by case analysis on the NaN guards: every arithmetic f32/f64 binop result that is a NaN is exactly the canonical NaN, min/max absorb a NaN on either side to the canonical NaN, and copysign is the exact magnitude/sign mask recombination, so no arithmetic path leaks a non-canonical NaN payload. (2) StackLengthAlgebra proves the validator stack-height invariant by induction over signature lists: popping shrinks the concrete stack by at most the signature length (polymorphism absorbs deficit, never creates height), pushing grows it by exactly the pushed length, a successful step_sig moves height within the declared input/output lengths, and a finished frame holds at most its result arity. (3) RunBudgetAlgebra proves budget monotonicity of the fuel-metered runner by induction on the budget: a run that returns or traps for a reason other than fuel exhaustion within a budget yields the identical outcome (result, store, remaining fuel) under every larger budget. Zero axioms, zero holes, antt check -j 4 src exit 0 (49 manifest modules, 462 declarations). This supersedes PR #122 (same three new modules on the then-41-module union, metric 44), which was overtaken by PR #118 crediting the 46-module frontier before review; no module is double-claimed, the new invariant work is identical and the carried set is the current credited union.",
+  "novelty": "No credited module states these invariants: credited float work is canonical-NaN field/mask lemmas, credited stack work is pop/push composition and polymorphism preservation without height bounds, and credited fuel work is charged-trace composition and remaining-fuel bounds without budget monotonicity. Each proof needs a genuine induction or guard case analysis (signature-list induction, budget induction, NaN-guard cases), not unfolding a definition arm. Downstream consumers: float binop/copysign/min-max sockets (NaN determinism), validator and JIT stack-allocation proofs (height bounds), and interpreter/JIT metering composition (budget stability).",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/118",
+      "relationship": "Credited 46-module frontier (150 points); its five new modules preserved in the union. PR #122 was overtaken by this frontier."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/107",
+      "relationship": "Own credited validator-algebra bundle (325 points); its eight modules preserved in the union, new invariant modules are disjoint in statement and proof method."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/97",
+      "relationship": "Credited sext/zext lemma bundle, live best 26; its modules preserved in the union."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Semantics.antt",
+      "relationship": "Frozen semantics defining eval_f32/f64_binop, canonicalize, step and run_steps; unchanged."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+      "relationship": "Frozen validation defining pop_one/pop_list/push_list/step_sig/finish_frame; unchanged."
+    }
+  ],
+  "research_direction": "Reusable AnTT invariant lemma library: NaN determinism, validator stack-height bounds, and fuel-budget monotonicity for the frozen Wasm model.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/107",
+        "title": "VerifiedWasmLemmas validator algebra bundle (PR #107)",
+        "authors": [
+          "mariyakho35-bot"
+        ],
+        "relationship": "Credited frontier preserved cumulatively; no theorem reused, new modules prove invariants over different spec functions.",
+        "priority_evidence": "Merged research PR #107, credited 325 points."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/97",
+        "title": "VerifiedWasmLemmas sext/zext algebra bundle (PR #97)",
+        "authors": [
+          "ujfbeohmtahl"
+        ],
+        "relationship": "Credited live-best frontier preserved cumulatively in the union pack.",
+        "priority_evidence": "Merged research PR #97, 26 lemma modules."
+      }
+    ],
+    "discovery_basis": "Searched credited manifest exports and open PR artifact module lists for NaN closure, stack-height and budget-monotonicity statements; zero hits. Adjacent credited families (float field masks, pop/push composition, charged fuel traces) do not state these invariants."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-nan-stack-budget-v2.json",
+    "reproduce": "Add the three lemmas/src/*.antt invariant modules and register in Lib/manifest on the credited union; cd lemmas && antt check -j 4 src (exit 0, 49 modules); ./pnp-wasm pack wasm-lemma-nan-stack-budget-v2 --target verified-wasm-lemmas; pnp check research/submissions/wasm-lemma-nan-stack-budget-v2.json; pnp preflight PR_NUMBER --wait.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [
+    {
+      "id": "pr-118-01895038d407-6e246811db22",
+      "use": "Credited 46-module frontier preserved cumulatively in the union pack.",
+      "importance": "Live-best credited rung whose modules are carried forward verbatim."
+    },
+    {
+      "id": "pr-107-c1316b3eae68-8fb3e19cc637",
+      "use": "Credited validator-algebra frontier preserved cumulatively in the union pack.",
+      "importance": "Credited frontier this rung preserves and extends with disjoint invariant modules."
+    },
+    {
+      "id": "pr-97-12e0c5b29627-adeab0c7fcea",
+      "use": "Credited sext/zext frontier (live best 26) preserved cumulatively in the union pack.",
+      "importance": "Live-best credited rung whose modules are carried forward verbatim."
+    }
+  ],
+  "attribution": {
+    "wallet": "0xFFc4dF0699432CE147477b188a207EA393Cb4CF9",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Authored FloatNanClosureAlgebra, StackLengthAlgebra and RunBudgetAlgebra (15 exported invariant theorems), registered them in Lib/manifest (mariyakho35-bot, proved_swarm), assembled the credited union pack, verified with antt check and packed."
+  },
+  "limitations": "Invariants are for the frozen spec model only. NaN closure covers arithmetic and min/max binops; copysign is characterized by its mask form and can legitimately produce a sign-flipped NaN. Stack-height bounds are inequalities because stack polymorphism absorbs underflow. Budget stability excludes the artificial budget-exhaustion trap, which larger budgets may rescue."
+}
