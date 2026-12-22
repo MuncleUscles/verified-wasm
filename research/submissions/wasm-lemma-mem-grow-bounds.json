@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas.MemGrowBounds: memory.grow page-exact length, width and store/load length lemmas (10 -> 11)",
+  "claim": "Adds reusable shared AnTT proof module VerifiedWasmLemmas.MemGrowBounds (lemmas/src/MemGrowBounds.antt, registered in lemmas/manifest.json and exported in lemmas/src/Lib.antt) on top of the merged 10-module lemma library, advancing verified-wasm-lemmas (verified_shared_lemmas) from 10 to 11 with zero axioms and zero proof holes. Exports ten theorems over the frozen VerifiedWasmSpec.Semantics definitions zero_bytes, mem_byte_width, effective_addr, write_bytes_at, mem_load_bytes and mem_store_bytes: exact byte length of the zero-filled growth suffix (induction), growth appends exactly delta whole 64KiB pages, page-aligned memory stays page-aligned at exactly cur+delta pages (the invariant memory.size reads back), grown memory fits max_pages*65536 bytes under the exec_instr memory.grow guard cur+delta<=max_pages, growth length monotonicity in delta, every MemWidth is 1..8 bytes, effective address is the exact non-wrapping sum bounded by 2^32+offset, in-place payload writes preserve memory length at any index (induction through List.set), a successful checked store preserves memory length exactly, and a successful checked load returns exactly width bytes. Downstream Stage-2 memory sockets (memory.grow/size, load/store family) import these instead of re-deriving page arithmetic and length preservation.",
+  "novelty": "First linear-memory growth/length module in VerifiedWasmLemmas: prior modules cover SFI bounds, x86 frames, LEB128 bits, fuel monotonicity, JIT SFI composition, sandbox permissions, execution-model properties, SysV call stacks, fuel-trace algebra and stack-polymorphism algebra, but no shared lemma characterizes zero_bytes length, page-exact memory.grow growth under the max_pages guard, MemWidth byte-width bounds, or checked store/load length behavior of the frozen Semantics definitions. The page-exactness and guard theorems state the exact contract the memory.grow arm of exec_instr must maintain, and the store/load length theorems discharge the shape facts every load/store socket proof needs.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/research/submissions/wasm-lemma-stack-poly-algebra.json",
+      "relationship": "Prior verified-wasm-lemmas rung (9 -> 10) adding StackPolyAlgebra; the standing 10-module library this module extends cumulatively to 11, whose overlay files are carried unchanged in the artifact."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Semantics.antt",
+      "relationship": "Frozen specification defining zero_bytes, mem_byte_width, effective_addr, write_bytes_at, mem_load_bytes, mem_store_bytes and the memory.grow arm of exec_instr that these lemmas characterize."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/73",
+      "relationship": "Open parallel lemmas rung adding FloatCanon (canonical NaN field/mask lemmas); disjoint topic, no shared theorems or exports with MemGrowBounds."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/77",
+      "relationship": "Open parallel lemmas rung adding UlebBound (ULEB128 decoder value bound); disjoint topic, no shared theorems or exports with MemGrowBounds."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/78",
+      "relationship": "Open parallel lemmas rung adding UlebSoundness (LEB128 range/consumption/termination); disjoint topic, no shared theorems or exports with MemGrowBounds."
+    }
+  ],
+  "research_direction": "Shared memory.grow page-exactness, MemWidth bounds and checked load/store length lemmas for Stage-2 linear-memory socket proofs",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Semantics.antt",
+        "title": "VerifiedWasmSpec.Semantics frozen linear-memory definitions",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Frozen spec definitions (zero_bytes, mem_byte_width, effective_addr, write_bytes_at, mem_load_bytes, mem_store_bytes, memory.grow arm) characterized by the new lemmas.",
+        "priority_evidence": "Research-branch spec file, hash-locked TCB."
+      }
+    ],
+    "discovery_basis": "Stage-2 memory sockets still open (memory.grow/size and the load/store family) each need the same page arithmetic: zero_bytes suffix length, page alignment after growth, the max_pages guard bound, access-width bounds and store/load length shape. Factoring these into VerifiedWasmLemmas.MemGrowBounds makes them importable with 20% reuse royalties instead of re-derived per socket."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-mem-grow-bounds.json",
+    "reproduce": "Run pnp check research/submissions/wasm-lemma-mem-grow-bounds.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode static-and-antt.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xA7C8C87ce00157B89F81A7F1a40aa44023991d89",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "williamscarried0-netizen and Muse authored VerifiedWasmLemmas.MemGrowBounds, ten exported zero-axiom Dual-Kernel AnTT theorems (plus four supporting length inductions) extending VerifiedWasmLemmas from 10 to 11 modules."
+  },
+  "limitations": "Adds one shared lemma module (10 -> 11) without modifying runtime .rt files or socket manifests; downstream memory proofs import VerifiedWasmLemmas.MemGrowBounds directly. Rattle and AnTT are research previews; points are nontransferable with no prize pool."
+}
