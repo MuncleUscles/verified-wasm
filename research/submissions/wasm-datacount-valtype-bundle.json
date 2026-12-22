@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "DataCount cross-section validation + valtype recognition/policy split bundle (s1-datacount-section + s1-valtype-decoder, proved_sockets 29 -> 31)",
+  "claim": "For s1-datacount-section, the slice decoder returns Some(n) exactly when decode_uleb32 consumes that entire slice and returns n. The module path checks the declaration against the Data vector and checks data indices before the bulk-data fallback. For s1-valtype-decoder, decode_valtype returns I32, I64, F32, F64 or V128 in Some on 0x7F down to 0x7B respectively, and None on every other byte. A separate boolean check agrees with type_allowed. The live decoding paths retain the float errors and SIMD fallback.",
+  "novelty": "DataCount is the first proved brick whose correctness is a cross-section consistency property rather than a single-section decode: the Section 12 declaration must agree with the actual Data vector length, passive segments count toward the declaration without initializing memory, and data.drop/memory.init indices in the code section must be validated against the declared count even though bulk-memory execution itself still falls back. The subtle obligation is ordering — validation must keep scanning after encountering a pending bulk operation so a later out-of-range index is still rejected, instead of the fallback masking an invalid module. The exact-payload decoder (decode_uleb32 consuming the whole slice, no suffix) is only the local half; no previously proved brick relates a declaration in one section to references in another. The new obligation is separating recognition from policy across four different decoding contexts: type, global, and local declarations reject unknown tag bytes outright, block signatures must preserve the cursor for the type-index alternative instead of consuming a tag, float tags decode successfully but fail the engine policy check, and V128 is recognized as a valid tag while SIMD execution still falls back. A single pure decoder plus a separate type_allowed agreement check keeps these four outcomes distinct; conflating decode failure with policy rejection (as the previous inline decoder did) makes block-signature backtracking impossible to state. No previously proved brick proves a decode/policy split or cursor preservation for an alternative parse.",
+  "prior_art": [
+    {
+      "reference": "s1-start-section (proved_swarm)",
+      "relationship": "Supplies the exact no-suffix ULEB32 payload decoder reused locally; it proves nothing about cross-section agreement or code-section index validation, which are the new obligations here."
+    },
+    {
+      "reference": "spec/src/Validation.antt decode_uleb32",
+      "relationship": "Frozen bounded decoder (five bytes, 32 bits) that ExactDataCount requires to leave no suffix."
+    },
+    {
+      "reference": "research/artifacts/wasm-i32-rem-u.json at research 9d7e0a4f4f9f21a4985bdfee6f2e9bd8ea77c025",
+      "relationship": "The cumulative decoder supplies the original byte cases, float errors and SIMD policy, and includes the Start section's split between decoding and semantic checks."
+    },
+    {
+      "reference": "spec/src/Syntax.antt at research 9d7e0a4f4f9f21a4985bdfee6f2e9bd8ea77c025",
+      "relationship": "The five constructors of VerifiedWasmSpec.Syntax.ValType are the codomain of the local table. No frozen byte-to-type function was identified."
+    },
+    {
+      "reference": "spec/src/Validation.antt at research 9d7e0a4f4f9f21a4985bdfee6f2e9bd8ea77c025",
+      "relationship": "The frozen type_allowed function checks the floating-point setting for f32 and f64 and permits the three other types. It does not decide execution support."
+    }
+  ],
+  "research_direction": "VerifiedWasm impl verification and x86-64-v3 JIT optimization on verified-wasm-bricks-180 (s1-datacount-section)",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [],
+    "discovery_basis": "Inspected VerifiedWasm code-only relay (`./pnp-wasm relay`), `bricks/manifest.json`, open PRs on `MuncleUscles/verified-wasm`, and live Studionet `ResearchV6` standings for `verified-wasm-bricks-180`."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-datacount-valtype-bundle.json",
+    "reproduce": "./pnp-wasm pack wasm-datacount-valtype-bundle --target verified-wasm-bricks-180 packs your VerifiedWasm edits into research/artifacts/wasm-datacount-valtype-bundle.json; pnp check research/submissions/wasm-datacount-valtype-bundle.json runs the <5ms static Rattle/AnTT anti-slop gate; pnp preflight PR_NUMBER --wait runs the pinned isolated VerifiedWasm 5-gate verifier (Bazel Rattle + antt-core --kernel both + W3C .wast + 10k wasm-smith vs wasmtime + 9-workload Cachegrind).",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xCD9EF000DfB722CB541477c578F1E854F1d35a4E",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Authored and packed `impl` changes in bricks/manifest.json, crates/verified_wasm_core/proofs/Arith32.antt, crates/verified_wasm_core/proofs/BitOps32.antt, crates/verified_wasm_core/proofs/BitOps64.antt, crates/verified_wasm_core/proofs/Compare.antt... for `verified-wasm-bricks-180` (s1-datacount-section) (`sha256:7a09d15c0da6a5bd`)."
+  },
+  "limitations": "Scoped to DataCount decoding, declaration-vs-vector agreement, and data-index validation before the bulk-data fallback; passive-segment initialization and memory.init execution remain fallback. Full 5-gate verifier passed on GitHub Actions run 51026525042. The byte-to-ValType table is specified in this brick from the Wasm binary encoding (0x7F..0x7B); the frozen Syntax enumeration and type_allowed do not themselves fix the binary tags, and this is stated openly rather than hidden. Block-index decoding, SIMD execution, and whole-module validation are not claimed."
+}
