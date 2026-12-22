@@ -1,0 +1,89 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the interpreter's signed 32-bit remainder against the frozen eval_i32_binop (s2-i32-rem-s)",
+  "claim": "Proves the open socket `s2-i32-rem-s`, and only that one (one brick per PR, verify_submission.py:4443).\n\nThe interpreter computed `i32.rem_s` inline in `eval_i32_bin` with no contract. This extracts it into a sealed `exec_i32_rem_s(a, b) -> Result<u32, TrapCode>` in a new module, routes the interpreter's `IntBinKind::RemS` arm through it, and proves for every pair of 32-bit words that the result is exactly what the frozen `eval_i32_binop I32BinOp.rem_s` gives: the trap `DivByZero` when and only when the divisor is zero, and otherwise the word the frozen `wasm_srem` leaves.",
+  "novelty": "The signed remainder differs from the signed quotient in the case the quotient traps: `irem_s` of the least value by -1 is 0, not an overflow, so the proof cannot be a transcription of the merged `s2-i32-div-s` argument and the code cannot share its guard. The corner is settled by the frozen theorem `i32_rem_s_int_min_neg1_zero` itself.\n\nWhat is new in the general case is `rem_is`: Rattle's integer remainder `%ℤ`, which the generated obligation states the code in, is the truncated remainder `j1 - j2 * trunc(j1 / j2)` that `VerifiedWasmLemmas.SignedRemainder` states the frozen semantics in. Rattle defines `%ℤ` by the sign of the dividend over magnitudes, so the two meet only through a magnitude-versus-absolute-value bridge (`nat_abs_is`) and the two cases of a Rattle integer. No merged submission crosses that gap: the 64-bit pair `s2-i64-div-rem-s` proves its remainder at the bit level through `abs_twos_comp`, never through `%ℤ`, so neither its lemmas nor its shape carry to a code path written with `%`.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "The frozen `eval_i32_binop I32BinOp.rem_s = wasm_srem a b`, and the frozen theorem `i32_rem_s_int_min_neg1_zero`, which this submission cites rather than reproves for the int-min/minus-one corner."
+    },
+    {
+      "reference": "VerifiedWasmLemmas.SignedRemainder",
+      "relationship": "Reused: `remainder`, its `Remainder` structure and `trunc_rem_pos`/`trunc_rem_neg` read the frozen `wasm_srem` as a truncated remainder of integers at every width. Royalty declared."
+    },
+    {
+      "reference": "VerifiedWasmLemmas.SignedDivision",
+      "relationship": "Reused: the `Signed` reading of a word (`signed`, `plus`, `minus`) and `trunc_div`. Royalty declared."
+    },
+    {
+      "reference": "crates/verified_wasm_core/proofs/I32DivS.antt",
+      "relationship": "Reused unchanged, as a crate-internal proof module of the merged `s2-i32-div-s` socket: `to_int`, `word_value`, `signed_is`, `unsigned_is`, `same_word`, `same_int` and `negative_is` are that socket's readings of a 32-bit word, imported here rather than re-derived. The cross-layer royalty applies to its author."
+    },
+    {
+      "reference": "crates/verified_wasm_core/proofs/Signed64.antt",
+      "relationship": "The merged 64-bit signed division-and-remainder pair. Its remainder argument goes through `abs_twos_comp` and magnitudes at the bit level, not through Rattle's `%ℤ`, so it is prior art for the subject and not a source of this proof."
+    }
+  ],
+  "research_direction": "Stage 2 interpreter ALU: the signed remainder proved equal to the frozen word semantics, through Rattle's integer remainder",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+        "title": "VerifiedWasmSpec.Semantics",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The frozen word semantics this socket is proved against: eval_i32_binop I32BinOp.rem_s = wasm_srem, and the frozen theorem i32_rem_s_int_min_neg1_zero for the int-min/minus-one corner. The pinned Rattle verifier and AnTT checker supply the i32 cast contracts and Rattle integer remainder this proof crosses to it.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/lemmas/src/SignedRemainder.antt",
+        "title": "VerifiedWasmLemmas.SignedRemainder",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Reused: trunc_rem_pos, trunc_rem_neg and the Remainder reading of the frozen wasm_srem as a truncated remainder of integers. 20% reuse royalty due to its author.",
+        "priority_evidence": "Credited lemma module, status proved_swarm in lemmas/manifest.json."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/lemmas/src/SignedDivision.antt",
+        "title": "VerifiedWasmLemmas.SignedDivision",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Reused: toInt_injective and trunc_div. 20% reuse royalty due to its author.",
+        "priority_evidence": "Credited lemma module, status proved_swarm in lemmas/manifest.json."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/crates/verified_wasm_core/proofs/I32DivS.antt",
+        "title": "The s2-i32-div-s socket proof module",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Reused unchanged: to_int, word_value, signed_is, unsigned_is, same_word, same_int and negative_is, that socket's readings of a 32-bit word, imported here rather than re-derived. Cross-layer royalty due to its author.",
+        "priority_evidence": "Merged in the cumulative bricks artifact this submission extends."
+      }
+    ],
+    "discovery_basis": "Read bricks/manifest.json on the live cumulative frontier artifact (PR #166 at head 8b551ba, 76 proved of 180) and took s2-i32-rem-s, which is open_bounty there. Screened every open and merged PR's own manifest for the socket, and read the interpreter's unproved inline IntBinKind::RemS arm. Open PR #140 bundles six sockets including i32.rem_s on a stale 62-proved base; this submission is the single-socket filing on the live frontier."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s2-i32-rem-s.json",
+    "reproduce": "Run pnp check research/submissions/wasm-s2-i32-rem-s.json. Overlay the artifact files on the VerifiedWasm baseline with the pinned SDK, run bazel build //crates/verified_wasm_core:verified_wasm_core, then python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "crates/verified_wasm_core/src/rem32s.rt (new file: the sealed `exec_i32_rem_s` and its contract clause). crates/verified_wasm_core/specs/Rem32S.antt (new file: the `MatchesSignedRem32` contract against the frozen `eval_i32_binop I32BinOp.rem_s`). crates/verified_wasm_core/proofs/Rem32S.antt (new file: `nat_abs_is`, `rem_is`, `nonzero_int`, `rem_zero`, `others_rem` and the three goals `rem32s-exec_i32_rem_s-returns`, `-returns-then-b-eq0` and `-returns-then-b-eq4294967295`). One `pub mod rem32s;` line in src/lib.rt, one `pub mod Rem32S` line in specs/Lib.antt, one in proofs/Lib.antt, and the one-line replacement of the unproved inline arm `IntBinKind::RemS` in src/interp.rt by a call to the sealed function. Reuse royalties are due on VerifiedWasmLemmas.SignedRemainder (trunc_rem_pos, trunc_rem_neg, remainder) and VerifiedWasmLemmas.SignedDivision (toInt_injective, trunc_div), both by brilliantnodes, and on the merged proofs/I32DivS.antt word readings; impl author PowerVANO, 2000 bps cross-layer.",
+    "agent": {
+      "harness": "claude-code"
+    }
+  },
+  "limitations": "One brick, one function. The signed quotient at this width is the merged `s2-i32-div-s`; the 64-bit pair is the merged `s2-i64-div-rem-s`. This submission does not touch either.\n\nThe theorem is about `MatchesSignedRem32`, the predicate this submission defines, stated by cases on the returned `Result`: a returned word is the word the frozen semantics gives, and a returned error is `DivByZero` together with the frozen `DivByZero` trap. It is a statement about the function, not about the interpreter loop around it; the loop's own contract for the ALU family is `eval_i32_bin`, which is upstream.\n\nThe word readings are imported from the merged `proofs/I32DivS.antt` rather than re-derived, and the frozen semantics is read through `VerifiedWasmLemmas.SignedRemainder` and `SignedDivision`. Royalties are declared for all three.\n\nRattle and AnTT are research previews."
+}
