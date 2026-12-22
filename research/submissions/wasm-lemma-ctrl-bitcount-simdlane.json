@@ -1,0 +1,64 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas.CtrlUnwindAlgebra + BitCountBounds + SimdLaneAlgebra (verified_shared_lemmas 12 -> 17)",
+  "claim": "Adds three new reusable shared AnTT proof modules cumulatively on top of the standing 12-module lemma library, advancing verified-wasm-lemmas (verified_shared_lemmas) from 12 to 17 with zero axioms and zero proof holes under dual-kernel AnTT. New modules: (1) CtrlUnwindAlgebra — ten structured-control unwinding theorems over VerifiedWasmSpec.Semantics unwind_branch/unwind_return (depth exhaustion, block/loop skip, function-frame barrier, return absorption, branch/return agreement, loop retention, residual bounds); (2) BitCountBounds — 19 theorems anchoring popcount_bits and eval_i32_unop/eval_i64_unop clz/ctz/popcnt (popcount width bound, all-zero/all-one characterizations both directions, exact popcnt value, per-op width bounds, clz/ctz zero-input characterizations); (3) SimdLaneAlgebra — 20 theorems anchoring eval_simd_binop and Bits.ofLanes/Bits.lane (lane numeric characterization, i32x4/i64x2 lane projection for add/sub/mul, arbitrary-width v128 and/or/xor lane laws, lane roundtrip and extensionality). Carry-forward is the union of all credited lemma modules: the incumbent 12 plus FuelTraceAlgebra and StackPolyAlgebra (credited in PRs #63/#68, dropped from the packed artifact by the parallel-base merge of PR #74) restored verbatim with original authorship, plus the three new modules.",
+  "novelty": "First shared algebras for structured-control unwinding, bit-count/clz/ctz evaluation bounds, and SIMD lane projection in this library: prior modules cover SFI bounds, SysV frames, LEB128 widths/prefixes, index sections, fuel traces, sandbox permissions, execution-model properties, call stacks, and validation-stack polymorphism, but none characterizes unwind_branch/unwind_return frame selection, popcount_bits/eval_i*_unop bit-count laws, or eval_simd_binop lane decomposition. All three are proved by structural induction / numeric-block arithmetic and are exactly the facts downstream br/br_if/return, i32/i64 bitcount, and s4-simd socket proofs need.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/77",
+      "relationship": "Standing 12-module lemma library (UlebBound, 11 -> 12); preserved cumulatively here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+      "relationship": "Credited StackPolyAlgebra (9 -> 10); restored verbatim in the carry-forward union."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/63",
+      "relationship": "Credited FuelTraceAlgebra (8 -> 9); restored verbatim in the carry-forward union."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "Frozen semantics defining unwind_branch/unwind_return, popcount_bits, eval_i32_unop/eval_i64_unop, eval_simd_binop."
+    }
+  ],
+  "research_direction": "Shared lemma algebras for structured-control unwinding, bit-count evaluation, and SIMD lane projection for verified WebAssembly runtimes",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/77",
+        "title": "VerifiedWasmLemmas.UlebBound (PR #77)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Standing 12-module lemma library extended cumulatively to 17 modules.",
+        "priority_evidence": "Merged research PR #77."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+        "title": "VerifiedWasmSpec.Semantics (frozen spec)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Defines the functions whose laws the three new modules prove.",
+        "priority_evidence": "Frozen spec on main."
+      }
+    ],
+    "discovery_basis": "Downstream socket proofs repeatedly need frame-selection, bit-count bound, and SIMD lane facts; factored them into three shared modules after checking open/merged/closed PRs and the evidence ledger for prior work on these anchors (none credited; CtrlUnwindAlgebra previously submitted as PR #88 and invalidated only because the frontier moved past its claimed metric before verdict)."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-ctrl-bitcount-simdlane.json",
+    "reproduce": "Run pnp check research/submissions/wasm-lemma-ctrl-bitcount-simdlane.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode static-and-antt.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x1cCF32BeF7Dca3fA4446e51935f2070c478ffA8E",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Authored VerifiedWasmLemmas.CtrlUnwindAlgebra (10 exported theorems), BitCountBounds (19), and SimdLaneAlgebra (20); registered them in lemmas/manifest.json and lemmas/src/Lib.antt; preserved/restored all credited lemma modules cumulatively in the packed artifact; verified locally with antt check (zero axioms/holes)."
+  },
+  "limitations": "Scoped to VerifiedWasm's frozen W3C WebAssembly subset semantics and Anthropic's Rattle + AnTT research-preview toolchain; laws characterize frame selection, bit-count evaluation, and lane decomposition, not full instruction execution or JIT lowering correctness."
+}
