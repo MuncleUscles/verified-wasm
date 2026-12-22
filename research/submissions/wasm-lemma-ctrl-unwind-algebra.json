@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas.CtrlUnwindAlgebra: inductive branch/return control-frame unwinding, function-frame barrier, and residual bounds (10 -> 11)",
+  "claim": "Adds reusable shared AnTT proof module VerifiedWasmLemmas.CtrlUnwindAlgebra (lemmas/src/CtrlUnwindAlgebra.antt) cumulatively on top of the standing 10-module lemma library, advancing verified-wasm-lemmas (verified_shared_lemmas) from 10 to 11 with zero axioms and zero proof holes under dual-kernel AnTT. Exports ten structured-control unwinding theorems over VerifiedWasmSpec.Semantics unwind_branch/unwind_return: unwind_branch_depth_exhausted (relative depth past every frame finds no target), unwind_branch_suc_skip_nonfunc and unwind_return_skip_nonfunc (block/loop frames are crossed without touching stack or locals), unwind_branch_func_barrier (a branch addressed beyond a function frame never escapes into the caller), unwind_return_append_func (return absorption after an arbitrary non-absorbing prefix), unwind_branch_return_func_agree (branching to the function frame agrees with return absorption and charges one call depth), unwind_branch_zero_charge_classify (depth-zero charge is one exactly for function frames and zero exactly for block/loop frames), unwind_branch_zero_loop_retained (loop branch retains its frame and re-enters the body), unwind_branch_residual_bound (residual frames never grow, charge at most one), and unwind_return_residual_shrinks (successful return strictly shrinks the frame list).",
+  "novelty": "First shared algebra for the frozen semantics' structured-control unwinding: prior lemma modules cover SFI bounds, SysV frames, LEB128 widths, fuel traces, sandbox permissions, execution-model properties, call stacks, and validation-stack polymorphism, but none characterizes unwind_branch/unwind_return frame selection. The depth-exhaustion, function-frame barrier, loop-retention, and residual-shrinkage laws are proved by structural induction over control-frame lists and are exactly the facts downstream br/br_if/return/block/loop socket proofs need to avoid re-inducting over frames.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+      "relationship": "Prior verified-wasm-lemmas rung (9 -> 10) adding StackPolyAlgebra; preserved cumulatively here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/63",
+      "relationship": "Merged verified-wasm-lemmas rung (8 -> 9) adding FuelTraceAlgebra; preserved cumulatively here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "Frozen fuel-metered operational semantics defining CtrlFrame/CtrlKind and unwind_branch/unwind_return."
+    }
+  ],
+  "research_direction": "Inductive structured-control unwinding algebra: branch depth, function-frame barrier, loop retention, and return absorption for verified WebAssembly runtimes",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+        "title": "VerifiedWasmLemmas.StackPolyAlgebra (PR #68)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Standing 10-module lemma library extended cumulatively to 11 modules with VerifiedWasmLemmas.CtrlUnwindAlgebra.",
+        "priority_evidence": "Merged research PR #68."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+        "title": "VerifiedWasmSpec.Semantics (frozen spec)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Defines unwind_branch/unwind_return whose frame-selection laws this module proves.",
+        "priority_evidence": "Frozen spec on main."
+      }
+    ],
+    "discovery_basis": "Stage-2 control-flow socket proofs (br, br_if, return, block, loop) repeatedly need exact frame-selection, depth-exhaustion, function-barrier, and residual-frame facts about unwind_branch/unwind_return; factored all ten inductive laws into VerifiedWasmLemmas.CtrlUnwindAlgebra after checking open/merged/closed PRs and the evidence ledger for prior unwinding lemmas (none found)."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-ctrl-unwind-algebra.json",
+    "reproduce": "Run pnp check research/submissions/wasm-lemma-ctrl-unwind-algebra.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode static-and-antt.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x1cCF32BeF7Dca3fA4446e51935f2070c478ffA8E",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Authored VerifiedWasmLemmas.CtrlUnwindAlgebra (10 exported AnTT theorems), registered it in lemmas/manifest.json and lemmas/src/Lib.antt, preserved the standing 10 lemma modules cumulatively in the packed artifact, and verified locally with antt check (dual-kernel AnTT, zero axioms/holes)."
+  },
+  "limitations": "Scoped to VerifiedWasm's frozen W3C WebAssembly subset semantics (VerifiedWasmSpec.Semantics unwind_branch/unwind_return) and Anthropic's Rattle + AnTT research-preview toolchain; laws characterize frame selection and residual bounds, not full instruction execution or JIT lowering correctness."
+}
