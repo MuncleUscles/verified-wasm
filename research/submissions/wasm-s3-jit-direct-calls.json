@@ -1,0 +1,135 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove that the JIT's x86 code for functions that call each other, over a listed integer instruction set, runs as the frozen run_metered (162 -> 163)",
+  "claim": "Proves whole runs of compiled code with calls. For a function of the kind below, the x86-64 code that the live compiler emits does, from the C entry to the return address, what the frozen `run_metered` does, with all functions that it calls, recursion included. #264 proved this for functions without calls. `proved_sockets` goes from 162 to 163.\n\nThe main result is `CompilesCalls` (specs/ModuleCode.antt), the new contract of `compile_module_x86_64`, on the socket `s3-jit-module-compiler` that #264 closed. Let the compiler return an image for a decoded module that stands, in flat form (`LowersModule` of #244), for a frozen module m with `validate_module m` true. Take any set of functions of which each\n- has at most 510 slots for locals and operands, and at most one result,\n- uses only the operations below, and calls only functions of the set.\nThen each of them has an entry in the image. If it and up to 64 nested calls from it need at most 512 slots (`Fits`), the code from there satisfies the two records of the frozen X86JitSpec, unchanged, for all fuel, arguments and stores (no v128) and every valid sandbox that it fits:\n- `Theorem1_SandboxContainment`: from every state that `JitEntryState` allows, all runs end at the return address, none faults, all accesses stay in the sandbox, the callee-saved registers are restored and the return address is popped.\n- `Theorem2_SemanticEquivalence`: at the return address, C reads the result or trap, the remaining fuel, the memory and the globals of `run_metered`, exactly. This holds too when a trap or the end of the fuel comes inside nested calls, and when a call at depth 64 traps with `CallStackExhausted`.\n\nThe operations: `call`, and those of #264, namely control flow (no `br_table`), `drop`, `select`, constants, the two-operand i32 and i64 operations and comparisons, `eqz`, wrap, the two extends, locals, globals below index 4096, `memory.size` and nine loads and stores.\n\n`accepted_module_compiles` starts at the bytes, as in #264: if the live validator accepts a module without imports, in the scalar set of #246, then the m above exists, `validate_module` accepts it, and its functions are those in the bytes.\n\nThe new socket is `s4-ratchet-simd-leb128-decoder`: for every byte string and every place up to its end, `decode_u32_leb_bmi2` returns the value and the next place that the frozen `decode_uleb32` gives, or `None` if that one refuses. The live decoder's `decode_u32_leb128` (day 0, without a contract of its own) calls it. It has no loop, and no BMI2 or AVX2 instruction.\n\nCount: 163 is this socket and 162 carried ones: the 160 of #264, `s4-ratchet-tos-reg-cache` of #267 and `s4-ratchet-leaf-call-inlining` of #271. No speed result is claimed.",
+  "novelty": "To our knowledge this is the first proof in this repository that a compiled function, the functions it calls and the returns run as the frozen `run_metered`. Credited records name the gap. #238, on the guard at a call: \"Callee execution, stack allocation, return and speed remain outside these claims.\" #256, with the call and the linker: its machine proofs \"cover call fragments and reached pads\". #264: \"Nothing is said about functions with a call\".\n\nNew over #264:\n- One activation among many. A function's code is proved at every depth, whatever waits below: the callers' frames, operands, labels and return addresses stay as they are. #264 had one activation with a fixed start.\n- `Returns` and `Aborts` say how a run goes on after a result and after a trap. A trap leaves through each caller in turn.\n- Recursion. `good` in proofs/ModuleCalls.antt goes by induction on fuel over all functions at once, as each call costs one unit. The call graph may have cycles.\n- The compiler finds the functions by removal. The contract does not name that search: it holds for every set as in the claim.\n- Calls go through a table of jumps whose place is fixed before there is code, so no code is patched later.\n\nThe conditions hold for real programs. By our count (a script, not a proof) they hold for all functions of the corpus modules adler32, fib_fact and blake2s, and of the speed program `call_frames_recursion`, with a function that calls itself four times and two that call each other. In the last one, #264 covers one of five functions.\n\nFor reuse: a new operation still needs one case of `Continues`, and then works in callers and callees too.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/264",
+      "relationship": "Credited record pr-264-e06778957507-0d4f10d28156, by the same author: the same two theorems for functions without calls (`CompilesLeaves`). That contract is replaced by `CompilesCalls` and is its case of a set with one function without calls, with no further premise: `Fits` then holds. It is not claimed again."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/X86JitSpec.antt",
+      "relationship": "The frozen `JitEntryState`, `Theorem1_SandboxContainment` and `Theorem2_SemanticEquivalence`."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/238",
+      "relationship": "Credited record pr-238-721b3d6fc230-e12c45acc722: the depth check at a direct call, up to the trap pad or the callee's argument base."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+      "relationship": "Credited record pr-256-b2dd92a61629-7ed44ae9ac1b: contracts for the pieces of an emitted direct call and for the linker. Its code path compiles the functions outside our theorem."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/244",
+      "relationship": "Credited record pr-244-2b0f1a51b86c-070fdd7c0a22, by the same author: a run of the live interpreter, calls included, is the frozen `run_metered`. Its relation between flat code and frozen tree is used here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/271",
+      "relationship": "Credited record pr-271-bd5f7f8e8b51-449fca564412: the nearest other work on calls. It proves the code of an inlined small leaf call (`s4-ratchet-leaf-call-inlining`) against the frozen steps of that call. `CompilesCalls` is about whole runs of the compiler's output, with calls that are not inlined, and recursion. Its socket is carried here and not claimed. The functions of our theorem do not use it."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/267",
+      "relationship": "Credited record pr-267-8686282d2da8-ed72dae5b68f, count 159: a register cache for straight-line code. Its socket is carried here and not claimed. The functions of our theorem do not use it."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/254",
+      "relationship": "Open and undecided, as is #257. Both list `s4-ratchet-simd-leb128-decoder`, in src/leb_batch.rt: there it reads a window of five bytes first, with zeros past the end, and then looks for the last byte. Both contracts are against the frozen `decode_uleb32`. Ours (src/leb_window.rt) goes byte by byte without a loop, and the live `decode_u32_leb128` calls it."
+    }
+  ],
+  "research_direction": "Stage 3 verified x86-64 compiler: whole-run correctness of emitted code with calls and recursion against the frozen semantics",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/264",
+        "title": "Prove that the JIT's x86 code for call-free functions over a listed integer instruction set runs as the frozen run_metered, in the sandbox (158 -> 160)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "The work that this one extends, by the same author, with its 160 sockets.",
+        "priority_evidence": "Credited as pr-264-e06778957507-0d4f10d28156 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/267",
+        "title": "Prove a register cache for the top two operands in the live x86-64 JIT (s4-ratchet-tos-reg-cache, 158 -> 159)",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "Source of the carried socket `s4-ratchet-tos-reg-cache`.",
+        "priority_evidence": "Credited as pr-267-8686282d2da8-ed72dae5b68f before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/271",
+        "title": "Restore the register cache of #267 and prove small leaf inlining in the live JIT (s4-ratchet-tos-reg-cache, s4-ratchet-leaf-call-inlining, 160 -> 162)",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "Source of the carried socket `s4-ratchet-leaf-call-inlining`.",
+        "priority_evidence": "Credited as pr-271-bd5f7f8e8b51-449fca564412 before this submission."
+      }
+    ],
+    "discovery_basis": "#264 names calls as not covered. The published evidence index was searched, with rejected and invalid entries, and so were the credited records on calls (#238, #256) and the manifests of the pull requests open on 23 Dec 2026. No entry proves a run of a compiled function through its calls. No search was made for other verified Wasm compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s3-jit-direct-calls.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core: statements in specs/ModuleCode.antt, specs/LeafCode.antt and `accepted_module_compiles` in proofs/ModuleCompiles.antt; code in src/jit_module.rt, jit_leaf_flow.rt, jit_leaf.rt, leb_window.rt and `compile_module_x86_64` in jit.rt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-264-e06778957507-0d4f10d28156",
+      "use": "The code of the operations, the invariant of a function's code (`Serves`, `Stands`) and the module theorem are extended to calls.",
+      "importance": "This entry is its theorem with calls added, and its proofs of the single operations are used."
+    },
+    {
+      "id": "pr-244-2b0f1a51b86c-070fdd7c0a22",
+      "use": "The proof follows the frozen run with its `ControlRun`, `ControlCall`, `Plain*` and `Run*` lemmas and its `LowersModule` and `Ready`.",
+      "importance": "It relates the flat code to the frozen tree and gives the frozen step at a call and a return."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "`accepted_module_compiles` is proved from its `TypesModule`.",
+      "importance": "It gives the validated frozen module, with the functions that are in the bytes."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "The proofs of the call and the return use its `Sfi*` modules.",
+      "importance": "They give user-mode steps, and reads and writes in the sandbox."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "The proofs of the call and the return use its `DivRem*` modules.",
+      "importance": "They give decoding and arithmetic of the x86 model."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "The fuel tick of each operation is proved with its `Fuel*` modules.",
+      "importance": "They give the machine's debit of the fuel word."
+    },
+    {
+      "id": "pr-238-721b3d6fc230-e12c45acc722",
+      "use": "The depth check of a call is proved with its `DepthMachine`.",
+      "importance": "It gives the machine's steps on the word that counts open calls."
+    },
+    {
+      "id": "pr-256-b2dd92a61629-7ed44ae9ac1b",
+      "use": "The call and return instructions are decoded with its `CallRun`. Seven of its sockets are carried.",
+      "importance": "It gives the decoding of a call, and sockets that are part of the count."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x61A20910667331e7507e2c3B7442816D82446601",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code",
+      "effort": "xhigh"
+    },
+    "contributions": "New here: specs/ModuleCode.antt, src/leb_window.rt and the proof modules LeafCall, LeafCalled, LeafCallee, LeafLift, LeafNames, LeafResume, LeafRoot, LeafTower, ModuleCalls, ModulePlaces, ModuleRoot and LebWindow. Changed, all from our #264: jit_module.rt, jit_leaf_flow.rt, jit_leaf.rt, specs/LeafCode.antt, LeafStates in jit_proofs, and most of its Leaf* and Module* proofs. The functions in jit_sfi.rt and jit_divrem.rt (first in #94 and #80) keep their code and contracts and get one more clause, the same theorem for their code behind other code. `decode_u32_leb128` in leb128.rt now calls the new decoder. The rest is carried from credited submissions, apart from module lists, the manifest and the hooks in jit.rt. Of the 15 files that #267 adds, 14 are unchanged; tos_run.rt reads this tree's list of operations. The 15 files of the inliner of #271 are unchanged. Machine lemmas of the credited #42, #112, #131, #178, #187, #228 and #229 are used too. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "Nothing is said about a function with `memory.grow`, `clz`, `ctz`, `popcnt`, `br_table`, sign extension, floats, SIMD, bulk memory, an indirect or imported call, or a load or store that is not listed, nor about a function that calls such a one. The code path of the credited tree compiles them.\n\nThe 512 slots come from the frozen entry state, which promises 4096 bytes for them. The condition adds up the frames of 64 nested calls along the call graph, arguments once, and two spare slots. So a recursion with large frames is outside the theorem, even where a run stays shallow.\n\nWhen the compiler returns an image is not proved. It gives up if 64 passes do not settle the set of functions, and without an image the engine interprets.\n\nRuns start without v128 among arguments and globals and with at most 65536 pages. The sandbox's code starts at the entry of the function. The contract asks that `num_params` is at most `total_locals`.\n\nThat the host maps the image and calls the entry as `JitEntryState` says is not proved.\n\nThe manifest's text for `s3-jit-module-compiler` has a `Result` and no conditions after `IsOk`. The live function returns an `Option`, and the contract has the conditions of the claim, so not every function of an image is covered. `s4-ratchet-baseline-rung0` has the same function.\n\n`accepted_module_compiles` inherits the limits of #246: the grammar of the bytes is ours, and types, globals and memory are those of the decoded module.\n\nThe title of `s4-ratchet-simd-leb128-decoder` asks for BMI2 or AVX2 and for speed. We claim neither. Only the contract is proved.\n\nThe Stage 4 rungs have our measurement of this tree, 32648 (day-0 34514). #267 has 31508 and #271 has 32576 in their own trees: the functions of our theorem go through our own code path, which has no register cache and fuses no pairs.\n\nWhat #264 does not carry is not carried here. The host requirement of #261 (a SIGSEGV handler) stays, for functions outside the theorem."
+}
