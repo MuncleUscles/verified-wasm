@@ -1,0 +1,122 @@
+//! Verified Linux `W^X` Memory-Protection Policy, `JitExecCtx` ABI Offsets, and `/proc/self/maps`
+//! Byte-Level `W^X` Auditor (anchored to `X86User.Linux.Mm` & `Stage3LinuxWxRunnerSocket`).
+
+use crate::core20_types::c20_get_copy;
+
+pub const LINUX_PAGE_BYTES_4K: u64 = 4096;
+pub const LINUX_SFI_ARENA_BYTES: u64 = 0x2_0000_0000;
+pub const LINUX_PROT_NONE: u64 = 0;
+pub const LINUX_PROT_READ: u64 = 1;
+pub const LINUX_PROT_WRITE: u64 = 2;
+pub const LINUX_PROT_EXEC: u64 = 4;
+
+pub const JIT_CTX_OFF_MEM_BASE: usize = 0;
+pub const JIT_CTX_OFF_MEM_LEN: usize = 8;
+pub const JIT_CTX_OFF_SCRATCH_BASE: usize = 16;
+pub const JIT_CTX_OFF_FUEL: usize = 24;
+pub const JIT_CTX_OFF_CALL_DEPTH: usize = 32;
+pub const JIT_CTX_OFF_RET_VAL: usize = 40;
+pub const JIT_CTX_OFF_TRAP_CODE: usize = 48;
+pub const JIT_CTX_OFF_GLOBALS_BASE: usize = 56;
+pub const JIT_CTX_OFF_SCRATCH_CAP: usize = 64;
+pub const JIT_CTX_OFF_MEM_CAP_PAGES: usize = 72;
+pub const JIT_CTX_OFF_HOSTCALL_FN: usize = 80;
+pub const JIT_CTX_OFF_HOSTCALL_CTX: usize = 88;
+pub const JIT_CTX_OFF_SAVED_RSI: usize = 96;
+pub const JIT_CTX_OFF_SAVED_RBP: usize = 104;
+
+pub fn wx_prot_is_disjoint(prot: u64) -> bool {
+    ((prot & LINUX_PROT_WRITE) == 0) || ((prot & LINUX_PROT_EXEC) == 0)
+}
+
+pub fn wx_round_page_4k(n: u64) -> Option<u64> {
+    if n == 0 {
+        return Some(LINUX_PAGE_BYTES_4K);
+    }
+    let rem = n & (LINUX_PAGE_BYTES_4K - 1);
+    if rem == 0 {
+        Some(n)
+    } else {
+        n.checked_add(LINUX_PAGE_BYTES_4K - rem)
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u64> {
+    if b >= b'0' && b <= b'9' {
+        Some((b - b'0') as u64)
+    } else if b >= b'a' && b <= b'f' {
+        Some((b - b'a' + 10) as u64)
+    } else if b >= b'A' && b <= b'F' {
+        Some((b - b'A' + 10) as u64)
+    } else {
+        None
+    }
+}
+
+fn parse_hex_u64(buf: &[u8], start: usize) -> Option<(u64, usize)> {
+    let n = buf.len();
+    let mut pos = start;
+    let mut val = 0u64;
+    let mut digits = 0usize;
+    while pos < n {
+        let b = c20_get_copy(buf, pos).unwrap_or(0);
+        match hex_nibble(b) {
+            Some(d) => {
+                val = val.wrapping_shl(4).wrapping_add(d);
+                digits = digits.saturating_add(1);
+                pos = pos.saturating_add(1);
+            }
+            None => break,
+        }
+    }
+    if digits == 0 {
+        None
+    } else {
+        Some((val, pos))
+    }
+}
+
+fn skip_to_next_line(buf: &[u8], start: usize) -> usize {
+    let n = buf.len();
+    let mut pos = start;
+    while pos < n {
+        if c20_get_copy(buf, pos).unwrap_or(0) == b'\n' {
+            return pos.saturating_add(1);
+        }
+        pos = pos.saturating_add(1);
+    }
+    n
+}
+
+/// Scans `/proc/self/maps` bytes, rejecting ANY `w` + `x` mapping process-wide (`-2`)
+/// and verifying `target_addr` lies inside a strictly `r-x` mapping (`0`, else `-3`).
+pub fn wx_audit_proc_maps_bytes(maps_bytes: &[u8], target_addr: u64) -> i32 {
+    let n = maps_bytes.len();
+    let mut pos = 0usize;
+    let mut found_rx_target = false;
+    while pos < n {
+        if let Some((lo, p1)) = parse_hex_u64(maps_bytes, pos) {
+            if p1 < n && c20_get_copy(maps_bytes, p1).unwrap_or(0) == b'-' {
+                if let Some((hi, p2)) = parse_hex_u64(maps_bytes, p1.saturating_add(1)) {
+                    if p2.saturating_add(3) < n && c20_get_copy(maps_bytes, p2).unwrap_or(0) == b' ' {
+                        let pr = c20_get_copy(maps_bytes, p2.saturating_add(1)).unwrap_or(0);
+                        let pw = c20_get_copy(maps_bytes, p2.saturating_add(2)).unwrap_or(0);
+                        let px = c20_get_copy(maps_bytes, p2.saturating_add(3)).unwrap_or(0);
+                        if pw == b'w' && px == b'x' {
+                            return -2;
+                        }
+                        if lo <= target_addr && target_addr < hi {
+                            if pr == b'r' && pw == b'-' && px == b'x' {
+                                found_rx_target = true;
+                            } else {
+                                return -3;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = skip_to_next_line(maps_bytes, pos);
+    }
+    if found_rx_target { 0 } else { -3 }
+}

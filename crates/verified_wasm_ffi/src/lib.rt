@@ -34,29 +34,23 @@ static HEAP: Heap = Heap;
 
 const C20_SHARED_SCRATCH_BYTES: usize = 4352 * 68 * 8;
 
+use std::io::Read;
+use verified_wasm_core::wx_mm::{
+    JIT_CTX_OFF_CALL_DEPTH, JIT_CTX_OFF_FUEL, JIT_CTX_OFF_GLOBALS_BASE, JIT_CTX_OFF_HOSTCALL_CTX,
+    JIT_CTX_OFF_MEM_BASE, JIT_CTX_OFF_MEM_LEN, JIT_CTX_OFF_SAVED_RSI, JIT_CTX_OFF_SCRATCH_BASE,
+    JIT_CTX_OFF_SCRATCH_CAP, JIT_CTX_OFF_TRAP_CODE, LINUX_SFI_ARENA_BYTES,
+    wx_audit_proc_maps_bytes,
+};
+
 unsafe extern "C" {
     safe fn vw_arena_map_guarded(rw_bytes: usize, out_map_len: *mut usize) -> usize;
     safe fn vw_arena_unmap(addr: usize, map_len: usize) -> i32;
-    safe fn vw_arena_write_u64(base_addr: usize, slot_idx: usize, val: u64);
-    safe fn vw_arena_read_u64(base_addr: usize, slot_idx: usize) -> u64;
     safe fn vw_arena_ensure_rw(addr: usize, len: usize);
     safe fn vw_arena_copy(dst_addr: usize, src_addr: usize, len: usize) -> i32;
+    safe fn vw_c_copy_in_u8(src_addr: usize, dst_ptr: *mut u8, len: usize) -> i32;
+    safe fn vw_c_copy_out_u8(src_ptr: *const u8, dst_addr: usize, len: usize) -> i32;
     safe fn vw_wx_map_rx(code_ptr: *const u8, code_len: usize, out_map_len: *mut usize) -> usize;
     safe fn vw_wx_unmap(rx_addr: usize, map_len: usize) -> i32;
-    safe fn vw_wx_invoke(
-        rx_addr: usize,
-        entry_offset: u32,
-        mem_base_addr: usize,
-        mem_len: u64,
-        mem_cap_pages: u64,
-        scratch_base_addr: usize,
-        scratch_byte_cap: u64,
-        globals_base: *mut u64,
-        initial_fuel: u64,
-        out_ret_val: *mut u64,
-        out_rem_fuel: *mut u64,
-        out_new_mem_len: *mut u64,
-    ) -> u32;
     safe fn vw_wx_invoke_c20(
         rx_addr: usize,
         entry_offset: u32,
@@ -73,61 +67,328 @@ unsafe extern "C" {
         out_rem_fuel: *mut u64,
         out_new_mem_len: *mut u64,
     ) -> u32;
-    safe fn vw_ctx_get_hostcall_ctx(ctx_addr: usize) -> u64;
-    safe fn vw_ctx_get_saved_rsi(ctx_addr: usize) -> usize;
-    safe fn vw_ctx_set_saved_rsi(ctx_addr: usize, val: usize);
-    safe fn vw_ctx_get_fuel(ctx_addr: usize) -> u64;
-    safe fn vw_ctx_set_fuel(ctx_addr: usize, val: u64);
-    safe fn vw_ctx_get_call_depth(ctx_addr: usize) -> u64;
-    safe fn vw_ctx_get_mem_base(ctx_addr: usize) -> usize;
-    safe fn vw_ctx_get_mem_len(ctx_addr: usize) -> u64;
+    safe fn vw_wx_call_probe0(rx_addr: usize) -> u32;
     safe fn vw_ctx_set_mem_len(ctx_addr: usize, val: u64);
-    safe fn vw_ctx_set_trap_code(ctx_addr: usize, trap: u32);
-    safe fn vw_ctx_get_scratch_base(ctx_addr: usize) -> usize;
-    safe fn vw_ctx_get_scratch_cap(ctx_addr: usize) -> u64;
-    safe fn vw_ctx_get_globals_base(ctx_addr: usize) -> usize;
-    safe fn vw_wx_audit_proc_maps() -> i32;
-    safe fn vw_c_read_config(
-        cfg_addr: usize,
-        out_floats: *mut u32,
-        out_max_pages: *mut u32,
-    ) -> i32;
-    safe fn vw_c_copy_in_u8(src_addr: usize, dst_ptr: *mut u8, len: usize) -> i32;
-    safe fn vw_c_copy_out_u8(src_ptr: *const u8, dst_addr: usize, len: usize) -> i32;
-    safe fn vw_c_copy_in_u64(src_addr: usize, dst_ptr: *mut u64, count: usize) -> i32;
-    safe fn vw_c_write_i32(out_addr: usize, v: i32);
-    safe fn vw_c_write_receipt(
-        out_addr: usize,
-        trap_code: u32,
-        has_value: u32,
-        value_bits: u64,
-        result_type: u32,
-        fuel_remaining: u64,
-        fuel_consumed: u64,
-    ) -> i32;
-    safe fn vw_c_read_val(
-        base_addr: usize,
-        idx: usize,
-        out_val_type: *mut u32,
-        out_is_null: *mut u32,
-        out_lo: *mut u64,
-        out_hi: *mut u64,
-    ) -> i32;
-    safe fn vw_c_write_val(
-        base_addr: usize,
-        idx: usize,
-        val_type: u32,
-        is_null: u32,
-        lo: u64,
-        hi: u64,
-    ) -> i32;
-    safe fn vw_c_write_multi_receipt(
-        out_addr: usize,
-        trap_code: u32,
-        num_values: u32,
-        fuel_remaining: u64,
-        fuel_consumed: u64,
-    ) -> i32;
+    safe fn vw_mem_read_u32(addr: usize) -> u32;
+    safe fn vw_mem_write_u32(addr: usize, v: u32);
+    safe fn vw_mem_read_u64(addr: usize) -> u64;
+    safe fn vw_mem_write_u64(addr: usize, v: u64);
+}
+
+fn vw_arena_write_u64(base_addr: usize, slot_idx: usize, val: u64) {
+    if base_addr != 0 {
+        vw_mem_write_u64(base_addr + slot_idx * 8, val);
+    }
+}
+
+fn vw_arena_read_u64(base_addr: usize, slot_idx: usize) -> u64 {
+    if base_addr == 0 { 0 } else { vw_mem_read_u64(base_addr + slot_idx * 8) }
+}
+
+fn vw_wx_invoke(
+    rx_addr: usize,
+    entry_offset: u32,
+    mem_base_addr: usize,
+    mem_len: u64,
+    mem_cap_pages: u64,
+    scratch_base_addr: usize,
+    scratch_byte_cap: u64,
+    globals_base: *mut u64,
+    initial_fuel: u64,
+    out_ret_val: *mut u64,
+    out_rem_fuel: *mut u64,
+    out_new_mem_len: *mut u64,
+) -> u32 {
+    vw_wx_invoke_c20(
+        rx_addr,
+        entry_offset,
+        mem_base_addr,
+        mem_len,
+        mem_cap_pages,
+        scratch_base_addr,
+        scratch_byte_cap,
+        globals_base,
+        0,
+        0,
+        initial_fuel,
+        out_ret_val,
+        out_rem_fuel,
+        out_new_mem_len,
+    )
+}
+
+fn vw_ctx_get_hostcall_ctx(ctx_addr: usize) -> u64 {
+    if ctx_addr == 0 { 0 } else { vw_mem_read_u64(ctx_addr + JIT_CTX_OFF_HOSTCALL_CTX) }
+}
+fn vw_ctx_get_saved_rsi(ctx_addr: usize) -> usize {
+    if ctx_addr == 0 { 0 } else { vw_mem_read_u64(ctx_addr + JIT_CTX_OFF_SAVED_RSI) as usize }
+}
+fn vw_ctx_set_saved_rsi(ctx_addr: usize, val: usize) {
+    if ctx_addr != 0 { vw_mem_write_u64(ctx_addr + JIT_CTX_OFF_SAVED_RSI, val as u64); }
+}
+fn vw_ctx_get_fuel(ctx_addr: usize) -> u64 {
+    if ctx_addr == 0 { 0 } else { vw_mem_read_u64(ctx_addr + JIT_CTX_OFF_FUEL) }
+}
+fn vw_ctx_set_fuel(ctx_addr: usize, val: u64) {
+    if ctx_addr != 0 { vw_mem_write_u64(ctx_addr + JIT_CTX_OFF_FUEL, val); }
+}
+fn vw_ctx_get_call_depth(ctx_addr: usize) -> u64 {
+    if ctx_addr == 0 { 0 } else { vw_mem_read_u64(ctx_addr + JIT_CTX_OFF_CALL_DEPTH) }
+}
+fn vw_ctx_get_mem_base(ctx_addr: usize) -> usize {
+    if ctx_addr == 0 { 0 } else { vw_mem_read_u64(ctx_addr + JIT_CTX_OFF_MEM_BASE) as usize }
+}
+fn vw_ctx_get_mem_len(ctx_addr: usize) -> u64 {
+    if ctx_addr == 0 { 0 } else { vw_mem_read_u64(ctx_addr + JIT_CTX_OFF_MEM_LEN) }
+}
+fn vw_ctx_set_trap_code(ctx_addr: usize, trap: u32) {
+    if ctx_addr != 0 { vw_mem_write_u64(ctx_addr + JIT_CTX_OFF_TRAP_CODE, trap as u64); }
+}
+fn vw_ctx_get_scratch_base(ctx_addr: usize) -> usize {
+    if ctx_addr == 0 { 0 } else { vw_mem_read_u64(ctx_addr + JIT_CTX_OFF_SCRATCH_BASE) as usize }
+}
+fn vw_ctx_get_scratch_cap(ctx_addr: usize) -> u64 {
+    if ctx_addr == 0 { 0 } else { vw_mem_read_u64(ctx_addr + JIT_CTX_OFF_SCRATCH_CAP) }
+}
+fn vw_ctx_get_globals_base(ctx_addr: usize) -> usize {
+    if ctx_addr == 0 { 0 } else { vw_mem_read_u64(ctx_addr + JIT_CTX_OFF_GLOBALS_BASE) as usize }
+}
+
+fn vw_c_read_config(cfg_addr: usize, out_floats: &mut u32, out_max_pages: &mut u32) -> i32 {
+    if cfg_addr == 0 {
+        *out_floats = 1;
+        *out_max_pages = 256;
+    } else {
+        *out_floats = vw_mem_read_u32(cfg_addr);
+        *out_max_pages = vw_mem_read_u32(cfg_addr + 4);
+    }
+    0
+}
+
+fn vw_c_copy_in_u64(src_addr: usize, dst_ptr: *mut u64, count: usize) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    vw_c_copy_in_u8(src_addr, dst_ptr as *mut u8, count * 8)
+}
+
+fn vw_c_write_i32(out_addr: usize, v: i32) {
+    if out_addr != 0 {
+        vw_mem_write_u32(out_addr, v as u32);
+    }
+}
+
+fn vw_c_write_receipt(
+    out_addr: usize,
+    trap_code: u32,
+    has_value: u32,
+    value_bits: u64,
+    result_type: u32,
+    fuel_remaining: u64,
+    fuel_consumed: u64,
+) -> i32 {
+    if out_addr == 0 {
+        return -1;
+    }
+    vw_mem_write_u32(out_addr, trap_code);
+    vw_mem_write_u32(out_addr + 4, has_value);
+    vw_mem_write_u64(out_addr + 8, value_bits);
+    vw_mem_write_u32(out_addr + 16, result_type);
+    vw_mem_write_u32(out_addr + 20, 0);
+    vw_mem_write_u64(out_addr + 24, fuel_remaining);
+    vw_mem_write_u64(out_addr + 32, fuel_consumed);
+    0
+}
+
+fn vw_c_read_val(
+    base_addr: usize,
+    idx: usize,
+    out_val_type: &mut u32,
+    out_is_null: &mut u32,
+    out_lo: &mut u64,
+    out_hi: &mut u64,
+) -> i32 {
+    if base_addr == 0 {
+        return -1;
+    }
+    let off = base_addr + idx * 24;
+    *out_val_type = vw_mem_read_u32(off);
+    *out_is_null = vw_mem_read_u32(off + 4);
+    *out_lo = vw_mem_read_u64(off + 8);
+    *out_hi = vw_mem_read_u64(off + 16);
+    0
+}
+
+fn vw_c_write_val(
+    base_addr: usize,
+    idx: usize,
+    val_type: u32,
+    is_null: u32,
+    lo: u64,
+    hi: u64,
+) -> i32 {
+    if base_addr == 0 {
+        return -1;
+    }
+    let off = base_addr + idx * 24;
+    vw_mem_write_u32(off, val_type);
+    vw_mem_write_u32(off + 4, is_null);
+    vw_mem_write_u64(off + 8, lo);
+    vw_mem_write_u64(off + 16, hi);
+    0
+}
+
+fn vw_c_write_multi_receipt(
+    out_addr: usize,
+    trap_code: u32,
+    num_values: u32,
+    fuel_remaining: u64,
+    fuel_consumed: u64,
+) -> i32 {
+    if out_addr == 0 {
+        return -1;
+    }
+    vw_mem_write_u32(out_addr, trap_code);
+    vw_mem_write_u32(out_addr + 4, num_values);
+    vw_mem_write_u64(out_addr + 8, fuel_remaining);
+    vw_mem_write_u64(out_addr + 16, fuel_consumed);
+    0
+}
+
+fn vw_wx_audit_proc_maps() -> i32 {
+    let probe: [u8; 6] = [0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+    let mut map_len = 0usize;
+    let addr = vw_wx_map_rx(probe.as_ptr(), probe.len(), &mut map_len);
+    if addr == 0 {
+        return -1;
+    }
+    let mut maps_buf: Vec<u8> = Vec::new();
+    let maps_ok = match std::fs::File::open("/proc/self/maps") {
+        Ok(mut f) => f.read_to_end(&mut maps_buf).is_ok(),
+        Err(_) => false,
+    };
+    let audit_rc = if maps_ok {
+        wx_audit_proc_maps_bytes(&maps_buf, addr as u64)
+    } else {
+        -3
+    };
+    let val = vw_wx_call_probe0(addr);
+    let _ = vw_wx_unmap(addr, map_len);
+    if audit_rc != 0 {
+        return audit_rc;
+    }
+    if val != 42 {
+        return -3;
+    }
+
+    let sfi_oob_4gib_probe: [u8; 23] = [
+        0x48, 0x8B, 0x17, 0x48, 0xB9, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x8B, 0x04,
+        0x0A, 0x48, 0x89, 0x47, 0x28, 0x31, 0xC0, 0xC3,
+    ];
+    let sfi_oob_page1_probe: [u8; 16] = [
+        0x48, 0x8B, 0x17, 0x8B, 0x82, 0x00, 0x00, 0x01, 0x00, 0x48, 0x89, 0x47, 0x28, 0x31, 0xC0,
+        0xC3,
+    ];
+
+    let mut sfi_arena_len = 0usize;
+    let sfi_base = vw_arena_map_guarded(2 * 65536, &mut sfi_arena_len);
+    if sfi_base == 0 || (sfi_arena_len as u64) != LINUX_SFI_ARENA_BYTES {
+        if sfi_base != 0 {
+            let _ = vw_arena_unmap(sfi_base, sfi_arena_len);
+        }
+        return -4;
+    }
+
+    let mut rx_len1 = 0usize;
+    let mut rx_len2 = 0usize;
+    let rx1 = vw_wx_map_rx(sfi_oob_4gib_probe.as_ptr(), sfi_oob_4gib_probe.len(), &mut rx_len1);
+    let rx2 = vw_wx_map_rx(sfi_oob_page1_probe.as_ptr(), sfi_oob_page1_probe.len(), &mut rx_len2);
+    if rx1 == 0 || rx2 == 0 {
+        if rx1 != 0 {
+            let _ = vw_wx_unmap(rx1, rx_len1);
+        }
+        if rx2 != 0 {
+            let _ = vw_wx_unmap(rx2, rx_len2);
+        }
+        let _ = vw_arena_unmap(sfi_base, sfi_arena_len);
+        return -5;
+    }
+
+    let mut ret_v = 0u64;
+    let mut rem_f = 0u64;
+    let mut new_ml = 0u64;
+    let trap1 = vw_wx_invoke(
+        rx1,
+        0,
+        sfi_base,
+        65536,
+        2,
+        0,
+        0,
+        std::ptr::null_mut(),
+        1000,
+        &mut ret_v,
+        &mut rem_f,
+        &mut new_ml,
+    );
+    let trap2 = vw_wx_invoke(
+        rx2,
+        0,
+        sfi_base,
+        65536,
+        2,
+        0,
+        0,
+        std::ptr::null_mut(),
+        1000,
+        &mut ret_v,
+        &mut rem_f,
+        &mut new_ml,
+    );
+
+    let mut held: Vec<(usize, usize)> = Vec::new();
+    let mut hi = 0usize;
+    while hi < 14 {
+        let mut hl = 0usize;
+        let hb = vw_arena_map_guarded(2 * 65536, &mut hl);
+        if hb == 0 {
+            break;
+        }
+        held.push((hb, hl));
+        hi += 1;
+    }
+    let trap_overflow = if !held.is_empty() {
+        let last_base = held[held.len() - 1].0;
+        vw_wx_invoke(
+            rx2,
+            0,
+            last_base,
+            65536,
+            2,
+            0,
+            0,
+            std::ptr::null_mut(),
+            1000,
+            &mut ret_v,
+            &mut rem_f,
+            &mut new_ml,
+        )
+    } else {
+        3
+    };
+    while let Some((hb, hl)) = held.pop() {
+        let _ = vw_arena_unmap(hb, hl);
+    }
+
+    let _ = vw_wx_unmap(rx1, rx_len1);
+    let _ = vw_wx_unmap(rx2, rx_len2);
+    let _ = vw_arena_unmap(sfi_base, sfi_arena_len);
+
+    if trap1 != 3 || trap2 != 3 || trap_overflow != 3 {
+        -6
+    } else {
+        0
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

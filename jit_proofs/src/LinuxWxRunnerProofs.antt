@@ -1,0 +1,266 @@
+-- Zero-Axiom Machine-Checked Proof of the Linux `mmap` / `mprotect` / `munmap` `W^X` JIT Runner
+-- and 8 GiB `PROT_NONE` Guarded SFI Arena over Anthropic's `X86User.Linux.Mm` (`x86-model`).
+
+use X86.Base.Table
+from X86.Base.Table use Table
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+from X86.Init use
+    Bool, List, Nat, Option, [], addNat, eqBits, eqNat, false, none, refl, some, subNat, true, !◌, if◌then◌else◌,
+    ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌+◌, ◌-◌, ◌==◌, ◌|||◌, ◌∷◌, ◌≡◌
+from X86User.Abi.Flags use
+    PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, has, hasFlags
+from X86User.Linux.Mm.Pages use
+    editPages, isProtection, mapFresh, mappingOf, restrictProt, setForkAdvice,
+    setProt, setRightsExact, unmap, updatePages, updateTotals
+from X86User.Linux.State use MmState, PageRange, PageState, UserPage
+from X86User.Machine.Interface use U64
+from VerifiedWasmSockets.Sockets use
+    MmStateWxClean, Stage3LinuxWxRunnerSocket, UserPageWxClean
+from std.Path use sym
+
+-- ## 1. Linux ABI Permission Flag Disjointness & Protection Validity
+
+pub prot_write_disjoint_prot_exec : (PROT_WRITE &&& PROT_EXEC) ≡ (0 # 64)
+unfolding BitVec.ofNat ◌&&&◌ BitVec.toNat
+prot_write_disjoint_prot_exec = refl
+
+pub prot_rw_is_protection : isProtection (PROT_READ ||| PROT_WRITE) ≡ true
+unfolding isProtection hasFlags BitVec.toNat ◌&&&◌ BitVec.ofNat ◌|||◌ ~~~◌
+prot_rw_is_protection = refl
+
+pub prot_rx_is_protection : isProtection (PROT_READ ||| PROT_EXEC) ≡ true
+unfolding isProtection hasFlags BitVec.toNat ◌&&&◌ BitVec.ofNat ◌|||◌ ~~~◌
+prot_rx_is_protection = refl
+
+pub prot_none_is_protection : isProtection PROT_NONE ≡ true
+unfolding isProtection hasFlags BitVec.toNat ◌&&&◌ BitVec.ofNat ~~~◌ ◌|||◌
+prot_none_is_protection = refl
+
+pub prot_rw_no_wx :
+    (has (PROT_READ ||| PROT_WRITE) PROT_WRITE && has (PROT_READ ||| PROT_WRITE) PROT_EXEC) ≡ false
+unfolding has BitVec.toNat ◌&&&◌ BitVec.ofNat ◌|||◌
+prot_rw_no_wx = refl
+
+pub prot_rx_no_wx :
+    (has (PROT_READ ||| PROT_EXEC) PROT_WRITE && has (PROT_READ ||| PROT_EXEC) PROT_EXEC) ≡ false
+unfolding has BitVec.toNat ◌&&&◌ BitVec.ofNat ◌|||◌
+prot_rx_no_wx = refl
+
+pub prot_none_no_wx :
+    (has PROT_NONE PROT_WRITE && has PROT_NONE PROT_EXEC) ≡ false
+unfolding has BitVec.toNat ◌&&&◌ BitVec.ofNat
+prot_none_no_wx = refl
+
+-- ## 2. Per-Page `W^X` Helpers
+
+pub not_of_eq_false : (b : Bool) → b ≡ false → (! b) ≡ true
+not_of_eq_false false _ = refl
+not_of_eq_false true h = sym h
+
+pub mappingOf_wx_clean :
+    (prot : U64) (frame : Nat) (st : PageState)
+    → (has prot PROT_WRITE && has prot PROT_EXEC) ≡ false
+    → UserPageWxClean (some (mappingOf prot frame st)) ≡ true
+unfolding UserPageWxClean mappingOf
+mappingOf_wx_clean prot _ _ h_no_wx = not_of_eq_false (has prot PROT_WRITE && has prot PROT_EXEC) h_no_wx
+
+pub restrict_bits_wx_clean :
+    (w e r' pw pe : Bool) (fr : Nat) (st : PageState)
+    → (! (w && e)) ≡ true
+    → (! ((w && pw) && (e && pe))) ≡ true
+restrict_bits_wx_clean false _ _ _ _ _ _ _ = refl
+restrict_bits_wx_clean true false _ false _ _ _ _ = refl
+restrict_bits_wx_clean true false _ true _ _ _ _ = refl
+restrict_bits_wx_clean true true _ false _ _ _ _ = refl
+restrict_bits_wx_clean true true _ true false _ _ _ = refl
+restrict_bits_wx_clean true true _ true true _ _ h = h
+
+pub if_sealed_wx_clean :
+    (sealed : Bool) (orig kept : UserPage)
+    → (! (orig.writable && orig.executable)) ≡ true
+    → (! (kept.writable && kept.executable)) ≡ true
+    → (! ((if sealed then orig else kept).writable && (if sealed then orig else kept).executable)) ≡ true
+if_sealed_wx_clean true orig _ ho _ = ho
+if_sealed_wx_clean false _ kept _ hk = hk
+
+pub if_branch_wx_clean :
+    (cond : Bool) (a b : Option UserPage)
+    → UserPageWxClean a ≡ true
+    → UserPageWxClean b ≡ true
+    → UserPageWxClean (if cond then a else b) ≡ true
+if_branch_wx_clean true _ _ ha _ = ha
+if_branch_wx_clean false _ _ _ hb = hb
+
+-- ## 3. Universal Page-Table Fold Preservation Over `X86.Base.Table`
+
+pub foldl_table_preserves_wx :
+    (f : Nat → Option UserPage → Option UserPage)
+    → ((q : Nat) (opt : Option UserPage) → UserPageWxClean opt ≡ true → UserPageWxClean (f q opt) ≡ true)
+    → (ps : List Nat) (pages : Table Nat (Option UserPage))
+    → ((page : Nat) → UserPageWxClean (Table.get pages page) ≡ true)
+    → (page : Nat)
+    → UserPageWxClean
+        (Table.get (List.foldl (λ acc q. Table.set acc q (f q (Table.get acc q))) pages ps) page)
+      ≡ true
+unfolding Table.get Table.set
+foldl_table_preserves_wx _ _ [] pages hpages page = hpages page
+foldl_table_preserves_wx f hf (q ∷ qs) pages hpages page =
+    foldl_table_preserves_wx f hf qs
+      (Table.set pages q (f q (Table.get pages q)))
+      (λ pg.
+        if_branch_wx_clean (pg == q)
+          (f q (Table.get pages q))
+          (Table.get pages pg)
+          (hf q (Table.get pages q) (hpages q))
+          (hpages pg))
+      page
+
+pub edit_opt_preserves_wx :
+    (g : Nat → UserPage → UserPage)
+    → ((q : Nat) (m : UserPage)
+        → (! (m.writable && m.executable)) ≡ true
+        → (! ((g q m).writable && (g q m).executable)) ≡ true)
+    → (q : Nat) (opt : Option UserPage)
+    → UserPageWxClean opt ≡ true
+    → UserPageWxClean (Option.map (λ m. record (g q m) { frame = m.frame }) opt) ≡ true
+unfolding UserPageWxClean
+edit_opt_preserves_wx _ _ _ none _ = refl
+edit_opt_preserves_wx g hg q (some m) hm = hg q m hm
+
+-- ## 4. `X86User.Linux.Mm` Syscall Transition Preservation Theorems
+
+pub mapFresh_preserves_wx :
+    (p : PageRange) (prot : U64) (x : MmState)
+    → (has prot PROT_WRITE && has prot PROT_EXEC) ≡ false
+    → MmStateWxClean x
+    → MmStateWxClean (mapFresh p prot x)
+unfolding mapFresh updatePages updateTotals setForkAdvice setRightsExact
+mapFresh_preserves_wx p prot x h_no_wx hx =
+    foldl_table_preserves_wx
+      (λ page _. some (mappingOf prot (x.nextFrame + page - p.first) PageState.normal))
+      (λ page _ _. mappingOf_wx_clean prot (x.nextFrame + page - p.first) PageState.normal h_no_wx)
+      (List.range' p.first p.count)
+      x.pages
+      hx
+
+pub restrictProt_preserves_wx :
+    (p : PageRange) (prot : U64) (x : MmState)
+    → MmStateWxClean x
+    → MmStateWxClean (restrictProt p prot x)
+unfolding restrictProt setRightsExact editPages
+restrictProt_preserves_wx p prot x hx =
+    foldl_table_preserves_wx
+      (λ page opt.
+        Option.map
+          (λ m.
+            record
+              (if Table.get x.sealed page
+               then m
+               else record m {
+                 readable = m.readable && prot != PROT_NONE;
+                 writable = m.writable && has prot PROT_WRITE;
+                 executable = m.executable && has prot PROT_EXEC;
+               })
+              { frame = m.frame })
+          opt)
+      (edit_opt_preserves_wx
+        (λ page m.
+          if Table.get x.sealed page
+          then m
+          else record m {
+            readable = m.readable && prot != PROT_NONE;
+            writable = m.writable && has prot PROT_WRITE;
+            executable = m.executable && has prot PROT_EXEC;
+          })
+        (λ page m hm.
+          if_sealed_wx_clean
+            (Table.get x.sealed page)
+            m
+            (record m {
+              readable = m.readable && prot != PROT_NONE;
+              writable = m.writable && has prot PROT_WRITE;
+              executable = m.executable && has prot PROT_EXEC;
+            })
+            hm
+            (restrict_bits_wx_clean
+              m.writable m.executable (m.readable && prot != PROT_NONE)
+              (has prot PROT_WRITE) (has prot PROT_EXEC) m.frame m.state hm)))
+      (List.range' p.first p.count)
+      x.pages
+      hx
+
+pub setProt_preserves_wx :
+    (p : PageRange) (prot : U64) (x : MmState)
+    → (has prot PROT_WRITE && has prot PROT_EXEC) ≡ false
+    → MmStateWxClean x
+    → MmStateWxClean (setProt p prot x)
+unfolding setProt setRightsExact editPages mappingOf UserPageWxClean
+setProt_preserves_wx p prot x h_no_wx hx =
+    foldl_table_preserves_wx
+      (λ _ opt. Option.map (λ m. record (mappingOf prot m.frame m.state) { frame = m.frame }) opt)
+      (edit_opt_preserves_wx
+        (λ _ m. mappingOf prot m.frame m.state)
+        (λ _ m _. mappingOf_wx_clean prot m.frame m.state h_no_wx))
+      (List.range' p.first p.count)
+      x.pages
+      hx
+
+pub unmap_preserves_wx :
+    (p : PageRange) (x : MmState)
+    → MmStateWxClean x
+    → MmStateWxClean (unmap p x)
+unfolding unmap updatePages updateTotals UserPageWxClean
+unmap_preserves_wx p x hx =
+    foldl_table_preserves_wx
+      (λ _ _. none)
+      (λ _ _ _. refl)
+      (List.range' p.first p.count)
+      x.pages
+      hx
+
+-- ## 5. End-to-End `W^X` JIT Runner Lifecycle & 8 GiB Guarded SFI Arena Theorems
+
+pub wx_runner_lifecycle_never_wx :
+    (p : PageRange) (x0 : MmState)
+    → MmStateWxClean x0
+    → let x1 = mapFresh p (PROT_READ ||| PROT_WRITE) x0 in
+      let x2 = restrictProt p (PROT_READ ||| PROT_EXEC) x1 in
+      let x3 = setProt p (PROT_READ ||| PROT_EXEC) x2 in
+      let x4 = unmap p x3 in
+      MmStateWxClean x1 × MmStateWxClean x2 × MmStateWxClean x3 × MmStateWxClean x4
+wx_runner_lifecycle_never_wx p x0 hx0 =
+    let hx1 = mapFresh_preserves_wx p (PROT_READ ||| PROT_WRITE) x0 prot_rw_no_wx hx0 in
+    let hx2 = restrictProt_preserves_wx p (PROT_READ ||| PROT_EXEC) (mapFresh p (PROT_READ ||| PROT_WRITE) x0) hx1 in
+    let hx3 = setProt_preserves_wx p (PROT_READ ||| PROT_EXEC)
+                (restrictProt p (PROT_READ ||| PROT_EXEC) (mapFresh p (PROT_READ ||| PROT_WRITE) x0))
+                prot_rx_no_wx hx2 in
+    let hx4 = unmap_preserves_wx p
+                (setProt p (PROT_READ ||| PROT_EXEC)
+                  (restrictProt p (PROT_READ ||| PROT_EXEC) (mapFresh p (PROT_READ ||| PROT_WRITE) x0)))
+                hx3 in
+    (hx1, hx2, hx3, hx4)
+
+pub sfi_8gib_guard_arena_lifecycle_never_wx :
+    (arena active : PageRange) (x0 : MmState)
+    → MmStateWxClean x0
+    → MmStateWxClean (setProt active (PROT_READ ||| PROT_WRITE) (mapFresh arena PROT_NONE x0))
+sfi_8gib_guard_arena_lifecycle_never_wx arena active x0 hx0 =
+    setProt_preserves_wx active (PROT_READ ||| PROT_WRITE)
+      (mapFresh arena PROT_NONE x0)
+      prot_rw_no_wx
+      (mapFresh_preserves_wx arena PROT_NONE x0 prot_none_no_wx hx0)
+
+pub proved_linux_wx_runner_witness : Stage3LinuxWxRunnerSocket
+proved_linux_wx_runner_witness = record {
+  prot_write_exec_disjoint = prot_write_disjoint_prot_exec;
+  rw_prot_valid = prot_rw_is_protection;
+  rx_prot_valid = prot_rx_is_protection;
+  none_prot_valid = prot_none_is_protection;
+  mmap_rw_preserves_wx = λ p x hx. mapFresh_preserves_wx p (PROT_READ ||| PROT_WRITE) x prot_rw_no_wx hx;
+  mprotect_restrict_rx_preserves_wx = λ p x hx. restrictProt_preserves_wx p (PROT_READ ||| PROT_EXEC) x hx;
+  mprotect_grant_rx_preserves_wx = λ p x hx. setProt_preserves_wx p (PROT_READ ||| PROT_EXEC) x prot_rx_no_wx hx;
+  munmap_preserves_wx = unmap_preserves_wx;
+  sfi_arena_guard_preserves_wx = sfi_8gib_guard_arena_lifecycle_never_wx;
+}

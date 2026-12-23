@@ -35,9 +35,10 @@ from NonVacuityCheck.MutantRefutations use
     mutant1_bytes, mutant1_i32_add_as_sub_refuted,
     mutant2_bytes, mutant2_load32_without_sfi_guard_refuted,
     mutant3_bytes, mutant3_branch_wrong_target_disp_refuted
+from VerifiedWasmJitProofs.LinuxWxRunnerProofs use proved_linux_wx_runner_witness
 from VerifiedWasmSockets.Sockets use
-    Stage3BranchLoweringSocket, Stage3CompiledFuncSocket, Stage3MemLoad32Socket,
-    Stage3RegAlu32Socket
+    Stage3BranchLoweringSocket, Stage3CompiledFuncSocket, Stage3LinuxWxRunnerSocket,
+    Stage3MemLoad32Socket, Stage3RegAlu32Socket
 from VerifiedWasmSpec.Syntax use I32BinOp
 from X86.Init use ◌≡◌
 
@@ -56,6 +57,9 @@ pin_mutant3 = mutant3_branch_wrong_target_disp_refuted
 
 pub pin_add_func_witness : Stage3CompiledFuncSocket add_i32_module 0
 pin_add_func_witness = proved_add_func_witness
+
+pub pin_linux_wx_runner : Stage3LinuxWxRunnerSocket
+pin_linux_wx_runner = proved_linux_wx_runner_witness
 """
 
 FORBIDDEN_ANTT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -181,6 +185,7 @@ def run_nonvacuity_suite(repo_root: Path, jobs: int = 4) -> tuple[list[str], dic
             "std": "../antt/lib",
             "native": "../antt/lib/native",
             "X86": "../compiler/backend/refinement/model/source/x86",
+            "X86User": "../compiler/backend/refinement/model/source/x86-user",
             "RattleX86Words": "../compiler/backend/refinement/model/words",
             "RattleLemmas": "../compiler/lemmas",
             "RattleIntegers": "../logic/semantics/integers",
@@ -267,6 +272,7 @@ def run_nonvacuity_suite(repo_root: Path, jobs: int = 4) -> tuple[list[str], dic
             "NonVacuityCheck.VerifyNonVacuityPins.pin_mutant2",
             "NonVacuityCheck.VerifyNonVacuityPins.pin_mutant3",
             "NonVacuityCheck.VerifyNonVacuityPins.pin_add_func_witness",
+            "NonVacuityCheck.VerifyNonVacuityPins.pin_linux_wx_runner",
         ]
         core_cmd = [
             str(antt_core_bin),
@@ -299,10 +305,12 @@ def run_nonvacuity_suite(repo_root: Path, jobs: int = 4) -> tuple[list[str], dic
             "NonVacuityCheck.VerifyNonVacuityPins.pin_mutant2",
             "NonVacuityCheck.VerifyNonVacuityPins.pin_mutant3",
             "NonVacuityCheck.VerifyNonVacuityPins.pin_add_func_witness",
+            "NonVacuityCheck.VerifyNonVacuityPins.pin_linux_wx_runner",
             "VerifiedWasmSockets.Sockets.Stage3RegAlu32Socket",
             "VerifiedWasmSockets.Sockets.Stage3MemLoad32Socket",
             "VerifiedWasmSockets.Sockets.Stage3BranchLoweringSocket",
             "VerifiedWasmSockets.Sockets.Stage3CompiledFuncSocket",
+            "VerifiedWasmSockets.Sockets.Stage3LinuxWxRunnerSocket",
             "Prim.⊥",
         ]
         for tok in required_tokens:
@@ -310,7 +318,7 @@ def run_nonvacuity_suite(repo_root: Path, jobs: int = 4) -> tuple[list[str], dic
                 return [
                     f"Dual-kernel `antt-core --show` output missing expected kernel symbol `{tok}`:\n{out}"
                 ], {}
-        if out.count("axioms: none") < 4:
+        if out.count("axioms: none") < 5:
             return [
                 f"Expected `axioms: none` on all 4 pinned non-vacuity theorems in `antt-core --show`:\n{out}"
             ], {}

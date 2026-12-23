@@ -25,6 +25,31 @@ from VerifiedWasmSpec.X86JitSpec use
     SandboxRegions, SimulatesChunkOnModel, SysVCalleeSavedPreserved, Theorem1_SandboxContainment,
     Theorem2_SemanticEquivalence, ValidSandbox, WasmMachineConfig, WasmStepRelation,
     X86MachineState, read_bytes_mem, read_u64_mem, sfi_ea64
+from VerifiedWasmSpec.SimdSpec use
+    eval_simd_binary_v128, eval_simd_shift, eval_simd_unary_v128, simd_type_sig
+from VerifiedWasmSpec.Syntax use SimdInstr
+from VerifiedWasmSpec.Semantics use ExternVal, eval_simd_stack, instantiate_module
+from VerifiedWasmSpec.Validation use validate_datacount
+from VerifiedWasmSpec.X86JitSpec use DecodesX86
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, ◌&&&◌, ◌&&◌, ◌|||◌, !◌
+use X86.Insn.Simd.SimdCompare as X86SimdCompareSem
+use X86.Insn.Simd.SimdConvert as X86SimdConvertSem
+use X86.Insn.Simd.SimdFloat as X86SimdFloatSem
+use X86.Insn.Simd.SimdInt as X86SimdIntSem
+use X86.Insn.Simd.SimdShuffle as X86SimdShuffleSem
+use X86.Insn.Simd.VecMemory as X86VecMemorySem
+from X86.Syntax.Instr use Instr as X86Instr
+from X86.Syntax.Simd use
+    SimdCompare as X86SimdCompareSyntax, SimdConvert as X86SimdConvertSyntax,
+    SimdFloat as X86SimdFloatSyntax, SimdInt as X86SimdIntSyntax,
+    SimdShuffle as X86SimdShuffleSyntax, SimdMove as X86SimdMoveSyntax
+use X86.Base.Table
+from X86User.Abi.Flags use PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, has
+use X86User.Linux.Mm.Mmap
+use X86User.Linux.Mm.Mprotect
+from X86User.Linux.Mm.Pages use isProtection, mapFresh, mappingOf, restrictProt, setProt, unmap
+from X86User.Linux.State use MmState, PageRange, PageState, UserPage
 
 -- ## Stage 1 Granular Sockets (LEB128, Opcode Typechecker & Full Binary Module Validator)
 pub record Stage1Leb128Socket : Type 0 where
@@ -254,3 +279,188 @@ pub record Stage4JitRatchetSocket : Type 0 where
   pub baseline_ir : Nat
   pub candidate_ir : Nat
   pub min_2pct_improvement : candidate_ir * 10000 < baseline_ir * 9801
+
+-- =================================================================================================
+-- ## Epoch 2 Full W3C WebAssembly Core 2.0 Contract-Only Sockets (~90-Brick Expansion)
+-- =================================================================================================
+
+-- ### 1. Stage-1 Full 12-Section W3C Core 2.0 Binary Decoder & Multi-Value / Reference / DataCount Validator
+pub record Stage1Core20FullValidatorSocket : Type 0 where
+  pub decode_and_validate_core20 : EngineConfig → List Byte → Option WasmModule
+  pub sound_wrt_core20_spec :
+      (cfg : EngineConfig) (raw : List Byte) (m : WasmModule)
+      → decode_and_validate_core20 cfg raw ≡ some m
+      → (validate_module_cfg cfg m ≡ true) × (validate_datacount m ≡ true)
+
+-- ### 2. Stage-2 Full Two-Phase Instantiation, Linking & Section 8 `Start` Socket
+pub record Stage2Core20TwoPhaseLinkSocket : Type 0 where
+  pub instantiate : (fuel : Nat) → WasmModule → List ExternVal → Result (WasmModule × Store × Nat)
+  pub exact_two_phase_spec :
+      (fuel : Nat) (m : WasmModule) (exts : List ExternVal)
+      → validate_module m ≡ true
+      → instantiate fuel m exts ≡ instantiate_module fuel m exts
+
+-- ### 3. Stage-2 All-236 `0xFD` Fixed-Width `v128` SIMD Semantics Socket
+pub record Stage2Core20Simd236Socket (ins : SimdInstr) : Type 0 where
+  pub eval_stack : List WasmVal → Option (List WasmVal)
+  pub exact_simd_spec : (stk : List WasmVal) → eval_stack stk ≡ eval_simd_stack ins stk
+
+-- ### 4. Stage-3 `X86.Insn.Simd.{SimdInt,SimdFloat,SimdConvert,SimdCompare,SimdShuffle,VecMemory}` Lowering Sockets
+pub record Stage3Core20SimdIntModelSocket (ins : SimdInstr) (x86_op : X86SimdIntSyntax) : Type 0 where
+  pub emitted_bytes : List Byte
+  pub decodes_universal : (cpu : CpuModel) → DecodesX86 cpu emitted_bytes (X86Instr.simdInt x86_op)
+  pub simulates_simd_int_on_x86_model :
+      (sb : SandboxRegions) (g0 : RegTable) (a b : V128)
+      → SimulatesChunkOnModel sb emitted_bytes
+          (λ st.
+            (st.regs.rip ≡ Bits.ofNat 64 sb.code_base)
+            × (st.regs.gpr ≡ g0)
+            × (Bits.zext 128 (get st.regs.vec (0 # 5)) ≡ a)
+            × (Bits.zext 128 (get st.regs.vec (1 # 5)) ≡ b))
+          (Bits.ofNat 64 (sb.code_base + List.length emitted_bytes))
+          (λ final.
+            (Bits.zext 128 (get final.regs.vec (0 # 5)) ≡ eval_simd_binary_v128 ins a b)
+            × SysVCalleeSavedPreserved g0 final.regs.gpr)
+
+pub record Stage3Core20SimdFloatModelSocket (ins : SimdInstr) (x86_op : X86SimdFloatSyntax) : Type 0 where
+  pub emitted_bytes : List Byte
+  pub decodes_universal : (cpu : CpuModel) → DecodesX86 cpu emitted_bytes (X86Instr.simdFloat x86_op)
+  pub simulates_simd_float_on_x86_model :
+      (sb : SandboxRegions) (g0 : RegTable) (a b : V128)
+      → SimulatesChunkOnModel sb emitted_bytes
+          (λ st.
+            (st.regs.rip ≡ Bits.ofNat 64 sb.code_base)
+            × (st.regs.gpr ≡ g0)
+            × (Bits.zext 128 (get st.regs.vec (0 # 5)) ≡ a)
+            × (Bits.zext 128 (get st.regs.vec (1 # 5)) ≡ b))
+          (Bits.ofNat 64 (sb.code_base + List.length emitted_bytes))
+          (λ final.
+            (Bits.zext 128 (get final.regs.vec (0 # 5)) ≡ eval_simd_binary_v128 ins a b)
+            × SysVCalleeSavedPreserved g0 final.regs.gpr)
+
+pub record Stage3Core20SimdConvertModelSocket (ins : SimdInstr) : Type 0 where
+  pub emitted_bytes : List Byte
+  pub simulates_simd_convert_on_x86_model :
+      (sb : SandboxRegions) (g0 : RegTable) (a : V128)
+      → SimulatesChunkOnModel sb emitted_bytes
+          (λ st.
+            (st.regs.rip ≡ Bits.ofNat 64 sb.code_base)
+            × (st.regs.gpr ≡ g0)
+            × (Bits.zext 128 (get st.regs.vec (0 # 5)) ≡ a))
+          (Bits.ofNat 64 (sb.code_base + List.length emitted_bytes))
+          (λ final.
+            (Bits.zext 128 (get final.regs.vec (0 # 5)) ≡ eval_simd_unary_v128 ins a)
+            × SysVCalleeSavedPreserved g0 final.regs.gpr)
+
+pub record Stage3Core20SimdCompareModelSocket (ins : SimdInstr) (x86_op : X86SimdCompareSyntax) : Type 0 where
+  pub emitted_bytes : List Byte
+  pub decodes_universal : (cpu : CpuModel) → DecodesX86 cpu emitted_bytes (X86Instr.simdCompare x86_op)
+  pub simulates_simd_compare_on_x86_model :
+      (sb : SandboxRegions) (g0 : RegTable) (a b : V128)
+      → SimulatesChunkOnModel sb emitted_bytes
+          (λ st.
+            (st.regs.rip ≡ Bits.ofNat 64 sb.code_base)
+            × (st.regs.gpr ≡ g0)
+            × (Bits.zext 128 (get st.regs.vec (0 # 5)) ≡ a)
+            × (Bits.zext 128 (get st.regs.vec (1 # 5)) ≡ b))
+          (Bits.ofNat 64 (sb.code_base + List.length emitted_bytes))
+          (λ final.
+            (Bits.zext 128 (get final.regs.vec (0 # 5)) ≡ eval_simd_binary_v128 ins a b)
+            × SysVCalleeSavedPreserved g0 final.regs.gpr)
+
+pub record Stage3Core20SimdShuffleModelSocket (ins : SimdInstr) (x86_op : X86SimdShuffleSyntax) : Type 0 where
+  pub emitted_bytes : List Byte
+  pub decodes_universal : (cpu : CpuModel) → DecodesX86 cpu emitted_bytes (X86Instr.simdShuffle x86_op)
+  pub simulates_simd_shuffle_on_x86_model :
+      (sb : SandboxRegions) (g0 : RegTable) (a b : V128)
+      → SimulatesChunkOnModel sb emitted_bytes
+          (λ st.
+            (st.regs.rip ≡ Bits.ofNat 64 sb.code_base)
+            × (st.regs.gpr ≡ g0)
+            × (Bits.zext 128 (get st.regs.vec (0 # 5)) ≡ a)
+            × (Bits.zext 128 (get st.regs.vec (1 # 5)) ≡ b))
+          (Bits.ofNat 64 (sb.code_base + List.length emitted_bytes))
+          (λ final.
+            (Bits.zext 128 (get final.regs.vec (0 # 5)) ≡ eval_simd_binary_v128 ins a b)
+            × SysVCalleeSavedPreserved g0 final.regs.gpr)
+
+pub record Stage3Core20VecMemoryModelSocket (arg : MemArg) (x86_op : X86SimdMoveSyntax) : Type 0 where
+  pub emitted_bytes : List Byte
+  pub decodes_universal : (cpu : CpuModel) → DecodesX86 cpu emitted_bytes (X86Instr.simdMove x86_op)
+  pub simulates_sfi_v128_load_on_x86_model :
+      (sb : SandboxRegions) (ctx_addr : Nat) (guest_mem : List Byte) (base32 : U32)
+      → sb.mem_len ≡ List.length guest_mem
+      → sb.mem_base % 8 ≡ 0
+      → ctx_addr % 8 ≡ 0
+      → sb.scratch_base ≤ ctx_addr
+      → ctx_addr + 112 ≤ sb.scratch_base + sb.scratch_cap
+      → SimulatesChunkOnModel sb emitted_bytes
+          (λ st.
+            (st.regs.rip ≡ Bits.ofNat 64 sb.code_base)
+            × (get st.regs.gpr Gpr.rbx ≡ Bits.ofNat 64 ctx_addr)
+            × (get st.regs.gpr Gpr.rax ≡ Bits.zext 64 base32)
+            × (read_u64_mem st.mem ctx_addr ≡ Bits.ofNat 64 sb.mem_base)
+            × (read_u64_mem st.mem (ctx_addr + 8) ≡ Bits.ofNat 64 sb.mem_len)
+            × (read_u64_mem st.mem (ctx_addr + 48) ≡ 0 # 64)
+            × (read_bytes_mem st.mem sb.mem_base sb.mem_len ≡ guest_mem))
+          (Bits.ofNat 64 (sb.code_base + List.length emitted_bytes))
+          (λ final.
+            elim (mem_load_bytes guest_mem base32 arg 16) [
+              | Result.ok bs ↦
+                  (read_u64_mem final.mem (ctx_addr + 48) ≡ 0 # 64)
+                  × (Bits.zext 128 (get final.regs.vec (0 # 5)) ≡ Bits.ofBytes 128 bs)
+              | Result.trap _ ↦
+                  read_u64_mem final.mem (ctx_addr + 48) ≡ 3 # 64
+            ])
+
+-- ### 5. Stage-3 Verified Linux `mmap` / `mprotect` / `munmap` `W^X` Runner Socket (`X86User.Linux.Mm`)
+unfoldable pub UserPageWxClean : Option UserPage → Bool
+UserPageWxClean Option.none = true
+UserPageWxClean (Option.some m) = ! (m.writable && m.executable)
+
+abbrev pub MmStateWxClean : MmState → Type 0
+MmStateWxClean x = (page : Nat) → UserPageWxClean (Table.get x.pages page) ≡ true
+
+pub record Stage3LinuxWxRunnerSocket : Type 0 where
+  pub prot_write_exec_disjoint : (PROT_WRITE &&& PROT_EXEC) ≡ (0 # 64)
+  pub rw_prot_valid : isProtection (PROT_READ ||| PROT_WRITE) ≡ true
+  pub rx_prot_valid : isProtection (PROT_READ ||| PROT_EXEC) ≡ true
+  pub none_prot_valid : isProtection PROT_NONE ≡ true
+  pub mmap_rw_preserves_wx :
+      (p : PageRange) (x : MmState) → MmStateWxClean x → MmStateWxClean (mapFresh p (PROT_READ ||| PROT_WRITE) x)
+  pub mprotect_restrict_rx_preserves_wx :
+      (p : PageRange) (x : MmState) → MmStateWxClean x → MmStateWxClean (restrictProt p (PROT_READ ||| PROT_EXEC) x)
+  pub mprotect_grant_rx_preserves_wx :
+      (p : PageRange) (x : MmState) → MmStateWxClean x → MmStateWxClean (setProt p (PROT_READ ||| PROT_EXEC) x)
+  pub munmap_preserves_wx :
+      (p : PageRange) (x : MmState) → MmStateWxClean x → MmStateWxClean (unmap p x)
+  pub sfi_arena_guard_preserves_wx :
+      (arena active : PageRange) (x : MmState)
+      → MmStateWxClean x
+      → MmStateWxClean (setProt active (PROT_READ ||| PROT_WRITE) (mapFresh arena PROT_NONE x))
+
+-- ### 6. Top-Level Whole-Module Stage 1 -> Stage 2 -> Stage 3 `ExecutesOnModel` & `W^X` Composition Sockets
+pub record Stage3Rung8FastJitRefinementSocket : Type 0 where
+  pub baseline_jit : Stage3BaselineJitSocket
+  pub fast_rung8_jit : Stage3BaselineJitSocket
+  pub universal_9w_cycles : Nat
+
+pub record Stage3WholeModuleEndToEndSocket : Type 0 where
+  pub validator : Stage1Core20FullValidatorSocket
+  pub linker : Stage2Core20TwoPhaseLinkSocket
+  pub jit : Stage3BaselineJitSocket
+  pub wx_runner : Stage3LinuxWxRunnerSocket
+  pub end_to_end_containment_and_equivalence :
+      (cfg : EngineConfig) (raw : List Byte) (m linked_m : WasmModule)
+      (exts : List ExternVal) (init_fuel rem_init_fuel call_fuel func_idx : Nat)
+      (init_store : Store) (args : List WasmVal) (sb : SandboxRegions) (code_bytes : List Byte)
+      → validator.decode_and_validate_core20 cfg raw ≡ some m
+      → validate_module m ≡ true
+      → linker.instantiate init_fuel m exts ≡ Result.ok (linked_m, init_store, rem_init_fuel)
+      → validate_module linked_m ≡ true
+      → ValidSandbox sb
+      → List.length code_bytes ≤ sb.code_len
+      → jit.compile_func linked_m func_idx ≡ some code_bytes
+      → Theorem1_SandboxContainment sb code_bytes linked_m func_idx call_fuel args init_store
+        × Theorem2_SemanticEquivalence sb code_bytes linked_m func_idx call_fuel args init_store
+
