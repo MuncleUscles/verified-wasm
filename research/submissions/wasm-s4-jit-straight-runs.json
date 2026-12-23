@@ -1,0 +1,126 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove that JIT code with one fuel check per straight run and operands in registers runs as the frozen run_metered, for listed integer operations (163 -> 164)",
+  "claim": "The live compiler now takes the fuel of a whole straight run of operations with one check, and keeps up to two operands in registers inside the run. We prove that whole compiled functions, with all functions they call and recursion, still do what the frozen `run_metered` does. #275 proved this for code that pays before each operation and keeps all operands in memory. `proved_sockets` goes from 163 to 164.\n\nA run is two to 4096 operations in a row out of: i32 and i64 constants, `add`, `sub`, `mul`, `and`, `or`, `xor`, all comparisons, `eqz`, `local.get`, `local.set`, `local.tee`, `drop`.\n\nInside a run the machine and the frozen interpreter disagree. The machine has paid for operations that are still to come. If the fuel is short, the frozen run does some of them and traps in the middle, but the machine stops before the first. We prove that C reads the same result or trap, remaining fuel, memory and globals.\n\n1. `SimulatesCoalescedBlockFuelOnX86Model` (specs/BlockFuel.antt), for the new socket `s4-ratchet-superblock-fuel`: the contract of `emit_coalesced_block_fuel`, for every length from 1 below 2^31, at every place of every image. With enough fuel, the code ends behind its last byte. Of the general registers only RAX has changed, and of the memory only the fuel word. `run_steps` over the block, for any frozen instructions that go straight on (`Straight`), then leaves exactly the fuel in that word. With less, the code comes to its `ret` with fuel 0 and the trap number for `OutOfFuel`, and `run_steps` ends inside the block with that trap and nothing left.\n2. `Carries` (specs/LeafRun.antt), the contract of `warm_ops`: the code for a run is right for the operations that stand in the program, with zero to two operands in registers between any two of them. If the code behind it is right for every machine state that can come there, then so is this code. If the fuel is short, memory and globals of the frozen run end as they were at the start of the run.\n3. `Spans`, the contract of `leaf_run`: 1 and 2 together. A run counts as one step in the induction on fuel.\n4. `CompilesCalls` (specs/ModuleCode.antt), the contract of `compile_module_x86_64`: the statement of #275, word for word, now for this compiler. For functions over the operations listed in #275 that call only such functions, with at most 510 slots and one result each, and at most 512 slots for 64 nested calls, the code in the image satisfies the frozen `Theorem1_SandboxContainment` and `Theorem2_SemanticEquivalence`. `accepted_module_compiles` starts at the bytes of a module, as in #275.\n\nThe universal score is 30394 by our measurement, against 32648 for the tree of #275 and 34514 on day 0. The leap limit is 32443.\n\nCount: 164 is the new socket and the 163 of #275, which are carried and not claimed.",
+  "novelty": "To our knowledge this is the first proof in this repository about whole functions whose code keeps operands in registers, or pays for several operations at once. Credited records name this gap. #267, the register cache: \"The driver contract does not say that the instructions it lowers are the ones in the program\", and its statements \"are not composed into one execution on x86-model\". #271 lists as not proved \"whole functions that use them\". #275: its code path \"has no register cache\".\n\nNew over these:\n- An invariant for states where the two sides differ (`RunsWarm`). In #275 the machine and the frozen run have the same fuel and the same operands before every operation. Here the machine is ahead by `more` units, and the top operands are in RAX and RCX.\n- Short fuel. The machine stops at the start, the frozen run in the middle, after changes to locals and operands. The proof shows that these never reach what C reads, at any depth of calls.\n- From a chain to an execution. The code of each operation (#267) is tied to the operation in the program and to the frame of an activation among many, and composed over the run.\n\n#271 also pays at once, for the body of one inlined call, up to eight instructions. Its theorem ends with that code. The open #257 also ties a charge for many frozen instructions to the machine, but its compiler has no contract for whole functions.\n\nBoth techniques are old: stack caching (Ertl), and one check per block, as in #26 without a theorem. New is the proof that they are right together, in whole functions with calls and recursion.\n\nThe code is faster for these programs, by our measurement (lower is better). `blake2s_rot_spill`: 32714 for #275, 12246 here. `call_frames_recursion`: 13047 and 7808. `cfg_branch_sort`: 25918 and 16924.\n\nFor reuse: `Spans` lets one step of the fuel induction cover many operations. A further operation in runs needs its code, its size and one case of `Carries`.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/275",
+      "relationship": "Credited record pr-275-c77b7cc1eaf1-93266eb8160f, by the same author: `CompilesCalls` for code that pays before each operation and keeps operands in memory. The statement is the same here. The compiler under it is another one, and that is what we claim."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/X86JitSpec.antt",
+      "relationship": "The frozen `JitEntryState`, `Theorem1_SandboxContainment` and `Theorem2_SemanticEquivalence`."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/267",
+      "relationship": "Credited record pr-267-8686282d2da8-ed72dae5b68f: the register cache. It proves the code of one operation with cached operands against one frozen step. Its functions `settle` and `emit_op` emit our operations, and its lemmas are used. Whole runs of the program's operations, and whole functions, are not in it."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/271",
+      "relationship": "Credited record pr-271-bd5f7f8e8b51-449fca564412: a call to a small leaf function is replaced by its code, with one charge for all of it. Carried and not claimed. Its code path compiles the functions outside our theorem."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/166",
+      "relationship": "Credited record pr-166-8b551ba54ce9-27cbb75ca8b8: the fuel check for one operation, `s3-fuel-check-lowering`, which the new socket replaces inside runs."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/26",
+      "relationship": "Credited record pr-26-1e066813c532-2507c7f1a28e in another contest: fuel checks for several operations at once, for speed. Its record states no theorem about them."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/257",
+      "relationship": "Open and undecided. It lists the same socket. Its contract is close to our first theorem: the machine's charge against `run_steps` over any instructions that keep the store. Its compiler uses it for pairs of `i32` constants and for chains of `i32` constants with ALU operations. `compile_module_x86_64` has no contract there, so nothing is said about whole functions."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/254",
+      "relationship": "Open and undecided, as are #250, #260, #270 and #273, which have the same module for this socket. Its contract gives the bytes of the check and one frozen `step`. No machine state is in it, and their compilers call it with length 1."
+    }
+  ],
+  "research_direction": "Verified optimizing x86-64 compiler: whole-run correctness of code that charges fuel per block and caches operands in registers",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/275",
+        "title": "Prove that the JIT's x86 code for functions that call each other, over a listed integer instruction set, runs as the frozen run_metered (162 -> 163)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "The work that this one extends, by the same author, with its 163 sockets.",
+        "priority_evidence": "Credited as pr-275-c77b7cc1eaf1-93266eb8160f before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/267",
+        "title": "Prove a register cache for the top two operands in the live x86-64 JIT (s4-ratchet-tos-reg-cache, 158 -> 159)",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "Source of the code and the lemmas for one operation with operands in registers.",
+        "priority_evidence": "Credited as pr-267-8686282d2da8-ed72dae5b68f before this submission."
+      }
+    ],
+    "discovery_basis": "#267 and #271 name whole functions as not proved, and #275 names the missing register cache. The published evidence index was searched, with rejected and invalid entries, and so were the manifests of the pull requests open on 23 Dec 2026. No entry proves whole functions with a charge per run or with operands in registers. No search was made for other verified Wasm compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s4-jit-straight-runs.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core: statements in specs/BlockFuel.antt, specs/LeafRun.antt and specs/ModuleCode.antt; code in src/jit_leaf_run.rt and in `leaf_ops` and `leaf_places` of src/jit_leaf_flow.rt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-275-c77b7cc1eaf1-93266eb8160f",
+      "use": "The theorem for functions that call each other, with its invariant (`RunsFrom`, `Tower`, `Aborts`) and its induction on fuel.",
+      "importance": "Runs are a new case in it. The proofs of the call, the return and the module are used unchanged."
+    },
+    {
+      "id": "pr-267-8686282d2da8-ed72dae5b68f",
+      "use": "The code of each operation in a run is emitted by its `settle` and `emit_op`, and proved with its `Cache*` modules.",
+      "importance": "They give the machine steps and the frozen step of one operation with operands in registers."
+    },
+    {
+      "id": "pr-264-e06778957507-0d4f10d28156",
+      "use": "The proofs of the single operations outside runs, and the invariant of a function's code (`Serves`, `Stands`).",
+      "importance": "They are the other cases of the induction, and they give the state in which a run starts and ends."
+    },
+    {
+      "id": "pr-244-2b0f1a51b86c-070fdd7c0a22",
+      "use": "The proof follows the frozen run through a straight run with its `Run*` and `Plain*` lemmas.",
+      "importance": "It relates the flat operations to the frozen tree and gives the frozen step of each plain operation."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "`accepted_module_compiles` is proved from its `TypesModule`.",
+      "importance": "It gives the validated frozen module, with the functions that are in the bytes."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "The proof of the new fuel check uses its `Fuel*` modules.",
+      "importance": "They give the machine's reading and writing of the fuel word."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "The proof of the new fuel check uses its `DivRem*` modules.",
+      "importance": "They give decoding and arithmetic of the x86 model."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "The proof of the new fuel check uses its `SfiMachine` and `SfiRun`.",
+      "importance": "They give user-mode steps and accesses to aligned words."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x61A20910667331e7507e2c3B7442816D82446601",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code",
+      "effort": "xhigh"
+    },
+    "contributions": "New here: src/jit_leaf_run.rt, specs/BlockFuel.antt, specs/LeafRun.antt and the proof modules BlockDecode, BlockFuelRun, BlockTake, LeafCharge, LeafRunGoals, LeafShown, LeafSpan, LeafTurns and LeafWarm. Changed, all from our own entries: src/jit_leaf_flow.rt, LeafFlow, LeafMacros and RunInstr in proofs, and LeafStates in jit_proofs. In src/tos_cache.rt, proofs/CacheOps.antt and proofs/CacheRun.antt of #267 and proofs/BranchMachine.antt of #256, only the visibility of some functions and lemmas has changed. The rest is carried from #275, apart from module lists and the manifest. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "That the compiler finds runs is not proved: `CompilesCalls` would hold as well for a compiler that makes none. The measured scores show that it does. Runs hold only the operations listed for them. Shifts, divisions, conversions, loads, stores, calls and control flow are outside runs. They pay one by one, with all operands in memory.\n\nThe limits of `CompilesCalls` are those of #275. Nothing is said about a function with `memory.grow`, `clz`, `ctz`, `popcnt`, `br_table`, sign extension, floats, SIMD, bulk memory, an indirect or imported call, or a load or store that #275 does not list, nor about one that calls such a function. The code path of the credited tree compiles them.\n\nThe frames of 64 nested calls must fit in 512 slots, as the frozen entry state promises only 4096 bytes. When the compiler returns an image is not proved; without one the engine interprets. That the host maps the image and calls the entry as `JitEntryState` says is not proved. `accepted_module_compiles` inherits the limits of #246.\n\nThe new socket: nothing in the repository defines the predicate that the manifest names, so the definition is ours. It assumes a user-mode state with the context aligned and in scratch. The socket's title asks for an \"exact trap rollback\". There is none, as nothing has to be undone: that is what `Carries` proves for our runs. For other callers, `Straight` leaves open what the instructions before the trap did to the store. The contract says how many of them ran.\n\nThe Stage 4 rungs have our measurement of this tree, 30394, with the pinned tools on one machine. The registers are a cache inside a run: at its end all operands are written to memory. Locals stay in memory.\n\nWhat #275 does not carry is not carried here."
+}
