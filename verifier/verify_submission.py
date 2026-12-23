@@ -39,7 +39,7 @@ from typing import Any
 SQ = "\x27"
 
 # Mutual SHA-256 digest root pinning `verifier/locks.json` (excluding self-hash of `verifier/verify_submission.py`).
-PINNED_LOCKS_CORE_SHA256 = "313c5358b5aed38ea2d24068b02ace78a2040494605ea2559abca3ef24d968bf"
+PINNED_LOCKS_CORE_SHA256 = "4f69e4d8bba90a5f7cc29eab2b1f90e36e0f7183950d52280b40a072030190a4"
 
 UNIVERSAL_STAGE_ID = "wasm-core20-x86-64-universal-9w-v2"
 CANONICAL_CACHEGRIND_SALT = "0x202612195741534D"
@@ -8207,8 +8207,9 @@ def main() -> int:
                     text=True,
                 )
                 if op.returncode != 0:
-                    all_errors.append(f"Differential oracle failed:\n{op.stdout}\n{op.stderr}")
-                    report["gates"]["differential_oracle"] = {"passed": False}
+                    _do_err = f"Differential oracle failed:\n{op.stdout}\n{op.stderr}".strip()
+                    all_errors.append(_do_err)
+                    report["gates"]["differential_oracle"] = {"passed": False, "errors": [_do_err]}
                 else:
                     prop_wast_reports: list[dict[str, Any]] = []
                     bm_statuses: dict[str, str] = {}
@@ -8236,6 +8237,7 @@ def main() -> int:
                         ora_stats["proposal_wast_probes"] = prop_wast_reports
                     report["gates"]["differential_oracle"] = {
                         "passed": len(all_errors) == 0,
+                        "errors": list(all_errors),
                         "conformance_tests_passed": True,
                         "stats": ora_stats,
                     }
@@ -8260,6 +8262,8 @@ def main() -> int:
                 report["gates"]["deterministic_ratchet"] = {"passed": len(r_errs) == 0, "errors": r_errs, **r_meta}
 
     report["passed"] = len(all_errors) == 0
+    if all_errors:
+        report["errors"] = list(all_errors)
     out_txt = json.dumps(report, indent=2)
     if args.json_out:
         Path(args.json_out).write_text(out_txt + "\n", encoding="utf-8")
