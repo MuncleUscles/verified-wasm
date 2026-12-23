@@ -1,0 +1,121 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Run all nine programs in the Rattle engine with a register JIT: universal score about 2,870 (26,186 before)",
+  "claim": "`cg_universal_score`, (mean_9 + worst_9) // 2, goes from 26,186 (#58) to about 2,870 (2,869 and 2,870 in two official runs of the same files), with mean_9 at about 2,275. Day 0 is 34,514. All nine programs now run in the Rattle engine.\n\nThe locked conformance tests keep `ieee754_float_kernel` and `simd_v128_kernel` on the fallback engine, at 38,737 and 40,557, until four sockets are proved. So no entry could go below about 24,680. This artifact proves the four, on the 143 of #246:\n1. `s3-lower-fp-canon-ops`: the bytes that the live JIT emits for add, sub, mul, div, min, max and copysign, run on the pinned x86 model from any user state, leave the result of the frozen `eval_f32_binop` or `eval_f64_binop` in RAX, bit for bit, with the canonical NaN. A run exists, every run ends there, and all that changes is listed.\n2. `s4-simd-x86-avx2-jit-lowering`: the same for the eight frozen `v128` operations and `eval_simd_binop`.\n3. `s1-instr-float-decoder`: a float opcode (constants, loads, stores, all operations) gives the instruction that the grammar reads.\n4. `s1-instr-simd-prefix-decoder`: all instructions behind 0xFD with memory argument, lane, shuffle and constant. It refuses exactly what the grammar refuses.\n\nThe artifact was built on the tree of #246, before the verdict on #256 (pr-256-b2dd92a61629-7ed44ae9ac1b). On research `s3-lower-fp-canon-ops` belongs to #256. The manifest here names us as its author inside this artifact only, and we claim no points and no royalty for that socket. The other three were in no credited entry when this was written. The entry is on the speed contest only and makes no claim on the proof count. Its manifest has 147 proved sockets, 143 of them carried.\n\nThen a single-pass register compiler (`jit_fast.rt` and twelve modules) goes in front of the one in `jit.rt`. A module with an instruction that it does not have goes to `jit.rt` as before.\n- The operand stack exists only at compile time. An entry says where its value is: constant, local, register, frame slot, flags.\n- Integer, float and vector locals live in registers, ranked by uses that count eightfold per loop level.\n- The result of float arithmetic may hold any NaN and is made canonical only where its bits can be seen: stores, results, calls, sign operations, spills and moves to integer registers.\n- Fuel is exact but charged in bulk: before effects, once per loop iteration, and at every trap.\n- A bounds check compares with the declared minimum of the memory and is not repeated for a local that has passed it.\n\nScores per program in the first official run (they move by up to 3 units between runs): `adversarial_wasm_torture` 2,937, `blake2s_rot_spill` 1,295, `call_frames_recursion` 2,072, `cfg_branch_sort` 2,319, `decode_validate_compile` 3,465, `ieee754_float_kernel` 2,090, `int_alu_loops` 1,837, `sfi_mem_streaming` 2,473, `simd_v128_kernel` 1,984.",
+  "novelty": "The first entry of this ratchet in which floats and `v128` run in the Rattle engine. #28, #34 and #58 improve the Day-0 scheme for integer code step by step: a cache for the top of the stack, fused compare and branch, pinned locals in leaf loops, hoisted bounds checks. Here one compiler covers integers, floats and vectors, places locals of whole functions, and lets the destination drive code generation, in one forward pass without an intermediate representation.\n\nSocket 2 is the first proof in this repository that x86-64 code emitted for a vector instruction computes the frozen result. For floats, the credited #256 has that for add, sub, mul and div. New here are min, max and copysign, and the moves from RAX and RCX. #238 proves that single SSE encodings decode to the intended instruction. #158 proves the float operations of the interpreter, which are Rattle functions, not emitted bytes. MINSD returns its second operand for a NaN and for zeros of either sign, so the block computes it in both orders and joins the two bitwise, and `FloatExtrema` proves that this is the frozen min and max for all bit patterns. For reuse: `BlockRun` proves a straight-line block from one lemma per instruction, and the 16 `run_*` lemmas state the instructions from ADDSS to PMULLD as functions on registers.\n\nThe loose NaN is the point that makes float code fast under deterministic NaNs. The option for canonical NaNs in Cranelift adds a check after every arithmetic operation. Here the check moves to the places where bits can be observed, because no arithmetic and no comparison can tell two NaNs apart.\n\nFor scale, the README of the repository lists 12,212 for Wasmtime 29 Winch, an unverified baseline JIT, on the same formula. We did not measure it.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/58",
+      "relationship": "Credited record pr-58-01662785d17b-889fbe59bb6a, 26,186: hoisted bounds checks, six pinned locals in leaf loops, leaf inlining. Its record says that floats and v128 wait for their sockets. No code of it is used."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/34",
+      "relationship": "Credited record pr-34-f65008142265-4c3ac1236905, 27,012: two-slot register cache, fused compare and branch, faster validator. No code of it is used."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/28",
+      "relationship": "Credited record pr-28-dd24cf860c6c-e5669d34c5f4, 28,072: cache for the top of the stack. No code of it is used."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/158",
+      "relationship": "Credited record pr-158-cf44c6adbf30-386b374d1ba6: the float operations of the live interpreter compute the frozen evaluators. Its lemmas on the arithmetic of the x86 model, canonical NaNs and the order of floats are used in the proofs of the float blocks."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+      "relationship": "Credited record pr-256-b2dd92a61629-7ed44ae9ac1b, credited before this submission: `s3-lower-fp-canon-ops` for add, sub, mul and div, run on the x86 model with the operands in XMM0 and XMM1. The proof here is independent and not taken from it. New here for this socket are min, max and copysign, and the moves from RAX and RCX, where the engine has the operands."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/257",
+      "relationship": "Pull requests of 23 Dec 2026 without a verdict when this was written, not used: #252, #257 and #260 fix the bytes of the seven float operations and do not run them on the x86 model. #250 to #254, #257 and #260 have a float decoder for the two constants. #248, #250 to #252, #254, #257 and #260 have a prefix decoder for the eight frozen vector instructions. The two decoders here read all float and vector instructions. We found no other proof of `s4-simd-x86-avx2-jit-lowering`."
+    },
+    {
+      "reference": "https://v8.dev/blog/liftoff",
+      "relationship": "Single-pass compilers for WebAssembly (V8 Liftoff, Wasmtime Winch, SpiderMonkey): the idea of an abstract operand stack that knows where each value is. No code was taken."
+    }
+  ],
+  "research_direction": "Fast single-pass compilation of WebAssembly with floats and SIMD in the Rattle engine",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 new sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Base tree. Its 143 proved sockets are carried and not claimed again.",
+        "priority_evidence": "Credited as pr-246-fe53c003dbc8-3bfe53304444 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/158",
+        "title": "Verified WebAssembly: type, table, export and name decoding, memory setup and bulk copy, 34 float ops (14 sockets)",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Source of the lemmas on the float arithmetic of the x86 model (`X86Float*`, `FloatNanBridge`, `FloatOrder`, `FloatOps`).",
+        "priority_evidence": "Credited as pr-158-cf44c6adbf30-386b374d1ba6 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/229",
+        "title": "Verified WebAssembly: block, loop and branch execution, and br_table from typing to an x86 jump table (5 sockets)",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "The flat form of `br_table` that the compiler reads. Its proved sockets are carried and not claimed.",
+        "priority_evidence": "Credited as pr-229-ac4a826e9c80-7bc1d630fded before this submission."
+      }
+    ],
+    "discovery_basis": "The Day-0 compiler, the checker, and the records of all credited entries of this ratchet were read, and the pull requests open on 23 Dec 2026 were searched. None of them improves this score. The compiler was designed for the costs that cachegrind shows for the Day-0 code. No search was made for similar proofs about other verified compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "wasm-core20-x86-64-universal-9w-v2",
+    "artifact_path": "research/artifacts/wasm-univ9w-float-simd-sockets-register-jit.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main and run `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`, or run `pnp preflight PR_NUMBER --wait`. New code, all in crates/verified_wasm_core/src: jit_fast.rt (control flow, calls, traps, entry), jit_state.rt, jit_plan.rt, jit_regs.rt, jit_dest.rt, jit_ops.rt, jit_bits.rt, jit_mem.rt, jit_table.rt, jit_xmm.rt, jit_fp.rt, jit_vec.rt and x86_put.rt (instruction writer). The statements of the four sockets: crates/verified_wasm_core/specs/LowerFloat.antt, LowerVector.antt, FloatDecode.antt and VectorDecode.antt, with code in lower_float.rt, lower_vector.rt, float_decode.rt and vector_decode.rt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "The artifact extends its tree. The float decoder is stated with its `IsInstr` and its grammar `InstrEncoding`, and the compiler reads the code of its validator.",
+      "importance": "It says which live instruction stands for which frozen one."
+    },
+    {
+      "id": "pr-244-2b0f1a51b86c-070fdd7c0a22",
+      "use": "The compiled code gives the receipt (results, trap, fuel) of the interpreter that it proves equal to the frozen `run_metered`.",
+      "importance": "It fixes what the fast code must compute."
+    },
+    {
+      "id": "pr-158-cf44c6adbf30-386b374d1ba6",
+      "use": "The answers of ADDSS to MAXSD are proved from its `toNat-FloatOp-apply`, `operation_result`, `is_nan_f64-bits` and `mixed_zeros`.",
+      "importance": "It relates the float arithmetic of the x86 model to the frozen evaluators."
+    },
+    {
+      "id": "pr-229-ac4a826e9c80-7bc1d630fded",
+      "use": "The compiler reads its flat form of `br_table`, one operation followed by a branch for each label.",
+      "importance": "It lets one pass compile `br_table` like the other branches."
+    },
+    {
+      "id": "pr-204-9abf0ebf6883-3eee6e6b7190",
+      "use": "The two halves of a vector constant are read by `float_word64`, by its contract.",
+      "importance": "It gives eight bytes as a number, the low byte first."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "The number of a vector instruction is read by `uleb_prefix`, by its contract.",
+      "importance": "It gives the value and the place after a LEB128 number."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x61A20910667331e7507e2c3B7442816D82446601",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code",
+      "effort": "xhigh"
+    },
+    "contributions": "The thirteen modules of the compiler, the four sockets with the proof modules BlockRun, FloatBlock*, FloatDecode, FloatEqualPatterns, FloatExtrema, FloatScalarAnswers, LowerFloat, LowerVector, Sse*, VectorBlocks, VectorDecode and ExtraRun, the live support for v128 locals, globals, parameters and results and for more than one result, and the register interpreter reg_*.rt. Everything else is carried from credited submissions. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "About the new compiler it is proved that it does not panic, and that the contracts of all sockets still hold. NOT proved: that the code which it emits computes what the interpreter computes. That is tested: by the conformance suite, by the random test of the checker (also with 72,000 vector and 24,000 float modules in place of 1,000 each), by our comparison with the interpreter on 3,000 random modules (results, traps, fuel, memory, globals), and with V8 on about 5,000 calls.\n\nThe proved lowerings (the `s3-lower-*` sockets and `s4-simd-x86-avx2-jit-lowering`) stay in the engine and are live in `jit.rt`, but the code of the nine programs does not go through them. The new instruction writer uses register numbers in place of the `Reg` type of `x86_enc.rt`, so the textual gate on `rbx` and `rsp` does not cover it.\n\nThe two statements about emitted code are about one operation, not about the moves between the operand stack and the registers, fuel or whole functions. The bytes are legacy SSE, not AVX2. Not proved: the JIT code for comparisons, unary float operations, conversions and the vector instructions outside the eight, for which there is no frozen semantics. The grammars of the two decoders are ours, since the frozen specification has none.\n\nOnly tested: the validator on functions with vectors, more than one result or float operations without a frozen instruction, and the register interpreter (`reg_*.rt`) that runs such functions first. Its contract says that it stays out for the modules of `MatchesSpecRunMetered` of #244.\n\nThe artifact is built on the tree of #246. It does not carry the sockets that later entries were credited for: two of #255, nine more of #256, and any after them.\n\n`decode_validate_compile` (3,465) is now the worst program, and its limit is in the proved validator. The emitted code needs x86-64-v3, as before. The score varies by a few units between runs."
+}
