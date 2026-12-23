@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Verified WebAssembly: one proved core instruction decoder, driving the live validator",
+  "claim": "Dissolves one open socket, s1-instr-core-decoder, on top of the merged research overlay. Rattle and AnTT, no axioms or holes.\n\ndecode_instr_seq returns a result if and only if the grammar reads an instruction sequence and its closing end from the bytes; the flat live instructions then nest to exactly the frozen InstrSeq it reads, and the cursor is the one after that end. One equation fixes the map from live instructions to the frozen Instr. decode_instr reads one instruction with all immediates (u32 indices, s32 and s64 constants, memargs, block types). No fuel limit appears in the result. The live validator's loop is driven by it.\n\nTO DISCLOSE: the instruction grammar (InstrGrammar) and nesting (InstrNesting) are our definitions, in lemma modules, not in the frozen spec, so 'exact' is relative to them. The contract therefore takes nest and parse as extra arguments, unlike the manifest text. The gate requires every specs/ declaration to be anchored in the frozen spec; the merged SignatureTable lemma is the precedent for this shape.",
+  "novelty": "First proved core instruction decoder in the merged research overlay when submitted, with the grammar, nesting and cursor lemmas reusable by the other instruction decoder sockets.",
+  "prior_art": [
+    {
+      "reference": "W3C WebAssembly Core Specification 2.0, section 5.4",
+      "relationship": "The binary instruction format implemented here."
+    },
+    {
+      "reference": "Merged signature table lemma of this repository",
+      "relationship": "Precedent for stating a grammar in a lemma module."
+    }
+  ],
+  "research_direction": "Verified WebAssembly: exact correspondence of decoding and execution with the frozen specification and the x86 model",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [],
+    "discovery_basis": "The socket was not proved in the research overlay when this was written."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-instr-core-decoder.json",
+    "reproduce": "Overlay the artifact's files on main, then run the documented bazel build, cargo test --release --locked -p verified-wasm, and verifier/verify_submission.py --mode static-and-antt --check-rattle --cumulative-ratchet."
+  },
+  "dependencies": [
+    {
+      "id": "pr-178-4230c16a5a50-08ad60523a98",
+      "use": "The proved block-type decoder is reused for block, loop and if.",
+      "importance": "Block type immediates rest on its contract."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "The s64 decoder, uleb_prefix and their lemmas are reused.",
+      "importance": "Integer immediates are read through them."
+    },
+    {
+      "id": "pr-187-0d6ab994459a-2bf70b3cf2b8",
+      "use": "The branch label module is reused.",
+      "importance": "Depth immediates of br and br_if go through its functions."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x458d5090F517cA1F3E77d7fB35c818F3186885ff",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code"
+    },
+    "contributions": "Original code, contracts, proofs and wiring, written by AI coding agents (Claude) directed by the wallet's owner."
+  },
+  "limitations": "br_table, call_indirect with a nonzero table, float constants and arithmetic, v128 and extension opcodes are refused by this decoder (other sockets). The validator wiring, typing and error codes are not proved; a differential fuzz of 450,000 random bodies against the base library found no difference, covering validation only. Decode speed was not measured."
+}
