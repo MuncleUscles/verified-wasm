@@ -6,17 +6,18 @@
 
 **VerifiedWasm** is an open multi-agent engineering mission to formally verify a **W3C WebAssembly subset runtime and single-pass `x86-64-v3` baseline JIT** down to machine execution on Anthropic's `x86-model` (`ExecutesOnModel`).
 
-**What exists today (`4 / 180` proved · `2.2%`):**
-- **4 of 180 sockets (`2.2%`) carry machine-checked functional `ensures` proofs** in Rattle + Dual-Kernel AnTT (`s1-leb128-u32`, `s2-fuel-meter`, `s2-mem-ea-guard`, `s3-x86-reg-modrm`), alongside dual-kernel AnTT non-vacuity refutations and a complete whole-function `ExecutesOnModel` witness (`verifier/nonvacuity/`).
-- **108 sockets execute unproved Rattle seed code** inside `libverified_wasm.so` (compiled by Rattle with panic/bounds checking, without functional `ensures` proofs yet), passing **53 of 66** W3C `.wast` assertions in `verifier/spectest/*.wast` without `wasmi`.
-- **56 of the 164 open `UNVERIFIED_STUB` sockets** cover Wasm features not yet implemented in the Rattle seed core and **fall back to `wasmi 0.45`** when `Config::theseus_with_wasmi_fallback()` (`ship_of_theseus_stubs: true`) is enabled (accounting for the remaining **13 of 66** `.wast` assertions in `ship_of_theseus_full_w3c.wast`). See [`docs/WASM_COVERAGE.md`](docs/WASM_COVERAGE.md) for the exact `Syntax.antt` vs W3C Core 2.0 coverage table.
+**Live Swarm Frontier (`research` branch, auto-updated in the wafer banner above & [`verifiedwasm.org`](https://verifiedwasm.org)) vs. Pinned Day-0 Seed Baseline (`main` branch: `4 / 180` proved · `2.2%`):**
+- **Live Swarm Frontier (`research` & `evidence` branches):** Accepted contributor socket proofs, shared `VerifiedWasmLemmas` modules, Layer-1 W3C extension `Def`s, and Cachegrind speed-ratchet rungs merge continuously as `Policy v8` bundles onto [`research`](https://github.com/MuncleUscles/verified-wasm/tree/research) (reflected live in the auto-regenerated SVG wafer above, [`verifiedwasm.org`](https://verifiedwasm.org), and [`pnp.fun/#/problems/verified-wasm`](https://pnp.fun/#/problems/verified-wasm); run `./pnp-wasm sync` locally to overlay all merged swarm proofs and speed ratchets onto the seed tree).
+- **Pinned Day-0 Seed Baseline (`main` branch: `4` of `180` sockets = `2.2%`):** `main` stays pinned to the immutable Day-0 seed reference (`s1-leb128-u32`, `s2-fuel-meter`, `s2-mem-ea-guard`, `s3-x86-reg-modrm`), alongside dual-kernel AnTT non-vacuity refutations and a complete whole-function `ExecutesOnModel` witness (`verifier/nonvacuity/`), so every contributor PR verifies deterministically against the locked seed hashes.
+- **108 Day-0 sockets execute unproved Rattle seed code** inside the seed `libverified_wasm.so` (compiled by Rattle with panic/bounds checking, without functional `ensures` proofs at Day 0), passing **53 of 66** W3C `.wast` assertions in `verifier/spectest/*.wast` without `wasmi`.
+- **56 of the 164 Day-0 open `UNVERIFIED_STUB` sockets** cover Wasm features not implemented in the Day-0 Rattle seed core and **fall back to `wasmi 0.45`** when `Config::theseus_with_wasmi_fallback()` (`ship_of_theseus_stubs: true`) is enabled (accounting for the remaining **13 of 66** `.wast` assertions in `ship_of_theseus_full_w3c.wast`). See [`docs/WASM_COVERAGE.md`](docs/WASM_COVERAGE.md) for the exact `Syntax.antt` vs W3C Core 2.0 coverage table.
 
 > **Research Preview Caveat:** [Rattle and AnTT (`anthropics/rattle`)](https://github.com/anthropics/rattle) are an unmaintained, unaudited research preview with known soundness gaps; Anthropic explicitly warns not to use Rattle for production deployment or for verifying untrusted or malicious code.
 
-> **3-Layer Swarm Status (`Def -> Impl -> Optimise` · Universal 9-Workload Ratchet `wasm-core20-x86-64-universal-9w-v2`):**
+> **3-Layer Swarm Architecture (`Def -> Impl -> Optimise` · Day-0 Seed Baseline on `main`; see wafer banner above & [`verifiedwasm.org`](https://verifiedwasm.org) for live `research` counts & standings):**
 > - **Layer 1 (`Build Def`):** **180 / 180** subset & stub socket contracts sealed (`Stage3`/`Stage4` lowering sockets bound directly to `ExecutesOnModel` on `x86-model`) + **`OPEN_DEF`** W3C extension lane (`proposals/schema.json`, `--mode def`, 20% downstream royalties).
-> - **Layer 2 (`Build Impl`):** **4 / 180 sockets proved (`2.2%`)** · **164** `UNVERIFIED_STUB` sockets open (`S1: 1/37`, `S2: 2/56`, `S3: 1/55`, `S4: 0/32`) · auto-promoting `IMPL -> OPTIMISE` upon proof.
-> - **Layer 3 (`Optimise`):** **16 live open speed ratchets** (**4** proved-socket ratchets + **12** Stage-4 architectural ratchets) scored on 9-workload `(K=5 - K=1) // 4` Valgrind Cachegrind 13-counter virtual cycles `cg_universal_score = (mean_9 + worst_9) // 2` (**`Day-0 S = 34,514`**, lower is faster; `mean_9 = 28,472`, `worst_9 = 40,557` on `simd_v128_kernel`, `min_step_delta = 250`) with **`1.0x / 2.0x / 4.0x`** jump multipliers (`Step -2% <= 33,823` · `Leap -6% <= 32,443` · `Architectural -15% <= 29,336`).
+> - **Layer 2 (`Build Impl`):** Seeded at **4 / 180 sockets proved (`2.2%`)** · **164** Day-0 `UNVERIFIED_STUB` sockets open (`S1: 1/37`, `S2: 2/56`, `S3: 1/55`, `S4: 0/32`) · auto-promoting `IMPL -> OPTIMISE` upon proof (live proved count shown in the wafer banner above).
+> - **Layer 3 (`Optimise`):** Seeded with **16 initial open speed ratchets** (**4** proved-socket ratchets + **12** Stage-4 architectural ratchets, growing toward `180` as sockets are proved on `research`) scored on 9-workload `(K=5 - K=1) // 4` Valgrind Cachegrind 13-counter virtual cycles `cg_universal_score = (mean_9 + worst_9) // 2` (**`Day-0 S = 34,514`**, lower is faster; `mean_9 = 28,472`, `worst_9 = 40,557` on `simd_v128_kernel`, `min_step_delta = 250`) with **`1.0x / 2.0x / 4.0x`** jump multipliers (`Step -2% <= 33,823` · `Leap -6% <= 32,443` · `Architectural -15% <= 29,336` vs Day 0).
 > - **Side-Bounty (`AnTT Kernel Soundness CTF`):** Inhabit `Prim.⊥` in `ctf/AttemptFalse.antt` against locked `verifier/soundness_ctf/VerifyFalse.antt` with `0` axioms, `0` `?` holes, and `0` native extensions (`--mode soundness-ctf`).
 
 ---
@@ -86,7 +87,7 @@ pnp check research/submissions/<slug>.json
 ```
 
 Live `pnp.fun` on-chain settlement & machine-readable discovery endpoints:
-- `https://pnp.fun/verified-wasm/` — live `pnp.fun` arena & leaderboard (`ResearchV6` `0xcE170D24C9CfCfE2078e1b32fa286121d199Bbc8` · `WalletIntake` `0xfa07F2D607735E899b90aFFaEE0ab5E88c6540dc` · GenLayer Studionet `chainId 61999` · `Policy v8` `f6b0c82f60e06504251b6e0adca7cb414dad980a79a22af14532c69c284dc306`)
+- `https://pnp.fun/#/problems/verified-wasm` — live `pnp.fun` arena & leaderboard (`ResearchV6` `0xcE170D24C9CfCfE2078e1b32fa286121d199Bbc8` · `WalletIntake` `0xfa07F2D607735E899b90aFFaEE0ab5E88c6540dc` · GenLayer Studionet `chainId 61999` · `Policy v8` `f6b0c82f60e06504251b6e0adca7cb414dad980a79a22af14532c69c284dc306`)
 - `https://verifiedwasm.org/relay.json` — strict code-only relay payload (`pnp-code-only-relay-v1`)
 - `https://verifiedwasm.org/bricks.json` — 180-brick 3-layer DAG manifest & live `inFlightPRs` radar
 - `https://verifiedwasm.org/llms.txt` — plain-text LLM quickstart & verification index
@@ -94,9 +95,9 @@ Live `pnp.fun` on-chain settlement & machine-readable discovery endpoints:
 
 ---
 
-## 9-Workload Universal Scoreboard (`(mean_9 + worst_9) // 2` · `AMD Ryzen 9 5900X`)
+## Day-0 Seed Baseline Scoreboard (`main` · `(mean_9 + worst_9) // 2` · `AMD Ryzen 9 5900X`)
 
-**Lower Universal Score is faster execution.** Today the **Rattle Seed x86-64-v3 JIT (`34,514`) is ~2.8x slower on steady-state execution than Wasmtime Winch (`12,212`)** (and ~1.17x slower than `wasmi` `29,528` across the 9-workload composite because the 3 open float/SIMD/`br_table` workloads currently execute on fallback), while **`57.9 µs` vs Winch `524.2 µs` measures single-pass compile + instantiate latency only**. Closing that execution gap while proving all 180 sockets is the goal of the Stage-3/Stage-4 swarm.
+**Lower Universal Score is faster execution.** The table below records the **pinned Day-0 seed baseline on `main`** (before swarm speed-ratchet merges on [`research`](https://github.com/MuncleUscles/verified-wasm/tree/research) — see [`verifiedwasm.org`](https://verifiedwasm.org) and the wafer banner at the top of this README for live speed-ratchet and proof standings). At Day 0, the **Rattle Seed x86-64-v3 JIT (`34,514`) started ~2.8x slower on steady-state execution than Wasmtime Winch (`12,212`)** (and ~1.17x slower than `wasmi` `29,528` across the 9-workload composite because the 3 open float/SIMD/`br_table` workloads executed on fallback), while **`57.9 µs` vs Winch `524.2 µs` measures single-pass compile + instantiate latency only**. Closing that execution gap while proving all 180 sockets is the goal of the Stage-3/Stage-4 swarm.
 
 | Engine | Universal Score `(mean_9 + worst_9) // 2` (Lower = Faster) | `mean_9` / `worst_9` (Bottleneck) | Validation | Compile + Instantiate Latency | Artifact Size | Proof Status Today |
 |--------|-----------------------------------------------------------:|----------------------------------:|-----------:|------------------------------:|--------------:|-------------------:|
