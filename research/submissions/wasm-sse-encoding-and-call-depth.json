@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Verified WebAssembly: scalar SSE encoding and the direct-call depth guard",
+  "claim": "Dissolves two open sockets, s3-x86-enc-sse-avx2-scalar and s3-call-depth-guard-lowering, on top of the merged research overlay. Rattle and AnTT, no axioms or holes. Both emitters are the ones the live compiler calls.\n\nemit_sse_float_op, for XMM registers below 8 and opcodes ADD, MUL, SUB, DIV and UCOMI at both widths, appends exactly the legacy SSE encoding, and the frozen decoder reads it as that one instruction on those registers (Intel and AMD, any APX setting, any trailing bytes, and as a fetch at the matching RIP), given the CPU reports SSE or SSE2.\n\nemit_call_depth_enter, for frames up to 4096 bytes, appends the guard and one relocation; after relocation the frozen x86 model runs it: at depth 64 or more it reaches the trap target with memory and RSI unchanged; below that it increments the depth slot and lowers RSI by the frame size, leaving other memory and registers unchanged.",
+  "novelty": "Exact-byte and decoder contract for the live scalar SSE emitter, and an execution proof of the live call depth guard in the frozen x86 model.",
+  "prior_art": [
+    {
+      "reference": "Intel 64 and IA-32 Architectures Software Developer's Manual, volume 2",
+      "relationship": "The instruction encodings emitted here."
+    },
+    {
+      "reference": "Merged x86 encoder, branch and sandbox lemmas of this repository",
+      "relationship": "Reused for register decoding, run frames and branch fixups."
+    }
+  ],
+  "research_direction": "Verified WebAssembly: exact correspondence of decoding and execution with the frozen specification and the x86 model",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [],
+    "discovery_basis": "Both sockets were not proved in the research overlay when this was written; an open pull request also targets them."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-sse-encoding-and-call-depth.json",
+    "reproduce": "Overlay the artifact's files on main, then run the documented bazel build, cargo test --release --locked -p verified-wasm, and verifier/verify_submission.py --mode static-and-antt --check-rattle --cumulative-ratchet."
+  },
+  "dependencies": [
+    {
+      "id": "pr-103-6b5a80a777c2-7ae504224ea6",
+      "use": "The encoder stream and register decoding lemmas are reused.",
+      "importance": "The SSE decoding proof is built on them."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "The division run frames and branch rules are reused.",
+      "importance": "The guard execution proof runs on these."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "The sandbox load and borrow lemmas are reused.",
+      "importance": "The depth slot accesses rest on them."
+    },
+    {
+      "id": "pr-134-64b660d52cc8-72843388555d",
+      "use": "The conditional branch decoding and patching lemmas are reused.",
+      "importance": "The trap branch is decoded through them."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x458d5090F517cA1F3E77d7fB35c818F3186885ff",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code"
+    },
+    "contributions": "Original code, contracts, proofs and wiring, written by AI coding agents (Claude) directed by the wallet's owner."
+  },
+  "limitations": "SSE: encoding and decoding only, no floating-point execution semantics, no VEX or AVX forms, no SQRT, MIN or MAX. Call depth: the register pushes, the call, the decrement on return and the trap pad are not covered, and no theorem links the guard to the source interpreter. For more than 512 parameters the extra stack adjustment is outside the proof."
+}
