@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove that the JIT's x86 code for call-free functions over a listed integer instruction set runs as the frozen run_metered, in the sandbox (158 -> 160)",
+  "claim": "Proves whole runs of compiled code. For a function without calls, the x86-64 code that the live compiler emits does, from the C entry to the return address, what the frozen `run_metered` does. This closes `s3-jit-module-compiler`; `proved_sockets` goes from 158 to 160.\n\nThe main result is the contract `CompilesLeaves` of `compile_module_x86_64` (specs/LeafCode.antt). Let it return an image for a decoded module that stands, in flat form (`LowersModule` of #244), for a frozen module m with `validate_module m` true. Then each function without calls that keeps to the set below has an entry in the image, and the code from there satisfies the two records of the frozen X86JitSpec, unchanged, for all fuel, arguments and stores (no v128) and every valid sandbox that it fits:\n- `Theorem1_SandboxContainment`: from every state that `JitEntryState` allows, all runs end at the return address, none faults, all accesses stay in the sandbox, the callee-saved registers are restored and the return address is popped.\n- `Theorem2_SemanticEquivalence`: at the return address, C reads the result or trap, the remaining fuel, the memory and the globals of `run_metered`, exactly.\n\nThe set: blocks, loops, `if` with and without `else`, `br`, `br_if`, `return`, `unreachable`, `nop`, `drop`, `select`, constants, all two-operand i32 and i64 operations and comparisons (division with its traps), `eqz`, wrap, the two extends, locals, globals below index 4096, `memory.size`, `i32.load`, `i32.load8_u`, `i32.load16_u`, `i32.load16_s`, `i64.load`, `i32.store`, `i32.store8`, `i32.store16`, `i64.store`. Locals and operands take at most 510 slots, and there is at most one result.\n\n`accepted_module_compiles` joins this with `TypesModule` of #246, from the bytes: if the live validator accepts a module without imports (and without operations or locals outside the scalar set of #246), then the m above exists, `validate_module` accepts it, and its functions are those in the bytes.\n\nThree smaller parts:\n- `s4-ratchet-baseline-rung0` has the signature and contract text of `s3-jit-module-compiler`. The verifier lets the two share one function (`allowed_day0_shared_fn_pair`). The theorem above closes both and is claimed once.\n- `s4-simd-x86-avx2-jit-lowering`: for eight packed integer operations (`v128.and`, `or`, `xor`, `i32x4.add`, `sub`, `mul`, `i64x2.add`, `sub`) the added instruction leaves `eval_simd_binop` of two vector registers in the left one and changes nothing else.\n- `s4-ratchet-threaded-interp-dispatch`: the contract of #244 on whole runs of the interpreter, proved for `interpret_flat_bytecode`, which now holds the loop. This is not a new theorem.\n\nThe two Stage 4 rungs are our measurement of this tree, 33008 (day-0 34514; #265 has 32590; our path fuses no pairs). No speed result is claimed.\n\nCount: 160 is these 4 and 156 carried sockets: the 143 of #246, the two of #255, seven of #256, one each of #258 and #261, and two of #265. Three of #256 are not carried (see limitations).",
+  "novelty": "To our knowledge this is the first proof in this repository about whole runs of compiled code. No entry of the evidence index claims `s3-jit-module-compiler` or proves either frozen theorem for code that the compiler emits. The credited Stage 3 work is about chunks. #94 proves one guarded access; the trap pad, and that the context lasts between instructions, are \"not proved\". #80 proves division on registers and lists as not covered the fuel check, the operand pops, the trap pads \"and whole functions\". #126 has general lemmas on composing runs, without emitted code.\n\nWhat is new is the step from chunks to functions:\n- One invariant (`Stands`, with `Ready` of #244) relates the machine, the interpreter's state and the frozen state at each operation. Each chunk keeps it, with fuel, operand moves and guard included.\n- Control flow. The frozen code is a tree that recurses with fuel; the machine code is flat with jumps, back edges and code that no run reaches. `Serves` goes over the flat code once, from its end, and says what the rest of the code does for the operation itself and for the exit of each open block. Loops go by induction on fuel.\n- Jumps. A first pass adds up sizes; the second emits and checks that each operation starts at its place. So each target in the bytes is right by a test in the live code, and the proof does not trust the first pass.\n- All six trap exits, the C entry and the return are part of the function's own block.\n\nWith #244, compiled code and interpreter give the same outcome for these functions, as both equal `run_metered`. With #246, this starts at the bytes of the module.\n\nFor reuse: a further operation needs one more case of `Continues` for its chunk; control flow, entry, return and the module theorem stay as they are.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/X86JitSpec.antt",
+      "relationship": "The frozen `JitEntryState`, `DecodeJitExit`, `ExecutesOnModel`, `Theorem1_SandboxContainment` and `Theorem2_SemanticEquivalence`."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/244",
+      "relationship": "Credited record pr-244-2b0f1a51b86c-070fdd7c0a22, by the same author: a run of the live interpreter is the frozen `run_metered`. Its relation between flat code and frozen tree is used to follow the frozen run."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+      "relationship": "Credited record pr-246-fe53c003dbc8-3bfe53304444, by the same author: the live validator is sound from the bytes. `accepted_module_compiles` uses its contract."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/94",
+      "relationship": "Credited record pr-94-afa5d4355f99-d8d41d369146: guarded `i32.load` and `i32.store` on the x86 model. Its machine lemmas are used."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+      "relationship": "Credited record pr-256-b2dd92a61629-7ed44ae9ac1b, count 154. Seven of its sockets are carried here with code and contracts."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/258",
+      "relationship": "Credited record pr-258-e05a9fea63c2-cad5ce90519d, count 155: 32-bit unsigned division and remainder by a constant. Its socket is carried here with code, contract and proof, under its author, and not claimed."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/261",
+      "relationship": "Credited record pr-261-fc6b4bf85111-4bed74295297, count 156: `i32.load` on a fixed-size memory with the page fault in place of the check. Its socket is carried and not claimed. The functions of our theorem keep the check."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/265",
+      "relationship": "Credited record pr-265-5c9b50fccd1d-2afe08a4c3e5, count 158: two fused pairs of operations, each related to two frozen steps. Its two sockets are carried and not claimed."
+    }
+  ],
+  "research_direction": "Stage 3 verified x86-64 compiler: whole-run correctness and sandbox containment of emitted code against the frozen semantics",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 new sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "The work that this one extends, by the same author, with the interpreter's theorem of #244 in its tree. Carried along and not claimed again.",
+        "priority_evidence": "Credited as pr-246-fe53c003dbc8-3bfe53304444 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+        "title": "Verify structured decoding, control transfers, metered host calls and native execution",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Source of seven carried sockets.",
+        "priority_evidence": "Credited as pr-256-b2dd92a61629-7ed44ae9ac1b before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/261",
+        "title": "Prove i32.load on fixed-size memories with no compare and no branch, in and out of bounds (s4-ratchet-4gib-zero-branch-sfi, 155 -> 156)",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "Source of the carried socket `s4-ratchet-4gib-zero-branch-sfi`. Its tree has `s4-ratchet-strength-div-const` of #258 of the same wallet, which is carried too.",
+        "priority_evidence": "Credited as pr-261-fc6b4bf85111-4bed74295297 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/265",
+        "title": "Prove two JIT fusions: constant with ALU operation, comparison with br_if (s4-ratchet-imm-alu-encoding, s4-ratchet-peephole-cmp-br-if, 156 -> 158)",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "Source of two carried sockets, `s4-ratchet-imm-alu-encoding` and `s4-ratchet-peephole-cmp-br-if`.",
+        "priority_evidence": "Credited as pr-265-5c9b50fccd1d-2afe08a4c3e5 before this submission."
+      }
+    ],
+    "discovery_basis": "The four sockets were open in bricks/manifest.json of the artifact of #265. The published evidence index was searched, with rejected and invalid entries, and so were the credited records and the manifests of the pull requests open on 23 Dec 2026. None proves `s3-jit-module-compiler`. No search was made for other verified Wasm compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s3-jit-leaf-functions.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core: statements in specs/LeafCode.antt, specs/LowerVector.antt and `accepted_module_compiles` in proofs/ModuleCompiles.antt; code in src/jit_leaf.rt, jit_leaf_flow.rt, jit_module.rt, lower_vector.rt and `compile_module_x86_64` in jit.rt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-244-2b0f1a51b86c-070fdd7c0a22",
+      "use": "The proof follows the frozen run with its `ControlRun`, `Plain*`, `Run*` lemmas and its `LowersModule` and `Ready`.",
+      "importance": "It relates the flat code to the frozen tree and gives the frozen step for each operation."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "`accepted_module_compiles` is proved from its `TypesModule`, and the size checks use its `FuncTree`.",
+      "importance": "It gives the validated frozen module, with the functions that are in the bytes."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "The proofs of all chunks use its `Sfi*` modules.",
+      "importance": "They give user-mode steps, reads and writes in the sandbox, and the guard of an access."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "The proofs of all chunks use its `DivRem*` modules.",
+      "importance": "They give decoding and arithmetic of the x86 model, and division with its traps."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "The fuel tick of each operation is proved with its `Fuel*` modules.",
+      "importance": "They give the machine's debit of the fuel word."
+    },
+    {
+      "id": "pr-112-35b4900f3bdd-de037f2903b6",
+      "use": "The cases for locals, globals and memory use its `State*` modules.",
+      "importance": "They relate the live values and bytes to the frozen frame and store."
+    },
+    {
+      "id": "pr-228-5fa0b89aab3e-93e8e8f468f4",
+      "use": "Pops, pushes and accesses to locals use its `DropStep` and `LocalAccess`.",
+      "importance": "They give the machine's stack slot moves."
+    },
+    {
+      "id": "pr-256-b2dd92a61629-7ed44ae9ac1b",
+      "use": "Seven of its sockets are carried with code, contracts and proofs.",
+      "importance": "They are part of the count that this entry extends."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x61A20910667331e7507e2c3B7442816D82446601",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code",
+      "effort": "xhigh"
+    },
+    "contributions": "The files named under `evidence`, the proof modules Leaf*, Sse*, Float{EqualPatterns,Extrema,ScalarAnswers}, BlockRun, VectorBlocks and LowerVector, and LeafStates in jit_proofs. The rest is carried from credited submissions, apart from module lists, manifests, the call of the packed lowering in jit.rt and jit_simd.rt, and the merge of #256: `src/branch_edge.rt` holds its branch code, and proofs/BranchSteps.antt two lemmas of its BranchRoute. The own files of #258, #261 and #265 are unchanged, except that `fuse_compare` in jit_fuse.rt reads this tree's list of operations. Their hooks in jit.rt are adapted, and their rungs have the score of this tree. Machine lemmas of the credited #42, #131, #178, #187 and #229 are used too. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "Nothing is said about functions with a call, `memory.grow`, `clz`, `ctz`, `popcnt`, `br_table`, sign extension, floats, SIMD, bulk memory, or a load or store that is not listed. The code path of the credited tree compiles them.\n\nWhen the compiler returns an image is not proved. Without one the engine interprets.\n\nRuns start without v128 among arguments and globals and with at most 65536 pages. The contract asks that `num_params` is at most `total_locals`. The sandbox's code starts at the entry of the function.\n\nThat the host maps the image, fills the context and calls the entry as `JitEntryState` says is not proved. The sockets for that stay open. The host requirement of #261 (a SIGSEGV handler) is carried along, for functions outside the theorem.\n\nThe manifest's text has a `Result` and no conditions after `IsOk`. The live function returns an `Option`, and the contract has the conditions of the claim, so not every function of an image is covered.\n\n`accepted_module_compiles` inherits the limits of #246: the grammar of the bytes is ours, and types, globals and memory are those of the decoded module.\n\nThe SIMD result starts with operands in registers, on a CPU with SSE2 and SSE4.1. The same proof is in our credited speed submission #262, which claims nothing on this count. The open #257 lists it with a contract on bytes and the frozen operation, without a run of the model.\n\nNot carried from #256: `s2-tables-call-indirect`, `s2-host-import-trampoline`, `s3-lower-call-indirect`. They serve its table and host calls. Its tree in turn lacks `s2-interp-step-engine` of #244. This tree keeps that proved interpreter, which refuses such modules, so the three have no live caller. For eight sockets that #256 proves again, the versions of #229, #246 and #255 stay.\n\n`s1-instr-float-decoder` and `s1-instr-simd-prefix-decoder`, which open pull requests such as #250 list, are not here: the checker's probes for them need modules that this engine refuses."
+}
