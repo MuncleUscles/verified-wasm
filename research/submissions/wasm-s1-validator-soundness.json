@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 new sockets)",
+  "claim": "Closes the chain from the bytes of a module to the result of a run on the live interpreter. #244 had to assume that the validator hands it a module that the frozen validation accepts, in flat form. Here that is a theorem. The new sockets are `s1-typecheck-control-calls` and `s1-instr-core-decoder`, and `proved_sockets` goes from 138 to 143. The other three come with #238, whose tree is merged into that of #244 here, and are not claimed.\n\nThe main result is the contract `TypesModule` of `decode_and_validate_module`, the live entry point that takes the bytes of a module. If it returns a module without imports and without v128 locals, whose operations all have a frozen instruction and are not SIMD, then there is a frozen `WasmModule` m such that\n- `validate_module m` is true,\n- the functions of m are those in the bytes: `read_functions` goes over the section headers to the code section, reads the locals and the nested code of each entry, and gives exactly the locals and the code of m,\n- m has the types, globals, memory, tables, exports, data segments and type indices of functions that the live module has,\n- `LowersModule` of #244 relates m to the flat code that the interpreter runs.\n\n`accepted_module_runs` puts this together with the contract `MatchesSpecRunMetered` of #244: if an instance holds such a module, a call on the live interpreter gives what the frozen `run_metered` gives for m. The hypotheses of #244 on the validator's output are gone. What is left to assume is about the call: one argument for each parameter, no v128 parameter, and a store with globals of the declared types.\n\nThe two sockets are the parts:\n- `decode_instr_seq` (`DecodesToSpecInstrSeq`) refuses exactly the bytes that are no run of tokens of the binary format, and otherwise gives one live instruction for each token, in their order. A token is a scalar instruction with its immediates, a block header, `else` or `end`.\n- `check_func_body` (`TypesBody`) types the flat code: blocks, loops, `if` with and without `else`, branches, `return`, calls, `unreachable` with the polymorphic stack, `select` and the plain instructions. If it accepts, the code is a tree of frozen instructions, laid out so that every header names the places where the run goes on, the frozen `check_seq` gives the tree the declared type (`TypedInstrs`), and it is the tree that the nested grammar builds from the tokens.\n\nThe proof goes over the flat code once. `Sound` says what the checker knows at a place: the rest of the code is laid out, and what is left in each open block passes `check_seq` from the operands that the checker has for it.",
+  "novelty": "To our knowledge this is the first proof in this repository that the live validator accepts only what the frozen validation accepts, for whole function bodies and whole modules. The credited typing contracts are about single steps. For example, #70 types one integer, constant, local or memory instruction, #166 one call signature, and #187 looks up one branch label.\n\nIt closes the gap that #244 names in its limitations: that the code from the live validator is a layout of a module that the frozen validation accepts. With it, the chain from the bytes of an accepted module to the result of a run has no assumption about the validator.\n\nThe frozen `check_seq` recurses over nested blocks and checks each on a fresh stack. The live code is one flat list with jump targets. So an acceptance has to give the tree too, not only its type, and the tree has to be the one in the bytes. Otherwise a validator that types and passes on some other program than the one in the bytes would meet the contract.\n\nThe open pull request #234 proves `s1-instr-core-decoder` alone, and says that the use by the validator and the typing are not proved. Here the decoder's result goes through the validator to `validate_module` and to the run.\n\nFor reuse: the grammar is in three lemma modules without any live function (`InstrEncoding`, `InstrNesting`, `CodeBodies`). A proof about the JIT can start from `TypesModule`, since it compiles the same flat code.\n\nThe merge of #238 with #244: `s2-ctrl-loop-br` was proved for two label types. The interpreter runs on one, so `unwind_br` keeps the code of #244, and #238's formula for the branch is proved for it as the clause `routes`. It has no limit to one result, assumes the operands that the label takes, and says nothing about the lists at a refused branch, which ends the run.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Validation.antt",
+      "relationship": "The frozen `validate_module`, `validate_func`, `check_seq`, `check_instr` and `TypedInstrs`, the other side of the typing statements."
+    },
+    {
+      "reference": "https://www.w3.org/TR/wasm-core-2/",
+      "relationship": "Sections 5.4 and 5.5: the binary format of instructions, sections and code entries, which the lemma modules write down for the scalar instructions."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/244",
+      "relationship": "Credited record pr-244-2b0f1a51b86c-070fdd7c0a22, by the same author: a run of the live interpreter is the frozen `run_metered`, for a validated module in flat form. Its limitations name the gap that is closed here. `LowersModule` is a conclusion here, and its contract gives the statement on runs."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/228",
+      "relationship": "Credited record pr-228-5fa0b89aab3e-93e8e8f468f4: the entries of a code section, with their locals and the place of their code. Its contract and lemma module `CodeFrame` are used. It leaves the code itself as bytes."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/70",
+      "relationship": "Credited record pr-70-425f5c3f05f5-1a5b0e34972a: typing of one integer, constant, local or memory instruction by the live validator. Its contracts are used for these, and for popping and pushing one operand."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/166",
+      "relationship": "Credited record pr-166-8b551ba54ce9-27cbb75ca8b8: `stack_step_sig`, the effect of a signature on the polymorphic stack, and the check of an exported table. Both contracts are used."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/238",
+      "relationship": "Credited record pr-238-721b3d6fc230-e12c45acc722: scalar x86 encoding, signed truncation, the call depth guard, and a branch function for `s2-ctrl-loop-br`. The first three are carried with code and contracts, the fourth as a clause (see `novelty` and `limitations`)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/234",
+      "relationship": "Open pull request of 23 Dec 2026, not credited when this record was written. It has its own decoder, grammar and proof for `s1-instr-core-decoder`, with `call_indirect`, which is not here, and without float constants and arithmetic, which are. Not used."
+    }
+  ],
+  "research_direction": "Stage 1 verified WebAssembly validator: soundness of the live validator against the frozen type system, from the bytes of a module",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/244",
+        "title": "Prove that a run of the live interpreter is the frozen run_metered, for validated scalar modules in flat form (s2-interp-step-engine)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "The work that this one extends, by the same author. Its tree and its proved sockets are carried along and not claimed again.",
+        "priority_evidence": "Credited as pr-244-2b0f1a51b86c-070fdd7c0a22 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/70",
+        "title": "Prove the validator's typing of integer ALU, constant, local and memory instructions",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "Source of the contracts of `check_alu_or_local` and `check_mem_instr`.",
+        "priority_evidence": "Credited as pr-70-425f5c3f05f5-1a5b0e34972a before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/166",
+        "title": "Prove bounded section parsing, direct-call typing and three x86 emission paths",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Source of the contracts of `stack_step_sig` and `table_export`.",
+        "priority_evidence": "Credited as pr-166-8b551ba54ce9-27cbb75ca8b8 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/228",
+        "title": "Verify Wasm code bodies, export lookup and x86 local and stack operations",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Source of the reader of code entries and its lemma module.",
+        "priority_evidence": "Credited as pr-228-5fa0b89aab3e-93e8e8f468f4 before this submission."
+      }
+    ],
+    "discovery_basis": "Both sockets were OPEN_IMPL in bricks/manifest.json on main and in the artifact of #244. The published evidence index was searched, with rejected and invalid entries, and so were the titles and manifests of the pull requests open on 23 Dec 2026. No indexed entry proves one of the two. Of the open pull requests only #234 names one, `s1-instr-core-decoder`. No search was made for similar proofs about other verified validators."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s1-validator-soundness.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core: statements in specs/FuncTyping.antt, specs/InstrDecode.antt and `accepted_module_runs` in proofs/ModuleRuns.antt; code in src/instr_decode.rt, func_check.rt, module_check.rt, and `check_func` to the end of validator.rt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-244-2b0f1a51b86c-070fdd7c0a22",
+      "use": "`TypesModule` concludes its `LowersModule`, and `accepted_module_runs` is proved from its `MatchesSpecRunMetered`. The artifact extends its tree.",
+      "importance": "It says what the interpreter does on a validated module in flat form. This work shows that the live validator gives such modules."
+    },
+    {
+      "id": "pr-228-5fa0b89aab3e-93e8e8f468f4",
+      "use": "`read_functions` uses its `parse_entry` and `scan`, and the proof of `code_entries` its contract of `code_table`.",
+      "importance": "It says which locals and which bytes of code each entry has."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "`check_plain` calls `check_alu_or_local` and `check_mem_instr`, and its proof uses their contracts and the relation `Represents`.",
+      "importance": "They type the integer, constant, local and memory instructions against the frozen `check_instr`."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "The proof for calls uses the contract of `stack_step_sig`, and `exports_fit` that of `table_export`.",
+      "importance": "It gives the effect of a list of types on the polymorphic stack against the frozen functions."
+    },
+    {
+      "id": "pr-204-9abf0ebf6883-3eee6e6b7190",
+      "use": "The decoder reads constants with `global_bits`, and the grammar uses its lemma module `GlobalInitializers`.",
+      "importance": "It gives the four kinds of constants bit for bit."
+    },
+    {
+      "id": "pr-178-4230c16a5a50-08ad60523a98",
+      "use": "The decoder reads block types with `decode_blocktype`, by its contract.",
+      "importance": "It covers the short forms and the index of 33 bits."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "The decoder reads indices and memory arguments with `uleb_prefix`, by its contract.",
+      "importance": "It gives the value and the place after each unsigned number."
+    },
+    {
+      "id": "pr-238-721b3d6fc230-e12c45acc722",
+      "use": "Its three sockets are carried with code, contracts and proofs, and its formula for `unwind_br` is proved again as the clause `routes`.",
+      "importance": "It carries credited sockets that the tree of the loop entry lacks, with their authors and royalty chains."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x61A20910667331e7507e2c3B7442816D82446601",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code",
+      "effort": "xhigh"
+    },
+    "contributions": "The files named under `evidence`, the three lemma modules, `code_entries` in src/decoder.rt, and the proof modules Instr*, BodyTree, Module* and Func* (without FunctionSection). Everything else is carried from credited submissions, apart from module lists, the manifests, the first pass in validator.rt (`skip_plain`, `other_op` and a rework of `validate_one_func`) and small changes in typecheck.rt, float_validate.rt, global_section.rt and TableExport.antt, and the merge of #238 (`routes` in callframe.rt with its proof, conversions in float_validate.rt and interp.rt). Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "Nothing is said about a module with an import, or with a function that has a v128 local, SIMD or an operation without a frozen instruction (sign extension, float comparisons, float conversions, unary float operations, `br_table`, `memory.copy`, `memory.fill`). Such a function is accepted by the first pass alone.\n\nOnly one direction is proved. That the validator accepts every module that the frozen one accepts is open. It refuses, for example, blocks with parameters and `call_indirect`.\n\nThe grammar is ours. The frozen specification has no binary format of instructions, so \"exactly\" is relative to the lemma modules, and `DecodesToSpecInstrSeq` and `TypesBody` take it as a parameter, unlike the text in the manifest. The manifest's `to_spec_ctx`, `to_spec_seq` and `to_spec_tys` are relations here (`ContextIs`, `LaysOut`, `SameTypes`), not functions. The grammar leaves out the frozen `call_indirect`, v128 constants and SIMD. `read_functions` writes a block type that is an index of a type without parameters and with at most one result in the short form.\n\nThe types, globals, memory, tables, exports and data of m are those of the decoded module. No theorem here joins them with the bytes of their sections.\n\nThe first pass is not proved. For the functions of the theorem it now sets jump targets and stack heights without looking at types, and the proved checker types the code that the engine gets. That the largest stack height is right is not proved.\n\nNothing is said about start functions and element segments. That instantiation makes a store that fits is not proved.\n\n`s1-module-validator` stays open: its signature has one parameter, the live function has two, and its callers are outside the paths that a submission may change. The equivalence is with the frozen subset specification.\n\nNot carried from #238: its label type, its `unwind_br`, specs/ and proofs/BranchRoute.antt, proofs/BranchGoals.antt, and its JIT case for a `Br` to the function's own label (here `Return`)."
+}
