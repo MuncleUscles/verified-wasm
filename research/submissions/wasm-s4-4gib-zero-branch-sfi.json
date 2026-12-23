@@ -1,0 +1,120 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove i32.load on fixed-size memories with no compare and no branch, in and out of bounds (s4-ratchet-4gib-zero-branch-sfi, 155 -> 156)",
+  "claim": "Proves one open socket, `s4-ratchet-4gib-zero-branch-sfi`, on the merged incumbent #256 plus #258 (155 -> 156). For `i32.load` on a memory whose declared maximum equals its minimum, with offset at most 0xFFFF0000, the live compiler emits no compare and no branch. The page fault on the 8 GiB reservation replaces the check. Every other access keeps the guard of #94.\n\nHOST REQUIREMENT. On a host where SIGSEGV is blocked in the calling thread, reset to default or ignore, or replaced by a handler that does not chain, an out-of-bounds `i32.load` on a fixed-size memory kills the process (or runs the host's own handler). The incumbent returned trap 3 there. Blocked signals are the common case for server worker threads. The incumbent already dies in these hosts when a module grows its memory and reads the new page in one call (`wx_runner.c:142-154`); an ordinary out-of-bounds load needing the handler is new. `wx_runner.c` is locked, so this cannot be fixed here. No test read a byte outside the memory.\n\nProved on x86-model against the frozen `exec_instr`, for all addresses, memories and offsets in range:\n- Bytes: the chunk decodes to two or four instructions, none a compare or branch.\n- In bounds: on every valid sandbox and processor of the model, the run reaches the end of the chunk with the frozen result in RAX and memory unchanged.\n- Out of bounds: the frozen step traps with OutOfBoundsMemory. Every run reaches the load with memory unchanged, and the load raises a page fault for a read, having read no byte. The reported address is one of the four of the access, past the memory and inside the reservation. The load has no other way to end.\n- Refinement: any chunk with the contract of `lower_i32_load` and this chunk show the same frozen result, as a value or as a trap.\n\nThe speed rung (34,514 to 33,823 or less) was already met by earlier merged work: #256 scores 33,109 and #258 brings it to 33,037. This change leaves it at 33,037. The contribution is the proof, not the rung.",
+  "novelty": "To our knowledge this is the first proof in this repository that removes a bounds check in favour of guard pages, with both halves proved on the x86 model.\n\n#94 proved the load with its compare and branch. #131 proved the effective address and its range, and the check still followed it. Here the check is gone, and the out-of-bounds case is a statement about the processor's fault.\n\nThe hard parts were:\n- The frozen machine has no step after a fault, so a trap cannot be stated as arrival at an exit. It is stated as a run to the load, and there, with the model's own `Prog.attempt`, a page fault whatever the machine chooses. Any other end of the instruction is refused.\n- An access can start inside the memory and end outside it. The proof shows that nothing is read in that case either, and that the reported address is past the memory.\n- The refinement holds for every chunk that meets the old contract, not only for the bytes of today's guarded load.\n\nGuard regions are standard in WebAssembly engines, and software fault isolation has been verified elsewhere. What is new here is the proof for this live compiler against this frozen semantics and x86-model.",
+  "prior_art": [
+    {
+      "reference": "R. Wahbe, S. Lucco, T. E. Anderson and S. L. Graham, Efficient Software-Based Fault Isolation, SOSP 1993",
+      "relationship": "The origin of software fault isolation. No code or proof reused."
+    },
+    {
+      "reference": "G. Morrisett et al., RockSalt: Better, Faster, Stronger SFI for the x86, PLDI 2012",
+      "relationship": "A verified checker for sandboxed x86 code on a formal x86 model. Known prior result for another sandbox. No code or proof reused."
+    },
+    {
+      "reference": "J. Bosamiya, W. S. Lim and B. Parno, Provably-Safe Multilingual Software Sandboxing using WebAssembly, USENIX Security 2022",
+      "relationship": "Verified sandboxing compilers for WebAssembly. Known prior result. No code or proof reused."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/94",
+      "relationship": "Credited record pr-94-afa5d4355f99-d8d41d369146: the guarded load with compare and branch. This work refines it and reuses its machine lemmas."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/131",
+      "relationship": "Credited record pr-131-31ff8c2d3477-8ba020acaabe: the branch-free effective address and its 8 GiB range. The new load emits it through the same live function."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "The frozen `exec_instr` and `mem_load_bytes` on the other side of every statement."
+    },
+    {
+      "reference": "https://github.com/anthropics/rattle",
+      "relationship": "Rattle, AnTT and x86-model, with their library lemmas on numbers, machine words, address translation and runs."
+    }
+  ],
+  "research_direction": "Verified compiler optimisation: guard-page elimination of bounds checks in the x86-64 baseline JIT, against the frozen semantics",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+        "title": "Verify structured decoding, control transfers, metered host calls and native execution",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "The live bricks artifact that this one extends. Its 154 proved sockets are carried along and not claimed.",
+        "priority_evidence": "Record pr-256-b2dd92a61629-7ed44ae9ac1b, merged as 2f8bb35b on 23 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/258",
+        "title": "Prove that unsigned 32-bit division and remainder by a constant compile to a correct multiply-and-shift",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "The division socket, by the same wallet. It is carried along and not claimed here.",
+        "priority_evidence": "Submitted before this one. This submission is meant to be judged after it."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/94",
+        "title": "Prove the JIT's guarded i32.load and i32.store and their bounds check on the x86 model",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "The guarded load that this work refines, by the same wallet.",
+        "priority_evidence": "Credited as pr-94-afa5d4355f99-d8d41d369146 before this submission."
+      }
+    ],
+    "discovery_basis": "The socket was open in bricks/manifest.json of the incumbent. No systematic search was made for proofs of the same optimisation in other compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s4-4gib-zero-branch-sfi.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core, code: src/jit_guard_sfi.rt and its call in src/jit.rt. Statement: specs/GuardLoad.antt. Proofs: the nine modules proofs/GuardLoad*.antt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-256-b2dd92a61629-7ed44ae9ac1b",
+      "use": "The artifact extends its tree and carries its 154 proved sockets with contracts and manifest entries unchanged.",
+      "importance": "It is the merged incumbent, and its compiler loop calls the new load."
+    },
+    {
+      "id": "pr-258-e05a9fea63c2-cad5ce90519d",
+      "use": "The artifact is built on its tree and carries its socket s4-ratchet-strength-div-const unchanged; that socket is not claimed here.",
+      "importance": "It is the merged incumbent that this pack extends by one socket. Its proofs are not imported by the new ones."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "The proofs use its SfiMachine, SfiRun, SfiReach, SfiGuest, SfiPlaces, SfiAccess and SfiDecode, and the statements ReachesFromGuestAccess and SimulatesSfiLoad32ChunkOnX86Model.",
+      "importance": "It is the guarded load that the new one refines, and it still serves every access outside the new conditions."
+    },
+    {
+      "id": "pr-131-31ff8c2d3477-8ba020acaabe",
+      "use": "The code calls its `emit_guard_page_ea` for a non-zero offset, through `emit_sfi_addr_offset`.",
+      "importance": "It gives the branch-free effective address, whose range is what makes the 8 GiB reservation sufficient."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "The proofs use its DivRemProgram and DivRemArrive, and the code its `JitFuncState`.",
+      "importance": "It gives the composition of runs on the model and the arrival at a place in the image."
+    },
+    {
+      "id": "pr-42-2d69fd4a395a-8b3e9156e6a0",
+      "use": "The proofs use its LeImmProofs for the bytes of the 32-bit offset.",
+      "importance": "The offset is an immediate in the emitted code, so its bytes must be exact."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x8562799a4d8AC66F732fd47aF5c20018FF509f8F",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "Claude Code"
+    },
+    "contributions": "src/jit_guard_sfi.rt, its call in src/jit.rt, the statement in specs/GuardLoad.antt and the nine proof modules proofs/GuardLoad*.antt. Everything else in the artifact is carried from #256 and #258, apart from module lists and one manifest entry. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "See the host requirement in the claim: the new code needs a working SIGSEGV handler for ordinary out-of-bounds loads.\n\nNot proved:\n- The signal handler in `wx_runner.c`, which turns the fault into trap 3, is trusted C. The model stops at the fault.\n- The frozen statement that every compiled function stays inside its sandbox no longer holds on the model for modules with a fixed-size memory, because an out-of-bounds load faults there.\n- That the live reservation meets the hypotheses was read in the C code and tested.\n- No proof requires the memory to be fixed-size. Only the native test would catch a mistake in `is_fixed_memory`. The compiler assumes the reservation and has no flag for it.\n- The choice between the two loads, the call site and whole functions.\n\nHypotheses: offset at most 0xFFFF0000 (not in the manifest; the live caller tests it) and `sp >= 1`; a valid sandbox holding this image, a user-mode state, the zero-extended index in RAX, an aligned context pointer in the scratch region. Out of bounds also: only the memory's length is mapped, address and length are multiples of the page size, the 8 GiB from its start lie below 2^47, and scratch lies outside them. `GuardArenaActive` is defined nowhere, so the contract spells these out. A kernel-checked example that meets them all exists but is not in the artifact.\n\nThe change does not improve the score. The equivalence is with the frozen subset specification and x86-model, not the W3C text or hardware."
+}
