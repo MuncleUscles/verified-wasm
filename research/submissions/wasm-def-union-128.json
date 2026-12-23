@@ -1,0 +1,90 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Define memory64 atomic wait/notify suspension envelope on complete 127-definition union (98 -> 128)",
+  "claim": "verified-wasm-def-extensions 98 (credited, PR231) -> 128 (policy hard bound): complete union of the 127 definitions in open PR230 (carrying credited PR231 and open PR237/236/235/232 unions, deduplicated by brick id, original def.json authors retained, NO discovery credit for the 114 non-own) + 1 NEW own socket below; 13 further own sockets by williamscarried0-netizen are already inside the 127.\nNEW s2-ext-memory64-atomic-wait-notify{wait_possible,notify_woken,exact_wait_possible,exact_notify_woken}: the first suspension contract in the lane. memory.atomic.wait32 on a shared memory64 memory is not a deterministic transition: cell mismatch admits only return code 1 (not-equal, no suspension) for any timeout; cell match with infinite timeout admits only 0 (woken); match with finite timeout admits 0 or 2 (timed-out) and never 1; no other code is admissible. Misaligned i64 address, 4-byte cell past pages*65536, unshared memory or limits invalid at the 2^48-page bound trap, admitting no code. memory.atomic.notify under the same gate wakes exactly min(count, waiters) (some 0 is success, not trap) and never inspects the cell. Gate anchored to frozen spec via limits_valid 281474976710656, width_valid_for i64/w64 and i32/w32, mem_byte_width w32 and max_align_log2 w32 in both exact fields; face theorems prove mismatch/match-infinite/match-finite code sets, trap face, notify min flush at page end, and operation past the memory32 page bound at addr 2^32.\nVerified locally: new contract verifier --mode def dual-kernel passed (def_contract_dual_kernel passed, socket_witness admitted both kernels); wast oracle wasmtime memory64-only accepted, strict Core-2.0 rejected. Carried repairs disclosed (original authors retained): anchor repairs to s2-ext-multi-memory-atomic-load-store (dropped old_cell store/other parameter), s2-ext-wide-arithmetic-neg192/abs192/abs256 (shrunk limb ops to used parameters); wast repairs to 8 carried probes (custom-page invalid-size and relaxed-typing error-message substrings, memory64 bulk-validation i64 fill/copy counts). All 128 wast oracles pass wasmtime single-feature locally; all 128 contracts pass the verifier static anchor scan; repaired four pass verifier --mode def dual-kernel.",
+  "novelty": "Distinct obstacle: every carried atomic socket (typing/bounds/load-store/rmw.add/rmw.sub/cmpxchg across multi-memory, memory64 and custom-page) states a deterministic value transition returning the old cell. Wait/notify cannot be stated that way: its result is a nondeterministic admissible-code envelope whose shape flips on cell equality and timeout finiteness, and the mismatch short-circuit versus suspension distinction is exactly where a futex/scheduler lowering deadlocks (suspend on mismatch) or loses a wakeup (return not-equal after match). No carried or open socket through PR237 states wait, notify, suspension, futex or any nondeterministic outcome set (searched PR titles/bodies: wait/notify/futex 0 hits); this is not a width clone, sibling opcode or same-law migration. Downstream consumer: Layer-2 threads/futex lowering and the scheduler must preserve this envelope, and notify's min(count,waiters) is the wakeup accounting it consumes. Union disclosure: 114 carried definitions are original authors' work; credit only the 14 own sockets plus assembly/verification.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/WebAssembly/memory64/blob/main/proposals/memory64/Overview.md",
+      "relationship": "64-bit memories and i64 addressing; wait/notify envelope on memory64 formalized here."
+    },
+    {
+      "reference": "https://github.com/WebAssembly/threads/blob/main/proposals/threads/Overview.md",
+      "relationship": "Shared memories, atomic wait/notify return codes 0/1/2; suspension envelope formalized here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/231",
+      "relationship": "Credited 98-definition frontier carried, authors retained."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/230",
+      "relationship": "Open 127-definition union carried byte-identical, authors retained; no wait/notify socket in it."
+    }
+  ],
+  "research_direction": "Exact suspension-outcome contract for memory64 atomic wait/notify on the complete 127-definition union",
+  "provenance": {
+    "mode": "formalization",
+    "discovery_basis": "Scanned credited frontier 98 (PR231) and open definition PRs through #237 against the 7 enrolled W3C proposals. All carried atomic sockets are deterministic transitions; none states wait/notify suspension or a nondeterministic outcome envelope. New socket anchors to frozen VerifiedWasmSpec; 127 existing definitions unioned with authors retained.",
+    "sources": [
+      {
+        "authors": [
+          "WebAssembly Community Group"
+        ],
+        "title": "Memory64 proposal overview",
+        "reference": "https://github.com/WebAssembly/memory64/blob/main/proposals/memory64/Overview.md",
+        "relationship": "Fixes i64 addressing and the 2^48-page bound formalized here.",
+        "priority_evidence": "Public proposal predates this formalization."
+      },
+      {
+        "authors": [
+          "WebAssembly Community Group"
+        ],
+        "title": "Threads proposal overview",
+        "reference": "https://github.com/WebAssembly/threads/blob/main/proposals/threads/Overview.md",
+        "relationship": "Fixes shared-memory wait/notify semantics and return codes formalized here.",
+        "priority_evidence": "Public proposal predates this formalization."
+      }
+    ]
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-def-union-128.json",
+    "ratchet": "verified-wasm-def-extensions",
+    "reproduce": "pnp check research/submissions/wasm-def-union-128.json; hosted Open-Mathematics-Check preflight isolates each of the 128 proposals; locally the new contract passes verifier --mode def dual-kernel and its wast oracle passes wasmtime memory64-only and is rejected strict."
+  },
+  "dependencies": [
+    {
+      "id": "pr-231-5daf3e0832b8-c56e1c32d549",
+      "use": "Carry the credited 98-definition frontier inside the package unchanged.",
+      "importance": "Preserves every credited extension and attribution."
+    },
+    {
+      "id": "pr-195-f692fe6056e5-de7235822961",
+      "use": "Carry the credited 78-definition union inside the package unchanged.",
+      "importance": "Preserves credited extensions and attribution."
+    },
+    {
+      "id": "pr-205-c82673c3910d-fe7086e45be6",
+      "use": "Retain the credited 48-definition union inside the package unchanged.",
+      "importance": "Keeps the credited frontier intact."
+    },
+    {
+      "id": "pr-192-63e0edad9858-56f83266cc31",
+      "use": "Retain the credited 30-definition union inside the package unchanged.",
+      "importance": "Keeps the credited frontier intact."
+    },
+    {
+      "id": "pr-185-0636ac25a9a7-093c67c3558b",
+      "use": "Retain the credited wide mul_wide and custom-page validation sockets unchanged.",
+      "importance": "Keeps credited extensions intact."
+    }
+  ],
+  "attribution": {
+    "wallet": "0xA7C8C87ce00157B89F81A7F1a40aa44023991d89",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "williamscarried0-netizen authored s1-ext-custom-page-sizes-bulk-typing, s1-ext-multi-memory-copy-typing, s2-ext-custom-page-sizes-copy-fill, s2-ext-custom-page-sizes-grow-chain, s2-ext-extended-const-eval-i64, s2-ext-memory64-grow, s2-ext-memory64-grow-zero-fill, s2-ext-multi-memory-grow-chain, s2-ext-relaxed-madd, s2-ext-relaxed-min-max, s2-ext-tail-call-indirect, s2-ext-wide-arithmetic-minmax256, s2-ext-wide-arithmetic-neg256, s2-ext-memory64-atomic-wait-notify (contracts, witnesses, proofs, WAST oracles); the other 114 definitions are carried under their original def.json authors with no discovery credit claimed."
+  },
+  "limitations": "Layer-1 definitions only: runtime stubs stay, no implementation claimed. The wait contract states the admissible return-code envelope, not a scheduler, wakeup order, spurious-wakeup policy or timing; notify states wakeup count, not which agents wake. Carried open definitions are not yet credited and are included only so the cumulative package clears the frontier to the 128 hard bound."
+}
