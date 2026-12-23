@@ -1,6 +1,6 @@
 //! Dynamic C-ABI Loader for `libverified_wasm.so` (`include/verified_wasm.h`).
 //! Resolves `libverified_wasm.so` from `VERIFIED_WASM_LIB_PATH`, `<repo>/lib/libverified_wasm.so`,
-//! or `<repo>/bazel-bin/crates/verified_wasm_ffi/libverified_wasm.so` (works seamlessly on local hosts and GitHub Actions CI).
+//! or `<repo>/bazel-bin/crates/verified_wasm_ffi/libverified_wasm.so`.
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,24 @@ pub struct CReceipt {
     pub fuel_consumed: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CVal {
+    pub val_type: u32,
+    pub is_null: u32,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CMultiReceipt {
+    pub trap_code: u32,
+    pub num_values: u32,
+    pub fuel_remaining: u64,
+    pub fuel_consumed: u64,
+}
+
 pub struct VerifiedWasmLib {
     pub path: PathBuf,
     pub validate: unsafe extern "C" fn(*const u8, usize, *const CConfig) -> i32,
@@ -33,6 +51,41 @@ pub struct VerifiedWasmLib {
         unsafe extern "C" fn(u64, *const u8, usize, *const u64, usize, u64, *mut CReceipt) -> i32,
     pub call_jit_metered:
         unsafe extern "C" fn(u64, *const u8, usize, *const u64, usize, u64, *mut CReceipt) -> i32,
+    pub call_multi_metered: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const u8,
+        usize,
+        *const CVal,
+        usize,
+        u64,
+        *mut CVal,
+        usize,
+        *mut CMultiReceipt,
+    ) -> i32,
+    pub get_global: unsafe extern "C" fn(u64, *const u8, usize, *mut CVal) -> i32,
+    pub store_new: unsafe extern "C" fn(u32) -> u64,
+    pub store_destroy: unsafe extern "C" fn(u64) -> i32,
+    pub store_instantiate:
+        unsafe extern "C" fn(u64, *const u8, usize, *const CConfig, *mut i32) -> i32,
+    pub store_register: unsafe extern "C" fn(u64, *const u8, usize, u32) -> i32,
+    pub store_call_multi_metered: unsafe extern "C" fn(
+        u64,
+        u32,
+        u32,
+        *const u8,
+        usize,
+        *const CVal,
+        usize,
+        u64,
+        *mut CVal,
+        usize,
+        *mut CMultiReceipt,
+    ) -> i32,
+    pub store_get_global: unsafe extern "C" fn(u64, u32, *const u8, usize, *mut CVal) -> i32,
+    pub store_memory_len: unsafe extern "C" fn(u64, u32) -> usize,
+    pub store_read_memory: unsafe extern "C" fn(u64, u32, u32, *mut u8, usize) -> i32,
+    pub store_write_memory: unsafe extern "C" fn(u64, u32, u32, *const u8, usize) -> i32,
     pub memory_len: unsafe extern "C" fn(u64) -> usize,
     pub read_memory: unsafe extern "C" fn(u64, u32, *mut u8, usize) -> i32,
     pub write_memory: unsafe extern "C" fn(u64, u32, *const u8, usize) -> i32,
@@ -96,7 +149,8 @@ pub fn get_lib() -> Result<&'static VerifiedWasmLib, String> {
                     candidates
                 )
             })?;
-        let c_path = CString::new(found.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+        let c_path =
+            CString::new(found.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         unsafe {
             let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
             if handle.is_null() {
@@ -104,7 +158,9 @@ pub fn get_lib() -> Result<&'static VerifiedWasmLib, String> {
                 let msg = if err_ptr.is_null() {
                     "unknown dlopen error".to_string()
                 } else {
-                    std::ffi::CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+                    std::ffi::CStr::from_ptr(err_ptr)
+                        .to_string_lossy()
+                        .into_owned()
                 };
                 return Err(format!("dlopen({}) failed: {msg}", found.display()));
             }
@@ -114,6 +170,20 @@ pub fn get_lib() -> Result<&'static VerifiedWasmLib, String> {
                 instantiate: load_sym(handle, "verified_wasm_instantiate")?,
                 call_metered: load_sym(handle, "verified_wasm_call_metered")?,
                 call_jit_metered: load_sym(handle, "verified_wasm_call_jit_metered")?,
+                call_multi_metered: load_sym(handle, "verified_wasm_call_multi_metered")?,
+                get_global: load_sym(handle, "verified_wasm_get_global")?,
+                store_new: load_sym(handle, "verified_wasm_store_new")?,
+                store_destroy: load_sym(handle, "verified_wasm_store_destroy")?,
+                store_instantiate: load_sym(handle, "verified_wasm_store_instantiate")?,
+                store_register: load_sym(handle, "verified_wasm_store_register")?,
+                store_call_multi_metered: load_sym(
+                    handle,
+                    "verified_wasm_store_call_multi_metered",
+                )?,
+                store_get_global: load_sym(handle, "verified_wasm_store_get_global")?,
+                store_memory_len: load_sym(handle, "verified_wasm_store_memory_len")?,
+                store_read_memory: load_sym(handle, "verified_wasm_store_read_memory")?,
+                store_write_memory: load_sym(handle, "verified_wasm_store_write_memory")?,
                 memory_len: load_sym(handle, "verified_wasm_memory_len")?,
                 read_memory: load_sym(handle, "verified_wasm_read_memory")?,
                 write_memory: load_sym(handle, "verified_wasm_write_memory")?,

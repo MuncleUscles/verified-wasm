@@ -73,6 +73,7 @@ pub unsafe extern "C" fn getrandom(
 enum EngineKind {
     VerifiedJit,
     VerifiedInterp,
+    #[cfg(feature = "bench-engines")]
     Wasmi,
     #[cfg(feature = "bench-engines")]
     WasmtimeWinch,
@@ -85,6 +86,7 @@ impl EngineKind {
         match raw {
             "verified_jit" | "jit" => Self::VerifiedJit,
             "verified_interp" | "interp" => Self::VerifiedInterp,
+            #[cfg(feature = "bench-engines")]
             "wasmi" => Self::Wasmi,
             #[cfg(feature = "bench-engines")]
             "wasmtime_winch" | "winch" => Self::WasmtimeWinch,
@@ -100,6 +102,7 @@ impl EngineKind {
         match self {
             Self::VerifiedJit => "verified_jit",
             Self::VerifiedInterp => "verified_interp",
+            #[cfg(feature = "bench-engines")]
             Self::Wasmi => "wasmi",
             #[cfg(feature = "bench-engines")]
             Self::WasmtimeWinch => "wasmtime_winch",
@@ -592,6 +595,7 @@ impl PreparedVerifiedModule {
     }
 }
 
+#[cfg(feature = "bench-engines")]
 fn build_wasmi_bench_engine() -> wasmi::Engine {
     let mut cfg = wasmi::Config::default();
     cfg.consume_fuel(true);
@@ -677,6 +681,7 @@ fn prepare_workload_runner(slug: &str, engine: EngineKind, base_salt: u64) -> Pr
                         post_check: None,
                     }
                 }
+                #[cfg(feature = "bench-engines")]
                 EngineKind::Wasmi => {
                     let w_eng = build_wasmi_bench_engine();
                     let w_mod = wasmi::Module::new(&w_eng, &wasm).unwrap();
@@ -785,6 +790,7 @@ fn prepare_workload_runner(slug: &str, engine: EngineKind, base_salt: u64) -> Pr
                         post_check: None,
                     }
                 }
+                #[cfg(feature = "bench-engines")]
                 EngineKind::Wasmi => {
                     let w_eng = build_wasmi_bench_engine();
                     let w_mod = wasmi::Module::new(&w_eng, &wasm).unwrap();
@@ -893,6 +899,7 @@ fn prepare_workload_runner(slug: &str, engine: EngineKind, base_salt: u64) -> Pr
                         post_check: None,
                     }
                 }
+                #[cfg(feature = "bench-engines")]
                 EngineKind::Wasmi => {
                     let w_eng = build_wasmi_bench_engine();
                     let w_mod = wasmi::Module::new(&w_eng, &wasm).unwrap();
@@ -1027,6 +1034,7 @@ fn prepare_workload_runner(slug: &str, engine: EngineKind, base_salt: u64) -> Pr
                         post_check: None,
                     }
                 }
+                #[cfg(feature = "bench-engines")]
                 EngineKind::Wasmi => {
                     let w_eng = build_wasmi_bench_engine();
                     let w_mod = wasmi::Module::new(&w_eng, &wasm).unwrap();
@@ -1174,6 +1182,7 @@ fn prepare_workload_runner(slug: &str, engine: EngineKind, base_salt: u64) -> Pr
                         post_check: None,
                     }
                 }
+                #[cfg(feature = "bench-engines")]
                 EngineKind::Wasmi => {
                     let w_eng = build_wasmi_bench_engine();
                     let m_sort = wasmi::Module::new(&w_eng, &sort_wasm).unwrap();
@@ -1334,6 +1343,7 @@ fn prepare_workload_runner(slug: &str, engine: EngineKind, base_salt: u64) -> Pr
                         post_check: None,
                     }
                 }
+                #[cfg(feature = "bench-engines")]
                 EngineKind::Wasmi => {
                     let w_eng = build_wasmi_bench_engine();
                     let w_mod = wasmi::Module::new(&w_eng, &wasm).unwrap();
@@ -1477,6 +1487,7 @@ fn prepare_workload_runner(slug: &str, engine: EngineKind, base_salt: u64) -> Pr
                         post_check: None,
                     }
                 }
+                #[cfg(feature = "bench-engines")]
                 EngineKind::Wasmi => {
                     let w_eng = build_wasmi_bench_engine();
                     let w_mod = wasmi::Module::new(&w_eng, &simd_wasm).unwrap();
@@ -1685,6 +1696,7 @@ fn prepare_workload_runner(slug: &str, engine: EngineKind, base_salt: u64) -> Pr
                         post_check: Some(post),
                     }
                 }
+                #[cfg(feature = "bench-engines")]
                 EngineKind::Wasmi => {
                     let w_eng = build_wasmi_bench_engine();
                     let linker = wasmi::Linker::<()>::new(&w_eng);
@@ -1794,6 +1806,7 @@ fn prepare_workload_runner(slug: &str, engine: EngineKind, base_salt: u64) -> Pr
                         post_check: None,
                     }
                 }
+                #[cfg(feature = "bench-engines")]
                 EngineKind::Wasmi => {
                     let w_eng = build_wasmi_bench_engine();
                     let w_mod = wasmi::Module::new(&w_eng, &wasm).unwrap();

@@ -1,12 +1,8 @@
-//! Ship-of-Theseus Executable Spine (`UNVERIFIED_STUB` Registry).
+//! Epoch-2 Open Socket Diagnostic Registry.
 //!
-//! All 180 sockets in `bricks/manifest.json` map onto a concrete runtime execution path today:
-//! - 4 of 180 sockets (`2.2%`) are functionally proved in Rattle + AnTT (`s1-leb128-u32`,
-//!   `s2-fuel-meter`, `s2-mem-ea-guard`, `s3-x86-reg-modrm`), alongside 108 unproved Rattle seed
-//!   sockets compiled into `libverified_wasm.so` and 12 Stage-4 speed ratchets.
-//! - The remaining 56 of 164 open `UNVERIFIED_STUB` sockets route to `wasmi 0.45` ONLY when
-//!   `Config::ship_of_theseus_stubs == true` (`Config::theseus_with_wasmi_fallback()`), tagging
-//!   `ExecReceipt::unverified_stub_socket` with the exact `socket::s*` ID.
+//! Maps diagnostic open-socket status codes to their canonical `socket::s*` IDs in
+//! `bricks/manifest.json`. All W3C WebAssembly Core 2.0 execution runs 100% natively
+//! inside `libverified_wasm.so` (Rattle + x86-64 JIT) with zero external Wasm engine.
 
 pub fn stub_code_to_socket_id(stub_id: u16) -> &'static str {
     match stub_id {

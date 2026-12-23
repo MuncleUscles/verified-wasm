@@ -1,0 +1,458 @@
+//! Epoch-2 Full W3C WebAssembly Core 2.0 Native Rattle IR & Store Types.
+//!
+//! Open Epoch-2 implementation sockets (`OPEN_IMPL`):
+//!   - `socket::s1-core20-reftype-valtype`
+//!   - `socket::s1-core20-multivalue-blocktype`
+//!   - `socket::s1-core20-import-linking-sigs`
+//!   - `socket::s2-core20-store-instances`
+
+use crate::simd_vec::{SimdOp, Vec128};
+use crate::types::{
+    DecodeErr, EngineConfig, ExportKind, FloatBinKind, FloatRelKind, FloatUnKind, IntBinKind,
+    IntRelKind, IntUnKind, MemLimits, MemLoadKind, MemStoreKind, SignExtKind, TrapCode,
+};
+use crate::word_convert::FloatCast;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum C20ValType {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+    FuncRef,
+    ExternRef,
+}
+
+impl C20ValType {
+    #[inline]
+    pub fn slot_width(self) -> u32 {
+        match self {
+            C20ValType::V128 => 2,
+            _ => 1,
+        }
+    }
+
+    #[inline]
+    pub fn is_num_or_vec(self) -> bool {
+        match self {
+            C20ValType::FuncRef | C20ValType::ExternRef => false,
+            _ => true,
+        }
+    }
+
+    #[inline]
+    pub fn is_ref(self) -> bool {
+        match self {
+            C20ValType::FuncRef | C20ValType::ExternRef => true,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn to_abi_tag(self) -> u32 {
+        match self {
+            C20ValType::I32 => 0,
+            C20ValType::I64 => 1,
+            C20ValType::F32 => 2,
+            C20ValType::F64 => 3,
+            C20ValType::V128 => 4,
+            C20ValType::FuncRef => 5,
+            C20ValType::ExternRef => 6,
+        }
+    }
+
+    #[inline]
+    pub fn from_abi_tag(tag: u32) -> Option<C20ValType> {
+        match tag {
+            0 => Some(C20ValType::I32),
+            1 => Some(C20ValType::I64),
+            2 => Some(C20ValType::F32),
+            3 => Some(C20ValType::F64),
+            4 => Some(C20ValType::V128),
+            5 => Some(C20ValType::FuncRef),
+            6 => Some(C20ValType::ExternRef),
+            _ => None,
+        }
+    }
+}
+
+pub fn slots_for_types(tys: &[C20ValType]) -> u32 {
+    let mut sum: u32 = 0;
+    let mut i: usize = 0;
+    while i < tys.len() {
+        sum = sum.saturating_add(tys[i].slot_width());
+        i += 1;
+    }
+    sum
+}
+
+#[derive(Clone, Drop)]
+pub struct C20FuncType {
+    pub params: Vec<C20ValType>,
+    pub results: Vec<C20ValType>,
+    pub param_slots: u32,
+    pub result_slots: u32,
+}
+
+impl C20FuncType {
+    pub fn eq_sig(&self, other: &C20FuncType) -> bool {
+        if self.params.len() != other.params.len() || self.results.len() != other.results.len() {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.params.len() {
+            if self.params[i] != other.params[i] {
+                return false;
+            }
+            i += 1;
+        }
+        let mut j: usize = 0;
+        while j < self.results.len() {
+            if self.results[j] != other.results[j] {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct C20TableType {
+    pub elem_type: C20ValType,
+    pub min: u32,
+    pub max: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct C20GlobalType {
+    pub val_type: C20ValType,
+    pub mutable: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum C20ImportDesc {
+    Func(u32),
+    Table(C20TableType),
+    Mem(MemLimits),
+    Global(C20GlobalType),
+}
+
+#[derive(Clone, Drop)]
+pub struct C20Import {
+    pub module_name: Vec<u8>,
+    pub field_name: Vec<u8>,
+    pub desc: C20ImportDesc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum C20ConstInstr {
+    I32Const(u32),
+    I64Const(u64),
+    F32Const(u32),
+    F64Const(u64),
+    V128Const(u64, u64),
+    RefNull(C20ValType),
+    RefFunc(u32),
+    GlobalGet(u32),
+}
+
+#[derive(Clone, Drop)]
+pub struct C20GlobalDecl {
+    pub ty: C20GlobalType,
+    pub init: Vec<C20ConstInstr>,
+}
+
+#[derive(Clone, Drop)]
+pub enum C20ElemMode {
+    Passive,
+    Declarative,
+    Active {
+        table_idx: u32,
+        offset_expr: Vec<C20ConstInstr>,
+    },
+}
+
+#[derive(Clone, Drop)]
+pub struct C20ElemSeg {
+    pub elem_type: C20ValType,
+    pub mode: C20ElemMode,
+    pub items: Vec<Vec<C20ConstInstr>>,
+}
+
+#[derive(Clone, Drop)]
+pub enum C20DataMode {
+    Passive,
+    Active {
+        mem_idx: u32,
+        offset_expr: Vec<C20ConstInstr>,
+    },
+}
+
+#[derive(Clone, Drop)]
+pub struct C20DataSeg {
+    pub mode: C20DataMode,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Drop)]
+pub struct C20Export {
+    pub name: Vec<u8>,
+    pub kind: ExportKind,
+    pub index: u32,
+}
+
+/// Flat pre-validated W3C WebAssembly Core 2.0 instruction over 64-bit value slots
+/// (`v128` occupies 2 consecutive `u64` slots `[lo, hi]`; all scalar and reference types occupy 1 `u64` slot).
+#[derive(Clone, Copy)]
+pub enum C20Op {
+    Unreachable,
+    Nop,
+    DropSlots(u8),
+    SelectSlots(u8),
+    I32Const(u32),
+    I64Const(u64),
+    F32Const(u32),
+    F64Const(u64),
+    I32Eqz,
+    I64Eqz,
+    I32Un(IntUnKind),
+    I64Un(IntUnKind),
+    I32Bin(IntBinKind),
+    I64Bin(IntBinKind),
+    I32Rel(IntRelKind),
+    I64Rel(IntRelKind),
+    I32WrapI64,
+    I64ExtendI32S,
+    I64ExtendI32U,
+    SignExtend(SignExtKind),
+    LocalGetSlot { slot: u32, wide: bool },
+    LocalSetSlot { slot: u32, wide: bool },
+    LocalTeeSlot { slot: u32, wide: bool },
+    GlobalGet { idx: u32, wide: bool },
+    GlobalSet { idx: u32, wide: bool },
+    MemLoad { kind: MemLoadKind, offset: u32 },
+    MemStore { kind: MemStoreKind, offset: u32 },
+    MemorySize,
+    MemoryGrow,
+    MemoryCopy,
+    MemoryFill,
+    MemoryInit(u32),
+    DataDrop(u32),
+    RefNull,
+    RefIsNull,
+    RefFunc(u32),
+    TableGet(u32),
+    TableSet(u32),
+    TableSize(u32),
+    TableGrow(u32),
+    TableFill(u32),
+    TableCopy { dst: u32, src: u32 },
+    TableInit { table_idx: u32, elem_idx: u32 },
+    ElemDrop(u32),
+    Block { param_slots: u16, result_slots: u16, base_slot: u32, end_pc: u32 },
+    Loop { param_slots: u16, result_slots: u16, base_slot: u32, start_pc: u32, end_pc: u32 },
+    If { param_slots: u16, result_slots: u16, base_slot: u32, false_pc: u32, end_pc: u32 },
+    ElseJump { end_pc: u32 },
+    End,
+    Br { depth: u32, target_pc: u32, target_base_slot: u32, arity_slots: u16 },
+    BrIf { depth: u32, target_pc: u32, target_base_slot: u32, arity_slots: u16 },
+    BrTable { first: u32, count: u32 },
+    Return { arity_slots: u16 },
+    Call { func_idx: u32 },
+    CallIndirect { type_idx: u32, table_idx: u32 },
+    F32Abs,
+    F32Neg,
+    F32Copysign,
+    F64Abs,
+    F64Neg,
+    F64Copysign,
+    FloatUn(FloatUnKind),
+    FloatBin(FloatBinKind),
+    FloatConvert(FloatCast),
+    Simd(SimdOp),
+}
+
+#[derive(Clone, Drop)]
+pub struct C20Func {
+    pub type_idx: u32,
+    pub param_types: Vec<C20ValType>,
+    pub local_types: Vec<C20ValType>,
+    pub local_slot_offsets: Vec<u32>,
+    pub param_slots: u32,
+    pub total_local_slots: u32,
+    pub result_slots: u32,
+    pub max_stack_slots: u32,
+    pub ops: Vec<C20Op>,
+    pub br_targets: Vec<u32>,
+}
+
+#[derive(Clone, Drop)]
+pub struct C20Module {
+    pub config: EngineConfig,
+    pub types: Vec<C20FuncType>,
+    pub canonical_type_ids: Vec<u32>,
+    pub imports: Vec<C20Import>,
+    pub num_imported_funcs: usize,
+    pub num_imported_tables: usize,
+    pub num_imported_mems: usize,
+    pub num_imported_globals: usize,
+    /// Type indices for ALL functions (`0..num_imported_funcs` followed by defined functions).
+    pub all_func_type_indices: Vec<u32>,
+    /// All tables (`0..num_imported_tables` followed by defined tables).
+    pub all_tables: Vec<C20TableType>,
+    /// All memories (`0..num_imported_mems` followed by defined memory; length <= 1 in Core 2.0).
+    pub all_memories: Vec<MemLimits>,
+    /// All global types (`0..num_imported_globals` followed by defined globals).
+    pub all_global_types: Vec<C20GlobalType>,
+    /// Defined globals only (length = `all_global_types.len() - num_imported_globals`).
+    pub defined_globals: Vec<C20GlobalDecl>,
+    pub exports: Vec<C20Export>,
+    pub start: Option<u32>,
+    pub elems: Vec<C20ElemSeg>,
+    pub datas: Vec<C20DataSeg>,
+    pub data_count: Option<u32>,
+    /// Defined functions only (length = `all_func_type_indices.len() - num_imported_funcs`).
+    pub defined_funcs: Vec<C20Func>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum C20Val {
+    I32(u32),
+    I64(u64),
+    F32(u32),
+    F64(u64),
+    V128(u64, u64),
+    FuncRef(Option<u32>),
+    ExternRef(Option<u32>),
+}
+
+impl C20Val {
+    pub fn val_type(self) -> C20ValType {
+        match self {
+            C20Val::I32(_) => C20ValType::I32,
+            C20Val::I64(_) => C20ValType::I64,
+            C20Val::F32(_) => C20ValType::F32,
+            C20Val::F64(_) => C20ValType::F64,
+            C20Val::V128(_, _) => C20ValType::V128,
+            C20Val::FuncRef(_) => C20ValType::FuncRef,
+            C20Val::ExternRef(_) => C20ValType::ExternRef,
+        }
+    }
+
+    pub fn push_slots(self, out: &mut Vec<u64>) {
+        match self {
+            C20Val::I32(v) => out.push(v as u64),
+            C20Val::I64(v) => out.push(v),
+            C20Val::F32(v) => out.push(v as u64),
+            C20Val::F64(v) => out.push(v),
+            C20Val::V128(lo, hi) => {
+                out.push(lo);
+                out.push(hi);
+            }
+            C20Val::FuncRef(None) => out.push(0),
+            C20Val::FuncRef(Some(addr)) => out.push((addr as u64) + 1),
+            C20Val::ExternRef(None) => out.push(0),
+            C20Val::ExternRef(Some(id)) => out.push((id as u64) + 1),
+        }
+    }
+
+    pub fn read_slots(ty: C20ValType, slots: &[u64], pos: usize) -> Option<(C20Val, usize)> {
+        match ty {
+            C20ValType::I32 => {
+                let v = c20_get_copy(slots, pos)?;
+                Some((C20Val::I32((v & 0xFFFF_FFFF) as u32), pos.saturating_add(1)))
+            }
+            C20ValType::I64 => {
+                let v = c20_get_copy(slots, pos)?;
+                Some((C20Val::I64(v), pos.saturating_add(1)))
+            }
+            C20ValType::F32 => {
+                let v = c20_get_copy(slots, pos)?;
+                Some((C20Val::F32((v & 0xFFFF_FFFF) as u32), pos.saturating_add(1)))
+            }
+            C20ValType::F64 => {
+                let v = c20_get_copy(slots, pos)?;
+                Some((C20Val::F64(v), pos.saturating_add(1)))
+            }
+            C20ValType::V128 => {
+                let p1 = pos.checked_add(1)?;
+                let lo = c20_get_copy(slots, pos)?;
+                let hi = c20_get_copy(slots, p1)?;
+                Some((C20Val::V128(lo, hi), p1.saturating_add(1)))
+            }
+            C20ValType::FuncRef => {
+                let raw = c20_get_copy(slots, pos)?;
+                let next = pos.saturating_add(1);
+                if raw == 0 {
+                    Some((C20Val::FuncRef(None), next))
+                } else {
+                    Some((C20Val::FuncRef(Some(((raw - 1) & 0xFFFF_FFFF) as u32)), next))
+                }
+            }
+            C20ValType::ExternRef => {
+                let raw = c20_get_copy(slots, pos)?;
+                let next = pos.saturating_add(1);
+                if raw == 0 {
+                    Some((C20Val::ExternRef(None), next))
+                } else {
+                    Some((C20Val::ExternRef(Some(((raw - 1) & 0xFFFF_FFFF) as u32)), next))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct C20ExecReceipt {
+    pub trap: TrapCode,
+    pub values: Vec<C20Val>,
+    pub fuel_remaining: u64,
+    pub fuel_consumed: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum C20LinkErr {
+    UnknownImport,
+    IncompatibleImportType,
+    Trap(TrapCode),
+}
+
+pub fn dummy_vec128_zero() -> Vec128 {
+    Vec128 { lo: 0, hi: 0 }
+}
+
+pub fn dummy_decode_err_code(e: DecodeErr) -> i32 {
+    e.to_code()
+}
+
+#[inline]
+pub fn c20_to_u32(n: usize) -> u32 {
+    (n & 0xFFFF_FFFF) as u32
+}
+
+#[inline]
+pub fn c20_get_copy<T: Copy>(s: &[T], idx: usize) -> Option<T> {
+    if idx < s.len() { Some(s[idx]) } else { None }
+}
+
+#[inline]
+pub fn c20_set_copy<T: Copy>(s: &mut [T], idx: usize, val: T) -> bool {
+    if idx < s.len() {
+        s[idx] = val;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+pub fn c20_get_ref<T>(s: &[T], idx: usize) -> Option<&T> {
+    if idx < s.len() { Some(&s[idx]) } else { None }
+}
+
+#[inline]
+pub fn c20_get_mut<T>(s: &mut [T], idx: usize) -> Option<&mut T> {
+    if idx < s.len() { Some(&mut s[idx]) } else { None }
+}

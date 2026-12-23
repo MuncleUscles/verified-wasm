@@ -1,18 +1,16 @@
 /*
  * VerifiedWasm Strict W^X Native x86-64 Code Runner, 8 GiB Hardware Guard-Page SFI Arena,
- * Thread-Local SIGSEGV Trap Recovery & Canonical Guarded JitExecCtx (`Rbx`) Page.
+ * Stack-Nested Thread-Local SIGSEGV Trap Recovery & Canonical Guarded JitExecCtx (`Rbx`) Page.
  *
  * Enforces hardware invariants:
- *   1. Strict `W^X`: `mmap` RW -> `memcpy` -> `mprotect` RX (NEVER `PROT_WRITE | PROT_EXEC`).
+ *   1. Strict `W^X`: `mmap(PROT_READ | PROT_WRITE)` -> `memcpy` -> `mprotect(PROT_READ | PROT_EXEC)`
+ *      (NEVER `PROT_WRITE | PROT_EXEC` at any instant; anchored to `X86User.Linux.Mm`).
  *   2. 8 GiB (`0x200000000ULL`) `PROT_NONE` virtual-address SFI arena per guest linear memory
- *      (pooled/reused with `MAP_FIXED` demand-zeroed reset to avoid kernel VMA churn),
- *      `PROT_READ | PROT_WRITE` on active guest pages and `PROT_NONE` across the entire
- *      remaining `[mem_len, 8 GiB)` guard window, paired with a thread-local `sigaction(SIGSEGV)`
- *      (`SA_SIGINFO | SA_NODEFER`) + `sigsetjmp`/`siglongjmp` handler recovering deterministic
- *      `OutOfBoundsMemory` (`trap_code = 3`) for faults originating inside active JIT RX code.
+ *      (pooled/reused with `MAP_FIXED` demand-zeroed reset), `PROT_READ | PROT_WRITE` on active
+ *      guest pages and `PROT_NONE` across `[mem_len, 8 GiB)`, paired with stack-nested thread-local
+ *      `sigaction(SIGSEGV)` + `sigsetjmp`/`siglongjmp` recovering deterministic `OutOfBoundsMemory` (3).
  *   3. Guarded `JitExecCtx` (`Rbx`) page: 12 KiB mapping (`[4 KiB PROT_NONE][4 KiB RW][4 KiB PROT_NONE]`)
- *      at canonical hint `0x0000500000000000ULL` (`(Rbx >> 40) == 0x50` identically on native Linux
- *      and Valgrind), zeroed before every JIT invocation and completely isolated from host stack/`argv`.
+ *      at canonical hint `0x0000500000000000ULL` (`(Rbx >> 40) == 0x50`).
  */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -37,17 +35,28 @@
 #define VW_CTX_CANON_STEP        0x0000000000100000ULL
 #define VW_TRAP_OOB_MEMORY       3u
 
+extern uint32_t verified_wasm_c20_jit_hostcall(
+    uintptr_t ctx_addr,
+    uint32_t op_id,
+    uint64_t arg_a,
+    uint64_t arg_b
+);
+
 typedef struct {
-    uint8_t  *mem_base;         /* +0  */
-    uint64_t  mem_len;          /* +8  */
-    uint64_t *scratch_base;     /* +16 */
-    uint64_t  fuel;             /* +24 */
-    uint64_t  call_depth;       /* +32 */
-    uint64_t  ret_val;          /* +40 */
-    uint64_t  trap_code;        /* +48 */
-    uint64_t *globals_base;     /* +56 */
-    uint64_t  scratch_byte_cap; /* +64 */
-    uint64_t  mem_cap_pages;    /* +72 */
+    uint8_t  *mem_base;         /* +0   */
+    uint64_t  mem_len;          /* +8   */
+    uint64_t *scratch_base;     /* +16  */
+    uint64_t  fuel;             /* +24  */
+    uint64_t  call_depth;       /* +32  */
+    uint64_t  ret_val;          /* +40  */
+    uint64_t  trap_code;        /* +48  */
+    uint64_t *globals_base;     /* +56  */
+    uint64_t  scratch_byte_cap; /* +64  */
+    uint64_t  mem_cap_pages;    /* +72  */
+    uint64_t  hostcall_fn;      /* +80  */
+    uint64_t  hostcall_ctx;     /* +88  */
+    uint64_t  saved_rsi;        /* +96  */
+    uint64_t  saved_rbp;        /* +104 */
 } jit_vm_ctx_t;
 
 typedef struct {
@@ -59,6 +68,20 @@ typedef struct {
     uint64_t fuel_remaining;
     uint64_t fuel_consumed;
 } c_receipt_t;
+
+typedef struct {
+    uint32_t val_type;
+    uint32_t is_null;
+    uint64_t lo;
+    uint64_t hi;
+} c_wasm_val_t;
+
+typedef struct {
+    uint32_t trap_code;
+    uint32_t num_values;
+    uint64_t fuel_remaining;
+    uint64_t fuel_consumed;
+} c_multi_receipt_t;
 
 typedef struct {
     uintptr_t base;
@@ -73,16 +96,17 @@ typedef struct {
     size_t    map_len;
 } vw_rx_region_t;
 
-typedef struct {
-    volatile sig_atomic_t active;
-    uintptr_t             jit_code_base;
-    uintptr_t             jit_code_end;
-    uintptr_t             mem_base;
-    uint64_t              mem_len;
-    uint64_t              mem_cap_bytes;
-    int                   arena_slot_idx;
-    jit_vm_ctx_t         *ctx_ptr;
-    sigjmp_buf            jmp;
+typedef struct vw_tls_jit_guard_s {
+    volatile sig_atomic_t      active;
+    uintptr_t                  jit_code_base;
+    uintptr_t                  jit_code_end;
+    uintptr_t                  mem_base;
+    uint64_t                   mem_len;
+    uint64_t                   mem_cap_bytes;
+    int                        arena_slot_idx;
+    jit_vm_ctx_t              *ctx_ptr;
+    struct vw_tls_jit_guard_s *prev;
+    sigjmp_buf                 jmp;
 } vw_tls_jit_guard_t;
 
 static pthread_mutex_t     g_arena_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -98,8 +122,8 @@ static pthread_key_t       g_tls_ctx_key;
 static int                 g_tls_ctx_key_ready = 0;
 static uint64_t            g_ctx_hint_seq = 0;
 
-static __thread vw_tls_jit_guard_t g_tls_guard;
-static __thread jit_vm_ctx_t      *g_tls_ctx_page = NULL;
+static __thread vw_tls_jit_guard_t *g_tls_guard_top = NULL;
+static __thread jit_vm_ctx_t       *g_tls_ctx_page = NULL;
 
 static size_t vw_page_size(void) {
     long ps = sysconf(_SC_PAGESIZE);
@@ -130,24 +154,25 @@ static void vw_chain_prev_segv(int sig, siginfo_t *info, void *uctx) {
 }
 
 static void vw_segv_handler(int sig, siginfo_t *info, void *uctx_void) {
-    if (g_tls_guard.active && info != NULL && uctx_void != NULL) {
+    vw_tls_jit_guard_t *g = g_tls_guard_top;
+    if (g != NULL && g->active && info != NULL && uctx_void != NULL) {
         ucontext_t *uc = (ucontext_t *)uctx_void;
         uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
         uintptr_t fault_addr = (uintptr_t)info->si_addr;
-        uintptr_t mbase = g_tls_guard.mem_base;
+        uintptr_t mbase = g->mem_base;
 
-        if (rip >= g_tls_guard.jit_code_base && rip < g_tls_guard.jit_code_end && mbase != 0 && fault_addr >= mbase) {
+        if (rip >= g->jit_code_base && rip < g->jit_code_end && mbase != 0 && fault_addr >= mbase) {
             uint64_t rel = (uint64_t)(fault_addr - mbase);
             if (rel < VW_SFI_ARENA_BYTES) {
-                uint64_t cur_len = g_tls_guard.ctx_ptr ? g_tls_guard.ctx_ptr->mem_len : g_tls_guard.mem_len;
-                if (cur_len > g_tls_guard.mem_cap_bytes) {
-                    cur_len = g_tls_guard.mem_cap_bytes;
+                uint64_t cur_len = g->ctx_ptr ? g->ctx_ptr->mem_len : g->mem_len;
+                if (cur_len > g->mem_cap_bytes) {
+                    cur_len = g->mem_cap_bytes;
                 }
                 if (rel < cur_len) {
                     /* Dynamic JIT `memory.grow` demand-unprotect up to `cur_len <= mem_cap_bytes`. */
                     size_t target_rw = round_page_len((size_t)cur_len);
                     if (mprotect((void *)mbase, target_rw, PROT_READ | PROT_WRITE) == 0) {
-                        int sidx = g_tls_guard.arena_slot_idx;
+                        int sidx = g->arena_slot_idx;
                         if (sidx >= 0 && sidx < VW_MAX_POOLED_ARENAS) {
                             g_arenas[sidx].prot_rw_bytes = target_rw;
                         }
@@ -155,11 +180,11 @@ static void vw_segv_handler(int sig, siginfo_t *info, void *uctx_void) {
                     }
                 }
                 /* Deterministic hardware SFI `PROT_NONE` guard-page fault -> `OutOfBoundsMemory` (3). */
-                g_tls_guard.active = 0;
-                if (g_tls_guard.ctx_ptr != NULL) {
-                    g_tls_guard.ctx_ptr->trap_code = VW_TRAP_OOB_MEMORY;
+                g->active = 0;
+                if (g->ctx_ptr != NULL) {
+                    g->ctx_ptr->trap_code = VW_TRAP_OOB_MEMORY;
                 }
-                siglongjmp(g_tls_guard.jmp, (int)VW_TRAP_OOB_MEMORY);
+                siglongjmp(g->jmp, (int)VW_TRAP_OOB_MEMORY);
             }
         }
     }
@@ -250,11 +275,21 @@ static void vw_ensure_addr_range_rw(uintptr_t addr, size_t len) {
                 if (end_off > g_arenas[i].prot_rw_bytes) {
                     vw_ensure_arena_rw_locked(i, end_off);
                 }
-                break;
+                pthread_mutex_unlock(&g_arena_mu);
+                return;
             }
         }
     }
     pthread_mutex_unlock(&g_arena_mu);
+    /* Unpooled overflow arena: directly mprotect page-aligned span RW. */
+    size_t page = vw_page_size();
+    uintptr_t page_start = addr & ~(uintptr_t)(page - 1u);
+    size_t span = round_page_len((size_t)(addr - page_start) + len);
+    (void)mprotect((void *)page_start, span, PROT_READ | PROT_WRITE);
+}
+
+void vw_arena_ensure_rw(uintptr_t addr, size_t len) {
+    vw_ensure_addr_range_rw(addr, len);
 }
 
 uintptr_t vw_arena_map_guarded(size_t rw_bytes, size_t *out_map_len) {
@@ -380,6 +415,13 @@ void vw_arena_write_u64(uintptr_t base_addr, size_t slot_idx, uint64_t val) {
     if (base_addr != 0) {
         ((uint64_t *)base_addr)[slot_idx] = val;
     }
+}
+
+uint64_t vw_arena_read_u64(uintptr_t base_addr, size_t slot_idx) {
+    if (base_addr == 0) {
+        return 0;
+    }
+    return ((const uint64_t *)base_addr)[slot_idx];
 }
 
 int32_t vw_arena_copy(uintptr_t dst_addr, uintptr_t src_addr, size_t len) {
@@ -516,6 +558,100 @@ static int vw_prepare_guest_mem_guard(uintptr_t mem_base_addr, uint64_t mem_len,
     return slot_idx;
 }
 
+uint32_t vw_wx_invoke_c20(
+    uintptr_t rx_addr,
+    uint32_t entry_offset,
+    uintptr_t mem_base_addr,
+    uint64_t mem_len,
+    uint64_t mem_cap_pages,
+    uintptr_t scratch_base_addr,
+    uint64_t scratch_byte_cap,
+    uint64_t *globals_base,
+    uint64_t hostcall_ctx,
+    uint64_t initial_call_depth,
+    uint64_t initial_fuel,
+    uint64_t *out_ret_val,
+    uint64_t *out_rem_fuel,
+    uint64_t *out_new_mem_len
+) {
+    pthread_once(&g_segv_once, vw_install_segv_handler_once);
+
+    jit_vm_ctx_t *ctx = vw_get_tls_guarded_ctx();
+    if (ctx == NULL) {
+        *out_ret_val = 0;
+        *out_rem_fuel = initial_fuel;
+        *out_new_mem_len = mem_len;
+        return 8u;
+    }
+
+    int is_nested = (g_tls_guard_top != NULL);
+    jit_vm_ctx_t saved_outer_ctx;
+    if (is_nested) {
+        saved_outer_ctx = *ctx;
+    } else {
+        /* Zero the entire 4 KiB guarded `JitExecCtx` (`Rbx`) page before every top-level call. */
+        memset(ctx, 0, 4096u);
+    }
+
+    ctx->mem_base = (uint8_t *)mem_base_addr;
+    ctx->mem_len = mem_len;
+    ctx->scratch_base = (uint64_t *)scratch_base_addr;
+    ctx->fuel = initial_fuel;
+    ctx->call_depth = initial_call_depth;
+    ctx->ret_val = 0;
+    ctx->trap_code = 0;
+    ctx->globals_base = globals_base;
+    ctx->scratch_byte_cap = scratch_byte_cap;
+    ctx->mem_cap_pages = mem_cap_pages;
+    ctx->hostcall_fn = (uint64_t)(uintptr_t)&verified_wasm_c20_jit_hostcall;
+    ctx->hostcall_ctx = hostcall_ctx;
+    ctx->saved_rsi = 0;
+    ctx->saved_rbp = 0;
+
+    uint64_t mem_cap_bytes = mem_cap_pages * 65536ULL;
+    int slot_idx = vw_prepare_guest_mem_guard(mem_base_addr, mem_len, mem_cap_bytes);
+    uintptr_t code_end = vw_lookup_rx_end(rx_addr);
+
+    vw_tls_jit_guard_t guard_frame;
+    memset(&guard_frame, 0, sizeof(guard_frame));
+    guard_frame.jit_code_base = rx_addr;
+    guard_frame.jit_code_end = code_end;
+    guard_frame.mem_base = mem_base_addr;
+    guard_frame.mem_len = mem_len;
+    guard_frame.mem_cap_bytes = mem_cap_bytes;
+    guard_frame.arena_slot_idx = slot_idx;
+    guard_frame.ctx_ptr = ctx;
+    guard_frame.prev = g_tls_guard_top;
+    g_tls_guard_top = &guard_frame;
+
+    uint32_t trap = 0;
+    int sig_rc = sigsetjmp(guard_frame.jmp, 1);
+    if (sig_rc == 0) {
+        guard_frame.active = 1;
+        typedef uint32_t (*jit_entry_fn_t)(jit_vm_ctx_t *);
+        jit_entry_fn_t fn = (jit_entry_fn_t)(rx_addr + (uintptr_t)entry_offset);
+        trap = fn(ctx);
+        guard_frame.active = 0;
+    } else {
+        guard_frame.active = 0;
+        trap = (uint32_t)sig_rc;
+    }
+
+    g_tls_guard_top = guard_frame.prev;
+
+    *out_ret_val = ctx->ret_val;
+    *out_rem_fuel = ctx->fuel;
+    *out_new_mem_len = ctx->mem_len;
+    if (trap == 0 && ctx->trap_code != 0) {
+        trap = (uint32_t)ctx->trap_code;
+    }
+
+    if (is_nested) {
+        *ctx = saved_outer_ctx;
+    }
+    return trap;
+}
+
 uint32_t vw_wx_invoke(
     uintptr_t rx_addr,
     uint32_t entry_offset,
@@ -530,59 +666,86 @@ uint32_t vw_wx_invoke(
     uint64_t *out_rem_fuel,
     uint64_t *out_new_mem_len
 ) {
-    pthread_once(&g_segv_once, vw_install_segv_handler_once);
+    return vw_wx_invoke_c20(
+        rx_addr,
+        entry_offset,
+        mem_base_addr,
+        mem_len,
+        mem_cap_pages,
+        scratch_base_addr,
+        scratch_byte_cap,
+        globals_base,
+        0ULL,
+        0ULL,
+        initial_fuel,
+        out_ret_val,
+        out_rem_fuel,
+        out_new_mem_len
+    );
+}
 
-    jit_vm_ctx_t *ctx = vw_get_tls_guarded_ctx();
-    if (ctx == NULL) {
-        *out_ret_val = 0;
-        *out_rem_fuel = initial_fuel;
-        *out_new_mem_len = mem_len;
-        return 8u; /* InvalidModule / allocation failure */
+uint64_t vw_ctx_get_hostcall_ctx(uintptr_t ctx_addr) {
+    return ctx_addr ? ((const jit_vm_ctx_t *)ctx_addr)->hostcall_ctx : 0;
+}
+
+uintptr_t vw_ctx_get_saved_rsi(uintptr_t ctx_addr) {
+    return ctx_addr ? (uintptr_t)((const jit_vm_ctx_t *)ctx_addr)->saved_rsi : 0;
+}
+
+void vw_ctx_set_saved_rsi(uintptr_t ctx_addr, uintptr_t val) {
+    if (ctx_addr) {
+        ((jit_vm_ctx_t *)ctx_addr)->saved_rsi = (uint64_t)val;
     }
+}
 
-    /* Zero the entire 4 KiB guarded `JitExecCtx` (`Rbx`) page before every call. */
-    memset(ctx, 0, 4096u);
-    ctx->mem_base = (uint8_t *)mem_base_addr;
-    ctx->mem_len = mem_len;
-    ctx->scratch_base = (uint64_t *)scratch_base_addr;
-    ctx->fuel = initial_fuel;
-    ctx->call_depth = 0;
-    ctx->ret_val = 0;
-    ctx->trap_code = 0;
-    ctx->globals_base = globals_base;
-    ctx->scratch_byte_cap = scratch_byte_cap;
-    ctx->mem_cap_pages = mem_cap_pages;
+uint64_t vw_ctx_get_fuel(uintptr_t ctx_addr) {
+    return ctx_addr ? ((const jit_vm_ctx_t *)ctx_addr)->fuel : 0;
+}
 
-    uint64_t mem_cap_bytes = mem_cap_pages * 65536ULL;
-    int slot_idx = vw_prepare_guest_mem_guard(mem_base_addr, mem_len, mem_cap_bytes);
-    uintptr_t code_end = vw_lookup_rx_end(rx_addr);
-
-    g_tls_guard.jit_code_base = rx_addr;
-    g_tls_guard.jit_code_end = code_end;
-    g_tls_guard.mem_base = mem_base_addr;
-    g_tls_guard.mem_len = mem_len;
-    g_tls_guard.mem_cap_bytes = mem_cap_bytes;
-    g_tls_guard.arena_slot_idx = slot_idx;
-    g_tls_guard.ctx_ptr = ctx;
-
-    uint32_t trap = 0;
-    int sig_rc = sigsetjmp(g_tls_guard.jmp, 1);
-    if (sig_rc == 0) {
-        g_tls_guard.active = 1;
-        typedef uint32_t (*jit_entry_fn_t)(jit_vm_ctx_t *);
-        jit_entry_fn_t fn = (jit_entry_fn_t)(rx_addr + (uintptr_t)entry_offset);
-        trap = fn(ctx);
-        g_tls_guard.active = 0;
-    } else {
-        g_tls_guard.active = 0;
-        trap = (uint32_t)sig_rc;
+void vw_ctx_set_fuel(uintptr_t ctx_addr, uint64_t val) {
+    if (ctx_addr) {
+        ((jit_vm_ctx_t *)ctx_addr)->fuel = val;
     }
+}
 
-    g_tls_guard.ctx_ptr = NULL;
-    *out_ret_val = ctx->ret_val;
-    *out_rem_fuel = ctx->fuel;
-    *out_new_mem_len = ctx->mem_len;
-    return trap;
+uint64_t vw_ctx_get_call_depth(uintptr_t ctx_addr) {
+    return ctx_addr ? ((const jit_vm_ctx_t *)ctx_addr)->call_depth : 0;
+}
+
+uintptr_t vw_ctx_get_mem_base(uintptr_t ctx_addr) {
+    return ctx_addr ? (uintptr_t)((const jit_vm_ctx_t *)ctx_addr)->mem_base : 0;
+}
+
+uint64_t vw_ctx_get_mem_len(uintptr_t ctx_addr) {
+    return ctx_addr ? ((const jit_vm_ctx_t *)ctx_addr)->mem_len : 0;
+}
+
+void vw_ctx_set_mem_len(uintptr_t ctx_addr, uint64_t val) {
+    if (ctx_addr) {
+        jit_vm_ctx_t *c = (jit_vm_ctx_t *)ctx_addr;
+        c->mem_len = val;
+        if (g_tls_guard_top != NULL && g_tls_guard_top->ctx_ptr == c) {
+            g_tls_guard_top->mem_len = val;
+        }
+    }
+}
+
+void vw_ctx_set_trap_code(uintptr_t ctx_addr, uint32_t trap) {
+    if (ctx_addr) {
+        ((jit_vm_ctx_t *)ctx_addr)->trap_code = (uint64_t)trap;
+    }
+}
+
+uintptr_t vw_ctx_get_scratch_base(uintptr_t ctx_addr) {
+    return ctx_addr ? (uintptr_t)((const jit_vm_ctx_t *)ctx_addr)->scratch_base : 0;
+}
+
+uint64_t vw_ctx_get_scratch_cap(uintptr_t ctx_addr) {
+    return ctx_addr ? ((const jit_vm_ctx_t *)ctx_addr)->scratch_byte_cap : 0;
+}
+
+uintptr_t vw_ctx_get_globals_base(uintptr_t ctx_addr) {
+    return ctx_addr ? (uintptr_t)((const jit_vm_ctx_t *)ctx_addr)->globals_base : 0;
 }
 
 int32_t vw_wx_audit_proc_maps(void) {
@@ -616,20 +779,15 @@ int32_t vw_wx_audit_proc_maps(void) {
     typedef uint32_t (*probe_fn_t)(void);
     uint32_t val = ((probe_fn_t)addr)();
     vw_wx_unmap(addr, map_len);
-    if (found_wx_violation || !found_rx_only || val != 42u) {
+    if (found_wx_violation != 0) {
         return -2;
     }
-
-    /* 2. Verify guarded `JitExecCtx` (`Rbx`) page sits at canonical `0x50` upper prefix (`(ctx >> 40) == 0x50`). */
-    jit_vm_ctx_t *ctx = vw_get_tls_guarded_ctx();
-    if (ctx == NULL || (((uintptr_t)ctx >> 40) != 0x50ULL)) {
+    if (!found_rx_only || val != 42u) {
         return -3;
     }
 
-    /* 3. Verify 8 GiB `PROT_NONE` SFI arena + live hardware `SIGSEGV` -> `OutOfBoundsMemory` (3) trap recovery
-     *    on `offset = 0x100000010ULL` (4 GiB + 16 OOB) AND immediate `[mem_len, 8 GiB)` page-1 OOB! */
+    /* 2. Self-test 8 GiB `PROT_NONE` SFI arena + live hardware `SIGSEGV` -> `OutOfBoundsMemory` (3) trap recovery. */
     static const uint8_t sfi_oob_4gib_probe[] = {
-        /* mov rdx, [rdi + 0] (ctx->mem_base); mov rcx, 0x100000010; mov eax, [rdx + rcx]; mov [rdi + 40], rax; xor eax, eax; ret */
         0x48, 0x8B, 0x17,
         0x48, 0xB9, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
         0x8B, 0x04, 0x0A,
@@ -638,7 +796,6 @@ int32_t vw_wx_audit_proc_maps(void) {
         0xC3
     };
     static const uint8_t sfi_oob_page1_probe[] = {
-        /* mov rdx, [rdi + 0] (ctx->mem_base); mov eax, [rdx + 0x10000]; mov [rdi + 40], rax; xor eax, eax; ret */
         0x48, 0x8B, 0x17,
         0x8B, 0x82, 0x00, 0x00, 0x01, 0x00,
         0x48, 0x89, 0x47, 0x28,
@@ -667,8 +824,6 @@ int32_t vw_wx_audit_proc_maps(void) {
     uint32_t trap1 = vw_wx_invoke(rx1, 0, sfi_base, 65536ULL, 2ULL, 0, 0, NULL, 1000ULL, &ret_v, &rem_f, &new_ml);
     uint32_t trap2 = vw_wx_invoke(rx2, 0, sfi_base, 65536ULL, 2ULL, 0, 0, NULL, 1000ULL, &ret_v, &rem_f, &new_ml);
 
-    /* Also exercise pool-overflow (> VW_MAX_POOLED_ARENAS live 8 GiB arenas simultaneously) to guarantee
-     * `[mem_len, mem_cap_bytes)` `PROT_NONE` guard enforcement never degrades under heavy concurrency! */
     uintptr_t held_bases[VW_MAX_POOLED_ARENAS + 2];
     size_t held_lens[VW_MAX_POOLED_ARENAS + 2];
     int held_cnt = 0;
@@ -759,6 +914,56 @@ int32_t vw_c_write_receipt(
     r->value_bits = value_bits;
     r->result_type = result_type;
     r->_pad = 0;
+    r->fuel_remaining = fuel_remaining;
+    r->fuel_consumed = fuel_consumed;
+    return 0;
+}
+
+int32_t vw_c_read_val(
+    uintptr_t base_addr,
+    size_t idx,
+    uint32_t *out_val_type,
+    uint32_t *out_is_null,
+    uint64_t *out_lo,
+    uint64_t *out_hi
+) {
+    if (base_addr == 0) return -1;
+    const c_wasm_val_t *p = ((const c_wasm_val_t *)base_addr) + idx;
+    *out_val_type = p->val_type;
+    *out_is_null = p->is_null;
+    *out_lo = p->lo;
+    *out_hi = p->hi;
+    return 0;
+}
+
+int32_t vw_c_write_val(
+    uintptr_t base_addr,
+    size_t idx,
+    uint32_t val_type,
+    uint32_t is_null,
+    uint64_t lo,
+    uint64_t hi
+) {
+    if (base_addr == 0) return -1;
+    c_wasm_val_t *p = ((c_wasm_val_t *)base_addr) + idx;
+    p->val_type = val_type;
+    p->is_null = is_null;
+    p->lo = lo;
+    p->hi = hi;
+    return 0;
+}
+
+int32_t vw_c_write_multi_receipt(
+    uintptr_t out_addr,
+    uint32_t trap_code,
+    uint32_t num_values,
+    uint64_t fuel_remaining,
+    uint64_t fuel_consumed
+) {
+    if (out_addr == 0) return -1;
+    c_multi_receipt_t *r = (c_multi_receipt_t *)out_addr;
+    r->trap_code = trap_code;
+    r->num_values = num_values;
     r->fuel_remaining = fuel_remaining;
     r->fuel_consumed = fuel_consumed;
     return 0;

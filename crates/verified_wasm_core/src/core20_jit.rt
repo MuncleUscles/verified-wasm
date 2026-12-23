@@ -1,0 +1,1261 @@
+//! Epoch-2 Full W3C WebAssembly Core 2.0 Single-Pass x86-64 Native `W^X` JIT Compiler.
+//!
+//! Compiles 100% of W3C WebAssembly Core 2.0 (`C20Module`) to native x86-64 machine code:
+//!   - Inline x86-64 codegen for multi-value blocks/loops/ifs/branches/returns/calls,
+//!     1-slot & 2-slot (`v128`) locals and shared globals, `i32`/`i64` ALU/shifts/divrem/bitcounts,
+//!     `f32`/`f64` canonical-NaN IEEE-754 operations & conversions & saturating `trunc_sat`,
+//!     SFI linear-memory loads/stores + `memory.size`/`copy`/`fill`, `ref.null`/`ref.is_null`/`ref.func`,
+//!     and all 236 `0xFD` fixed-width `v128` SIMD instructions (`jit_simd`).
+//!   - System V AMD64 16-byte-stack-aligned hostcall bridge (`[RBX + 80]`) into Rattle `Core20Store`
+//!     for `table.*`, `elem.drop`, `memory.grow`/`init`, `data.drop`, cross-instance imported `call`,
+//!     and multi-table `call_indirect`.
+//!
+//! Open Epoch-2 implementation sockets (`OPEN_IMPL`):
+//!   - `socket::s3-core20-multivalue-abi`
+//!   - `socket::s3-core20-v128-locals-globals`
+//!   - `socket::s3-core20-tables-refs-lowering`
+//!   - `socket::s3-core20-simd-all-236`
+
+use crate::branch_enc::lower_br_table;
+use crate::core20_types::*;
+use crate::int_conv::{IntConvKind, lower_int_conv};
+use crate::jit::{
+    CTX_OFF_CALL_DEPTH, CTX_OFF_FUEL, CTX_OFF_GLOBALS_BASE, CTX_OFF_MEM_BASE, CTX_OFF_MEM_LEN,
+    CTX_OFF_RET_VAL, CTX_OFF_SCRATCH_BASE, CTX_OFF_SCRATCH_CAP, CTX_OFF_TRAP_CODE,
+    CompiledJitImage, link_branch, reserve_jcc,
+};
+use crate::jit_divrem::{
+    JitFuncState, TrapPadKind, TrapReloc, lower_i32_div_s, lower_i32_rem_s, lower_i32_udiv_urem,
+    lower_i64_div_rem,
+};
+use crate::jit_float::{emit_cast, emit_float_un, emit_from_xmm0, emit_sse_float_op, prepare_float_bin};
+use crate::jit_fuel::{
+    emit_call_depth_enter, emit_fuel_tick, lower_drop, lower_nop, lower_select, lower_unreachable,
+};
+use crate::jit_sfi::{
+    emit_sfi_check, lower_i32_load, lower_i32_load8_u, lower_i32_load16, lower_i32_store,
+    lower_i32_store8, lower_i32_store16, lower_i64_load, lower_i64_store,
+};
+use crate::jit_simd::lower_simd;
+use crate::lower_arith32::{lower_i32_arith, lower_i32_relop, lower_i64_relop, rel_cond};
+use crate::lower_arith64::{I64ArithOp, lower_i64_arith};
+use crate::lower_bit64::{I64BitOp, lower_i64_bit_shift};
+use crate::lower_bitwise::lower_i32_bitwise;
+use crate::lower_const::{lower_i32_const, lower_i64_const};
+use crate::lower_shift32::lower_i32_shift_rot;
+use crate::simd_vec::SimdOp;
+use crate::types::{
+    FloatUnKind, IntBinKind, IntRelKind, IntUnKind, MemLoadKind, MemStoreKind, SignExtKind, TrapCode,
+};
+use crate::vstack::emit_vpush_rax;
+use crate::x86_enc::*;
+use crate::x86_ops::{
+    AluOp, emit_alu32, emit_alu64, emit_load64_disp32, emit_lzcnt, emit_mov64, emit_setcc_al,
+};
+use crate::x86_shift::{X86ShiftKind, emit_shift_cl};
+
+pub const CTX_OFF_HOSTCALL_FN: i32 = 80;
+pub const CTX_OFF_HOSTCALL_CTX: i32 = 88;
+pub const CTX_OFF_SAVED_RSI: i32 = 96;
+pub const CTX_OFF_SAVED_RBP: i32 = 104;
+
+pub const C20_HOSTCALL_IMPORTED_CALL: u32 = 1;
+pub const C20_HOSTCALL_CALL_INDIRECT: u32 = 2;
+pub const C20_HOSTCALL_MEMORY_GROW: u32 = 3;
+pub const C20_HOSTCALL_MEMORY_INIT: u32 = 4;
+pub const C20_HOSTCALL_DATA_DROP: u32 = 5;
+pub const C20_HOSTCALL_TABLE_GET: u32 = 6;
+pub const C20_HOSTCALL_TABLE_SET: u32 = 7;
+pub const C20_HOSTCALL_TABLE_SIZE: u32 = 8;
+pub const C20_HOSTCALL_TABLE_GROW: u32 = 9;
+pub const C20_HOSTCALL_TABLE_FILL: u32 = 10;
+pub const C20_HOSTCALL_TABLE_COPY: u32 = 11;
+pub const C20_HOSTCALL_TABLE_INIT: u32 = 12;
+pub const C20_HOSTCALL_ELEM_DROP: u32 = 13;
+
+#[derive(Clone, Copy)]
+struct C20PcReloc {
+    patch_pos: usize,
+    target_pc: usize,
+}
+
+#[derive(Clone, Copy)]
+struct C20CallReloc {
+    patch_pos: usize,
+    callee_def_idx: usize,
+}
+
+#[inline]
+fn slot_bytes(slots: u32) -> i32 {
+    ((slots & 0x00FF_FFFF) * 8) as i32
+}
+
+fn emit_raw(code: &mut Vec<u8>, bytes: &[u8]) {
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        code.push(bytes[i]);
+        i += 1;
+    }
+}
+
+fn emit_vpop_reg(code: &mut Vec<u8>, dst: Reg) {
+    emit_sub64_imm32(code, Reg::Rsi, 8);
+    emit_load64_disp32(code, dst, Reg::Rsi, 0);
+}
+
+fn emit_vpop32(code: &mut Vec<u8>, dst: Reg) {
+    emit_sub64_imm32(code, Reg::Rsi, 8);
+    emit_load32_disp32(code, dst, Reg::Rsi, 0);
+}
+
+fn emit_reset_sp(code: &mut Vec<u8>, total_local_slots: u32, base_slot: u32) {
+    let byte_off = slot_bytes((total_local_slots & 0x007F_FFFF) + (base_slot & 0x007F_FFFF));
+    emit_mov64(code, Reg::Rsi, Reg::Rbp);
+    if byte_off != 0 {
+        emit_add64_imm32(code, Reg::Rsi, byte_off);
+    }
+}
+
+/// `movdqu xmm0, [base + disp32]` (`base` is `RBP` `0x85`, `RCX` `0x81`, or `RSI` `0x86`).
+fn emit_movdqu_load_xmm0_disp32(code: &mut Vec<u8>, modrm_base: u8, disp: i32) {
+    emit_raw(code, &[0xF3, 0x0F, 0x6F, modrm_base]);
+    emit_raw(code, &disp.cast_unsigned().to_le_bytes());
+}
+
+/// `movdqu [base + disp32], xmm0`.
+fn emit_movdqu_store_xmm0_disp32(code: &mut Vec<u8>, modrm_base: u8, disp: i32) {
+    emit_raw(code, &[0xF3, 0x0F, 0x7F, modrm_base]);
+    emit_raw(code, &disp.cast_unsigned().to_le_bytes());
+}
+
+fn emit_unwind_slots(
+    code: &mut Vec<u8>,
+    total_local_slots: u32,
+    target_base_slot: u32,
+    arity_slots: u16,
+) {
+    if arity_slots == 0 {
+        emit_reset_sp(code, total_local_slots, target_base_slot);
+        return;
+    }
+    if arity_slots == 1 {
+        emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+        emit_reset_sp(code, total_local_slots, target_base_slot);
+        emit_vpush_rax(code, 0);
+        return;
+    }
+    if arity_slots == 2 {
+        emit_movdqu_load_xmm0_disp32(code, 0x86, -16); // [rsi - 16]
+        emit_reset_sp(code, total_local_slots, target_base_slot);
+        emit_movdqu_store_xmm0_disp32(code, 0x86, 0); // [rsi + 0]
+        emit_add64_imm32(code, Reg::Rsi, 16);
+        return;
+    }
+    // General multi-value forward copy: `src = rsi - 8*arity`, `dst = rbp + 8*(total_locals + target_base)`.
+    let ar = arity_slots as u32;
+    let ar_bytes = slot_bytes(ar);
+    let dst_off = slot_bytes((total_local_slots & 0x007F_FFFF) + (target_base_slot & 0x007F_FFFF));
+    emit_sub64_imm32(code, Reg::Rsi, ar_bytes);
+    emit_mov64(code, Reg::Rdi, Reg::Rbp);
+    if dst_off != 0 {
+        emit_add64_imm32(code, Reg::Rdi, dst_off);
+    }
+    emit_mov_imm32(code, Reg::Rcx, ar);
+    // loop: mov rax, [rsi]; mov [rdi], rax; add rsi, 8; add rdi, 8; sub ecx, 1; jne -19
+    emit_raw(
+        code,
+        &[
+            0x48, 0x8B, 0x06,             // mov rax, [rsi]
+            0x48, 0x89, 0x07,             // mov [rdi], rax
+            0x48, 0x83, 0xC6, 0x08,       // add rsi, 8
+            0x48, 0x83, 0xC7, 0x08,       // add rdi, 8
+            0x83, 0xE9, 0x01,             // sub ecx, 1
+            0x75, 0xED,                   // jne -19
+        ],
+    );
+    emit_mov64(code, Reg::Rsi, Reg::Rdi);
+}
+
+/// Copy `result_slots` return slots from `[rsi - 8*result_slots .. rsi)` into `[rbp + 0 .. rbp + 8*result_slots)`,
+/// load `rax` with slot 0 (or 0 if void), and `ret`.
+fn emit_func_return(code: &mut Vec<u8>, result_slots: u32) {
+    if result_slots == 0 {
+        emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+        emit_ret(code);
+        return;
+    }
+    if result_slots == 1 {
+        emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+        emit_store64_disp32(code, Reg::Rbp, 0, Reg::Rax);
+        emit_ret(code);
+        return;
+    }
+    if result_slots == 2 {
+        emit_movdqu_load_xmm0_disp32(code, 0x86, -16); // [rsi - 16]
+        emit_movdqu_store_xmm0_disp32(code, 0x85, 0);  // [rbp + 0]
+        emit_load64_disp32(code, Reg::Rax, Reg::Rbp, 0);
+        emit_ret(code);
+        return;
+    }
+    let r_bytes = slot_bytes(result_slots);
+    emit_sub64_imm32(code, Reg::Rsi, r_bytes);
+    emit_mov64(code, Reg::Rdi, Reg::Rbp);
+    emit_mov_imm32(code, Reg::Rcx, result_slots);
+    emit_raw(
+        code,
+        &[
+            0x48, 0x8B, 0x06,
+            0x48, 0x89, 0x07,
+            0x48, 0x83, 0xC6, 0x08,
+            0x48, 0x83, 0xC7, 0x08,
+            0x83, 0xE9, 0x01,
+            0x75, 0xED,
+        ],
+    );
+    emit_load64_disp32(code, Reg::Rax, Reg::Rbp, 0);
+    emit_ret(code);
+}
+
+fn emit_hostcall(
+    code: &mut Vec<u8>,
+    trap_relocs: &mut Vec<TrapReloc>,
+    op_id: u32,
+    arg_a: u64,
+    arg_b: u64,
+) {
+    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_SAVED_RSI, Reg::Rsi);
+    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_SAVED_RBP, Reg::Rbp);
+    emit_mov64(code, Reg::Rdi, Reg::Rbx);
+    emit_mov_imm32(code, Reg::Rsi, op_id);
+    emit_mov_imm64(code, Reg::Rdx, arg_a);
+    emit_mov_imm64(code, Reg::Rcx, arg_b);
+    emit_load64_disp32(code, Reg::Rax, Reg::Rbx, CTX_OFF_HOSTCALL_FN);
+    // Align RSP to 16 bytes using callee-saved R12 (preserved by entry trampoline):
+    // mov r12, rsp; and rsp, -16; call rax; mov rsp, r12
+    emit_raw(code, &[0x49, 0x89, 0xE4, 0x48, 0x83, 0xE4, 0xF0, 0xFF, 0xD0, 0x4C, 0x89, 0xE4]);
+    emit_load64_disp32(code, Reg::Rsi, Reg::Rbx, CTX_OFF_SAVED_RSI);
+    emit_load64_disp32(code, Reg::Rbp, Reg::Rbx, CTX_OFF_SAVED_RBP);
+    emit_test32(code, Reg::Rax, Reg::Rax);
+    let p_abort = reserve_jcc(code, CondCode::Ne);
+    trap_relocs.push(TrapReloc {
+        patch_pos: p_abort,
+        kind: TrapPadKind::AbortPropagate,
+    });
+}
+
+fn emit_bulk_bound_c20(code: &mut Vec<u8>, trap_relocs: &mut Vec<TrapReloc>, base: Reg) {
+    emit_mov64(code, Reg::Rdi, base);
+    emit_alu64(code, AluOp::Add, Reg::Rdi, Reg::Rcx);
+    emit_cmp64_disp32(code, Reg::Rdi, Reg::Rbx, CTX_OFF_MEM_LEN);
+    let p = reserve_jcc(code, CondCode::Above);
+    trap_relocs.push(TrapReloc { patch_pos: p, kind: TrapPadKind::OutOfBounds });
+}
+
+fn emit_bulk_memory_c20(code: &mut Vec<u8>, trap_relocs: &mut Vec<TrapReloc>, copy: bool) {
+    emit_vpop32(code, Reg::Rcx); // len
+    emit_vpop32(code, Reg::Rdx); // src or fill byte
+    emit_vpop32(code, Reg::Rax); // dst
+    emit_bulk_bound_c20(code, trap_relocs, Reg::Rax);
+    if copy {
+        emit_bulk_bound_c20(code, trap_relocs, Reg::Rdx);
+    }
+    emit_push(code, Reg::Rsi);
+    emit_load64_disp32(code, Reg::Rdi, Reg::Rbx, CTX_OFF_MEM_BASE);
+    emit_alu64(code, AluOp::Add, Reg::Rdi, Reg::Rax);
+    if copy {
+        emit_load64_disp32(code, Reg::Rsi, Reg::Rbx, CTX_OFF_MEM_BASE);
+        emit_alu64(code, AluOp::Add, Reg::Rsi, Reg::Rdx);
+        emit_raw(code, &[0x48, 0x39, 0xF7, 0x77, 0x05]);
+        emit_raw(code, &[0xFC, 0xF3, 0xA4, 0xEB, 0x0E]);
+        emit_raw(code, &[0x48, 0x8D, 0x74, 0x0E, 0xFF]);
+        emit_raw(code, &[0x48, 0x8D, 0x7C, 0x0F, 0xFF]);
+        emit_raw(code, &[0xFD, 0xF3, 0xA4, 0xFC]);
+    } else {
+        emit_raw(code, &[0x89, 0xD0, 0xFC, 0xF3, 0xAA]);
+    }
+    emit_pop(code, Reg::Rsi);
+}
+
+fn emit_float_trunc_c20(code: &mut Vec<u8>, wide: bool) -> bool {
+    let sign: u64 = if wide { 0x8000_0000_0000_0000 } else { 0x8000_0000 };
+    let infinity: u64 = if wide { 0x7FF0_0000_0000_0000 } else { 0x7F80_0000 };
+    let quiet: u64 = if wide { 0x7FF8_0000_0000_0000 } else { 0x7FC0_0000 };
+    let bias: u32 = if wide { 1023 } else { 127 };
+    let width: u8 = if wide { 52 } else { 23 };
+    emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+    if !wide {
+        emit_mov32_rr(code, Reg::Rax, Reg::Rax);
+    }
+    emit_mov_imm64(code, Reg::Rdx, sign - 1);
+    emit_alu64(code, AluOp::And, Reg::Rdx, Reg::Rax);
+    emit_mov_imm64(code, Reg::Rcx, infinity);
+    emit_cmp64(code, Reg::Rdx, Reg::Rcx);
+    let nan = reserve_jcc(code, CondCode::Above);
+    emit_shr64_imm8(code, Reg::Rdx, width);
+    emit_mov_imm32(code, Reg::Rcx, bias);
+    emit_cmp64(code, Reg::Rdx, Reg::Rcx);
+    let small = reserve_jcc(code, CondCode::Below);
+    emit_mov_imm32(code, Reg::Rcx, bias + (width as u32));
+    emit_cmp64(code, Reg::Rdx, Reg::Rcx);
+    let whole = reserve_jcc(code, CondCode::AboveEq);
+    emit_alu64(code, AluOp::Sub, Reg::Rcx, Reg::Rdx);
+    emit_shift_cl(code, true, X86ShiftKind::Shr, Reg::Rax);
+    emit_shift_cl(code, true, X86ShiftKind::Shl, Reg::Rax);
+    let truncated = emit_jmp_rel32_placeholder(code);
+    let zero = code.len();
+    emit_mov_imm64(code, Reg::Rcx, sign);
+    emit_alu64(code, AluOp::And, Reg::Rax, Reg::Rcx);
+    let signed_zero = emit_jmp_rel32_placeholder(code);
+    let canonical = code.len();
+    emit_mov_imm64(code, Reg::Rax, quiet);
+    let done = code.len();
+    emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
+    link_branch(code, nan, canonical)
+        && link_branch(code, small, zero)
+        && link_branch(code, whole, done)
+        && link_branch(code, signed_zero, done)
+        && link_branch(code, truncated, done)
+}
+
+fn emit_sign_extend_top(code: &mut Vec<u8>, kind: SignExtKind) {
+    emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+    match kind {
+        SignExtKind::I32From8 => emit_movsx_eax_al(code),
+        SignExtKind::I32From16 => emit_movsx_eax_ax(code),
+        SignExtKind::I64From8 => emit_movsx_rax_al(code),
+        SignExtKind::I64From16 => emit_movsx_rax_ax(code),
+        SignExtKind::I64From32 => emit_movsxd(code, Reg::Rax, Reg::Rax),
+    }
+    emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
+}
+
+fn emit_bitcount(code: &mut Vec<u8>, is_64: bool, op: IntUnKind) {
+    match op {
+        IntUnKind::Clz => emit_lzcnt(code, is_64, Reg::Rax, Reg::Rax),
+        IntUnKind::Ctz => {
+            if is_64 {
+                emit_raw(code, &[0xF3, 0x48, 0x0F, 0xBC, 0xC0]);
+            } else {
+                emit_raw(code, &[0xF3, 0x0F, 0xBC, 0xC0]);
+            }
+        }
+        IntUnKind::Popcnt => {
+            if is_64 {
+                emit_raw(code, &[0xF3, 0x48, 0x0F, 0xB8, 0xC0]);
+            } else {
+                emit_raw(code, &[0xF3, 0x0F, 0xB8, 0xC0]);
+            }
+        }
+    }
+}
+
+fn compile_c20_internal_func(
+    code: &mut Vec<u8>,
+    func: &C20Func,
+    module: &C20Module,
+    func_addrs: &[u32],
+    global_addrs: &[u32],
+    call_relocs: &mut Vec<C20CallReloc>,
+) -> bool {
+    let mut pc_relocs: Vec<C20PcReloc> = Vec::new();
+    let mut trap_relocs: Vec<TrapReloc> = Vec::new();
+
+    // 1. Scratch arena bounds check.
+    let frame_need = {
+        let a = (func.total_local_slots & 0x003F_FFFF) + (func.max_stack_slots & 0x003F_FFFF);
+        let b = func.result_slots & 0x003F_FFFF;
+        (if a > b { a } else { b }) + 4
+    };
+    emit_mov64(code, Reg::Rax, Reg::Rbp);
+    emit_load64_disp32(code, Reg::Rcx, Reg::Rbx, CTX_OFF_SCRATCH_BASE);
+    emit_alu64(code, AluOp::Sub, Reg::Rax, Reg::Rcx);
+    emit_add64_imm32(code, Reg::Rax, slot_bytes(frame_need));
+    emit_cmp64_disp32(code, Reg::Rax, Reg::Rbx, CTX_OFF_SCRATCH_CAP);
+    let p_scratch = reserve_jcc(code, CondCode::Above);
+    trap_relocs.push(TrapReloc {
+        patch_pos: p_scratch,
+        kind: TrapPadKind::CallDepth,
+    });
+
+    // 2. Zero-initialize non-parameter local slots `param_slots .. total_local_slots`.
+    if func.total_local_slots > func.param_slots {
+        let extra = func.total_local_slots - func.param_slots;
+        emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+        if extra <= 16 {
+            let mut s = func.param_slots;
+            while s < func.total_local_slots {
+                emit_store64_disp32(code, Reg::Rbp, slot_bytes(s), Reg::Rax);
+                s += 1;
+            }
+        } else {
+            emit_mov64(code, Reg::Rdi, Reg::Rbp);
+            if func.param_slots != 0 {
+                emit_add64_imm32(code, Reg::Rdi, slot_bytes(func.param_slots));
+            }
+            emit_mov_imm32(code, Reg::Rcx, extra);
+            emit_raw(code, &[0xFC, 0xF3, 0x48, 0xAB]); // cld; rep stosq
+        }
+    }
+
+    // 3. Initialize virtual stack pointer `RSI = RBP + 8 * total_local_slots`.
+    emit_reset_sp(code, func.total_local_slots, 0);
+
+    // 4. Lower `func.ops`.
+    let ops_len = func.ops.len();
+    let mut op_offsets: Vec<usize> = Vec::with_capacity(ops_len + 1);
+    let mut pc: usize = 0;
+    while pc < ops_len {
+        op_offsets.push(code.len());
+        let op = func.ops[pc];
+        match op {
+            C20Op::End => {}
+            C20Op::ElseJump { end_pc } => {
+                let p = emit_jmp_rel32_placeholder(code);
+                pc_relocs.push(C20PcReloc {
+                    patch_pos: p,
+                    target_pc: end_pc as usize,
+                });
+            }
+            C20Op::Unreachable => lower_unreachable(code, &mut trap_relocs),
+            C20Op::Nop => lower_nop(code, &mut trap_relocs),
+            C20Op::Block { .. } | C20Op::Loop { .. } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+            }
+            C20Op::DropSlots(n) => {
+                if n == 1 {
+                    lower_drop(code, &mut trap_relocs);
+                } else {
+                    emit_fuel_tick(code, &mut trap_relocs);
+                    emit_sub64_imm32(code, Reg::Rsi, (n as i32) * 8);
+                }
+            }
+            C20Op::SelectSlots(n) => {
+                if n == 2 {
+                    emit_fuel_tick(code, &mut trap_relocs);
+                    lower_simd(code, &mut trap_relocs, SimdOp::Select);
+                } else {
+                    emit_fuel_tick(code, &mut trap_relocs);
+                    emit_vpop32(code, Reg::Rcx);
+                    emit_vpop_reg(code, Reg::Rdx);
+                    emit_vpop_reg(code, Reg::Rax);
+                    if code.len() > 0x7FFF_FFFF - 11 {
+                        return false;
+                    }
+                    let mut st = JitFuncState {
+                        code: core::mem::take(code),
+                        traps: core::mem::take(&mut trap_relocs),
+                        sp: 3,
+                    };
+                    lower_select(&mut st);
+                    *code = st.code;
+                    trap_relocs = st.traps;
+                }
+            }
+            C20Op::I32Const(v) => {
+                let mut st = JitFuncState {
+                    code: core::mem::take(code),
+                    traps: core::mem::take(&mut trap_relocs),
+                    sp: 0,
+                };
+                lower_i32_const(&mut st, v);
+                *code = st.code;
+                trap_relocs = st.traps;
+            }
+            C20Op::I64Const(v) => {
+                let mut st = JitFuncState {
+                    code: core::mem::take(code),
+                    traps: core::mem::take(&mut trap_relocs),
+                    sp: 0,
+                };
+                lower_i64_const(&mut st, v);
+                *code = st.code;
+                trap_relocs = st.traps;
+            }
+            C20Op::F32Const(v) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                code.push(0xB8);
+                emit_u32_le(code, v);
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::F64Const(v) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_mov_imm64(code, Reg::Rax, v);
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I32Eqz => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop32(code, Reg::Rax);
+                emit_test32(code, Reg::Rax, Reg::Rax);
+                emit_setcc_al(code, CondCode::Eq);
+                emit_movzx_eax_al(code);
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I64Eqz => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop_reg(code, Reg::Rax);
+                emit_raw(code, &[0x48, 0x85, 0xC0]);
+                emit_setcc_al(code, CondCode::Eq);
+                emit_movzx_eax_al(code);
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I32Un(kind) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop32(code, Reg::Rax);
+                emit_bitcount(code, false, kind);
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I64Un(kind) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop_reg(code, Reg::Rax);
+                emit_bitcount(code, true, kind);
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I32Bin(kind) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop32(code, Reg::Rcx);
+                emit_vpop32(code, Reg::Rax);
+                let mut st = JitFuncState {
+                    code: core::mem::take(code),
+                    traps: core::mem::take(&mut trap_relocs),
+                    sp: 2,
+                };
+                match kind {
+                    IntBinKind::Shl => lower_i32_shift_rot(&mut st, X86ShiftKind::Shl),
+                    IntBinKind::ShrU => lower_i32_shift_rot(&mut st, X86ShiftKind::Shr),
+                    IntBinKind::ShrS => lower_i32_shift_rot(&mut st, X86ShiftKind::Sar),
+                    IntBinKind::Rotl => lower_i32_shift_rot(&mut st, X86ShiftKind::Rol),
+                    IntBinKind::Rotr => lower_i32_shift_rot(&mut st, X86ShiftKind::Ror),
+                    IntBinKind::Add => lower_i32_arith(&mut st, 0),
+                    IntBinKind::Sub => lower_i32_arith(&mut st, 1),
+                    IntBinKind::Mul => lower_i32_arith(&mut st, 2),
+                    IntBinKind::And => lower_i32_bitwise(&mut st, 0),
+                    IntBinKind::Or => lower_i32_bitwise(&mut st, 1),
+                    IntBinKind::Xor => lower_i32_bitwise(&mut st, 2),
+                    IntBinKind::DivS => lower_i32_div_s(&mut st),
+                    IntBinKind::RemS => lower_i32_rem_s(&mut st),
+                    IntBinKind::DivU => lower_i32_udiv_urem(&mut st, false),
+                    IntBinKind::RemU => lower_i32_udiv_urem(&mut st, true),
+                }
+                *code = st.code;
+                trap_relocs = st.traps;
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I64Bin(kind) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop_reg(code, Reg::Rcx);
+                emit_vpop_reg(code, Reg::Rax);
+                let mut st = JitFuncState {
+                    code: core::mem::take(code),
+                    traps: core::mem::take(&mut trap_relocs),
+                    sp: 2,
+                };
+                match kind {
+                    IntBinKind::Add => lower_i64_arith(&mut st, I64ArithOp::Add),
+                    IntBinKind::Sub => lower_i64_arith(&mut st, I64ArithOp::Sub),
+                    IntBinKind::Mul => lower_i64_arith(&mut st, I64ArithOp::Mul),
+                    IntBinKind::And => lower_i64_bit_shift(&mut st, I64BitOp::And),
+                    IntBinKind::Or => lower_i64_bit_shift(&mut st, I64BitOp::Or),
+                    IntBinKind::Xor => lower_i64_bit_shift(&mut st, I64BitOp::Xor),
+                    IntBinKind::Shl => lower_i64_bit_shift(&mut st, I64BitOp::Shl),
+                    IntBinKind::ShrU => lower_i64_bit_shift(&mut st, I64BitOp::ShrU),
+                    IntBinKind::ShrS => lower_i64_bit_shift(&mut st, I64BitOp::ShrS),
+                    IntBinKind::Rotl => lower_i64_bit_shift(&mut st, I64BitOp::Rotl),
+                    IntBinKind::Rotr => lower_i64_bit_shift(&mut st, I64BitOp::Rotr),
+                    IntBinKind::DivS => lower_i64_div_rem(&mut st, true, false),
+                    IntBinKind::RemS => lower_i64_div_rem(&mut st, true, true),
+                    IntBinKind::DivU => lower_i64_div_rem(&mut st, false, false),
+                    IntBinKind::RemU => lower_i64_div_rem(&mut st, false, true),
+                }
+                *code = st.code;
+                trap_relocs = st.traps;
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I32Rel(kind) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop32(code, Reg::Rcx);
+                emit_vpop32(code, Reg::Rax);
+                let mut st = JitFuncState {
+                    code: core::mem::take(code),
+                    traps: core::mem::take(&mut trap_relocs),
+                    sp: 2,
+                };
+                lower_i32_relop(&mut st, rel_cond(kind));
+                *code = st.code;
+                trap_relocs = st.traps;
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I64Rel(kind) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop_reg(code, Reg::Rcx);
+                emit_vpop_reg(code, Reg::Rax);
+                let mut st = JitFuncState {
+                    code: core::mem::take(code),
+                    traps: core::mem::take(&mut trap_relocs),
+                    sp: 2,
+                };
+                lower_i64_relop(&mut st, rel_cond(kind));
+                *code = st.code;
+                trap_relocs = st.traps;
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I32WrapI64 => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop_reg(code, Reg::Rax);
+                let mut st = JitFuncState { code: core::mem::take(code), traps: core::mem::take(&mut trap_relocs), sp: 1 };
+                lower_int_conv(&mut st, IntConvKind::Wrap);
+                *code = st.code;
+                trap_relocs = st.traps;
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I64ExtendI32S => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop32(code, Reg::Rax);
+                let mut st = JitFuncState { code: core::mem::take(code), traps: core::mem::take(&mut trap_relocs), sp: 1 };
+                lower_int_conv(&mut st, IntConvKind::ExtendSigned);
+                *code = st.code;
+                trap_relocs = st.traps;
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::I64ExtendI32U => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop32(code, Reg::Rax);
+                let mut st = JitFuncState { code: core::mem::take(code), traps: core::mem::take(&mut trap_relocs), sp: 1 };
+                lower_int_conv(&mut st, IntConvKind::ExtendUnsigned);
+                *code = st.code;
+                trap_relocs = st.traps;
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::SignExtend(kind) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_sign_extend_top(code, kind);
+            }
+            C20Op::LocalGetSlot { slot, wide } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                let disp = slot_bytes(slot);
+                if wide {
+                    emit_movdqu_load_xmm0_disp32(code, 0x85, disp); // [rbp + disp]
+                    emit_movdqu_store_xmm0_disp32(code, 0x86, 0);   // [rsi + 0]
+                    emit_add64_imm32(code, Reg::Rsi, 16);
+                } else {
+                    emit_load64_disp32(code, Reg::Rax, Reg::Rbp, disp);
+                    emit_vpush_rax(code, 0);
+                }
+            }
+            C20Op::LocalSetSlot { slot, wide } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                let disp = slot_bytes(slot);
+                if wide {
+                    emit_sub64_imm32(code, Reg::Rsi, 16);
+                    emit_movdqu_load_xmm0_disp32(code, 0x86, 0);    // [rsi]
+                    emit_movdqu_store_xmm0_disp32(code, 0x85, disp); // [rbp + disp]
+                } else {
+                    emit_vpop_reg(code, Reg::Rax);
+                    emit_store64_disp32(code, Reg::Rbp, disp, Reg::Rax);
+                }
+            }
+            C20Op::LocalTeeSlot { slot, wide } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                let disp = slot_bytes(slot);
+                if wide {
+                    emit_movdqu_load_xmm0_disp32(code, 0x86, -16);   // [rsi - 16]
+                    emit_movdqu_store_xmm0_disp32(code, 0x85, disp); // [rbp + disp]
+                } else {
+                    emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+                    emit_store64_disp32(code, Reg::Rbp, disp, Reg::Rax);
+                }
+            }
+            C20Op::GlobalGet { idx, wide } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                if (idx as usize) >= global_addrs.len() {
+                    return false;
+                }
+                let gaddr = global_addrs[idx as usize];
+                let gdisp = ((gaddr & 0x00FF_FFFF) * 16) as i32;
+                emit_load64_disp32(code, Reg::Rcx, Reg::Rbx, CTX_OFF_GLOBALS_BASE);
+                if wide {
+                    emit_movdqu_load_xmm0_disp32(code, 0x81, gdisp); // [rcx + gdisp]
+                    emit_movdqu_store_xmm0_disp32(code, 0x86, 0);    // [rsi + 0]
+                    emit_add64_imm32(code, Reg::Rsi, 16);
+                } else {
+                    emit_load64_disp32(code, Reg::Rax, Reg::Rcx, gdisp);
+                    emit_vpush_rax(code, 0);
+                }
+            }
+            C20Op::GlobalSet { idx, wide } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                if (idx as usize) >= global_addrs.len() {
+                    return false;
+                }
+                let gaddr = global_addrs[idx as usize];
+                let gdisp = ((gaddr & 0x00FF_FFFF) * 16) as i32;
+                emit_load64_disp32(code, Reg::Rcx, Reg::Rbx, CTX_OFF_GLOBALS_BASE);
+                if wide {
+                    emit_sub64_imm32(code, Reg::Rsi, 16);
+                    emit_movdqu_load_xmm0_disp32(code, 0x86, 0);      // [rsi]
+                    emit_movdqu_store_xmm0_disp32(code, 0x81, gdisp); // [rcx + gdisp]
+                } else {
+                    emit_vpop_reg(code, Reg::Rax);
+                    emit_store64_disp32(code, Reg::Rcx, gdisp, Reg::Rax);
+                }
+            }
+            C20Op::MemLoad { kind, offset } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop32(code, Reg::Rax);
+                let mut st = JitFuncState {
+                    code: core::mem::take(code),
+                    traps: core::mem::take(&mut trap_relocs),
+                    sp: 1,
+                };
+                match kind {
+                    MemLoadKind::I32Load | MemLoadKind::I64Load32U => lower_i32_load(&mut st, offset),
+                    MemLoadKind::I32Load8U => lower_i32_load8_u(&mut st, offset),
+                    MemLoadKind::I64Load => lower_i64_load(&mut st, offset),
+                    MemLoadKind::I32Load8S => {
+                        emit_sfi_check(&mut st.code, offset, 1, &mut st.traps);
+                        emit_sfi_load8u_eax(&mut st.code);
+                        emit_movsx_eax_al(&mut st.code);
+                    }
+                    MemLoadKind::I64Load8U => {
+                        emit_sfi_check(&mut st.code, offset, 1, &mut st.traps);
+                        emit_sfi_load8u_eax(&mut st.code);
+                    }
+                    MemLoadKind::I64Load8S => {
+                        emit_sfi_check(&mut st.code, offset, 1, &mut st.traps);
+                        emit_sfi_load8u_eax(&mut st.code);
+                        emit_movsx_rax_al(&mut st.code);
+                    }
+                    MemLoadKind::I32Load16U => lower_i32_load16(&mut st, false, offset),
+                    MemLoadKind::I32Load16S => lower_i32_load16(&mut st, true, offset),
+                    MemLoadKind::I64Load16U => {
+                        emit_sfi_check(&mut st.code, offset, 2, &mut st.traps);
+                        emit_sfi_load16u_eax(&mut st.code);
+                    }
+                    MemLoadKind::I64Load16S => {
+                        emit_sfi_check(&mut st.code, offset, 2, &mut st.traps);
+                        emit_sfi_load16u_eax(&mut st.code);
+                        emit_movsx_rax_ax(&mut st.code);
+                    }
+                    MemLoadKind::I64Load32S => {
+                        emit_sfi_check(&mut st.code, offset, 4, &mut st.traps);
+                        emit_sfi_load32(&mut st.code);
+                        emit_movsxd(&mut st.code, Reg::Rax, Reg::Rax);
+                    }
+                }
+                *code = st.code;
+                trap_relocs = st.traps;
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::MemStore { kind, offset } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                match kind {
+                    MemStoreKind::I32Store
+                    | MemStoreKind::I32Store8
+                    | MemStoreKind::I32Store16
+                    | MemStoreKind::I64Store32 => emit_vpop32(code, Reg::Rcx),
+                    _ => emit_vpop_reg(code, Reg::Rcx),
+                }
+                emit_vpop32(code, Reg::Rax);
+                let mut st = JitFuncState {
+                    code: core::mem::take(code),
+                    traps: core::mem::take(&mut trap_relocs),
+                    sp: 2,
+                };
+                match kind {
+                    MemStoreKind::I32Store | MemStoreKind::I64Store32 => lower_i32_store(&mut st, offset),
+                    MemStoreKind::I32Store8 => lower_i32_store8(&mut st, offset),
+                    MemStoreKind::I64Store => lower_i64_store(&mut st, offset),
+                    MemStoreKind::I64Store8 => {
+                        emit_sfi_check(&mut st.code, offset, 1, &mut st.traps);
+                        emit_sfi_store8_cl(&mut st.code);
+                    }
+                    MemStoreKind::I32Store16 => lower_i32_store16(&mut st, offset),
+                    MemStoreKind::I64Store16 => {
+                        emit_sfi_check(&mut st.code, offset, 2, &mut st.traps);
+                        emit_sfi_store16_cx(&mut st.code);
+                    }
+                }
+                *code = st.code;
+                trap_relocs = st.traps;
+            }
+            C20Op::MemorySize => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_load64_disp32(code, Reg::Rax, Reg::Rbx, CTX_OFF_MEM_LEN);
+                emit_shr64_imm8(code, Reg::Rax, 16);
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::MemoryGrow => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_MEMORY_GROW, 0, 0);
+            }
+            C20Op::MemoryCopy => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_bulk_memory_c20(code, &mut trap_relocs, true);
+            }
+            C20Op::MemoryFill => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_bulk_memory_c20(code, &mut trap_relocs, false);
+            }
+            C20Op::MemoryInit(didx) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_MEMORY_INIT, didx as u64, 0);
+            }
+            C20Op::DataDrop(didx) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_DATA_DROP, didx as u64, 0);
+            }
+            C20Op::RefNull => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::RefIsNull => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop_reg(code, Reg::Rax);
+                emit_raw(code, &[0x48, 0x85, 0xC0]);
+                emit_setcc_al(code, CondCode::Eq);
+                emit_movzx_eax_al(code);
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::RefFunc(fidx) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                if (fidx as usize) >= func_addrs.len() {
+                    return false;
+                }
+                let enc = (func_addrs[fidx as usize] as u64) + 1;
+                emit_mov_imm64(code, Reg::Rax, enc);
+                emit_vpush_rax(code, 0);
+            }
+            C20Op::TableGet(tidx) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_TABLE_GET, tidx as u64, 0);
+            }
+            C20Op::TableSet(tidx) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_TABLE_SET, tidx as u64, 0);
+            }
+            C20Op::TableSize(tidx) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_TABLE_SIZE, tidx as u64, 0);
+            }
+            C20Op::TableGrow(tidx) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_TABLE_GROW, tidx as u64, 0);
+            }
+            C20Op::TableFill(tidx) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_TABLE_FILL, tidx as u64, 0);
+            }
+            C20Op::TableCopy { dst, src } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_TABLE_COPY, dst as u64, src as u64);
+            }
+            C20Op::TableInit { table_idx, elem_idx } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_TABLE_INIT, table_idx as u64, elem_idx as u64);
+            }
+            C20Op::ElemDrop(eidx) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_ELEM_DROP, eidx as u64, 0);
+            }
+            C20Op::If { false_pc, .. } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop32(code, Reg::Rax);
+                emit_test32(code, Reg::Rax, Reg::Rax);
+                let p = reserve_jcc(code, CondCode::Eq);
+                pc_relocs.push(C20PcReloc {
+                    patch_pos: p,
+                    target_pc: false_pc as usize,
+                });
+            }
+            C20Op::Br { target_pc, arity_slots, .. } if (target_pc as usize) == ops_len => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_func_return(code, arity_slots as u32);
+            }
+            C20Op::Br {
+                target_pc,
+                target_base_slot,
+                arity_slots,
+                ..
+            } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_unwind_slots(code, func.total_local_slots, target_base_slot, arity_slots);
+                let p = emit_jmp_rel32_placeholder(code);
+                pc_relocs.push(C20PcReloc {
+                    patch_pos: p,
+                    target_pc: target_pc as usize,
+                });
+            }
+            C20Op::BrIf {
+                target_pc,
+                target_base_slot,
+                arity_slots,
+                ..
+            } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop32(code, Reg::Rcx);
+                emit_test32(code, Reg::Rcx, Reg::Rcx);
+                let p_skip = reserve_jcc(code, CondCode::Eq);
+                if (target_pc as usize) == ops_len {
+                    emit_func_return(code, arity_slots as u32);
+                } else {
+                    emit_unwind_slots(code, func.total_local_slots, target_base_slot, arity_slots);
+                    let p_br = emit_jmp_rel32_placeholder(code);
+                    pc_relocs.push(C20PcReloc {
+                        patch_pos: p_br,
+                        target_pc: target_pc as usize,
+                    });
+                }
+                let skip_pos = code.len();
+                if !link_branch(code, p_skip, skip_pos) {
+                    return false;
+                }
+            }
+            C20Op::BrTable { first, count } => {
+                let last = (first as usize) + (count as usize);
+                if last >= func.br_targets.len() {
+                    return false;
+                }
+                emit_vpop32(code, Reg::Rax);
+                let mut st = JitFuncState {
+                    code: core::mem::take(code),
+                    traps: Vec::new(),
+                    sp: 1,
+                };
+                let lowered = lower_br_table(
+                    &mut st,
+                    &func.br_targets[(first as usize)..last],
+                    func.br_targets[last],
+                );
+                *code = st.code;
+                let slots = (count as usize) + 1;
+                if !lowered || code.len() < 5 * slots {
+                    return false;
+                }
+                let table = code.len() - 5 * slots;
+                let mut k: usize = 0;
+                while k < slots {
+                    let Some(tpc) = pc.checked_add(1).and_then(|x| x.checked_add(k)) else {
+                        return false;
+                    };
+                    let Some(ppos) = table.checked_add(5 * k + 1) else {
+                        return false;
+                    };
+                    pc_relocs.push(C20PcReloc {
+                        patch_pos: ppos,
+                        target_pc: tpc,
+                    });
+                    k += 1;
+                }
+            }
+            C20Op::Return { arity_slots } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_func_return(code, arity_slots as u32);
+            }
+            C20Op::Call { func_idx } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                let fu = func_idx as usize;
+                if fu < module.num_imported_funcs {
+                    emit_hostcall(code, &mut trap_relocs, C20_HOSTCALL_IMPORTED_CALL, func_idx as u64, 0);
+                } else {
+                    let def_idx = fu - module.num_imported_funcs;
+                    if def_idx >= module.defined_funcs.len() {
+                        return false;
+                    }
+                    let callee_p_slots = module.defined_funcs[def_idx].param_slots;
+                    let callee_r_slots = module.defined_funcs[def_idx].result_slots;
+                    if callee_p_slots > 65536 {
+                        return false;
+                    }
+                    let arg_bytes = callee_p_slots * 8;
+                    if arg_bytes <= 4096 {
+                        emit_call_depth_enter(code, arg_bytes, &mut trap_relocs);
+                    } else {
+                        emit_call_depth_enter(code, 4096, &mut trap_relocs);
+                        emit_sub64_imm32(code, Reg::Rsi, (arg_bytes - 4096) as i32);
+                    }
+                    emit_push(code, Reg::Rbp);
+                    emit_push(code, Reg::Rsi);
+                    emit_mov64(code, Reg::Rbp, Reg::Rsi);
+
+                    let p_call = emit_call_rel32_placeholder(code);
+                    call_relocs.push(C20CallReloc {
+                        patch_pos: p_call,
+                        callee_def_idx: def_idx,
+                    });
+
+                    emit_pop(code, Reg::Rsi);
+                    emit_pop(code, Reg::Rbp);
+
+                    emit_load64_disp32(code, Reg::Rcx, Reg::Rbx, CTX_OFF_TRAP_CODE);
+                    emit_test64(code, Reg::Rcx, Reg::Rcx);
+                    let p_abort = reserve_jcc(code, CondCode::Ne);
+                    trap_relocs.push(TrapReloc {
+                        patch_pos: p_abort,
+                        kind: TrapPadKind::AbortPropagate,
+                    });
+
+                    emit_load64_disp32(code, Reg::Rcx, Reg::Rbx, CTX_OFF_CALL_DEPTH);
+                    emit_sub64_imm32(code, Reg::Rcx, 1);
+                    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_CALL_DEPTH, Reg::Rcx);
+
+                    if callee_r_slots != 0 {
+                        emit_add64_imm32(code, Reg::Rsi, slot_bytes(callee_r_slots));
+                    }
+                }
+            }
+            C20Op::CallIndirect { type_idx, table_idx } => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_hostcall(
+                    code,
+                    &mut trap_relocs,
+                    C20_HOSTCALL_CALL_INDIRECT,
+                    type_idx as u64,
+                    table_idx as u64,
+                );
+            }
+            C20Op::F32Abs | C20Op::F32Neg => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_load32_disp32(code, Reg::Rax, Reg::Rsi, -8);
+                if let C20Op::F32Abs = op {
+                    emit_mov_imm32(code, Reg::Rcx, 0x7FFF_FFFF);
+                    emit_alu32(code, AluOp::And, Reg::Rax, Reg::Rcx);
+                } else {
+                    emit_mov_imm32(code, Reg::Rcx, 0x8000_0000);
+                    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rcx);
+                }
+                emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
+            }
+            C20Op::F32Copysign => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop32(code, Reg::Rcx);
+                emit_load32_disp32(code, Reg::Rax, Reg::Rsi, -8);
+                emit_mov_imm32(code, Reg::Rdx, 0x8000_0000);
+                emit_alu32(code, AluOp::And, Reg::Rcx, Reg::Rdx);
+                emit_mov_imm32(code, Reg::Rdx, 0x7FFF_FFFF);
+                emit_alu32(code, AluOp::And, Reg::Rax, Reg::Rdx);
+                emit_alu32(code, AluOp::Or, Reg::Rax, Reg::Rcx);
+                emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
+            }
+            C20Op::F64Abs | C20Op::F64Neg => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+                if let C20Op::F64Abs = op {
+                    emit_mov_imm64(code, Reg::Rcx, 0x7FFF_FFFF_FFFF_FFFF);
+                    emit_alu64(code, AluOp::And, Reg::Rax, Reg::Rcx);
+                } else {
+                    emit_mov_imm64(code, Reg::Rcx, 0x8000_0000_0000_0000);
+                    emit_alu64(code, AluOp::Xor, Reg::Rax, Reg::Rcx);
+                }
+                emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
+            }
+            C20Op::F64Copysign => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop_reg(code, Reg::Rcx);
+                emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+                emit_mov_imm64(code, Reg::Rdx, 0x8000_0000_0000_0000);
+                emit_alu64(code, AluOp::And, Reg::Rcx, Reg::Rdx);
+                emit_mov_imm64(code, Reg::Rdx, 0x7FFF_FFFF_FFFF_FFFF);
+                emit_alu64(code, AluOp::And, Reg::Rax, Reg::Rdx);
+                emit_alu64(code, AluOp::Or, Reg::Rax, Reg::Rcx);
+                emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
+            }
+            C20Op::FloatUn(kind) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                let ok = match kind {
+                    FloatUnKind::F32Trunc => emit_float_trunc_c20(code, false),
+                    FloatUnKind::F64Trunc => emit_float_trunc_c20(code, true),
+                    _ => {
+                        emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+                        emit_float_un(code, kind);
+                        emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
+                        true
+                    }
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            C20Op::FloatBin(kind) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_vpop_reg(code, Reg::Rcx);
+                emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+                if let Some((wide, opcode)) = prepare_float_bin(code, kind) {
+                    emit_sse_float_op(code, wide, opcode, 0, 1);
+                    emit_sse_float_op(code, wide, 0x2E, 0, 0);
+                    emit_from_xmm0(code, wide);
+                }
+                emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
+            }
+            C20Op::FloatConvert(kind) => {
+                emit_fuel_tick(code, &mut trap_relocs);
+                emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
+                if !emit_cast(code, &mut trap_relocs, kind) {
+                    return false;
+                }
+                emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
+            }
+            C20Op::Simd(simd) => {
+                match simd {
+                    SimdOp::Half(_) => {}
+                    _ => emit_fuel_tick(code, &mut trap_relocs),
+                }
+                lower_simd(code, &mut trap_relocs, simd);
+            }
+        }
+        pc += 1;
+    }
+
+    // Normal function exit (`op_offsets[ops_len]`).
+    op_offsets.push(code.len());
+    emit_func_return(code, func.result_slots);
+
+    // Trap landing pads.
+    let pad_unreach = code.len();
+    emit_mov_imm32(code, Reg::Rax, TrapCode::Unreachable.to_u32());
+    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+    emit_ret(code);
+
+    let pad_fuel = code.len();
+    emit_mov_imm32(code, Reg::Rax, TrapCode::OutOfFuel.to_u32());
+    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+    emit_ret(code);
+
+    let pad_oob = code.len();
+    emit_mov_imm32(code, Reg::Rax, TrapCode::OutOfBoundsMemory.to_u32());
+    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+    emit_ret(code);
+
+    let pad_div0 = code.len();
+    emit_mov_imm32(code, Reg::Rax, TrapCode::DivByZero.to_u32());
+    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+    emit_ret(code);
+
+    let pad_ovf = code.len();
+    emit_mov_imm32(code, Reg::Rax, TrapCode::IntegerOverflow.to_u32());
+    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+    emit_ret(code);
+
+    let pad_depth = code.len();
+    emit_mov_imm32(code, Reg::Rax, TrapCode::CallStackExhausted.to_u32());
+    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
+    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+    emit_ret(code);
+
+    let pad_abort = code.len();
+    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
+    emit_ret(code);
+
+    let mut i: usize = 0;
+    while i < pc_relocs.len() {
+        let r = pc_relocs[i];
+        if r.target_pc >= op_offsets.len() {
+            return false;
+        }
+        if !link_branch(code, r.patch_pos, op_offsets[r.target_pc]) {
+            return false;
+        }
+        i += 1;
+    }
+
+    let mut ti: usize = 0;
+    while ti < trap_relocs.len() {
+        let tr = trap_relocs[ti];
+        let target = match tr.kind {
+            TrapPadKind::Unreachable => pad_unreach,
+            TrapPadKind::OutOfFuel => pad_fuel,
+            TrapPadKind::OutOfBounds => pad_oob,
+            TrapPadKind::DivByZero => pad_div0,
+            TrapPadKind::IntOverflow => pad_ovf,
+            TrapPadKind::CallDepth => pad_depth,
+            TrapPadKind::AbortPropagate => pad_abort,
+        };
+        if !link_branch(code, tr.patch_pos, target) {
+            return false;
+        }
+        ti += 1;
+    }
+
+    true
+}
+
+pub fn compile_c20_module_x86_64(
+    module: &C20Module,
+    func_addrs: &[u32],
+    global_addrs: &[u32],
+) -> Option<CompiledJitImage> {
+    let mut code: Vec<u8> = Vec::with_capacity(1024);
+    let mut internal_offsets: Vec<u32> = Vec::with_capacity(module.defined_funcs.len());
+    let mut call_relocs: Vec<C20CallReloc> = Vec::new();
+
+    let mut dfi: usize = 0;
+    while dfi < module.defined_funcs.len() {
+        if code.len() >= 0x7FFF_0000 {
+            return None;
+        }
+        internal_offsets.push(code.len() as u32);
+        if !compile_c20_internal_func(
+            &mut code,
+            &module.defined_funcs[dfi],
+            module,
+            func_addrs,
+            global_addrs,
+            &mut call_relocs,
+        ) {
+            return None;
+        }
+        dfi += 1;
+    }
+
+    // System V AMD64 C-ABI entry trampolines (`extern "C" fn(ctx: *mut JitVmCtx) -> u32`), one per defined function.
+    // Preserves callee-saved RBX, RBP, and R12 (`push rbx; push rbp; push r12; mov rbx, rdi`).
+    let mut trampoline_offsets: Vec<u32> = Vec::with_capacity(module.defined_funcs.len());
+    let mut ti: usize = 0;
+    while ti < module.defined_funcs.len() {
+        if code.len() >= 0x7FFF_0000 {
+            return None;
+        }
+        trampoline_offsets.push(code.len() as u32);
+        // push rbx (0x53); push rbp (0x55); push r12 (0x41 0x54); mov rbx, rdi (0x48 0x89 0xFB)
+        emit_raw(&mut code, &[0x53, 0x55, 0x41, 0x54, 0x48, 0x89, 0xFB]);
+        emit_load64_disp32(&mut code, Reg::Rbp, Reg::Rbx, CTX_OFF_SCRATCH_BASE);
+        let p_call = emit_call_rel32_placeholder(&mut code);
+        call_relocs.push(C20CallReloc {
+            patch_pos: p_call,
+            callee_def_idx: ti,
+        });
+        emit_store64_disp32(&mut code, Reg::Rbx, CTX_OFF_RET_VAL, Reg::Rax);
+        emit_load64_disp32(&mut code, Reg::Rax, Reg::Rbx, CTX_OFF_TRAP_CODE);
+        // pop r12 (0x41 0x5C); pop rbp (0x5D); pop rbx (0x5B); ret (0xC3)
+        emit_raw(&mut code, &[0x41, 0x5C, 0x5D, 0x5B, 0xC3]);
+        ti += 1;
+    }
+
+    let mut ci: usize = 0;
+    while ci < call_relocs.len() {
+        let cr = call_relocs[ci];
+        if cr.callee_def_idx >= internal_offsets.len() {
+            return None;
+        }
+        let target = internal_offsets[cr.callee_def_idx] as usize;
+        if !link_branch(&mut code, cr.patch_pos, target) {
+            return None;
+        }
+        ci += 1;
+    }
+
+    if code.is_empty() {
+        emit_alu32(&mut code, AluOp::Xor, Reg::Rax, Reg::Rax);
+        emit_ret(&mut code);
+    }
+
+    Some(CompiledJitImage {
+        code,
+        internal_func_offsets: internal_offsets,
+        trampoline_offsets,
+    })
+}

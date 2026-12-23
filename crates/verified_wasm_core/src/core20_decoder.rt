@@ -1,0 +1,2314 @@
+//! Epoch-2 Full W3C WebAssembly Core 2.0 12-Section Binary Decoder & Polymorphic Multi-Value Validator.
+//!
+//! Open Epoch-2 implementation sockets (`OPEN_IMPL`):
+//!   - `socket::s1-core20-full-sections`
+//!   - `socket::s1-core20-const-expr-refs`
+//!   - `socket::s1-core20-multivalue-typecheck`
+//!   - `socket::s1-core20-bulk-table-simd-decoder`
+
+use crate::core20_types::*;
+use crate::decoder::{decode_i32_immediate, decode_s64_leb128, verify_magic_and_version};
+use crate::float_validate::{float_sig, trunc_sig};
+use crate::framing::{check_section_order, next_section};
+use crate::leb128::{decode_u32_leb128, read_slice, read_u32_le, read_u64_le, read_u8};
+use crate::simd_vec::SimdOp;
+use crate::types::{
+    DecodeErr, EngineConfig, ExportKind, IntBinKind, IntRelKind, IntUnKind, MemLimits, MemLoadKind,
+    MemStoreKind, SignExtKind, ValType, WasmOp,
+};
+
+fn decode_c20_valtype_byte(b: u8, cfg: EngineConfig) -> Result<C20ValType, DecodeErr> {
+    match b {
+        0x7F => Ok(C20ValType::I32),
+        0x7E => Ok(C20ValType::I64),
+        0x7D => {
+            if cfg.wasm_floats_enabled {
+                Ok(C20ValType::F32)
+            } else {
+                Err(DecodeErr::FloatsDisabled)
+            }
+        }
+        0x7C => {
+            if cfg.wasm_floats_enabled {
+                Ok(C20ValType::F64)
+            } else {
+                Err(DecodeErr::FloatsDisabled)
+            }
+        }
+        0x7B => Ok(C20ValType::V128),
+        0x70 => Ok(C20ValType::FuncRef),
+        0x6F => Ok(C20ValType::ExternRef),
+        _ => Err(DecodeErr::InvalidTypeByte),
+    }
+}
+
+fn decode_c20_reftype_byte(b: u8) -> Result<C20ValType, DecodeErr> {
+    match b {
+        0x70 => Ok(C20ValType::FuncRef),
+        0x6F => Ok(C20ValType::ExternRef),
+        _ => Err(DecodeErr::InvalidTypeByte),
+    }
+}
+
+fn legacy_to_c20_valtype(vt: ValType) -> C20ValType {
+    match vt {
+        ValType::I32 => C20ValType::I32,
+        ValType::I64 => C20ValType::I64,
+        ValType::F32 => C20ValType::F32,
+        ValType::F64 => C20ValType::F64,
+        ValType::V128 => C20ValType::V128,
+    }
+}
+
+fn decode_utf8_name(bytes: &[u8], pos: usize) -> Result<(Vec<u8>, usize), DecodeErr> {
+    let (len, p1) = decode_u32_leb128(bytes, pos)?;
+    let (slice, p2) = read_slice(bytes, p1, len as usize)?;
+    if core::str::from_utf8(slice).is_err() {
+        return Err(DecodeErr::InvalidUtf8Export);
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(slice);
+    Ok((out, p2))
+}
+
+/// Strict W3C Core 2.0 `s33` signed LEB128 block type index (`>= 0` when multi-byte or non-negative single byte).
+fn decode_s33_nonneg(bytes: &[u8], pos: usize) -> Result<(u32, usize), DecodeErr> {
+    let mut result: i64 = 0;
+    let mut shift: u32 = 0;
+    let mut cur = pos;
+    let mut count: u32 = 0;
+    loop {
+        if cur >= bytes.len() {
+            return Err(DecodeErr::UnexpectedEof);
+        }
+        let byte = bytes[cur];
+        cur += 1;
+        count = count.saturating_add(1);
+        if count == 5 {
+            if (byte & 0x80) != 0 || shift >= 64 {
+                return Err(DecodeErr::OverlongLeb128);
+            }
+            let sign_bit = (byte & 0x10) != 0;
+            let unused = byte & 0x60;
+            if (!sign_bit && unused != 0) || (sign_bit && unused != 0x60) {
+                return Err(DecodeErr::OverlongLeb128);
+            }
+            result |= ((byte & 0x1F) as i64) << shift;
+            if sign_bit {
+                result |= -1i64 << 33;
+            }
+            break;
+        }
+        if shift >= 57 {
+            return Err(DecodeErr::OverlongLeb128);
+        }
+        result |= ((byte & 0x7F) as i64) << shift;
+        shift += 7;
+        if (byte & 0x80) == 0 {
+            if (byte & 0x40) != 0 && shift < 64 {
+                result |= -1i64 << shift;
+            }
+            break;
+        }
+    }
+    if result < 0 || result > (u32::MAX as i64) {
+        return Err(DecodeErr::InvalidTypeByte);
+    }
+    Ok(((result as u64 & 0xFFFF_FFFF) as u32, cur))
+}
+
+fn decode_mem_limits(bytes: &[u8], pos: usize, max_cap: u32) -> Result<(MemLimits, usize), DecodeErr> {
+    let (flags, p1) = read_u8(bytes, pos)?;
+    if flags > 1 {
+        return Err(DecodeErr::InvalidTypeByte);
+    }
+    let (min_p, p2) = decode_u32_leb128(bytes, p1)?;
+    let eff_cap = if max_cap < 65536 { max_cap } else { 65536 };
+    if min_p > 65536 || min_p > eff_cap {
+        return Err(DecodeErr::MemoryLimitInvalid);
+    }
+    if flags == 0 {
+        return Ok((MemLimits { min_pages: min_p, max_pages: None }, p2));
+    }
+    let (max_p, p3) = decode_u32_leb128(bytes, p2)?;
+    if max_p > 65536 || min_p > max_p {
+        return Err(DecodeErr::MemoryLimitInvalid);
+    }
+    Ok((MemLimits { min_pages: min_p, max_pages: Some(max_p) }, p3))
+}
+
+fn decode_table_type(bytes: &[u8], pos: usize) -> Result<(C20TableType, usize), DecodeErr> {
+    let (rt_b, p1) = read_u8(bytes, pos)?;
+    let elem_type = decode_c20_reftype_byte(rt_b)?;
+    let (flags, p2) = read_u8(bytes, p1)?;
+    if flags > 1 {
+        return Err(DecodeErr::InvalidTypeByte);
+    }
+    let (min_e, p3) = decode_u32_leb128(bytes, p2)?;
+    if flags == 0 {
+        return Ok((C20TableType { elem_type, min: min_e, max: None }, p3));
+    }
+    let (max_e, p4) = decode_u32_leb128(bytes, p3)?;
+    if min_e > max_e {
+        return Err(DecodeErr::MemoryLimitInvalid);
+    }
+    Ok((C20TableType { elem_type, min: min_e, max: Some(max_e) }, p4))
+}
+
+fn decode_global_type(bytes: &[u8], pos: usize, cfg: EngineConfig) -> Result<(C20GlobalType, usize), DecodeErr> {
+    let (vt_b, p1) = read_u8(bytes, pos)?;
+    let val_type = decode_c20_valtype_byte(vt_b, cfg)?;
+    let (mut_b, p2) = read_u8(bytes, p1)?;
+    if mut_b > 1 {
+        return Err(DecodeErr::InvalidTypeByte);
+    }
+    Ok((C20GlobalType { val_type, mutable: mut_b == 1 }, p2))
+}
+
+/// Decode and validate a W3C Core 2.0 constant expression (`[] -> [expected]`), collecting `ref.func` declarations into `refs`.
+fn decode_const_expr(
+    bytes: &[u8],
+    pos: usize,
+    expected: C20ValType,
+    cfg: EngineConfig,
+    num_imported_globals: usize,
+    all_globals: &[C20GlobalType],
+    total_funcs: usize,
+    refs: &mut Vec<bool>,
+) -> Result<(Vec<C20ConstInstr>, usize), DecodeErr> {
+    let mut cur = pos;
+    let mut instrs: Vec<C20ConstInstr> = Vec::new();
+    let mut stack: Vec<C20ValType> = Vec::new();
+    loop {
+        let (op, next) = read_u8(bytes, cur)?;
+        cur = next;
+        if op == 0x0B {
+            break;
+        }
+        match op {
+            0x41 => {
+                let (v, p) = decode_i32_immediate(bytes, cur)?;
+                cur = p;
+                instrs.push(C20ConstInstr::I32Const(v.cast_unsigned()));
+                stack.push(C20ValType::I32);
+            }
+            0x42 => {
+                let (v, p) = decode_s64_leb128(bytes, cur)?;
+                cur = p;
+                instrs.push(C20ConstInstr::I64Const(v.cast_unsigned()));
+                stack.push(C20ValType::I64);
+            }
+            0x43 => {
+                if !cfg.wasm_floats_enabled {
+                    return Err(DecodeErr::FloatsDisabled);
+                }
+                let (v, p) = read_u32_le(bytes, cur)?;
+                cur = p;
+                instrs.push(C20ConstInstr::F32Const(v));
+                stack.push(C20ValType::F32);
+            }
+            0x44 => {
+                if !cfg.wasm_floats_enabled {
+                    return Err(DecodeErr::FloatsDisabled);
+                }
+                let (v, p) = read_u64_le(bytes, cur)?;
+                cur = p;
+                instrs.push(C20ConstInstr::F64Const(v));
+                stack.push(C20ValType::F64);
+            }
+            0xFD => {
+                let (sub, p1) = decode_u32_leb128(bytes, cur)?;
+                if sub != 12 {
+                    return Err(DecodeErr::TypeMismatch);
+                }
+                let (lo, p2) = read_u64_le(bytes, p1)?;
+                let (hi, p3) = read_u64_le(bytes, p2)?;
+                cur = p3;
+                instrs.push(C20ConstInstr::V128Const(lo, hi));
+                stack.push(C20ValType::V128);
+            }
+            0xD0 => {
+                let (rt_b, p1) = read_u8(bytes, cur)?;
+                let rt = decode_c20_reftype_byte(rt_b)?;
+                cur = p1;
+                instrs.push(C20ConstInstr::RefNull(rt));
+                stack.push(rt);
+            }
+            0xD2 => {
+                let (fidx, p1) = decode_u32_leb128(bytes, cur)?;
+                cur = p1;
+                let fu = fidx as usize;
+                if fu >= total_funcs {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                if fu < refs.len() {
+                    refs[fu] = true;
+                }
+                instrs.push(C20ConstInstr::RefFunc(fidx));
+                stack.push(C20ValType::FuncRef);
+            }
+            0x23 => {
+                let (gidx, p1) = decode_u32_leb128(bytes, cur)?;
+                cur = p1;
+                let gu = gidx as usize;
+                if gu >= all_globals.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                if gu >= num_imported_globals || all_globals[gu].mutable {
+                    return Err(DecodeErr::TypeMismatch);
+                }
+                instrs.push(C20ConstInstr::GlobalGet(gidx));
+                stack.push(all_globals[gu].val_type);
+            }
+            _ => {
+                // Distinguish completely illegal opcode byte vs valid non-const instruction
+                if op == 0x05 || op == 0x06 || op == 0x07 || op == 0x08 || op == 0x09 || op == 0x0A
+                    || (op >= 0x12 && op <= 0x19) || (op >= 0x1D && op <= 0x1F) || op == 0x27
+                    || (op >= 0xC5 && op <= 0xCF) || (op >= 0xD3 && op <= 0xFB) || op >= 0xFE
+                {
+                    return Err(DecodeErr::InvalidTypeByte);
+                }
+                return Err(DecodeErr::TypeMismatch);
+            }
+        }
+    }
+    if stack.len() != 1 || stack[0] != expected {
+        return Err(DecodeErr::TypeMismatch);
+    }
+    Ok((instrs, cur))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum C20CtrlKind {
+    Func,
+    Block,
+    Loop,
+    If,
+}
+
+#[derive(Drop)]
+struct C20CtrlFrame {
+    kind: C20CtrlKind,
+    params: Vec<C20ValType>,
+    results: Vec<C20ValType>,
+    param_slots: u16,
+    result_slots: u16,
+    type_height: usize,
+    slot_height: u32,
+    unreachable: bool,
+    header_pc: usize,
+    else_jump_pc: Option<usize>,
+    else_seen: bool,
+    fwd_patches: Vec<usize>,
+}
+
+impl C20CtrlFrame {
+    fn label_types(&self) -> &[C20ValType] {
+        if self.kind == C20CtrlKind::Loop {
+            &self.params
+        } else {
+            &self.results
+        }
+    }
+
+    fn label_slots(&self) -> u16 {
+        if self.kind == C20CtrlKind::Loop {
+            self.param_slots
+        } else {
+            self.result_slots
+        }
+    }
+}
+
+fn sat_u32_c20(n: usize) -> Result<u32, DecodeErr> {
+    if n < 0x0FFF_0000 {
+        Ok(n as u32)
+    } else {
+        Err(DecodeErr::TooManyLocals)
+    }
+}
+
+fn sat_u16_c20(n: u32) -> Result<u16, DecodeErr> {
+    if n <= 65535 {
+        Ok(n as u16)
+    } else {
+        Err(DecodeErr::TooManyLocals)
+    }
+}
+
+fn pop_type(
+    type_stack: &mut Vec<Option<C20ValType>>,
+    slot_height: &mut u32,
+    ctrls: &[C20CtrlFrame],
+    expected: Option<C20ValType>,
+) -> Result<Option<C20ValType>, DecodeErr> {
+    if ctrls.is_empty() {
+        return Err(DecodeErr::ControlMismatch);
+    }
+    let top = &ctrls[ctrls.len() - 1];
+    if type_stack.len() == top.type_height {
+        if top.unreachable {
+            return Ok(expected);
+        }
+        return Err(DecodeErr::StackUnderflow);
+    }
+    if type_stack.len() < top.type_height {
+        return Err(DecodeErr::StackUnderflow);
+    }
+    let Some(actual) = type_stack.pop() else {
+        return Err(DecodeErr::StackUnderflow);
+    };
+    let w = match actual {
+        Some(t) => t.slot_width(),
+        None => 1,
+    };
+    let min_h = top.slot_height.saturating_add(w);
+    if *slot_height >= min_h {
+        *slot_height -= w;
+    } else {
+        *slot_height = top.slot_height;
+    }
+    match (actual, expected) {
+        (Some(a), Some(e)) if a != e => Err(DecodeErr::TypeMismatch),
+        (None, Some(e)) => Ok(Some(e)),
+        (other, _) => Ok(other),
+    }
+}
+
+fn push_type(
+    type_stack: &mut Vec<Option<C20ValType>>,
+    slot_height: &mut u32,
+    max_stack_slots: &mut u32,
+    ty: Option<C20ValType>,
+) -> Result<(), DecodeErr> {
+    type_stack.push(ty);
+    let w = match ty {
+        Some(t) => t.slot_width(),
+        None => 1,
+    };
+    *slot_height = slot_height.checked_add(w).ok_or(DecodeErr::TooManyLocals)?;
+    if *slot_height > *max_stack_slots {
+        *max_stack_slots = *slot_height;
+    }
+    Ok(())
+}
+
+fn pop_types_rev(
+    type_stack: &mut Vec<Option<C20ValType>>,
+    slot_height: &mut u32,
+    ctrls: &[C20CtrlFrame],
+    expected: &[C20ValType],
+) -> Result<(), DecodeErr> {
+    let mut i = expected.len();
+    while i > 0 {
+        i -= 1;
+        if let Some(exp) = c20_get_copy(expected, i) {
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(exp))?;
+        }
+    }
+    Ok(())
+}
+
+fn push_types(
+    type_stack: &mut Vec<Option<C20ValType>>,
+    slot_height: &mut u32,
+    max_stack_slots: &mut u32,
+    tys: &[C20ValType],
+) -> Result<(), DecodeErr> {
+    let mut i: usize = 0;
+    while i < tys.len() {
+        push_type(type_stack, slot_height, max_stack_slots, Some(tys[i]))?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Non-destructively verify that `expected` can be popped from `(type_stack, top_frame)`.
+fn peek_types_check(
+    type_stack: &[Option<C20ValType>],
+    top_frame: &C20CtrlFrame,
+    expected: &[C20ValType],
+) -> Result<(), DecodeErr> {
+    let avail = if type_stack.len() >= top_frame.type_height {
+        type_stack.len() - top_frame.type_height
+    } else {
+        return Err(DecodeErr::StackUnderflow);
+    };
+    let mut cursor = type_stack.len();
+    let mut rem_avail = avail;
+    let mut i = expected.len();
+    while i > 0 {
+        i -= 1;
+        let Some(exp) = c20_get_copy(expected, i) else {
+            return Err(DecodeErr::TypeMismatch);
+        };
+        if rem_avail == 0 || cursor == 0 {
+            if rem_avail == 0 && top_frame.unreachable {
+                continue;
+            }
+            return Err(DecodeErr::StackUnderflow);
+        }
+        cursor -= 1;
+        rem_avail -= 1;
+        if let Some(Some(act)) = c20_get_copy(type_stack, cursor) {
+            if act != exp {
+                return Err(DecodeErr::TypeMismatch);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark_unreachable_c20(
+    type_stack: &mut Vec<Option<C20ValType>>,
+    slot_height: &mut u32,
+    ctrls: &mut [C20CtrlFrame],
+) -> Result<(), DecodeErr> {
+    if ctrls.is_empty() {
+        return Err(DecodeErr::ControlMismatch);
+    }
+    let idx = ctrls.len() - 1;
+    type_stack.truncate(ctrls[idx].type_height);
+    *slot_height = ctrls[idx].slot_height;
+    ctrls[idx].unreachable = true;
+    Ok(())
+}
+
+fn decode_block_sig(
+    bytes: &[u8],
+    pos: usize,
+    types: &[C20FuncType],
+    cfg: EngineConfig,
+) -> Result<(Vec<C20ValType>, Vec<C20ValType>, usize), DecodeErr> {
+    let (b, p1) = read_u8(bytes, pos)?;
+    if b == 0x40 {
+        return Ok((Vec::new(), Vec::new(), p1));
+    }
+    if (b & 0x80) == 0 {
+        if let Ok(vt) = decode_c20_valtype_byte(b, cfg) {
+            let mut res = Vec::new();
+            res.push(vt);
+            return Ok((Vec::new(), res, p1));
+        }
+        if !cfg.wasm_floats_enabled && (b == 0x7D || b == 0x7C) {
+            return Err(DecodeErr::FloatsDisabled);
+        }
+    }
+    let (tidx, next) = decode_s33_nonneg(bytes, pos)?;
+    let tu = tidx as usize;
+    if tu >= types.len() {
+        return Err(DecodeErr::UnknownIndex);
+    }
+    Ok((types[tu].params.clone(), types[tu].results.clone(), next))
+}
+
+fn decode_checked_memarg_c20(
+    bytes: &[u8],
+    pos: usize,
+    max_align: u32,
+    has_mem: bool,
+) -> Result<(u32, usize), DecodeErr> {
+    let (align, p1) = decode_u32_leb128(bytes, pos)?;
+    let (offset, p2) = decode_u32_leb128(bytes, p1)?;
+    if !has_mem {
+        return Err(DecodeErr::UnknownIndex);
+    }
+    if align > max_align {
+        return Err(DecodeErr::AlignmentInvalid);
+    }
+    Ok((offset, p2))
+}
+
+fn make_branch_op(
+    ctrls: &mut [C20CtrlFrame],
+    depth: u32,
+    at_pc: usize,
+    is_cond: bool,
+) -> Result<C20Op, DecodeErr> {
+    if (depth as usize) >= ctrls.len() {
+        return Err(DecodeErr::UnknownIndex);
+    }
+    let target_idx = ctrls.len() - 1 - (depth as usize);
+    let arity_slots = ctrls[target_idx].label_slots();
+    let target_base_slot = ctrls[target_idx].slot_height;
+    let mut target_pc: u32 = 0;
+    if ctrls[target_idx].kind == C20CtrlKind::Loop {
+        target_pc = sat_u32_c20(ctrls[target_idx].header_pc)?
+            .checked_add(1)
+            .ok_or(DecodeErr::TooManyLocals)?;
+    } else {
+        ctrls[target_idx].fwd_patches.push(at_pc);
+    }
+    Ok(if is_cond {
+        C20Op::BrIf {
+            depth,
+            target_pc,
+            target_base_slot,
+            arity_slots,
+        }
+    } else {
+        C20Op::Br {
+            depth,
+            target_pc,
+            target_base_slot,
+            arity_slots,
+        }
+    })
+}
+
+fn is_simd_float_op(sub: u32) -> bool {
+    match sub {
+        19 | 20 | 31..=34 | 65..=76 | 94 | 95 | 103..=106 | 116 | 117 | 122 | 148 | 224..=255 => true,
+        _ => false,
+    }
+}
+
+fn check_simd_c20(
+    expr: &[u8],
+    pos: usize,
+    has_mem: bool,
+    cfg: EngineConfig,
+    type_stack: &mut Vec<Option<C20ValType>>,
+    slot_height: &mut u32,
+    max_stack_slots: &mut u32,
+    ctrls: &[C20CtrlFrame],
+    ops: &mut Vec<C20Op>,
+) -> Result<usize, DecodeErr> {
+    let (sub, mut cur) = decode_u32_leb128(expr, pos)?;
+    if is_simd_float_op(sub) && !cfg.wasm_floats_enabled {
+        return Err(DecodeErr::FloatsDisabled);
+    }
+    match sub {
+        0..=11 | 84..=93 => {
+            let max_align = match sub {
+                0 | 11 => 4,
+                7 | 84 | 88 => 0,
+                8 | 85 | 89 => 1,
+                9 | 86 | 90 | 92 => 2,
+                _ => 3,
+            };
+            let (offset, p1) = decode_checked_memarg_c20(expr, cur, max_align, has_mem)?;
+            cur = p1;
+            if sub < 84 || sub > 91 {
+                if sub == 11 {
+                    let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+                    let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::I32))?;
+                    ops.push(C20Op::Simd(SimdOp::Store { offset }));
+                } else {
+                    let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::I32))?;
+                    push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+                    ops.push(C20Op::Simd(SimdOp::Load { kind: (sub & 0xFF) as u8, offset }));
+                }
+            } else {
+                let size = sub % 4;
+                let max_lanes = 16u8.wrapping_shr(size);
+                let (lane, p2) = read_u8(expr, cur)?;
+                cur = p2;
+                if lane >= max_lanes {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let bits = 8u8.wrapping_shl(size);
+                let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+                let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::I32))?;
+                if sub < 88 {
+                    push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+                    ops.push(C20Op::Simd(SimdOp::LoadLane { bits, lane, offset }));
+                } else {
+                    ops.push(C20Op::Simd(SimdOp::StoreLane { bits, lane, offset }));
+                }
+            }
+            Ok(cur)
+        }
+        12 => {
+            let (lo, p1) = read_u64_le(expr, cur)?;
+            let (hi, p2) = read_u64_le(expr, p1)?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            ops.push(C20Op::Simd(SimdOp::Half(lo)));
+            ops.push(C20Op::Simd(SimdOp::Const(hi)));
+            Ok(p2)
+        }
+        13 => {
+            let (lo, p1) = read_u64_le(expr, cur)?;
+            let (hi, p2) = read_u64_le(expr, p1)?;
+            if ((lo | hi) & 0xE0E0_E0E0_E0E0_E0E0) != 0 {
+                return Err(DecodeErr::UnknownIndex);
+            }
+            let sh2 = slot_height.saturating_add(2);
+            if sh2 > *max_stack_slots {
+                *max_stack_slots = sh2;
+            }
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            ops.push(C20Op::Simd(SimdOp::Half(lo)));
+            ops.push(C20Op::Simd(SimdOp::Half(hi)));
+            ops.push(C20Op::Simd(SimdOp::Shuffle));
+            Ok(p2)
+        }
+        21..=34 => {
+            let (count, scalar, replace) = match sub {
+                21 | 22 => (16u8, C20ValType::I32, false),
+                23 => (16u8, C20ValType::I32, true),
+                24 | 25 => (8u8, C20ValType::I32, false),
+                26 => (8u8, C20ValType::I32, true),
+                27 => (4u8, C20ValType::I32, false),
+                28 => (4u8, C20ValType::I32, true),
+                29 => (2u8, C20ValType::I64, false),
+                30 => (2u8, C20ValType::I64, true),
+                31 => (4u8, C20ValType::F32, false),
+                32 => (4u8, C20ValType::F32, true),
+                33 => (2u8, C20ValType::F64, false),
+                _ => (2u8, C20ValType::F64, true),
+            };
+            let (lane, p1) = read_u8(expr, cur)?;
+            if lane >= count {
+                return Err(DecodeErr::UnknownIndex);
+            }
+            if replace {
+                let _ = pop_type(type_stack, slot_height, ctrls, Some(scalar))?;
+                let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+                push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            } else {
+                let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+                push_type(type_stack, slot_height, max_stack_slots, Some(scalar))?;
+            }
+            ops.push(C20Op::Simd(SimdOp::Plain { op: sub as u16, lane }));
+            Ok(p1)
+        }
+        15..=17 => {
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::I32))?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            ops.push(C20Op::Simd(SimdOp::Plain { op: sub as u16, lane: 0 }));
+            Ok(cur)
+        }
+        18 => {
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::I64))?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            ops.push(C20Op::Simd(SimdOp::Plain { op: sub as u16, lane: 0 }));
+            Ok(cur)
+        }
+        19 => {
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::F32))?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            ops.push(C20Op::Simd(SimdOp::Plain { op: sub as u16, lane: 0 }));
+            Ok(cur)
+        }
+        20 => {
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::F64))?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            ops.push(C20Op::Simd(SimdOp::Plain { op: sub as u16, lane: 0 }));
+            Ok(cur)
+        }
+        82 => {
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            ops.push(C20Op::Simd(SimdOp::Plain { op: sub as u16, lane: 0 }));
+            Ok(cur)
+        }
+        83 | 99 | 100 | 131 | 132 | 163 | 164 | 195 | 196 => {
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::I32))?;
+            ops.push(C20Op::Simd(SimdOp::Plain { op: sub as u16, lane: 0 }));
+            Ok(cur)
+        }
+        107..=109 | 139..=141 | 171..=173 | 203..=205 => {
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::I32))?;
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            ops.push(C20Op::Simd(SimdOp::Plain { op: sub as u16, lane: 0 }));
+            Ok(cur)
+        }
+        77 | 94 | 95 | 96..=98 | 103..=106 | 116 | 117 | 122 | 124..=129 | 135..=138 | 148 | 160 | 161 | 167..=170
+        | 192 | 193 | 199..=202 | 224 | 225 | 227 | 236 | 237 | 239 | 248..=255 => {
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            ops.push(C20Op::Simd(SimdOp::Plain { op: sub as u16, lane: 0 }));
+            Ok(cur)
+        }
+        14 | 35..=76 | 78..=81 | 101 | 102 | 110..=115 | 118..=121 | 123 | 130 | 133 | 134 | 142..=147
+        | 149..=153 | 155..=159 | 174 | 177 | 181..=186 | 188..=191 | 206 | 209 | 213..=223 | 228..=235
+        | 240..=247 => {
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+            let _ = pop_type(type_stack, slot_height, ctrls, Some(C20ValType::V128))?;
+            push_type(type_stack, slot_height, max_stack_slots, Some(C20ValType::V128))?;
+            ops.push(C20Op::Simd(SimdOp::Plain { op: sub as u16, lane: 0 }));
+            Ok(cur)
+        }
+        _ => Err(DecodeErr::InvalidTypeByte),
+    }
+}
+
+fn legacy_float_op_to_c20(op: WasmOp) -> Result<C20Op, DecodeErr> {
+    match op {
+        WasmOp::F32Abs => Ok(C20Op::F32Abs),
+        WasmOp::F32Neg => Ok(C20Op::F32Neg),
+        WasmOp::F32Copysign => Ok(C20Op::F32Copysign),
+        WasmOp::F64Abs => Ok(C20Op::F64Abs),
+        WasmOp::F64Neg => Ok(C20Op::F64Neg),
+        WasmOp::F64Copysign => Ok(C20Op::F64Copysign),
+        WasmOp::FloatUn(u) => Ok(C20Op::FloatUn(u)),
+        WasmOp::FloatBin(b) => Ok(C20Op::FloatBin(b)),
+        WasmOp::FloatConvert(c) => Ok(C20Op::FloatConvert(c)),
+        _ => Err(DecodeErr::InvalidTypeByte),
+    }
+}
+
+fn validate_one_c20_func(
+    type_idx: u32,
+    body_bytes: &[u8],
+    types: &[C20FuncType],
+    all_func_types: &[u32],
+    all_tables: &[C20TableType],
+    has_mem: bool,
+    all_globals: &[C20GlobalType],
+    elems: &[C20ElemSeg],
+    data_count: Option<u32>,
+    refs: &[bool],
+    cfg: EngineConfig,
+) -> Result<C20Func, DecodeErr> {
+    let tu = type_idx as usize;
+    if tu >= types.len() {
+        return Err(DecodeErr::UnknownIndex);
+    }
+    let sig = &types[tu];
+
+    // 1. Decode compressed local declarations (`u32` total cap per W3C Core 2.0 binary spec).
+    let (num_groups, mut pos) = decode_u32_leb128(body_bytes, 0)?;
+    let mut local_types: Vec<C20ValType> = sig.params.clone();
+    let mut total_locals_u64 = sig.params.len() as u64;
+    let mut gi: u32 = 0;
+    while gi < num_groups {
+        let (cnt, p1) = decode_u32_leb128(body_bytes, pos)?;
+        let (vt_b, p2) = read_u8(body_bytes, p1)?;
+        let vt = decode_c20_valtype_byte(vt_b, cfg)?;
+        pos = p2;
+        total_locals_u64 = total_locals_u64.saturating_add(cnt as u64);
+        if total_locals_u64 > (u32::MAX as u64) || total_locals_u64 > 65536 {
+            return Err(DecodeErr::TooManyLocals);
+        }
+        let mut k: u32 = 0;
+        while k < cnt {
+            local_types.push(vt);
+            k += 1;
+        }
+        gi += 1;
+    }
+
+    let mut local_slot_offsets: Vec<u32> = Vec::with_capacity(local_types.len());
+    let mut total_local_slots: u32 = 0;
+    let mut li: usize = 0;
+    while li < local_types.len() {
+        local_slot_offsets.push(total_local_slots);
+        total_local_slots = total_local_slots
+            .checked_add(local_types[li].slot_width())
+            .ok_or(DecodeErr::TooManyLocals)?;
+        li += 1;
+    }
+
+    let func_res_slots = sat_u16_c20(sig.result_slots)?;
+    let mut type_stack: Vec<Option<C20ValType>> = Vec::new();
+    let mut slot_height: u32 = 0;
+    let mut max_stack_slots: u32 = 0;
+    let mut ops: Vec<C20Op> = Vec::new();
+    let mut br_targets: Vec<u32> = Vec::new();
+    let mut ctrls: Vec<C20CtrlFrame> = Vec::new();
+
+    ctrls.push(C20CtrlFrame {
+        kind: C20CtrlKind::Func,
+        params: Vec::new(),
+        results: sig.results.clone(),
+        param_slots: 0,
+        result_slots: func_res_slots,
+        type_height: 0,
+        slot_height: 0,
+        unreachable: false,
+        header_pc: 0,
+        else_jump_pc: None,
+        else_seen: false,
+        fwd_patches: Vec::new(),
+    });
+
+    while !ctrls.is_empty() {
+        let (op_byte, p1) = read_u8(body_bytes, pos)?;
+        pos = p1;
+
+        match op_byte {
+            0x00 => {
+                ops.push(C20Op::Unreachable);
+                mark_unreachable_c20(&mut type_stack, &mut slot_height, &mut ctrls)?;
+            }
+            0x01 => {
+                ops.push(C20Op::Nop);
+            }
+            0x02 | 0x03 | 0x04 => {
+                let (b_params, b_results, np) = decode_block_sig(body_bytes, pos, types, cfg)?;
+                pos = np;
+                if op_byte == 0x04 {
+                    let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                }
+                pop_types_rev(&mut type_stack, &mut slot_height, &ctrls, &b_params)?;
+                let base_th = type_stack.len();
+                let base_sh = slot_height;
+                let p_slots = sat_u16_c20(slots_for_types(&b_params))?;
+                let r_slots = sat_u16_c20(slots_for_types(&b_results))?;
+                let hpc = ops.len();
+                let kind = if op_byte == 0x02 {
+                    ops.push(C20Op::Block {
+                        param_slots: p_slots,
+                        result_slots: r_slots,
+                        base_slot: base_sh,
+                        end_pc: 0,
+                    });
+                    C20CtrlKind::Block
+                } else if op_byte == 0x03 {
+                    let start_pc = sat_u32_c20(hpc)?.checked_add(1).ok_or(DecodeErr::TooManyLocals)?;
+                    ops.push(C20Op::Loop {
+                        param_slots: p_slots,
+                        result_slots: r_slots,
+                        base_slot: base_sh,
+                        start_pc,
+                        end_pc: 0,
+                    });
+                    C20CtrlKind::Loop
+                } else {
+                    ops.push(C20Op::If {
+                        param_slots: p_slots,
+                        result_slots: r_slots,
+                        base_slot: base_sh,
+                        false_pc: 0,
+                        end_pc: 0,
+                    });
+                    C20CtrlKind::If
+                };
+                ctrls.push(C20CtrlFrame {
+                    kind,
+                    params: b_params.clone(),
+                    results: b_results,
+                    param_slots: p_slots,
+                    result_slots: r_slots,
+                    type_height: base_th,
+                    slot_height: base_sh,
+                    unreachable: false,
+                    header_pc: hpc,
+                    else_jump_pc: None,
+                    else_seen: false,
+                    fwd_patches: Vec::new(),
+                });
+                push_types(&mut type_stack, &mut slot_height, &mut max_stack_slots, &b_params)?;
+            }
+            0x05 => {
+                let top_idx = ctrls.len() - 1;
+                if ctrls[top_idx].kind != C20CtrlKind::If || ctrls[top_idx].else_seen {
+                    return Err(DecodeErr::ControlMismatch);
+                }
+                let res_clone = ctrls[top_idx].results.clone();
+                let par_clone = ctrls[top_idx].params.clone();
+                pop_types_rev(&mut type_stack, &mut slot_height, &ctrls, &res_clone)?;
+                if type_stack.len() != ctrls[top_idx].type_height {
+                    return Err(DecodeErr::TypeMismatch);
+                }
+                slot_height = ctrls[top_idx].slot_height;
+                let ej_pc = ops.len();
+                ops.push(C20Op::ElseJump { end_pc: 0 });
+                let false_target = sat_u32_c20(ops.len())?;
+                let hpc = ctrls[top_idx].header_pc;
+                if let Some(C20Op::If { param_slots, result_slots, base_slot, end_pc, .. }) = c20_get_copy(&ops, hpc) {
+                    let _ = c20_set_copy(&mut ops, hpc, C20Op::If {
+                        param_slots,
+                        result_slots,
+                        base_slot,
+                        false_pc: false_target,
+                        end_pc,
+                    });
+                }
+                ctrls[top_idx].else_jump_pc = Some(ej_pc);
+                ctrls[top_idx].else_seen = true;
+                ctrls[top_idx].unreachable = false;
+                push_types(&mut type_stack, &mut slot_height, &mut max_stack_slots, &par_clone)?;
+            }
+            0x0B => {
+                let top_idx = ctrls.len() - 1;
+                if ctrls[top_idx].kind == C20CtrlKind::If && !ctrls[top_idx].else_seen {
+                    // Implicit empty `else`: params must equal results!
+                    if ctrls[top_idx].params.len() != ctrls[top_idx].results.len() {
+                        return Err(DecodeErr::TypeMismatch);
+                    }
+                    let mut pi: usize = 0;
+                    while pi < ctrls[top_idx].params.len() {
+                        if ctrls[top_idx].params[pi] != ctrls[top_idx].results[pi] {
+                            return Err(DecodeErr::TypeMismatch);
+                        }
+                        pi += 1;
+                    }
+                }
+                let res_clone = ctrls[top_idx].results.clone();
+                pop_types_rev(&mut type_stack, &mut slot_height, &ctrls, &res_clone)?;
+                if type_stack.len() != ctrls[top_idx].type_height {
+                    return Err(DecodeErr::TypeMismatch);
+                }
+                let Some(frame) = ctrls.pop() else {
+                    return Err(DecodeErr::ControlMismatch);
+                };
+                slot_height = frame.slot_height;
+                let end_pc = ops.len();
+                let end_pc_u32 = sat_u32_c20(end_pc)?;
+                ops.push(C20Op::End);
+                let after_end = sat_u32_c20(ops.len())?;
+
+                match frame.kind {
+                    C20CtrlKind::Block => {
+                        if let Some(C20Op::Block { param_slots, result_slots, base_slot, .. }) = c20_get_copy(&ops, frame.header_pc) {
+                            let _ = c20_set_copy(&mut ops, frame.header_pc, C20Op::Block {
+                                param_slots,
+                                result_slots,
+                                base_slot,
+                                end_pc: end_pc_u32,
+                            });
+                        }
+                    }
+                    C20CtrlKind::Loop => {
+                        if let Some(C20Op::Loop { param_slots, result_slots, base_slot, start_pc, .. }) = c20_get_copy(&ops, frame.header_pc) {
+                            let _ = c20_set_copy(&mut ops, frame.header_pc, C20Op::Loop {
+                                param_slots,
+                                result_slots,
+                                base_slot,
+                                start_pc,
+                                end_pc: end_pc_u32,
+                            });
+                        }
+                    }
+                    C20CtrlKind::If => {
+                        if let Some(C20Op::If { param_slots, result_slots, base_slot, false_pc, .. }) = c20_get_copy(&ops, frame.header_pc) {
+                            let fp = if frame.else_seen { false_pc } else { end_pc_u32 };
+                            let _ = c20_set_copy(&mut ops, frame.header_pc, C20Op::If {
+                                param_slots,
+                                result_slots,
+                                base_slot,
+                                false_pc: fp,
+                                end_pc: end_pc_u32,
+                            });
+                        }
+                        if let Some(ej) = frame.else_jump_pc {
+                            let _ = c20_set_copy(&mut ops, ej, C20Op::ElseJump { end_pc: end_pc_u32 });
+                        }
+                    }
+                    C20CtrlKind::Func => {}
+                }
+
+                let mut pi: usize = 0;
+                while pi < frame.fwd_patches.len() {
+                    let bpc = frame.fwd_patches[pi];
+                    match c20_get_copy(&ops, bpc) {
+                        Some(C20Op::Br { depth, target_base_slot, arity_slots, .. }) => {
+                            let _ = c20_set_copy(&mut ops, bpc, C20Op::Br {
+                                depth,
+                                target_pc: after_end,
+                                target_base_slot,
+                                arity_slots,
+                            });
+                        }
+                        Some(C20Op::BrIf { depth, target_base_slot, arity_slots, .. }) => {
+                            let _ = c20_set_copy(&mut ops, bpc, C20Op::BrIf {
+                                depth,
+                                target_pc: after_end,
+                                target_base_slot,
+                                arity_slots,
+                            });
+                        }
+                        _ => {}
+                    }
+                    pi += 1;
+                }
+
+                if !ctrls.is_empty() {
+                    push_types(&mut type_stack, &mut slot_height, &mut max_stack_slots, &frame.results)?;
+                }
+            }
+            0x0C | 0x0D => {
+                let is_cond = op_byte == 0x0D;
+                let (depth, np) = decode_u32_leb128(body_bytes, pos)?;
+                pos = np;
+                if is_cond {
+                    let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                }
+                if (depth as usize) >= ctrls.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let target_idx = ctrls.len() - 1 - (depth as usize);
+                let l_tys = ctrls[target_idx].label_types().to_vec();
+                pop_types_rev(&mut type_stack, &mut slot_height, &ctrls, &l_tys)?;
+                push_types(&mut type_stack, &mut slot_height, &mut max_stack_slots, &l_tys)?;
+                let bpc = ops.len();
+                let op = make_branch_op(&mut ctrls, depth, bpc, is_cond)?;
+                ops.push(op);
+                if !is_cond {
+                    mark_unreachable_c20(&mut type_stack, &mut slot_height, &mut ctrls)?;
+                }
+            }
+            0x0E => {
+                let (count, mut np) = decode_u32_leb128(body_bytes, pos)?;
+                let first = br_targets.len();
+                let total_labels = (count as u64) + 1;
+                if total_labels > 0x0010_0000 {
+                    return Err(DecodeErr::TooManyLocals);
+                }
+                let mut k: u64 = 0;
+                while k < total_labels {
+                    let (lbl, p_next) = decode_u32_leb128(body_bytes, np)?;
+                    np = p_next;
+                    if (lbl as usize) >= ctrls.len() {
+                        return Err(DecodeErr::UnknownIndex);
+                    }
+                    br_targets.push(lbl);
+                    k += 1;
+                }
+                pos = np;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                let top_idx = ctrls.len() - 1;
+                let Some(def_lbl_u32) = c20_get_copy(&br_targets, br_targets.len().saturating_sub(1)) else {
+                    return Err(DecodeErr::UnknownIndex);
+                };
+                let default_lbl = def_lbl_u32 as usize;
+                if default_lbl >= ctrls.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let expected_arity = ctrls[ctrls.len() - 1 - default_lbl].label_types().len();
+                let mut ti = first;
+                while ti < br_targets.len() {
+                    let lbl = br_targets[ti] as usize;
+                    if lbl >= ctrls.len() {
+                        return Err(DecodeErr::UnknownIndex);
+                    }
+                    let target_frame = &ctrls[ctrls.len() - 1 - lbl];
+                    let lt = target_frame.label_types();
+                    if lt.len() != expected_arity {
+                        return Err(DecodeErr::TypeMismatch);
+                    }
+                    peek_types_check(&type_stack, &ctrls[top_idx], lt)?;
+                    ti += 1;
+                }
+                ops.push(C20Op::BrTable {
+                    first: sat_u32_c20(first)?,
+                    count,
+                });
+                let mut bi = first;
+                while bi < br_targets.len() {
+                    let lbl = br_targets[bi];
+                    let bpc = ops.len();
+                    let bop = make_branch_op(&mut ctrls, lbl, bpc, false)?;
+                    ops.push(bop);
+                    bi += 1;
+                }
+                mark_unreachable_c20(&mut type_stack, &mut slot_height, &mut ctrls)?;
+            }
+            0x0F => {
+                pop_types_rev(&mut type_stack, &mut slot_height, &ctrls, &sig.results)?;
+                ops.push(C20Op::Return { arity_slots: func_res_slots });
+                mark_unreachable_c20(&mut type_stack, &mut slot_height, &mut ctrls)?;
+            }
+            0x10 => {
+                let (callee_idx, np) = decode_u32_leb128(body_bytes, pos)?;
+                pos = np;
+                let cu = callee_idx as usize;
+                if cu >= all_func_types.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let ct = all_func_types[cu] as usize;
+                if ct >= types.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let csig = &types[ct];
+                pop_types_rev(&mut type_stack, &mut slot_height, &ctrls, &csig.params)?;
+                push_types(&mut type_stack, &mut slot_height, &mut max_stack_slots, &csig.results)?;
+                ops.push(C20Op::Call { func_idx: callee_idx });
+            }
+            0x11 => {
+                let (tidx, p1) = decode_u32_leb128(body_bytes, pos)?;
+                let (tab_idx, p2) = decode_u32_leb128(body_bytes, p1)?;
+                pos = p2;
+                let tu2 = tidx as usize;
+                let tabu = tab_idx as usize;
+                if tu2 >= types.len() || tabu >= all_tables.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                if all_tables[tabu].elem_type != C20ValType::FuncRef {
+                    return Err(DecodeErr::TypeMismatch);
+                }
+                let csig = &types[tu2];
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                pop_types_rev(&mut type_stack, &mut slot_height, &ctrls, &csig.params)?;
+                push_types(&mut type_stack, &mut slot_height, &mut max_stack_slots, &csig.results)?;
+                ops.push(C20Op::CallIndirect { type_idx: tidx, table_idx: tab_idx });
+            }
+            0x1A => {
+                let popped = pop_type(&mut type_stack, &mut slot_height, &ctrls, None)?;
+                let w = match popped {
+                    Some(C20ValType::V128) => 2u8,
+                    _ => 1u8,
+                };
+                ops.push(C20Op::DropSlots(w));
+            }
+            0x1B => {
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                let t2 = pop_type(&mut type_stack, &mut slot_height, &ctrls, None)?;
+                let t1 = pop_type(&mut type_stack, &mut slot_height, &ctrls, None)?;
+                if let Some(a) = t1 {
+                    if !a.is_num_or_vec() {
+                        return Err(DecodeErr::TypeMismatch);
+                    }
+                }
+                if let Some(b) = t2 {
+                    if !b.is_num_or_vec() {
+                        return Err(DecodeErr::TypeMismatch);
+                    }
+                }
+                let res = match (t1, t2) {
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                    _ => return Err(DecodeErr::TypeMismatch),
+                };
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, res)?;
+                let w = if res == Some(C20ValType::V128) { 2u8 } else { 1u8 };
+                ops.push(C20Op::SelectSlots(w));
+            }
+            0x1C => {
+                let (cnt, mut p_cur) = decode_u32_leb128(body_bytes, pos)?;
+                let mut sel_tys: Vec<C20ValType> = Vec::new();
+                let mut si: u32 = 0;
+                while si < cnt {
+                    let (vb, pn) = read_u8(body_bytes, p_cur)?;
+                    p_cur = pn;
+                    sel_tys.push(decode_c20_valtype_byte(vb, cfg)?);
+                    si += 1;
+                }
+                pos = p_cur;
+                if sel_tys.len() != 1 {
+                    return Err(DecodeErr::TypeMismatch);
+                }
+                let st = sel_tys[0];
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(st))?;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(st))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(st))?;
+                let w = if st == C20ValType::V128 { 2u8 } else { 1u8 };
+                ops.push(C20Op::SelectSlots(w));
+            }
+            0x20..=0x22 => {
+                let (lidx, np) = decode_u32_leb128(body_bytes, pos)?;
+                pos = np;
+                let lu = lidx as usize;
+                if lu >= local_types.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let lty = local_types[lu];
+                let Some(slot) = c20_get_copy(&local_slot_offsets, lu) else {
+                    return Err(DecodeErr::UnknownIndex);
+                };
+                let wide = lty == C20ValType::V128;
+                if op_byte == 0x20 {
+                    push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(lty))?;
+                    ops.push(C20Op::LocalGetSlot { slot, wide });
+                } else if op_byte == 0x21 {
+                    let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(lty))?;
+                    ops.push(C20Op::LocalSetSlot { slot, wide });
+                } else {
+                    let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(lty))?;
+                    push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(lty))?;
+                    ops.push(C20Op::LocalTeeSlot { slot, wide });
+                }
+            }
+            0x23 => {
+                let (gidx, np) = decode_u32_leb128(body_bytes, pos)?;
+                pos = np;
+                let gu = gidx as usize;
+                if gu >= all_globals.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let gty = all_globals[gu].val_type;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(gty))?;
+                ops.push(C20Op::GlobalGet { idx: gidx, wide: gty == C20ValType::V128 });
+            }
+            0x24 => {
+                let (gidx, np) = decode_u32_leb128(body_bytes, pos)?;
+                pos = np;
+                let gu = gidx as usize;
+                if gu >= all_globals.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                if !all_globals[gu].mutable {
+                    return Err(DecodeErr::TypeMismatch);
+                }
+                let gty = all_globals[gu].val_type;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(gty))?;
+                ops.push(C20Op::GlobalSet { idx: gidx, wide: gty == C20ValType::V128 });
+            }
+            0x25 => {
+                let (tidx, np) = decode_u32_leb128(body_bytes, pos)?;
+                pos = np;
+                let tu2 = tidx as usize;
+                if tu2 >= all_tables.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(all_tables[tu2].elem_type))?;
+                ops.push(C20Op::TableGet(tidx));
+            }
+            0x26 => {
+                let (tidx, np) = decode_u32_leb128(body_bytes, pos)?;
+                pos = np;
+                let tu2 = tidx as usize;
+                if tu2 >= all_tables.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(all_tables[tu2].elem_type))?;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                ops.push(C20Op::TableSet(tidx));
+            }
+            0x28..=0x35 => {
+                if (op_byte == 0x2A || op_byte == 0x2B) && !cfg.wasm_floats_enabled {
+                    return Err(DecodeErr::FloatsDisabled);
+                }
+                let (kind, max_align, res_ty) = match op_byte {
+                    0x28 => (MemLoadKind::I32Load, 2, C20ValType::I32),
+                    0x29 => (MemLoadKind::I64Load, 3, C20ValType::I64),
+                    0x2A => (MemLoadKind::I32Load, 2, C20ValType::F32),
+                    0x2B => (MemLoadKind::I64Load, 3, C20ValType::F64),
+                    0x2C => (MemLoadKind::I32Load8S, 0, C20ValType::I32),
+                    0x2D => (MemLoadKind::I32Load8U, 0, C20ValType::I32),
+                    0x2E => (MemLoadKind::I32Load16S, 1, C20ValType::I32),
+                    0x2F => (MemLoadKind::I32Load16U, 1, C20ValType::I32),
+                    0x30 => (MemLoadKind::I64Load8S, 0, C20ValType::I64),
+                    0x31 => (MemLoadKind::I64Load8U, 0, C20ValType::I64),
+                    0x32 => (MemLoadKind::I64Load16S, 1, C20ValType::I64),
+                    0x33 => (MemLoadKind::I64Load16U, 1, C20ValType::I64),
+                    0x34 => (MemLoadKind::I64Load32S, 2, C20ValType::I64),
+                    _ => (MemLoadKind::I64Load32U, 2, C20ValType::I64),
+                };
+                let (offset, np) = decode_checked_memarg_c20(body_bytes, pos, max_align, has_mem)?;
+                pos = np;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(res_ty))?;
+                ops.push(C20Op::MemLoad { kind, offset });
+            }
+            0x36..=0x3E => {
+                if (op_byte == 0x38 || op_byte == 0x39) && !cfg.wasm_floats_enabled {
+                    return Err(DecodeErr::FloatsDisabled);
+                }
+                let (kind, max_align, val_ty) = match op_byte {
+                    0x36 => (MemStoreKind::I32Store, 2, C20ValType::I32),
+                    0x37 => (MemStoreKind::I64Store, 3, C20ValType::I64),
+                    0x38 => (MemStoreKind::I32Store, 2, C20ValType::F32),
+                    0x39 => (MemStoreKind::I64Store, 3, C20ValType::F64),
+                    0x3A => (MemStoreKind::I32Store8, 0, C20ValType::I32),
+                    0x3B => (MemStoreKind::I32Store16, 1, C20ValType::I32),
+                    0x3C => (MemStoreKind::I64Store8, 0, C20ValType::I64),
+                    0x3D => (MemStoreKind::I64Store16, 1, C20ValType::I64),
+                    _ => (MemStoreKind::I64Store32, 2, C20ValType::I64),
+                };
+                let (offset, np) = decode_checked_memarg_c20(body_bytes, pos, max_align, has_mem)?;
+                pos = np;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(val_ty))?;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                ops.push(C20Op::MemStore { kind, offset });
+            }
+            0x3F => {
+                let (mz, np) = read_u8(body_bytes, pos)?;
+                pos = np;
+                if mz != 0 || !has_mem {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::MemorySize);
+            }
+            0x40 => {
+                let (mz, np) = read_u8(body_bytes, pos)?;
+                pos = np;
+                if mz != 0 || !has_mem {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::MemoryGrow);
+            }
+            0x41 => {
+                let (v, np) = decode_i32_immediate(body_bytes, pos)?;
+                pos = np;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::I32Const(v.cast_unsigned()));
+            }
+            0x42 => {
+                let (v, np) = decode_s64_leb128(body_bytes, pos)?;
+                pos = np;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I64))?;
+                ops.push(C20Op::I64Const(v.cast_unsigned()));
+            }
+            0x43 => {
+                if !cfg.wasm_floats_enabled {
+                    return Err(DecodeErr::FloatsDisabled);
+                }
+                let (v, np) = read_u32_le(body_bytes, pos)?;
+                pos = np;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::F32))?;
+                ops.push(C20Op::F32Const(v));
+            }
+            0x44 => {
+                if !cfg.wasm_floats_enabled {
+                    return Err(DecodeErr::FloatsDisabled);
+                }
+                let (v, np) = read_u64_le(body_bytes, pos)?;
+                pos = np;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::F64))?;
+                ops.push(C20Op::F64Const(v));
+            }
+            0x45 => {
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::I32Eqz);
+            }
+            0x46..=0x4F => {
+                let kind = match op_byte {
+                    0x46 => IntRelKind::Eq,
+                    0x47 => IntRelKind::Ne,
+                    0x48 => IntRelKind::LtS,
+                    0x49 => IntRelKind::LtU,
+                    0x4A => IntRelKind::GtS,
+                    0x4B => IntRelKind::GtU,
+                    0x4C => IntRelKind::LeS,
+                    0x4D => IntRelKind::LeU,
+                    0x4E => IntRelKind::GeS,
+                    _ => IntRelKind::GeU,
+                };
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::I32Rel(kind));
+            }
+            0x50 => {
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I64))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::I64Eqz);
+            }
+            0x51..=0x5A => {
+                let kind = match op_byte {
+                    0x51 => IntRelKind::Eq,
+                    0x52 => IntRelKind::Ne,
+                    0x53 => IntRelKind::LtS,
+                    0x54 => IntRelKind::LtU,
+                    0x55 => IntRelKind::GtS,
+                    0x56 => IntRelKind::GtU,
+                    0x57 => IntRelKind::LeS,
+                    0x58 => IntRelKind::LeU,
+                    0x59 => IntRelKind::GeS,
+                    _ => IntRelKind::GeU,
+                };
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I64))?;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I64))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::I64Rel(kind));
+            }
+            0x5B..=0x66 | 0x8B..=0xA6 | 0xA8..=0xAB | 0xAE..=0xBF => {
+                if !cfg.wasm_floats_enabled {
+                    return Err(DecodeErr::FloatsDisabled);
+                }
+                let fsig = float_sig(op_byte);
+                let in_ty = legacy_to_c20_valtype(fsig.input);
+                let out_ty = legacy_to_c20_valtype(fsig.output);
+                if fsig.binary {
+                    let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(in_ty))?;
+                }
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(in_ty))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(out_ty))?;
+                ops.push(legacy_float_op_to_c20(fsig.op)?);
+            }
+            0x67..=0x69 => {
+                let kind = match op_byte {
+                    0x67 => IntUnKind::Clz,
+                    0x68 => IntUnKind::Ctz,
+                    _ => IntUnKind::Popcnt,
+                };
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::I32Un(kind));
+            }
+            0x6A..=0x78 => {
+                let kind = match op_byte {
+                    0x6A => IntBinKind::Add,
+                    0x6B => IntBinKind::Sub,
+                    0x6C => IntBinKind::Mul,
+                    0x6D => IntBinKind::DivS,
+                    0x6E => IntBinKind::DivU,
+                    0x6F => IntBinKind::RemS,
+                    0x70 => IntBinKind::RemU,
+                    0x71 => IntBinKind::And,
+                    0x72 => IntBinKind::Or,
+                    0x73 => IntBinKind::Xor,
+                    0x74 => IntBinKind::Shl,
+                    0x75 => IntBinKind::ShrS,
+                    0x76 => IntBinKind::ShrU,
+                    0x77 => IntBinKind::Rotl,
+                    _ => IntBinKind::Rotr,
+                };
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::I32Bin(kind));
+            }
+            0x79..=0x7B => {
+                let kind = match op_byte {
+                    0x79 => IntUnKind::Clz,
+                    0x7A => IntUnKind::Ctz,
+                    _ => IntUnKind::Popcnt,
+                };
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I64))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I64))?;
+                ops.push(C20Op::I64Un(kind));
+            }
+            0x7C..=0x8A => {
+                let kind = match op_byte {
+                    0x7C => IntBinKind::Add,
+                    0x7D => IntBinKind::Sub,
+                    0x7E => IntBinKind::Mul,
+                    0x7F => IntBinKind::DivS,
+                    0x80 => IntBinKind::DivU,
+                    0x81 => IntBinKind::RemS,
+                    0x82 => IntBinKind::RemU,
+                    0x83 => IntBinKind::And,
+                    0x84 => IntBinKind::Or,
+                    0x85 => IntBinKind::Xor,
+                    0x86 => IntBinKind::Shl,
+                    0x87 => IntBinKind::ShrS,
+                    0x88 => IntBinKind::ShrU,
+                    0x89 => IntBinKind::Rotl,
+                    _ => IntBinKind::Rotr,
+                };
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I64))?;
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I64))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I64))?;
+                ops.push(C20Op::I64Bin(kind));
+            }
+            0xA7 => {
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I64))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::I32WrapI64);
+            }
+            0xAC => {
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I64))?;
+                ops.push(C20Op::I64ExtendI32S);
+            }
+            0xAD => {
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I64))?;
+                ops.push(C20Op::I64ExtendI32U);
+            }
+            0xC0..=0xC4 => {
+                let (kind, ty) = match op_byte {
+                    0xC0 => (SignExtKind::I32From8, C20ValType::I32),
+                    0xC1 => (SignExtKind::I32From16, C20ValType::I32),
+                    0xC2 => (SignExtKind::I64From8, C20ValType::I64),
+                    0xC3 => (SignExtKind::I64From16, C20ValType::I64),
+                    _ => (SignExtKind::I64From32, C20ValType::I64),
+                };
+                let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(ty))?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(ty))?;
+                ops.push(C20Op::SignExtend(kind));
+            }
+            0xD0 => {
+                let (rt_b, np) = read_u8(body_bytes, pos)?;
+                pos = np;
+                let rt = decode_c20_reftype_byte(rt_b)?;
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(rt))?;
+                ops.push(C20Op::RefNull);
+            }
+            0xD1 => {
+                let popped = pop_type(&mut type_stack, &mut slot_height, &ctrls, None)?;
+                if let Some(t) = popped {
+                    if !t.is_ref() {
+                        return Err(DecodeErr::TypeMismatch);
+                    }
+                }
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                ops.push(C20Op::RefIsNull);
+            }
+            0xD2 => {
+                let (fidx, np) = decode_u32_leb128(body_bytes, pos)?;
+                pos = np;
+                let fu = fidx as usize;
+                if fu >= all_func_types.len() || fu >= refs.len() || !refs[fu] {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::FuncRef))?;
+                ops.push(C20Op::RefFunc(fidx));
+            }
+            0xFC => {
+                let (sub, mut cur) = decode_u32_leb128(body_bytes, pos)?;
+                match sub {
+                    0..=7 => {
+                        if !cfg.wasm_floats_enabled {
+                            return Err(DecodeErr::FloatsDisabled);
+                        }
+                        let fsig = trunc_sig(sub as u8, true);
+                        let in_ty = legacy_to_c20_valtype(fsig.input);
+                        let out_ty = legacy_to_c20_valtype(fsig.output);
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(in_ty))?;
+                        push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(out_ty))?;
+                        ops.push(legacy_float_op_to_c20(fsig.op)?);
+                    }
+                    8 => {
+                        let (didx, p1) = decode_u32_leb128(body_bytes, cur)?;
+                        let (mz, p2) = read_u8(body_bytes, p1)?;
+                        cur = p2;
+                        let Some(dc) = data_count else {
+                            return Err(DecodeErr::SectionOrderOrBounds);
+                        };
+                        if mz != 0 || !has_mem || didx >= dc {
+                            return Err(DecodeErr::UnknownIndex);
+                        }
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        ops.push(C20Op::MemoryInit(didx));
+                    }
+                    9 => {
+                        let (didx, p1) = decode_u32_leb128(body_bytes, cur)?;
+                        cur = p1;
+                        let Some(dc) = data_count else {
+                            return Err(DecodeErr::SectionOrderOrBounds);
+                        };
+                        if didx >= dc {
+                            return Err(DecodeErr::UnknownIndex);
+                        }
+                        ops.push(C20Op::DataDrop(didx));
+                    }
+                    10 => {
+                        let (m1, p1) = read_u8(body_bytes, cur)?;
+                        let (m2, p2) = read_u8(body_bytes, p1)?;
+                        cur = p2;
+                        if m1 != 0 || m2 != 0 || !has_mem {
+                            return Err(DecodeErr::UnknownIndex);
+                        }
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        ops.push(C20Op::MemoryCopy);
+                    }
+                    11 => {
+                        let (m1, p1) = read_u8(body_bytes, cur)?;
+                        cur = p1;
+                        if m1 != 0 || !has_mem {
+                            return Err(DecodeErr::UnknownIndex);
+                        }
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        ops.push(C20Op::MemoryFill);
+                    }
+                    12 => {
+                        // Binary encoding of `table.init x y`: `0xFC 12 y:elemidx x:tableidx`
+                        let (eidx, p1) = decode_u32_leb128(body_bytes, cur)?;
+                        let (tidx, p2) = decode_u32_leb128(body_bytes, p1)?;
+                        cur = p2;
+                        let eu = eidx as usize;
+                        let tu2 = tidx as usize;
+                        if eu >= elems.len() || tu2 >= all_tables.len() {
+                            return Err(DecodeErr::UnknownIndex);
+                        }
+                        if elems[eu].elem_type != all_tables[tu2].elem_type {
+                            return Err(DecodeErr::TypeMismatch);
+                        }
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        ops.push(C20Op::TableInit { table_idx: tidx, elem_idx: eidx });
+                    }
+                    13 => {
+                        let (eidx, p1) = decode_u32_leb128(body_bytes, cur)?;
+                        cur = p1;
+                        if (eidx as usize) >= elems.len() {
+                            return Err(DecodeErr::UnknownIndex);
+                        }
+                        ops.push(C20Op::ElemDrop(eidx));
+                    }
+                    14 => {
+                        // Binary encoding of `table.copy x y`: `0xFC 14 x:tableidx(dst) y:tableidx(src)`
+                        let (dst_t, p1) = decode_u32_leb128(body_bytes, cur)?;
+                        let (src_t, p2) = decode_u32_leb128(body_bytes, p1)?;
+                        cur = p2;
+                        let du = dst_t as usize;
+                        let su = src_t as usize;
+                        if du >= all_tables.len() || su >= all_tables.len() {
+                            return Err(DecodeErr::UnknownIndex);
+                        }
+                        if all_tables[du].elem_type != all_tables[su].elem_type {
+                            return Err(DecodeErr::TypeMismatch);
+                        }
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        ops.push(C20Op::TableCopy { dst: dst_t, src: src_t });
+                    }
+                    15 => {
+                        let (tidx, p1) = decode_u32_leb128(body_bytes, cur)?;
+                        cur = p1;
+                        let tu2 = tidx as usize;
+                        if tu2 >= all_tables.len() {
+                            return Err(DecodeErr::UnknownIndex);
+                        }
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(all_tables[tu2].elem_type))?;
+                        push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                        ops.push(C20Op::TableGrow(tidx));
+                    }
+                    16 => {
+                        let (tidx, p1) = decode_u32_leb128(body_bytes, cur)?;
+                        cur = p1;
+                        if (tidx as usize) >= all_tables.len() {
+                            return Err(DecodeErr::UnknownIndex);
+                        }
+                        push_type(&mut type_stack, &mut slot_height, &mut max_stack_slots, Some(C20ValType::I32))?;
+                        ops.push(C20Op::TableSize(tidx));
+                    }
+                    17 => {
+                        let (tidx, p1) = decode_u32_leb128(body_bytes, cur)?;
+                        cur = p1;
+                        let tu2 = tidx as usize;
+                        if tu2 >= all_tables.len() {
+                            return Err(DecodeErr::UnknownIndex);
+                        }
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(all_tables[tu2].elem_type))?;
+                        let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(C20ValType::I32))?;
+                        ops.push(C20Op::TableFill(tidx));
+                    }
+                    _ => return Err(DecodeErr::InvalidTypeByte),
+                }
+                pos = cur;
+            }
+            0xFD => {
+                pos = check_simd_c20(
+                    body_bytes,
+                    pos,
+                    has_mem,
+                    cfg,
+                    &mut type_stack,
+                    &mut slot_height,
+                    &mut max_stack_slots,
+                    &ctrls,
+                    &mut ops,
+                )?;
+            }
+            _ => return Err(DecodeErr::InvalidTypeByte),
+        }
+    }
+
+    if pos != body_bytes.len() {
+        return Err(DecodeErr::SectionOrderOrBounds);
+    }
+
+    Ok(C20Func {
+        type_idx,
+        param_types: sig.params.clone(),
+        local_types,
+        local_slot_offsets,
+        param_slots: sig.param_slots,
+        total_local_slots,
+        result_slots: sig.result_slots,
+        max_stack_slots,
+        ops,
+        br_targets,
+    })
+}
+
+pub fn decode_and_validate_core20(bytes: &[u8], cfg: EngineConfig) -> Result<C20Module, DecodeErr> {
+    if cfg.max_memory_pages > 65536 {
+        return Err(DecodeErr::MemoryLimitInvalid);
+    }
+    let mut pos = verify_magic_and_version(bytes)?;
+    let mut last_sec_id: u8 = 0;
+
+    let mut types: Vec<C20FuncType> = Vec::new();
+    let mut imports: Vec<C20Import> = Vec::new();
+    let mut num_imported_funcs: usize = 0;
+    let mut num_imported_tables: usize = 0;
+    let mut num_imported_mems: usize = 0;
+    let mut num_imported_globals: usize = 0;
+
+    let mut all_func_type_indices: Vec<u32> = Vec::new();
+    let mut all_tables: Vec<C20TableType> = Vec::new();
+    let mut all_memories: Vec<MemLimits> = Vec::new();
+    let mut all_global_types: Vec<C20GlobalType> = Vec::new();
+    let mut defined_globals_sec: Option<&[u8]> = None;
+    let mut exports: Vec<C20Export> = Vec::new();
+    let mut start: Option<u32> = None;
+    let mut elems_sec: Option<&[u8]> = None;
+    let mut code_sec: Option<&[u8]> = None;
+    let mut data_sec: Option<&[u8]> = None;
+    let mut data_count: Option<u32> = None;
+
+    while pos < bytes.len() {
+        let (sec_id, sec_start, sec_end, sec_next) = match next_section(bytes, pos) {
+            Some(framed) => framed,
+            None => {
+                let (_id, p1) = read_u8(bytes, pos)?;
+                let (sec_len_u32, p2) = decode_u32_leb128(bytes, p1)?;
+                let (_slice, _end) = read_slice(bytes, p2, sec_len_u32 as usize)?;
+                return Err(DecodeErr::SectionOrderOrBounds);
+            }
+        };
+        if sec_start > sec_end || sec_end > bytes.len() {
+            return Err(DecodeErr::SectionOrderOrBounds);
+        }
+        let sec_bytes = &bytes[sec_start..sec_end];
+        pos = sec_next;
+
+        if last_sec_id > 12 {
+            return Err(DecodeErr::SectionOrderOrBounds);
+        }
+        match check_section_order(last_sec_id, sec_id) {
+            Some(new_last) => last_sec_id = new_last,
+            None => return Err(DecodeErr::SectionOrderOrBounds),
+        }
+
+        if sec_id == 0 {
+            let (_name, _) = decode_utf8_name(sec_bytes, 0)?;
+            continue;
+        }
+
+        match sec_id {
+            1 => {
+                let (count, mut sp) = decode_u32_leb128(sec_bytes, 0)?;
+                let mut i: u32 = 0;
+                while i < count {
+                    let (form, p1) = read_u8(sec_bytes, sp)?;
+                    if form != 0x60 {
+                        return Err(DecodeErr::InvalidTypeByte);
+                    }
+                    let (pcnt, mut p_cur) = decode_u32_leb128(sec_bytes, p1)?;
+                    let mut params = Vec::new();
+                    let mut pi: u32 = 0;
+                    while pi < pcnt {
+                        let (vb, pn) = read_u8(sec_bytes, p_cur)?;
+                        p_cur = pn;
+                        params.push(decode_c20_valtype_byte(vb, cfg)?);
+                        pi += 1;
+                    }
+                    let (rcnt, mut r_cur) = decode_u32_leb128(sec_bytes, p_cur)?;
+                    let mut results = Vec::new();
+                    let mut ri: u32 = 0;
+                    while ri < rcnt {
+                        let (vb, rn) = read_u8(sec_bytes, r_cur)?;
+                        r_cur = rn;
+                        results.push(decode_c20_valtype_byte(vb, cfg)?);
+                        ri += 1;
+                    }
+                    let p_slots = slots_for_types(&params);
+                    let r_slots = slots_for_types(&results);
+                    types.push(C20FuncType {
+                        params,
+                        results,
+                        param_slots: p_slots,
+                        result_slots: r_slots,
+                    });
+                    sp = r_cur;
+                    i += 1;
+                }
+                if sp != sec_bytes.len() {
+                    return Err(DecodeErr::SectionOrderOrBounds);
+                }
+            }
+            2 => {
+                let (count, mut sp) = decode_u32_leb128(sec_bytes, 0)?;
+                let mut i: u32 = 0;
+                while i < count {
+                    let (module_name, p1) = decode_utf8_name(sec_bytes, sp)?;
+                    let (field_name, p2) = decode_utf8_name(sec_bytes, p1)?;
+                    let (kind_b, p3) = read_u8(sec_bytes, p2)?;
+                    let desc = match kind_b {
+                        0x00 => {
+                            let (tidx, p4) = decode_u32_leb128(sec_bytes, p3)?;
+                            if (tidx as usize) >= types.len() {
+                                return Err(DecodeErr::UnknownIndex);
+                            }
+                            sp = p4;
+                            all_func_type_indices.push(tidx);
+                            num_imported_funcs = num_imported_funcs.saturating_add(1);
+                            C20ImportDesc::Func(tidx)
+                        }
+                        0x01 => {
+                            let (tt, p4) = decode_table_type(sec_bytes, p3)?;
+                            sp = p4;
+                            all_tables.push(tt);
+                            num_imported_tables = num_imported_tables.saturating_add(1);
+                            C20ImportDesc::Table(tt)
+                        }
+                        0x02 => {
+                            let (ml, p4) = decode_mem_limits(sec_bytes, p3, cfg.max_memory_pages)?;
+                            sp = p4;
+                            if !all_memories.is_empty() {
+                                return Err(DecodeErr::MemoryLimitInvalid);
+                            }
+                            all_memories.push(ml);
+                            num_imported_mems = num_imported_mems.saturating_add(1);
+                            C20ImportDesc::Mem(ml)
+                        }
+                        0x03 => {
+                            let (gt, p4) = decode_global_type(sec_bytes, p3, cfg)?;
+                            sp = p4;
+                            all_global_types.push(gt);
+                            num_imported_globals = num_imported_globals.saturating_add(1);
+                            C20ImportDesc::Global(gt)
+                        }
+                        _ => return Err(DecodeErr::InvalidTypeByte),
+                    };
+                    imports.push(C20Import {
+                        module_name,
+                        field_name,
+                        desc,
+                    });
+                    i += 1;
+                }
+                if sp != sec_bytes.len() {
+                    return Err(DecodeErr::SectionOrderOrBounds);
+                }
+            }
+            3 => {
+                let (count, mut sp) = decode_u32_leb128(sec_bytes, 0)?;
+                let mut i: u32 = 0;
+                while i < count {
+                    let (tidx, p1) = decode_u32_leb128(sec_bytes, sp)?;
+                    if (tidx as usize) >= types.len() {
+                        return Err(DecodeErr::UnknownIndex);
+                    }
+                    all_func_type_indices.push(tidx);
+                    sp = p1;
+                    i += 1;
+                }
+                if sp != sec_bytes.len() {
+                    return Err(DecodeErr::SectionOrderOrBounds);
+                }
+            }
+            4 => {
+                let (count, mut sp) = decode_u32_leb128(sec_bytes, 0)?;
+                let mut i: u32 = 0;
+                while i < count {
+                    let (tt, p1) = decode_table_type(sec_bytes, sp)?;
+                    all_tables.push(tt);
+                    sp = p1;
+                    i += 1;
+                }
+                if sp != sec_bytes.len() {
+                    return Err(DecodeErr::SectionOrderOrBounds);
+                }
+            }
+            5 => {
+                let (count, mut sp) = decode_u32_leb128(sec_bytes, 0)?;
+                if count > 1 || (count == 1 && !all_memories.is_empty()) {
+                    return Err(DecodeErr::MemoryLimitInvalid);
+                }
+                let mut i: u32 = 0;
+                while i < count {
+                    let (ml, p1) = decode_mem_limits(sec_bytes, sp, cfg.max_memory_pages)?;
+                    all_memories.push(ml);
+                    sp = p1;
+                    i += 1;
+                }
+                if sp != sec_bytes.len() {
+                    return Err(DecodeErr::SectionOrderOrBounds);
+                }
+            }
+            6 => {
+                defined_globals_sec = Some(sec_bytes);
+            }
+            7 => {
+                let (count, mut sp) = decode_u32_leb128(sec_bytes, 0)?;
+                let mut i: u32 = 0;
+                while i < count {
+                    let (name, p1) = decode_utf8_name(sec_bytes, sp)?;
+                    let mut ei: usize = 0;
+                    while ei < exports.len() {
+                        if exports[ei].name.as_slice() == name.as_slice() {
+                            return Err(DecodeErr::DuplicateExport);
+                        }
+                        ei += 1;
+                    }
+                    let (kb, p2) = read_u8(sec_bytes, p1)?;
+                    let kind = match kb {
+                        0x00 => ExportKind::Func,
+                        0x01 => ExportKind::Table,
+                        0x02 => ExportKind::Mem,
+                        0x03 => ExportKind::Global,
+                        _ => return Err(DecodeErr::InvalidTypeByte),
+                    };
+                    let (idx, p3) = decode_u32_leb128(sec_bytes, p2)?;
+                    exports.push(C20Export { name, kind, index: idx });
+                    sp = p3;
+                    i += 1;
+                }
+                if sp != sec_bytes.len() {
+                    return Err(DecodeErr::SectionOrderOrBounds);
+                }
+            }
+            8 => {
+                let (fidx, sp) = decode_u32_leb128(sec_bytes, 0)?;
+                if sp != sec_bytes.len() {
+                    return Err(DecodeErr::SectionOrderOrBounds);
+                }
+                start = Some(fidx);
+            }
+            9 => {
+                elems_sec = Some(sec_bytes);
+            }
+            10 => {
+                code_sec = Some(sec_bytes);
+            }
+            11 => {
+                data_sec = Some(sec_bytes);
+            }
+            12 => {
+                let (dc, sp) = decode_u32_leb128(sec_bytes, 0)?;
+                if sp != sec_bytes.len() {
+                    return Err(DecodeErr::SectionOrderOrBounds);
+                }
+                data_count = Some(dc);
+            }
+            _ => return Err(DecodeErr::SectionOrderOrBounds),
+        }
+    }
+
+    let total_funcs = all_func_type_indices.len();
+    let num_defined_funcs = total_funcs.saturating_sub(num_imported_funcs);
+    let mut refs: Vec<bool> = Vec::new();
+    refs.resize(total_funcs, false);
+
+    // Parse & validate Section 6 (Globals), collecting `ref.func` into `refs`.
+    let mut defined_globals: Vec<C20GlobalDecl> = Vec::new();
+    if let Some(sec_bytes) = defined_globals_sec {
+        let (count, mut sp) = decode_u32_leb128(sec_bytes, 0)?;
+        let mut i: u32 = 0;
+        while i < count {
+            let (gt, p1) = decode_global_type(sec_bytes, sp, cfg)?;
+            let (init, p2) = decode_const_expr(
+                sec_bytes,
+                p1,
+                gt.val_type,
+                cfg,
+                num_imported_globals,
+                &all_global_types,
+                total_funcs,
+                &mut refs,
+            )?;
+            all_global_types.push(gt);
+            defined_globals.push(C20GlobalDecl { ty: gt, init });
+            sp = p2;
+            i += 1;
+        }
+        if sp != sec_bytes.len() {
+            return Err(DecodeErr::SectionOrderOrBounds);
+        }
+    }
+
+    // Validate Section 7 (Exports) and mark exported functions in `refs`.
+    let mut ei: usize = 0;
+    while ei < exports.len() {
+        let idx = exports[ei].index as usize;
+        match exports[ei].kind {
+            ExportKind::Func => {
+                if idx >= total_funcs {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let _ = c20_set_copy(&mut refs, idx, true);
+            }
+            ExportKind::Table => {
+                if idx >= all_tables.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+            }
+            ExportKind::Mem => {
+                if idx >= all_memories.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+            }
+            ExportKind::Global => {
+                if idx >= all_global_types.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+            }
+        }
+        ei += 1;
+    }
+
+    // Validate Section 8 (Start).
+    if let Some(fidx) = start {
+        let fu = fidx as usize;
+        if fu >= total_funcs {
+            return Err(DecodeErr::UnknownIndex);
+        }
+        let Some(st_tidx) = c20_get_copy(&all_func_type_indices, fu) else { return Err(DecodeErr::UnknownIndex); };
+        let Some(st_sig) = c20_get_ref(&types, st_tidx as usize) else { return Err(DecodeErr::UnknownIndex); };
+        if !st_sig.params.is_empty() || !st_sig.results.is_empty() {
+            return Err(DecodeErr::TypeMismatch);
+        }
+    }
+
+    // Parse & validate Section 9 (Element segments: all 8 W3C Core 2.0 modes `0..=7`), collecting `ref.func` into `refs`.
+    let mut elems: Vec<C20ElemSeg> = Vec::new();
+    if let Some(sec_bytes) = elems_sec {
+        let (count, mut sp) = decode_u32_leb128(sec_bytes, 0)?;
+        let mut i: u32 = 0;
+        while i < count {
+            let (flags, mut cur) = decode_u32_leb128(sec_bytes, sp)?;
+            if flags > 7 {
+                return Err(DecodeErr::InvalidTypeByte);
+            }
+            let is_passive_or_decl = (flags & 1) != 0;
+            let has_table_or_decl = (flags & 2) != 0;
+            let uses_exprs = (flags & 4) != 0;
+
+            let mode = if !is_passive_or_decl {
+                let table_idx = if has_table_or_decl {
+                    let (tidx, p1) = decode_u32_leb128(sec_bytes, cur)?;
+                    cur = p1;
+                    tidx
+                } else {
+                    0
+                };
+                if (table_idx as usize) >= all_tables.len() {
+                    return Err(DecodeErr::UnknownIndex);
+                }
+                let (off_expr, p2) = decode_const_expr(
+                    sec_bytes,
+                    cur,
+                    C20ValType::I32,
+                    cfg,
+                    num_imported_globals,
+                    &all_global_types,
+                    total_funcs,
+                    &mut refs,
+                )?;
+                cur = p2;
+                C20ElemMode::Active {
+                    table_idx,
+                    offset_expr: off_expr,
+                }
+            } else if has_table_or_decl {
+                C20ElemMode::Declarative
+            } else {
+                C20ElemMode::Passive
+            };
+
+            let elem_type = if !uses_exprs {
+                if flags == 0 {
+                    C20ValType::FuncRef
+                } else {
+                    let (ek, p1) = read_u8(sec_bytes, cur)?;
+                    cur = p1;
+                    if ek != 0x00 {
+                        return Err(DecodeErr::InvalidTypeByte);
+                    }
+                    C20ValType::FuncRef
+                }
+            } else if flags == 4 {
+                C20ValType::FuncRef
+            } else {
+                let (rt_b, p1) = read_u8(sec_bytes, cur)?;
+                cur = p1;
+                decode_c20_reftype_byte(rt_b)?
+            };
+
+            if let C20ElemMode::Active { table_idx, .. } = mode {
+                if all_tables[table_idx as usize].elem_type != elem_type {
+                    return Err(DecodeErr::TypeMismatch);
+                }
+            }
+
+            let (item_cnt, mut icur) = decode_u32_leb128(sec_bytes, cur)?;
+            let mut items: Vec<Vec<C20ConstInstr>> = Vec::new();
+            let mut k: u32 = 0;
+            while k < item_cnt {
+                if !uses_exprs {
+                    let (fidx, pn) = decode_u32_leb128(sec_bytes, icur)?;
+                    icur = pn;
+                    if (fidx as usize) >= total_funcs {
+                        return Err(DecodeErr::UnknownIndex);
+                    }
+                    let _ = c20_set_copy(&mut refs, fidx as usize, true);
+                    let mut single = Vec::new();
+                    single.push(C20ConstInstr::RefFunc(fidx));
+                    items.push(single);
+                } else {
+                    let (expr_ins, pn) = decode_const_expr(
+                        sec_bytes,
+                        icur,
+                        elem_type,
+                        cfg,
+                        num_imported_globals,
+                        &all_global_types,
+                        total_funcs,
+                        &mut refs,
+                    )?;
+                    icur = pn;
+                    items.push(expr_ins);
+                }
+                k += 1;
+            }
+            elems.push(C20ElemSeg {
+                elem_type,
+                mode,
+                items,
+            });
+            sp = icur;
+            i += 1;
+        }
+        if sp != sec_bytes.len() {
+            return Err(DecodeErr::SectionOrderOrBounds);
+        }
+    }
+
+    // Parse & validate Section 11 (Data segments: modes `0..=2`) BEFORE Section 10 so any `ref.func` in offset exprs (if rejected/checked) and `DataCount` match!
+    let mut datas: Vec<C20DataSeg> = Vec::new();
+    if let Some(sec_bytes) = data_sec {
+        let (count, mut sp) = decode_u32_leb128(sec_bytes, 0)?;
+        if let Some(dc) = data_count {
+            if dc != count {
+                return Err(DecodeErr::SectionOrderOrBounds);
+            }
+        }
+        let mut i: u32 = 0;
+        while i < count {
+            let (mode_id, mut cur) = decode_u32_leb128(sec_bytes, sp)?;
+            let mode = match mode_id {
+                0 => {
+                    if all_memories.is_empty() {
+                        return Err(DecodeErr::UnknownIndex);
+                    }
+                    let (off_expr, p1) = decode_const_expr(
+                        sec_bytes,
+                        cur,
+                        C20ValType::I32,
+                        cfg,
+                        num_imported_globals,
+                        &all_global_types,
+                        total_funcs,
+                        &mut refs,
+                    )?;
+                    cur = p1;
+                    C20DataMode::Active { mem_idx: 0, offset_expr: off_expr }
+                }
+                1 => C20DataMode::Passive,
+                2 => {
+                    let (midx, p1) = decode_u32_leb128(sec_bytes, cur)?;
+                    if (midx as usize) >= all_memories.len() {
+                        return Err(DecodeErr::UnknownIndex);
+                    }
+                    let (off_expr, p2) = decode_const_expr(
+                        sec_bytes,
+                        p1,
+                        C20ValType::I32,
+                        cfg,
+                        num_imported_globals,
+                        &all_global_types,
+                        total_funcs,
+                        &mut refs,
+                    )?;
+                    cur = p2;
+                    C20DataMode::Active { mem_idx: midx, offset_expr: off_expr }
+                }
+                _ => return Err(DecodeErr::InvalidTypeByte),
+            };
+            let (blen, p_b) = decode_u32_leb128(sec_bytes, cur)?;
+            let (bslice, p_end) = read_slice(sec_bytes, p_b, blen as usize)?;
+            let mut bvec = Vec::new();
+            bvec.extend_from_slice(bslice);
+            datas.push(C20DataSeg { mode, bytes: bvec });
+            sp = p_end;
+            i += 1;
+        }
+        if sp != sec_bytes.len() {
+            return Err(DecodeErr::SectionOrderOrBounds);
+        }
+    } else if let Some(dc) = data_count {
+        if dc != 0 {
+            return Err(DecodeErr::SectionOrderOrBounds);
+        }
+    }
+
+    // Parse & validate Section 10 (Code section).
+    let mut defined_funcs: Vec<C20Func> = Vec::new();
+    let has_mem = !all_memories.is_empty();
+    if let Some(sec_bytes) = code_sec {
+        let (count, mut sp) = decode_u32_leb128(sec_bytes, 0)?;
+        if (count as usize) != num_defined_funcs {
+            return Err(DecodeErr::CodeCountMismatch);
+        }
+        let mut i: usize = 0;
+        while i < (count as usize) {
+            let (body_len, p1) = decode_u32_leb128(sec_bytes, sp)?;
+            let (body_slice, p2) = read_slice(sec_bytes, p1, body_len as usize)?;
+            let f_tidx = all_func_type_indices[num_imported_funcs + i];
+            let vf = validate_one_c20_func(
+                f_tidx,
+                body_slice,
+                &types,
+                &all_func_type_indices,
+                &all_tables,
+                has_mem,
+                &all_global_types,
+                &elems,
+                data_count,
+                &refs,
+                cfg,
+            )?;
+            defined_funcs.push(vf);
+            sp = p2;
+            i += 1;
+        }
+        if sp != sec_bytes.len() {
+            return Err(DecodeErr::SectionOrderOrBounds);
+        }
+    } else if num_defined_funcs != 0 {
+        return Err(DecodeErr::CodeCountMismatch);
+    }
+
+    // Precompute structural signature equivalence classes for O(1) `call_indirect` checking.
+    let mut canonical_type_ids: Vec<u32> = Vec::with_capacity(types.len());
+    let mut ti: usize = 0;
+    while ti < types.len() {
+        let mut found_canon: u32 = c20_to_u32(ti);
+        let mut prev: usize = 0;
+        while prev < ti {
+            if types[prev].eq_sig(&types[ti]) {
+                found_canon = c20_to_u32(prev);
+                break;
+            }
+            prev += 1;
+        }
+        canonical_type_ids.push(found_canon);
+        ti += 1;
+    }
+
+    Ok(C20Module {
+        config: cfg,
+        types,
+        canonical_type_ids,
+        imports,
+        num_imported_funcs,
+        num_imported_tables,
+        num_imported_mems,
+        num_imported_globals,
+        all_func_type_indices,
+        all_tables,
+        all_memories,
+        all_global_types,
+        defined_globals,
+        exports,
+        start,
+        elems,
+        datas,
+        data_count,
+        defined_funcs,
+    })
+}

@@ -1,0 +1,2152 @@
+//! Epoch-2 Full W3C WebAssembly Core 2.0 Store, Two-Phase Linker/Instantiator, and Fuel-Metered Interpreter.
+//!
+//! Open Epoch-2 implementation sockets (`OPEN_IMPL`):
+//!   - `socket::s2-core20-two-phase-instantiation`
+//!   - `socket::s2-core20-multivalue-frames`
+//!   - `socket::s2-core20-tables-references`
+//!   - `socket::s2-core20-bulk-memory-passive`
+
+use crate::bitcounts::{i32_unop, i64_unop};
+use crate::core20_types::*;
+use crate::float_signs::{
+    f32_abs_bits, f32_copysign_bits, f32_neg_bits, f64_abs_bits, f64_copysign_bits, f64_neg_bits,
+};
+use crate::interp::{
+    WASM_PAGE_BYTES, eval_float_bin, eval_float_un, eval_i32_bin, eval_i32_rel, eval_i64_bin,
+    eval_i64_rel, fuel_tick, sfi_effective_addr,
+};
+use crate::loads::{exec_i32_load, exec_i32_load8_u, exec_i32_load16_s, exec_i64_load};
+use crate::mem_bulk::{exec_memory_copy, exec_memory_fill};
+use crate::simd_vec::{SimdOp, step_simd};
+use crate::state::low32;
+use crate::stores::exec_i32_store;
+use crate::types::{
+    ExportKind, IntUnKind, MemLoadKind, MemStoreKind, SignExtKind, TrapCode,
+};
+use crate::word_convert::{
+    FloatCast, convert as convert_float_cast, extend_i32_s, extend_i32_u, i32_extend8_s,
+    i32_extend16_s, i32_trunc_f64_s, i64_extend8_s, i64_extend16_s, i64_extend32_s, wrap_i64,
+};
+
+pub const MAX_C20_CALL_DEPTH: usize = 64;
+const MAX_PHYSICAL_TABLE_ELEMS: u64 = 16_777_216;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum C20ExternVal {
+    Func(u32),
+    Table(u32),
+    Mem(u32),
+    Global(u32),
+}
+
+#[derive(Clone, Drop)]
+pub struct C20ExportVal {
+    pub name: Vec<u8>,
+    pub ext: C20ExternVal,
+}
+
+#[derive(Clone, Drop)]
+pub struct C20RegisteredModule {
+    pub name: Vec<u8>,
+    pub exports: Vec<C20ExportVal>,
+}
+
+#[derive(Clone, Drop)]
+pub struct C20MemInst {
+    pub bytes: Vec<u8>,
+    pub min_pages: u32,
+    pub max_pages: Option<u32>,
+    pub cap_pages: u32,
+}
+
+#[derive(Clone, Drop)]
+pub struct C20TableInst {
+    pub elem_type: C20ValType,
+    pub entries: Vec<u64>,
+    pub min: u32,
+    pub max: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub struct C20GlobalInst {
+    pub ty: C20GlobalType,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+#[derive(Clone, Drop)]
+pub enum C20FuncInst {
+    Wasm {
+        inst_id: usize,
+        def_func_idx: usize,
+        sig: C20FuncType,
+    },
+    HostNoop {
+        sig: C20FuncType,
+    },
+}
+
+impl C20FuncInst {
+    pub fn sig(&self) -> &C20FuncType {
+        match self {
+            C20FuncInst::Wasm { sig, .. } => sig,
+            C20FuncInst::HostNoop { sig } => sig,
+        }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct C20ModInst {
+    pub module: C20Module,
+    pub func_addrs: Vec<u32>,
+    pub table_addrs: Vec<u32>,
+    pub mem_addrs: Vec<u32>,
+    pub global_addrs: Vec<u32>,
+    pub elem_addrs: Vec<u32>,
+    pub data_addrs: Vec<u32>,
+    pub exports: Vec<C20ExportVal>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Core20Store {
+    pub memories: Vec<C20MemInst>,
+    pub tables: Vec<C20TableInst>,
+    pub globals: Vec<C20GlobalInst>,
+    pub elems: Vec<Vec<u64>>,
+    pub datas: Vec<Vec<u8>>,
+    pub funcs: Vec<C20FuncInst>,
+    pub instances: Vec<C20ModInst>,
+    pub registered: Vec<C20RegisteredModule>,
+}
+
+fn make_bytes_name(s: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(s);
+    v
+}
+
+fn make_host_sig(params: &[C20ValType], results: &[C20ValType]) -> C20FuncType {
+    let mut p = Vec::new();
+    let mut i: usize = 0;
+    while i < params.len() {
+        p.push(params[i]);
+        i += 1;
+    }
+    let mut r = Vec::new();
+    let mut j: usize = 0;
+    while j < results.len() {
+        r.push(results[j]);
+        j += 1;
+    }
+    let ps = slots_for_types(&p);
+    let rs = slots_for_types(&r);
+    C20FuncType {
+        params: p,
+        results: r,
+        param_slots: ps,
+        result_slots: rs,
+    }
+}
+
+impl Core20Store {
+    pub fn new_empty() -> Core20Store {
+        Core20Store {
+            memories: Vec::new(),
+            tables: Vec::new(),
+            globals: Vec::new(),
+            elems: Vec::new(),
+            datas: Vec::new(),
+            funcs: Vec::new(),
+            instances: Vec::new(),
+            registered: Vec::new(),
+        }
+    }
+
+    /// Create a fresh W3C store pre-populated with the standard W3C `spectest` host module.
+    pub fn new_with_spectest() -> Core20Store {
+        let mut store = Core20Store::new_empty();
+        let mut exps: Vec<C20ExportVal> = Vec::new();
+
+        // spectest print functions
+        let f_print = store.alloc_host_noop(make_host_sig(&[], &[]));
+        exps.push(C20ExportVal { name: make_bytes_name(b"print"), ext: C20ExternVal::Func(f_print) });
+
+        let f_pi32 = store.alloc_host_noop(make_host_sig(&[C20ValType::I32], &[]));
+        exps.push(C20ExportVal { name: make_bytes_name(b"print_i32"), ext: C20ExternVal::Func(f_pi32) });
+
+        let f_pi64 = store.alloc_host_noop(make_host_sig(&[C20ValType::I64], &[]));
+        exps.push(C20ExportVal { name: make_bytes_name(b"print_i64"), ext: C20ExternVal::Func(f_pi64) });
+
+        let f_pf32 = store.alloc_host_noop(make_host_sig(&[C20ValType::F32], &[]));
+        exps.push(C20ExportVal { name: make_bytes_name(b"print_f32"), ext: C20ExternVal::Func(f_pf32) });
+
+        let f_pf64 = store.alloc_host_noop(make_host_sig(&[C20ValType::F64], &[]));
+        exps.push(C20ExportVal { name: make_bytes_name(b"print_f64"), ext: C20ExternVal::Func(f_pf64) });
+
+        let f_pi32f32 = store.alloc_host_noop(make_host_sig(&[C20ValType::I32, C20ValType::F32], &[]));
+        exps.push(C20ExportVal { name: make_bytes_name(b"print_i32_f32"), ext: C20ExternVal::Func(f_pi32f32) });
+
+        let f_pf64f64 = store.alloc_host_noop(make_host_sig(&[C20ValType::F64, C20ValType::F64], &[]));
+        exps.push(C20ExportVal { name: make_bytes_name(b"print_f64_f64"), ext: C20ExternVal::Func(f_pf64f64) });
+
+        // spectest globals (666, 666, 666.6f32 = 0x4426a666, 666.6f64 = 0x4084d4cccccccd -> 666.6 in IEEE-754 f64 is 0x4084D4CCCCCCCCCD)
+        let g_i32 = store.alloc_global(C20GlobalType { val_type: C20ValType::I32, mutable: false }, 666, 0);
+        exps.push(C20ExportVal { name: make_bytes_name(b"global_i32"), ext: C20ExternVal::Global(g_i32) });
+
+        let g_i64 = store.alloc_global(C20GlobalType { val_type: C20ValType::I64, mutable: false }, 666, 0);
+        exps.push(C20ExportVal { name: make_bytes_name(b"global_i64"), ext: C20ExternVal::Global(g_i64) });
+
+        let g_f32 = store.alloc_global(C20GlobalType { val_type: C20ValType::F32, mutable: false }, 0x4426_A666, 0);
+        exps.push(C20ExportVal { name: make_bytes_name(b"global_f32"), ext: C20ExternVal::Global(g_f32) });
+
+        let g_f64 = store.alloc_global(C20GlobalType { val_type: C20ValType::F64, mutable: false }, 0x4084_D4CC_CCCC_CCCD, 0);
+        exps.push(C20ExportVal { name: make_bytes_name(b"global_f64"), ext: C20ExternVal::Global(g_f64) });
+
+        // spectest table: 10..20 funcref
+        let mut tab_entries = Vec::new();
+        tab_entries.resize(10, 0u64);
+        let t_addr = c20_to_u32(store.tables.len());
+        store.tables.push(C20TableInst {
+            elem_type: C20ValType::FuncRef,
+            entries: tab_entries,
+            min: 10,
+            max: Some(20),
+        });
+        exps.push(C20ExportVal { name: make_bytes_name(b"table"), ext: C20ExternVal::Table(t_addr) });
+
+        // spectest memory: 1..2 pages
+        let mut mem_bytes = Vec::new();
+        mem_bytes.resize(WASM_PAGE_BYTES, 0u8);
+        let m_addr = c20_to_u32(store.memories.len());
+        store.memories.push(C20MemInst {
+            bytes: mem_bytes,
+            min_pages: 1,
+            max_pages: Some(2),
+            cap_pages: 2,
+        });
+        exps.push(C20ExportVal { name: make_bytes_name(b"memory"), ext: C20ExternVal::Mem(m_addr) });
+
+        store.registered.push(C20RegisteredModule {
+            name: make_bytes_name(b"spectest"),
+            exports: exps,
+        });
+        store
+    }
+
+    pub fn alloc_host_noop(&mut self, sig: C20FuncType) -> u32 {
+        let addr = c20_to_u32(self.funcs.len());
+        self.funcs.push(C20FuncInst::HostNoop { sig });
+        addr
+    }
+
+    pub fn alloc_global(&mut self, ty: C20GlobalType, lo: u64, hi: u64) -> u32 {
+        let addr = c20_to_u32(self.globals.len());
+        self.globals.push(C20GlobalInst { ty, lo, hi });
+        addr
+    }
+
+    pub fn register_instance(&mut self, name: &[u8], inst_id: usize) -> bool {
+        if inst_id >= self.instances.len() {
+            return false;
+        }
+        let exps = self.instances[inst_id].exports.clone();
+        self.registered.push(C20RegisteredModule {
+            name: make_bytes_name(name),
+            exports: exps,
+        });
+        true
+    }
+
+    pub fn lookup_import(&self, mod_name: &[u8], field_name: &[u8]) -> Option<C20ExternVal> {
+        let mut i = self.registered.len();
+        while i > 0 {
+            i -= 1;
+            if let Some(rm) = c20_get_ref(&self.registered, i) {
+                if rm.name.as_slice() == mod_name {
+                    let exps = &rm.exports;
+                    let mut j: usize = 0;
+                    while j < exps.len() {
+                        if exps[j].name.as_slice() == field_name {
+                            return Some(exps[j].ext);
+                        }
+                        j += 1;
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    pub fn resolve_export(&self, inst_id: usize, export_name: &[u8]) -> Option<C20ExternVal> {
+        if inst_id >= self.instances.len() {
+            return None;
+        }
+        let exps = &self.instances[inst_id].exports;
+        let mut i: usize = 0;
+        while i < exps.len() {
+            if exps[i].name.as_slice() == export_name {
+                return Some(exps[i].ext);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn read_export_global(&self, inst_id: usize, export_name: &[u8]) -> Option<C20Val> {
+        let Some(C20ExternVal::Global(gaddr)) = self.resolve_export(inst_id, export_name) else {
+            return None;
+        };
+        let g = c20_get_copy(&self.globals, gaddr as usize)?;
+        let slots = [g.lo, g.hi];
+        match C20Val::read_slots(g.ty.val_type, &slots, 0) {
+            Some((v, _)) => Some(v),
+            None => None,
+        }
+    }
+
+    fn inst_table_addr(&self, inst_id: usize, table_idx: u32) -> Option<usize> {
+        let inst = c20_get_ref(&self.instances, inst_id)?;
+        let a = c20_get_copy(&inst.table_addrs, table_idx as usize)?;
+        Some(a as usize)
+    }
+
+    fn inst_elem_addr(&self, inst_id: usize, elem_idx: u32) -> Option<usize> {
+        let inst = c20_get_ref(&self.instances, inst_id)?;
+        let a = c20_get_copy(&inst.elem_addrs, elem_idx as usize)?;
+        Some(a as usize)
+    }
+
+    fn inst_data_addr(&self, inst_id: usize, data_idx: u32) -> Option<usize> {
+        let inst = c20_get_ref(&self.instances, inst_id)?;
+        let a = c20_get_copy(&inst.data_addrs, data_idx as usize)?;
+        Some(a as usize)
+    }
+
+    fn inst_mem0_addr(&self, inst_id: usize) -> Option<usize> {
+        let inst = c20_get_ref(&self.instances, inst_id)?;
+        let a = c20_get_copy(&inst.mem_addrs, 0)?;
+        Some(a as usize)
+    }
+
+    pub fn table_init_op(
+        &mut self,
+        inst_id: usize,
+        table_idx: u32,
+        elem_idx: u32,
+        dst: u32,
+        src: u32,
+        len: u32,
+    ) -> Result<(), TrapCode> {
+        let Some(taddr) = self.inst_table_addr(inst_id, table_idx) else {
+            return Err(TrapCode::InvalidModule);
+        };
+        let Some(eaddr) = self.inst_elem_addr(inst_id, elem_idx) else {
+            return Err(TrapCode::InvalidModule);
+        };
+        let seg_len = match c20_get_ref(&self.elems, eaddr) {
+            Some(seg) => seg.len() as u64,
+            None => return Err(TrapCode::InvalidModule),
+        };
+        let tab_len = match c20_get_ref(&self.tables, taddr) {
+            Some(tab) => tab.entries.len() as u64,
+            None => return Err(TrapCode::InvalidModule),
+        };
+        let d = dst as u64;
+        let s = src as u64;
+        let n = len as u64;
+        if s + n > seg_len || d + n > tab_len {
+            return Err(TrapCode::OutOfBoundsMemory);
+        }
+        let mut k: usize = 0;
+        let nu = len as usize;
+        let su = src as usize;
+        let du = dst as usize;
+        while k < nu {
+            let val = match c20_get_ref(&self.elems, eaddr) {
+                Some(seg) => c20_get_copy(seg, su.saturating_add(k)).unwrap_or(0),
+                None => 0,
+            };
+            if let Some(tab) = c20_get_mut(&mut self.tables, taddr) {
+                let _ = c20_set_copy(&mut tab.entries, du.saturating_add(k), val);
+            }
+            k += 1;
+        }
+        Ok(())
+    }
+
+    pub fn elem_drop_op(&mut self, inst_id: usize, elem_idx: u32) {
+        if let Some(eaddr) = self.inst_elem_addr(inst_id, elem_idx) {
+            if let Some(seg) = c20_get_mut(&mut self.elems, eaddr) {
+                seg.clear();
+            }
+        }
+    }
+
+    pub fn table_copy_op(
+        &mut self,
+        inst_id: usize,
+        dst_table_idx: u32,
+        src_table_idx: u32,
+        dst: u32,
+        src: u32,
+        len: u32,
+    ) -> Result<(), TrapCode> {
+        let Some(dt_addr) = self.inst_table_addr(inst_id, dst_table_idx) else {
+            return Err(TrapCode::InvalidModule);
+        };
+        let Some(st_addr) = self.inst_table_addr(inst_id, src_table_idx) else {
+            return Err(TrapCode::InvalidModule);
+        };
+        let d_len = match c20_get_ref(&self.tables, dt_addr) {
+            Some(t) => t.entries.len() as u64,
+            None => return Err(TrapCode::InvalidModule),
+        };
+        let s_len = match c20_get_ref(&self.tables, st_addr) {
+            Some(t) => t.entries.len() as u64,
+            None => return Err(TrapCode::InvalidModule),
+        };
+        let d = dst as u64;
+        let s = src as u64;
+        let n = len as u64;
+        if s + n > s_len || d + n > d_len {
+            return Err(TrapCode::OutOfBoundsMemory);
+        }
+        let nu = len as usize;
+        let du = dst as usize;
+        let su = src as usize;
+        if dt_addr == st_addr {
+            if du <= su {
+                let mut i: usize = 0;
+                while i < nu {
+                    let v = match c20_get_ref(&self.tables, dt_addr) {
+                        Some(t) => c20_get_copy(&t.entries, su.saturating_add(i)).unwrap_or(0),
+                        None => 0,
+                    };
+                    if let Some(t) = c20_get_mut(&mut self.tables, dt_addr) {
+                        let _ = c20_set_copy(&mut t.entries, du.saturating_add(i), v);
+                    }
+                    i += 1;
+                }
+            } else {
+                let mut i = nu;
+                while i > 0 {
+                    i -= 1;
+                    let v = match c20_get_ref(&self.tables, dt_addr) {
+                        Some(t) => c20_get_copy(&t.entries, su.saturating_add(i)).unwrap_or(0),
+                        None => 0,
+                    };
+                    if let Some(t) = c20_get_mut(&mut self.tables, dt_addr) {
+                        let _ = c20_set_copy(&mut t.entries, du.saturating_add(i), v);
+                    }
+                }
+            }
+        } else {
+            let mut i: usize = 0;
+            while i < nu {
+                let v = match c20_get_ref(&self.tables, st_addr) {
+                    Some(t) => c20_get_copy(&t.entries, su.saturating_add(i)).unwrap_or(0),
+                    None => 0,
+                };
+                if let Some(t) = c20_get_mut(&mut self.tables, dt_addr) {
+                    let _ = c20_set_copy(&mut t.entries, du.saturating_add(i), v);
+                }
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn table_fill_op(
+        &mut self,
+        inst_id: usize,
+        table_idx: u32,
+        dst: u32,
+        val: u64,
+        len: u32,
+    ) -> Result<(), TrapCode> {
+        let Some(taddr) = self.inst_table_addr(inst_id, table_idx) else {
+            return Err(TrapCode::InvalidModule);
+        };
+        let Some(tab) = c20_get_mut(&mut self.tables, taddr) else {
+            return Err(TrapCode::InvalidModule);
+        };
+        let tab_len = tab.entries.len() as u64;
+        if (dst as u64) + (len as u64) > tab_len {
+            return Err(TrapCode::OutOfBoundsMemory);
+        }
+        let du = dst as usize;
+        let nu = len as usize;
+        let mut i: usize = 0;
+        while i < nu {
+            let _ = c20_set_copy(&mut tab.entries, du.saturating_add(i), val);
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn table_grow_op(&mut self, inst_id: usize, table_idx: u32, init_val: u64, delta: u32) -> u32 {
+        let Some(taddr) = self.inst_table_addr(inst_id, table_idx) else {
+            return 0xFFFF_FFFFu32;
+        };
+        let Some(tab) = c20_get_mut(&mut self.tables, taddr) else {
+            return 0xFFFF_FFFFu32;
+        };
+        let old_len = tab.entries.len() as u64;
+        let new_len = old_len + (delta as u64);
+        let max_cap = match tab.max {
+            Some(m) => m as u64,
+            None => 0xFFFF_FFFFu64,
+        };
+        if new_len > max_cap || new_len > MAX_PHYSICAL_TABLE_ELEMS {
+            return 0xFFFF_FFFFu32;
+        }
+        tab.entries.resize(new_len as usize, init_val);
+        (old_len & 0xFFFF_FFFF) as u32
+    }
+
+    pub fn memory_init_op(
+        &mut self,
+        inst_id: usize,
+        data_idx: u32,
+        dst: u32,
+        src: u32,
+        len: u32,
+    ) -> Result<(), TrapCode> {
+        let Some(maddr) = self.inst_mem0_addr(inst_id) else {
+            return Err(TrapCode::InvalidModule);
+        };
+        let Some(daddr) = self.inst_data_addr(inst_id, data_idx) else {
+            return Err(TrapCode::InvalidModule);
+        };
+        let seg_len = match c20_get_ref(&self.datas, daddr) {
+            Some(seg) => seg.len() as u64,
+            None => return Err(TrapCode::InvalidModule),
+        };
+        let mem_len = match c20_get_ref(&self.memories, maddr) {
+            Some(m) => m.bytes.len() as u64,
+            None => return Err(TrapCode::InvalidModule),
+        };
+        let d = dst as u64;
+        let s = src as u64;
+        let n = len as u64;
+        if s + n > seg_len || d + n > mem_len {
+            return Err(TrapCode::OutOfBoundsMemory);
+        }
+        let nu = len as usize;
+        let su = src as usize;
+        let du = dst as usize;
+        let mut i: usize = 0;
+        while i < nu {
+            let b = match c20_get_ref(&self.datas, daddr) {
+                Some(seg) => c20_get_copy(seg, su.saturating_add(i)).unwrap_or(0),
+                None => 0,
+            };
+            if let Some(m) = c20_get_mut(&mut self.memories, maddr) {
+                let _ = c20_set_copy(&mut m.bytes, du.saturating_add(i), b);
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    pub fn data_drop_op(&mut self, inst_id: usize, data_idx: u32) {
+        if let Some(daddr) = self.inst_data_addr(inst_id, data_idx) {
+            if let Some(seg) = c20_get_mut(&mut self.datas, daddr) {
+                seg.clear();
+            }
+        }
+    }
+
+    pub fn memory_grow_op(&mut self, inst_id: usize, delta: u32) -> u32 {
+        let Some(maddr) = self.inst_mem0_addr(inst_id) else {
+            return 0xFFFF_FFFFu32;
+        };
+        let Some(mem) = c20_get_mut(&mut self.memories, maddr) else {
+            return 0xFFFF_FFFFu32;
+        };
+        let old_pages = (mem.bytes.len() / WASM_PAGE_BYTES) as u64;
+        let new_pages = old_pages + (delta as u64);
+        let cap = mem.cap_pages as u64;
+        if new_pages > cap || new_pages > 65536 {
+            return 0xFFFF_FFFFu32;
+        }
+        mem.bytes.resize((new_pages as usize) * WASM_PAGE_BYTES, 0u8);
+        (old_pages & 0xFFFF_FFFF) as u32
+    }
+}
+
+fn eval_const_expr(
+    expr: &[C20ConstInstr],
+    func_addrs: &[u32],
+    global_addrs: &[u32],
+    store_globals: &[C20GlobalInst],
+) -> (u64, u64) {
+    let mut lo: u64 = 0;
+    let mut hi: u64 = 0;
+    let mut i: usize = 0;
+    while i < expr.len() {
+        match expr[i] {
+            C20ConstInstr::I32Const(v) => {
+                lo = v as u64;
+                hi = 0;
+            }
+            C20ConstInstr::I64Const(v) => {
+                lo = v;
+                hi = 0;
+            }
+            C20ConstInstr::F32Const(v) => {
+                lo = v as u64;
+                hi = 0;
+            }
+            C20ConstInstr::F64Const(v) => {
+                lo = v;
+                hi = 0;
+            }
+            C20ConstInstr::V128Const(l, h) => {
+                lo = l;
+                hi = h;
+            }
+            C20ConstInstr::RefNull(_) => {
+                lo = 0;
+                hi = 0;
+            }
+            C20ConstInstr::RefFunc(fidx) => {
+                let faddr = c20_get_copy(func_addrs, fidx as usize).unwrap_or(0);
+                lo = (faddr as u64) + 1;
+                hi = 0;
+            }
+            C20ConstInstr::GlobalGet(gidx) => {
+                let gaddr = c20_get_copy(global_addrs, gidx as usize).unwrap_or(0) as usize;
+                if let Some(g) = c20_get_copy(store_globals, gaddr) {
+                    lo = g.lo;
+                    hi = g.hi;
+                }
+            }
+        }
+        i += 1;
+    }
+    (lo, hi)
+}
+
+pub fn instantiate_c20_in_store(
+    store: &mut Core20Store,
+    module: C20Module,
+) -> Result<usize, C20LinkErr> {
+    // Phase 1: Resolve and type-check all imports against registered modules in `store`.
+    let mut func_addrs: Vec<u32> = Vec::new();
+    let mut table_addrs: Vec<u32> = Vec::new();
+    let mut mem_addrs: Vec<u32> = Vec::new();
+    let mut global_addrs: Vec<u32> = Vec::new();
+
+    let mut ii: usize = 0;
+    while ii < module.imports.len() {
+        let imp = &module.imports[ii];
+        let Some(ext) = store.lookup_import(&imp.module_name, &imp.field_name) else {
+            return Err(C20LinkErr::UnknownImport);
+        };
+        match (imp.desc, ext) {
+            (C20ImportDesc::Func(tidx), C20ExternVal::Func(faddr)) => {
+                let Some(expected_sig) = c20_get_ref(&module.types, tidx as usize) else {
+                    return Err(C20LinkErr::IncompatibleImportType);
+                };
+                let Some(actual_fn) = c20_get_ref(&store.funcs, faddr as usize) else {
+                    return Err(C20LinkErr::IncompatibleImportType);
+                };
+                if !actual_fn.sig().eq_sig(expected_sig) {
+                    return Err(C20LinkErr::IncompatibleImportType);
+                }
+                func_addrs.push(faddr);
+            }
+            (C20ImportDesc::Table(tt), C20ExternVal::Table(taddr)) => {
+                let Some(actual) = c20_get_ref(&store.tables, taddr as usize) else {
+                    return Err(C20LinkErr::IncompatibleImportType);
+                };
+                if actual.elem_type != tt.elem_type
+                    || (actual.entries.len() as u64) < (tt.min as u64)
+                {
+                    return Err(C20LinkErr::IncompatibleImportType);
+                }
+                if let Some(req_max) = tt.max {
+                    match actual.max {
+                        Some(act_max) if act_max <= req_max => {}
+                        _ => return Err(C20LinkErr::IncompatibleImportType),
+                    }
+                }
+                table_addrs.push(taddr);
+            }
+            (C20ImportDesc::Mem(ml), C20ExternVal::Mem(maddr)) => {
+                let Some(actual) = c20_get_ref(&store.memories, maddr as usize) else {
+                    return Err(C20LinkErr::IncompatibleImportType);
+                };
+                let cur_pages = c20_to_u32(actual.bytes.len() / WASM_PAGE_BYTES);
+                if cur_pages < ml.min_pages {
+                    return Err(C20LinkErr::IncompatibleImportType);
+                }
+                if let Some(req_max) = ml.max_pages {
+                    match actual.max_pages {
+                        Some(act_max) if act_max <= req_max => {}
+                        _ => return Err(C20LinkErr::IncompatibleImportType),
+                    }
+                }
+                mem_addrs.push(maddr);
+            }
+            (C20ImportDesc::Global(gt), C20ExternVal::Global(gaddr)) => {
+                let Some(actual) = c20_get_copy(&store.globals, gaddr as usize) else {
+                    return Err(C20LinkErr::IncompatibleImportType);
+                };
+                if actual.ty != gt {
+                    return Err(C20LinkErr::IncompatibleImportType);
+                }
+                global_addrs.push(gaddr);
+            }
+            _ => return Err(C20LinkErr::IncompatibleImportType),
+        }
+        ii += 1;
+    }
+
+    // Check physical table allocation limits before mutating store.
+    let mut ti = module.num_imported_tables;
+    while ti < module.all_tables.len() {
+        if (module.all_tables[ti].min as u64) > MAX_PHYSICAL_TABLE_ELEMS {
+            return Err(C20LinkErr::Trap(TrapCode::OutOfBoundsMemory));
+        }
+        ti += 1;
+    }
+
+    // Phase 2: Allocate defined functions, globals, tables, memories, element segments, and data segments.
+    let inst_id = store.instances.len();
+    let mut dfi: usize = 0;
+    while dfi < module.defined_funcs.len() {
+        let tidx = module.defined_funcs[dfi].type_idx as usize;
+        let Some(fn_sig) = c20_get_ref(&module.types, tidx) else {
+            return Err(C20LinkErr::Trap(TrapCode::InvalidModule));
+        };
+        let faddr = c20_to_u32(store.funcs.len());
+        store.funcs.push(C20FuncInst::Wasm {
+            inst_id,
+            def_func_idx: dfi,
+            sig: fn_sig.clone(),
+        });
+        func_addrs.push(faddr);
+        dfi += 1;
+    }
+
+    let mut dgi: usize = 0;
+    while dgi < module.defined_globals.len() {
+        let decl = &module.defined_globals[dgi];
+        let (lo, hi) = eval_const_expr(&decl.init, &func_addrs, &global_addrs, &store.globals);
+        let gaddr = store.alloc_global(decl.ty, lo, hi);
+        global_addrs.push(gaddr);
+        dgi += 1;
+    }
+
+    let mut dti = module.num_imported_tables;
+    while dti < module.all_tables.len() {
+        let tt = module.all_tables[dti];
+        let mut entries = Vec::new();
+        entries.resize(tt.min as usize, 0u64);
+        let taddr = c20_to_u32(store.tables.len());
+        store.tables.push(C20TableInst {
+            elem_type: tt.elem_type,
+            entries,
+            min: tt.min,
+            max: tt.max,
+        });
+        table_addrs.push(taddr);
+        dti += 1;
+    }
+
+    let mut dmi = module.num_imported_mems;
+    while dmi < module.all_memories.len() {
+        let ml = module.all_memories[dmi];
+        let cfg_cap = if module.config.max_memory_pages < 65536 {
+            module.config.max_memory_pages
+        } else {
+            65536
+        };
+        let cap_pages = match ml.max_pages {
+            Some(mx) if mx < cfg_cap => mx,
+            _ => cfg_cap,
+        };
+        let mut bytes = Vec::new();
+        bytes.resize((ml.min_pages as usize) * WASM_PAGE_BYTES, 0u8);
+        let maddr = c20_to_u32(store.memories.len());
+        store.memories.push(C20MemInst {
+            bytes,
+            min_pages: ml.min_pages,
+            max_pages: ml.max_pages,
+            cap_pages,
+        });
+        mem_addrs.push(maddr);
+        dmi += 1;
+    }
+
+    let mut elem_addrs: Vec<u32> = Vec::new();
+    let mut ei: usize = 0;
+    while ei < module.elems.len() {
+        let seg = &module.elems[ei];
+        let mut vals: Vec<u64> = Vec::with_capacity(seg.items.len());
+        let mut k: usize = 0;
+        while k < seg.items.len() {
+            let (lo, _) = eval_const_expr(&seg.items[k], &func_addrs, &global_addrs, &store.globals);
+            vals.push(lo);
+            k += 1;
+        }
+        let eaddr = c20_to_u32(store.elems.len());
+        store.elems.push(vals);
+        elem_addrs.push(eaddr);
+        ei += 1;
+    }
+
+    let mut data_addrs: Vec<u32> = Vec::new();
+    let mut di: usize = 0;
+    while di < module.datas.len() {
+        let daddr = c20_to_u32(store.datas.len());
+        store.datas.push(module.datas[di].bytes.clone());
+        data_addrs.push(daddr);
+        di += 1;
+    }
+
+    let mut exports: Vec<C20ExportVal> = Vec::with_capacity(module.exports.len());
+    let mut exi: usize = 0;
+    while exi < module.exports.len() {
+        let e = &module.exports[exi];
+        let ext = match e.kind {
+            ExportKind::Func => C20ExternVal::Func(c20_get_copy(&func_addrs, e.index as usize).unwrap_or(0)),
+            ExportKind::Table => C20ExternVal::Table(c20_get_copy(&table_addrs, e.index as usize).unwrap_or(0)),
+            ExportKind::Mem => C20ExternVal::Mem(c20_get_copy(&mem_addrs, e.index as usize).unwrap_or(0)),
+            ExportKind::Global => C20ExternVal::Global(c20_get_copy(&global_addrs, e.index as usize).unwrap_or(0)),
+        };
+        exports.push(C20ExportVal {
+            name: e.name.clone(),
+            ext,
+        });
+        exi += 1;
+    }
+
+    let start_opt = module.start;
+    let num_elems = module.elems.len();
+    let num_datas = module.datas.len();
+
+    store.instances.push(C20ModInst {
+        module,
+        func_addrs,
+        table_addrs,
+        mem_addrs,
+        global_addrs,
+        elem_addrs,
+        data_addrs,
+        exports,
+    });
+
+    // Phase 3: Active & declarative element segments (sequential `table.init` + `elem.drop`).
+    let mut aei: usize = 0;
+    while aei < num_elems {
+        let (mode_clone, item_len) = match c20_get_ref(&store.instances, inst_id) {
+            Some(inst) => match c20_get_ref(&inst.module.elems, aei) {
+                Some(es) => (es.mode.clone(), c20_to_u32(es.items.len())),
+                None => return Err(C20LinkErr::Trap(TrapCode::InvalidModule)),
+            },
+            None => return Err(C20LinkErr::Trap(TrapCode::InvalidModule)),
+        };
+        let aei_u32 = c20_to_u32(aei);
+        match mode_clone {
+            C20ElemMode::Passive => {}
+            C20ElemMode::Declarative => {
+                store.elem_drop_op(inst_id, aei_u32);
+            }
+            C20ElemMode::Active { table_idx, offset_expr } => {
+                let off_lo = match c20_get_ref(&store.instances, inst_id) {
+                    Some(inst) => eval_const_expr(&offset_expr, &inst.func_addrs, &inst.global_addrs, &store.globals).0,
+                    None => 0,
+                };
+                if let Err(t) = store.table_init_op(inst_id, table_idx, aei_u32, low32(off_lo), 0, item_len) {
+                    return Err(C20LinkErr::Trap(t));
+                }
+                store.elem_drop_op(inst_id, aei_u32);
+            }
+        }
+        aei += 1;
+    }
+
+    // Phase 4: Active data segments (sequential `memory.init` + `data.drop`).
+    let mut adi: usize = 0;
+    while adi < num_datas {
+        let (mode_clone, byte_len) = match c20_get_ref(&store.instances, inst_id) {
+            Some(inst) => match c20_get_ref(&inst.module.datas, adi) {
+                Some(ds) => (ds.mode.clone(), c20_to_u32(ds.bytes.len())),
+                None => return Err(C20LinkErr::Trap(TrapCode::InvalidModule)),
+            },
+            None => return Err(C20LinkErr::Trap(TrapCode::InvalidModule)),
+        };
+        let adi_u32 = c20_to_u32(adi);
+        match mode_clone {
+            C20DataMode::Passive => {}
+            C20DataMode::Active { mem_idx: _, offset_expr } => {
+                let off_lo = match c20_get_ref(&store.instances, inst_id) {
+                    Some(inst) => eval_const_expr(&offset_expr, &inst.func_addrs, &inst.global_addrs, &store.globals).0,
+                    None => 0,
+                };
+                if let Err(t) = store.memory_init_op(inst_id, adi_u32, low32(off_lo), 0, byte_len) {
+                    return Err(C20LinkErr::Trap(t));
+                }
+                store.data_drop_op(inst_id, adi_u32);
+            }
+        }
+        adi += 1;
+    }
+
+    // Phase 5: Execute Section 8 `Start` function if present.
+    if let Some(start_idx) = start_opt {
+        let start_faddr = match c20_get_ref(&store.instances, inst_id) {
+            Some(inst) => c20_get_copy(&inst.func_addrs, start_idx as usize).unwrap_or(0),
+            None => 0,
+        };
+        let rec = exec_c20_func_addr(store, start_faddr, &[], 10_000_000);
+        if rec.trap != TrapCode::None {
+            return Err(C20LinkErr::Trap(rec.trap));
+        }
+    }
+
+    Ok(inst_id)
+}
+
+fn c20_checked_mem_idx(mem: &[u8], base: u32, offset: u32, width: u64) -> Result<usize, TrapCode> {
+    let ea = sfi_effective_addr(base, offset);
+    let Some(end) = ea.checked_add(width) else {
+        return Err(TrapCode::OutOfBoundsMemory);
+    };
+    if end > (mem.len() as u64) {
+        return Err(TrapCode::OutOfBoundsMemory);
+    }
+    Ok(ea as usize)
+}
+
+pub fn c20_mem_load(mem: &[u8], kind: MemLoadKind, base: u32, offset: u32) -> Result<u64, TrapCode> {
+    match kind {
+        MemLoadKind::I32Load8U => Ok(exec_i32_load8_u(mem, base, offset)? as u64),
+        MemLoadKind::I32Load16S => Ok(exec_i32_load16_s(mem, base, offset)? as u64),
+        MemLoadKind::I64Load => exec_i64_load(mem, base, offset),
+        MemLoadKind::I32Load8S => {
+            let idx = c20_checked_mem_idx(mem, base, offset, 1)?;
+            let b0 = c20_get_copy(mem, idx).ok_or(TrapCode::OutOfBoundsMemory)?;
+            Ok((b0.cast_signed() as i32).cast_unsigned() as u64)
+        }
+        MemLoadKind::I64Load8U => {
+            let idx = c20_checked_mem_idx(mem, base, offset, 1)?;
+            let b0 = c20_get_copy(mem, idx).ok_or(TrapCode::OutOfBoundsMemory)?;
+            Ok(b0 as u64)
+        }
+        MemLoadKind::I64Load8S => {
+            let idx = c20_checked_mem_idx(mem, base, offset, 1)?;
+            let b0 = c20_get_copy(mem, idx).ok_or(TrapCode::OutOfBoundsMemory)?;
+            Ok((b0.cast_signed() as i64).cast_unsigned())
+        }
+        MemLoadKind::I32Load16U | MemLoadKind::I64Load16U => {
+            let idx = c20_checked_mem_idx(mem, base, offset, 2)?;
+            let b0 = c20_get_copy(mem, idx).ok_or(TrapCode::OutOfBoundsMemory)?;
+            let b1 = c20_get_copy(mem, idx.saturating_add(1)).ok_or(TrapCode::OutOfBoundsMemory)?;
+            Ok(u16::from_le_bytes([b0, b1]) as u64)
+        }
+        MemLoadKind::I64Load16S => {
+            let idx = c20_checked_mem_idx(mem, base, offset, 2)?;
+            let b0 = c20_get_copy(mem, idx).ok_or(TrapCode::OutOfBoundsMemory)?;
+            let b1 = c20_get_copy(mem, idx.saturating_add(1)).ok_or(TrapCode::OutOfBoundsMemory)?;
+            let v = i16::from_le_bytes([b0, b1]);
+            Ok((v as i64).cast_unsigned())
+        }
+        MemLoadKind::I32Load | MemLoadKind::I64Load32U => Ok(exec_i32_load(mem, base, offset)? as u64),
+        MemLoadKind::I64Load32S => {
+            let idx = c20_checked_mem_idx(mem, base, offset, 4)?;
+            let b0 = c20_get_copy(mem, idx).ok_or(TrapCode::OutOfBoundsMemory)?;
+            let b1 = c20_get_copy(mem, idx.saturating_add(1)).ok_or(TrapCode::OutOfBoundsMemory)?;
+            let b2 = c20_get_copy(mem, idx.saturating_add(2)).ok_or(TrapCode::OutOfBoundsMemory)?;
+            let b3 = c20_get_copy(mem, idx.saturating_add(3)).ok_or(TrapCode::OutOfBoundsMemory)?;
+            let v = i32::from_le_bytes([b0, b1, b2, b3]);
+            Ok((v as i64).cast_unsigned())
+        }
+    }
+}
+
+pub fn c20_mem_store(
+    mem: &mut [u8],
+    kind: MemStoreKind,
+    base: u32,
+    offset: u32,
+    val: u64,
+) -> Result<(), TrapCode> {
+    match kind {
+        MemStoreKind::I32Store8 | MemStoreKind::I64Store8 => {
+            let idx = c20_checked_mem_idx(mem, base, offset, 1)?;
+            let _ = c20_set_copy(mem, idx, (val & 0xFF) as u8);
+        }
+        MemStoreKind::I32Store16 | MemStoreKind::I64Store16 => {
+            let idx = c20_checked_mem_idx(mem, base, offset, 2)?;
+            let b = ((val & 0xFFFF) as u16).to_le_bytes();
+            let _ = c20_set_copy(mem, idx, b[0]);
+            let _ = c20_set_copy(mem, idx.saturating_add(1), b[1]);
+        }
+        MemStoreKind::I32Store | MemStoreKind::I64Store32 => {
+            return exec_i32_store(mem, base, offset, low32(val));
+        }
+        MemStoreKind::I64Store => {
+            let idx = c20_checked_mem_idx(mem, base, offset, 8)?;
+            let b = val.to_le_bytes();
+            let mut k: usize = 0;
+            while k < 8 {
+                let _ = c20_set_copy(mem, idx.saturating_add(k), b[k]);
+                k += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn c20_eval_cast(kind: FloatCast, value: u64) -> Result<u64, TrapCode> {
+    if let FloatCast::Truncate {
+        from64: true,
+        to64: false,
+        signed: true,
+        sat: false,
+    } = kind
+    {
+        return Ok(i32_trunc_f64_s(value)? as u64);
+    }
+    convert_float_cast(kind, value)
+}
+
+#[derive(Clone, Copy)]
+struct C20Frame {
+    inst_id: usize,
+    def_func_idx: usize,
+    pc: usize,
+    locals_base: usize,
+    stack_base: usize,
+    result_slots: usize,
+}
+
+#[derive(Clone, Copy)]
+enum C20RuntimeCtrl {
+    Function {
+        result_slots: usize,
+        base_sp: usize,
+        end_pc: usize,
+    },
+    Block {
+        result_slots: usize,
+        base_sp: usize,
+        after_end_pc: usize,
+    },
+    Loop {
+        param_slots: usize,
+        base_sp: usize,
+        start_pc: usize,
+    },
+}
+
+fn pop1(vstack: &mut Vec<u64>, floor: usize) -> Result<u64, TrapCode> {
+    if vstack.len() <= floor {
+        return Err(TrapCode::InvalidModule);
+    }
+    match vstack.pop() {
+        Some(v) => Ok(v),
+        None => Err(TrapCode::InvalidModule),
+    }
+}
+
+fn pop3_u32(vstack: &mut Vec<u64>, floor: usize) -> Result<(u32, u32, u32), TrapCode> {
+    let c = low32(pop1(vstack, floor)?);
+    let b = low32(pop1(vstack, floor)?);
+    let a = low32(pop1(vstack, floor)?);
+    Ok((a, b, c))
+}
+
+fn unwind_slots(vstack: &mut Vec<u64>, target_base: usize, arity_slots: usize) -> Result<(), TrapCode> {
+    let Some(needed) = target_base.checked_add(arity_slots) else {
+        return Err(TrapCode::InvalidModule);
+    };
+    if vstack.len() < needed {
+        return Err(TrapCode::InvalidModule);
+    }
+    let src_start = vstack.len() - arity_slots;
+    if src_start != target_base {
+        let mut i: usize = 0;
+        while i < arity_slots {
+            let v = c20_get_copy(vstack, src_start.saturating_add(i)).unwrap_or(0);
+            let _ = c20_set_copy(vstack, target_base.saturating_add(i), v);
+            i += 1;
+        }
+    }
+    vstack.truncate(needed);
+    Ok(())
+}
+
+fn exec_branch_depth(
+    depth: u32,
+    ctrl_base: usize,
+    ctrls: &mut Vec<C20RuntimeCtrl>,
+    vstack: &mut Vec<u64>,
+) -> Result<usize, TrapCode> {
+    let du = depth as usize;
+    let active = ctrls.len().saturating_sub(ctrl_base);
+    if du >= active {
+        return Err(TrapCode::InvalidModule);
+    }
+    let slot = ctrls.len() - 1 - du;
+    match ctrls[slot] {
+        C20RuntimeCtrl::Loop {
+            param_slots,
+            base_sp,
+            start_pc,
+        } => {
+            unwind_slots(vstack, base_sp, param_slots)?;
+            ctrls.truncate(slot + 1);
+            Ok(start_pc)
+        }
+        C20RuntimeCtrl::Block {
+            result_slots,
+            base_sp,
+            after_end_pc,
+        } => {
+            unwind_slots(vstack, base_sp, result_slots)?;
+            ctrls.truncate(slot);
+            Ok(after_end_pc)
+        }
+        C20RuntimeCtrl::Function {
+            result_slots,
+            base_sp,
+            end_pc,
+        } => {
+            unwind_slots(vstack, base_sp, result_slots)?;
+            ctrls.truncate(slot);
+            Ok(end_pc)
+        }
+    }
+}
+
+fn make_trap_receipt(trap: TrapCode, initial_fuel: u64, fuel: u64) -> C20ExecReceipt {
+    C20ExecReceipt {
+        trap,
+        values: Vec::new(),
+        fuel_remaining: fuel,
+        fuel_consumed: initial_fuel.wrapping_sub(fuel),
+    }
+}
+
+pub fn exec_c20_export_metered(
+    store: &mut Core20Store,
+    inst_id: usize,
+    export_name: &[u8],
+    args: &[C20Val],
+    initial_fuel: u64,
+) -> Result<C20ExecReceipt, i32> {
+    let Some(C20ExternVal::Func(faddr)) = store.resolve_export(inst_id, export_name) else {
+        return Err(-5);
+    };
+    Ok(exec_c20_func_addr(store, faddr, args, initial_fuel))
+}
+
+pub fn exec_c20_func_addr(
+    store: &mut Core20Store,
+    root_faddr: u32,
+    args: &[C20Val],
+    initial_fuel: u64,
+) -> C20ExecReceipt {
+    let rfu = root_faddr as usize;
+    if rfu >= store.funcs.len() {
+        return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, initial_fuel);
+    }
+
+    let root_sig = store.funcs[rfu].sig().clone();
+    if args.len() != root_sig.params.len() {
+        return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, initial_fuel);
+    }
+    let mut ai: usize = 0;
+    while ai < args.len() {
+        if args[ai].val_type() != root_sig.params[ai] {
+            return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, initial_fuel);
+        }
+        ai += 1;
+    }
+
+    let (root_inst_id, root_def_idx) = match &store.funcs[rfu] {
+        C20FuncInst::HostNoop { .. } => {
+            return C20ExecReceipt {
+                trap: TrapCode::None,
+                values: Vec::new(),
+                fuel_remaining: initial_fuel,
+                fuel_consumed: 0,
+            };
+        }
+        C20FuncInst::Wasm {
+            inst_id,
+            def_func_idx,
+            ..
+        } => (*inst_id, *def_func_idx),
+    };
+
+    let mut fuel = initial_fuel;
+    let mut locals_arena: Vec<u64> = Vec::with_capacity(256);
+    let mut vstack: Vec<u64> = Vec::with_capacity(256);
+    let mut ctrls: Vec<C20RuntimeCtrl> = Vec::with_capacity(32);
+    let mut callers: Vec<(C20Frame, usize)> = Vec::new();
+    let mut ctrl_base: usize = 0;
+
+    let mut arg_i: usize = 0;
+    while arg_i < args.len() {
+        args[arg_i].push_slots(&mut locals_arena);
+        arg_i += 1;
+    }
+    let (root_total_local_slots, root_ops_len) = match c20_get_ref(&store.instances, root_inst_id) {
+        Some(inst) => match c20_get_ref(&inst.module.defined_funcs, root_def_idx) {
+            Some(f) => (f.total_local_slots as usize, f.ops.len()),
+            None => return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, initial_fuel),
+        },
+        None => return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, initial_fuel),
+    };
+    let root_res_slots = root_sig.result_slots as usize;
+    if locals_arena.len() < root_total_local_slots {
+        locals_arena.resize(root_total_local_slots, 0u64);
+    }
+    ctrls.push(C20RuntimeCtrl::Function {
+        result_slots: root_res_slots,
+        base_sp: 0,
+        end_pc: root_ops_len,
+    });
+
+    let mut current = C20Frame {
+        inst_id: root_inst_id,
+        def_func_idx: root_def_idx,
+        pc: 0,
+        locals_base: 0,
+        stack_base: 0,
+        result_slots: root_res_slots,
+    };
+
+    while true {
+        let fr = current;
+        let ops_len = match c20_get_ref(&store.instances, fr.inst_id) {
+            Some(inst) => match c20_get_ref(&inst.module.defined_funcs, fr.def_func_idx) {
+                Some(f) => f.ops.len(),
+                None => return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, fuel),
+            },
+            None => return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, fuel),
+        };
+        if fr.pc >= ops_len {
+            if let Err(t) = unwind_slots(&mut vstack, fr.stack_base, fr.result_slots) {
+                return make_trap_receipt(t, initial_fuel, fuel);
+            }
+            locals_arena.truncate(fr.locals_base);
+            ctrls.truncate(ctrl_base);
+            let Some((caller, prev_ctrl_base)) = callers.pop() else {
+                let mut out_vals: Vec<C20Val> = Vec::with_capacity(root_sig.results.len());
+                let mut spos: usize = 0;
+                let mut ri: usize = 0;
+                while ri < root_sig.results.len() {
+                    let Some((val, next_pos)) = C20Val::read_slots(root_sig.results[ri], &vstack, spos) else {
+                        return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, fuel);
+                    };
+                    out_vals.push(val);
+                    spos = next_pos;
+                    ri += 1;
+                }
+                return C20ExecReceipt {
+                    trap: TrapCode::None,
+                    values: out_vals,
+                    fuel_remaining: fuel,
+                    fuel_consumed: initial_fuel.wrapping_sub(fuel),
+                };
+            };
+            current = caller;
+            ctrl_base = prev_ctrl_base;
+            continue;
+        }
+
+        let Some(op) = (match c20_get_ref(&store.instances, fr.inst_id) {
+            Some(inst) => match c20_get_ref(&inst.module.defined_funcs, fr.def_func_idx) {
+                Some(f) => c20_get_copy(&f.ops, fr.pc),
+                None => None,
+            },
+            None => None,
+        }) else {
+            return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, fuel);
+        };
+        match op {
+            C20Op::End => {
+                if ctrls.len() > ctrl_base {
+                    let top = ctrls[ctrls.len() - 1];
+                    ctrls.pop();
+                    match top {
+                        C20RuntimeCtrl::Block { result_slots, base_sp, .. } => {
+                            if let Err(t) = unwind_slots(&mut vstack, base_sp, result_slots) {
+                                return make_trap_receipt(t, initial_fuel, fuel);
+                            }
+                        }
+                        C20RuntimeCtrl::Loop { .. } => {}
+                        C20RuntimeCtrl::Function { result_slots, base_sp, end_pc } => {
+                            if let Err(t) = unwind_slots(&mut vstack, base_sp, result_slots) {
+                                return make_trap_receipt(t, initial_fuel, fuel);
+                            }
+                            current.pc = end_pc;
+                            continue;
+                        }
+                    }
+                }
+                current.pc = fr.pc + 1;
+                continue;
+            }
+            C20Op::ElseJump { end_pc } => {
+                if ctrls.len() <= ctrl_base {
+                    return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, fuel);
+                }
+                let top = ctrls[ctrls.len() - 1];
+                ctrls.pop();
+                match top {
+                    C20RuntimeCtrl::Block { result_slots, base_sp, .. } => {
+                        if let Err(t) = unwind_slots(&mut vstack, base_sp, result_slots) {
+                            return make_trap_receipt(t, initial_fuel, fuel);
+                        }
+                    }
+                    _ => return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, fuel),
+                }
+                current.pc = (end_pc as usize) + 1;
+                continue;
+            }
+            C20Op::Simd(SimdOp::Half(bits)) => {
+                vstack.push(bits);
+                current.pc = fr.pc + 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        let (ok_fuel, next_fuel) = fuel_tick(fuel);
+        if !ok_fuel {
+            return make_trap_receipt(TrapCode::OutOfFuel, initial_fuel, 0);
+        }
+        fuel = next_fuel;
+        current.pc = fr.pc + 1;
+
+        let step_err: Option<TrapCode> = match op {
+            C20Op::Unreachable => Some(TrapCode::Unreachable),
+            C20Op::Nop => None,
+            C20Op::DropSlots(n) => {
+                let nu = n as usize;
+                if vstack.len() < fr.stack_base.saturating_add(nu) {
+                    Some(TrapCode::InvalidModule)
+                } else {
+                    vstack.truncate(vstack.len() - nu);
+                    None
+                }
+            }
+            C20Op::SelectSlots(n) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(c) => {
+                    let nu = n as usize;
+                    let two_nu = nu.saturating_mul(2);
+                    if vstack.len() < fr.stack_base.saturating_add(two_nu) {
+                        Some(TrapCode::InvalidModule)
+                    } else {
+                        let base_v1 = vstack.len() - two_nu;
+                        let base_v2 = vstack.len() - nu;
+                        if low32(c) == 0 {
+                            let mut k: usize = 0;
+                            while k < nu {
+                                let v = c20_get_copy(&vstack, base_v2.saturating_add(k)).unwrap_or(0);
+                                let _ = c20_set_copy(&mut vstack, base_v1.saturating_add(k), v);
+                                k += 1;
+                            }
+                        }
+                        vstack.truncate(base_v1.saturating_add(nu));
+                        None
+                    }
+                }
+            },
+            C20Op::I32Const(v) => {
+                vstack.push(v as u64);
+                None
+            }
+            C20Op::I64Const(v) => {
+                vstack.push(v);
+                None
+            }
+            C20Op::F32Const(v) => {
+                vstack.push(v as u64);
+                None
+            }
+            C20Op::F64Const(v) => {
+                vstack.push(v);
+                None
+            }
+            C20Op::I32Eqz => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    vstack.push(if low32(a) == 0 { 1 } else { 0 });
+                    None
+                }
+            },
+            C20Op::I64Eqz => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    vstack.push(if a == 0 { 1 } else { 0 });
+                    None
+                }
+            },
+            C20Op::I32Un(kind) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    let code = match kind {
+                        IntUnKind::Clz => 0,
+                        IntUnKind::Ctz => 1,
+                        IntUnKind::Popcnt => 2,
+                    };
+                    vstack.push(i32_unop(code, low32(a)) as u64);
+                    None
+                }
+            },
+            C20Op::I64Un(kind) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    let code = match kind {
+                        IntUnKind::Clz => 0,
+                        IntUnKind::Ctz => 1,
+                        IntUnKind::Popcnt => 2,
+                    };
+                    vstack.push(i64_unop(code, a));
+                    None
+                }
+            },
+            C20Op::I32Bin(kind) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(b) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(a) => match eval_i32_bin(kind, low32(a), low32(b)) {
+                        Ok(r) => {
+                            vstack.push(r as u64);
+                            None
+                        }
+                        Err(t) => Some(t),
+                    },
+                },
+            },
+            C20Op::I64Bin(kind) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(b) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(a) => match eval_i64_bin(kind, a, b) {
+                        Ok(r) => {
+                            vstack.push(r);
+                            None
+                        }
+                        Err(t) => Some(t),
+                    },
+                },
+            },
+            C20Op::I32Rel(kind) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(b) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(a) => {
+                        vstack.push(eval_i32_rel(kind, low32(a), low32(b)) as u64);
+                        None
+                    }
+                },
+            },
+            C20Op::I64Rel(kind) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(b) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(a) => {
+                        vstack.push(eval_i64_rel(kind, a, b) as u64);
+                        None
+                    }
+                },
+            },
+            C20Op::I32WrapI64 => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    vstack.push(wrap_i64(a) as u64);
+                    None
+                }
+            },
+            C20Op::I64ExtendI32S => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    vstack.push(extend_i32_s(low32(a)));
+                    None
+                }
+            },
+            C20Op::I64ExtendI32U => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    vstack.push(extend_i32_u(low32(a)));
+                    None
+                }
+            },
+            C20Op::SignExtend(kind) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    let r = match kind {
+                        SignExtKind::I32From8 => i32_extend8_s(low32(a)) as u64,
+                        SignExtKind::I32From16 => i32_extend16_s(low32(a)) as u64,
+                        SignExtKind::I64From8 => i64_extend8_s(a),
+                        SignExtKind::I64From16 => i64_extend16_s(a),
+                        SignExtKind::I64From32 => i64_extend32_s(a),
+                    };
+                    vstack.push(r);
+                    None
+                }
+            },
+            C20Op::LocalGetSlot { slot, wide } => {
+                let idx = fr.locals_base.saturating_add(slot as usize);
+                if wide {
+                    match (c20_get_copy(&locals_arena, idx), c20_get_copy(&locals_arena, idx.saturating_add(1))) {
+                        (Some(lo), Some(hi)) => {
+                            vstack.push(lo);
+                            vstack.push(hi);
+                            None
+                        }
+                        _ => Some(TrapCode::InvalidModule),
+                    }
+                } else {
+                    match c20_get_copy(&locals_arena, idx) {
+                        Some(lo) => {
+                            vstack.push(lo);
+                            None
+                        }
+                        None => Some(TrapCode::InvalidModule),
+                    }
+                }
+            }
+            C20Op::LocalSetSlot { slot, wide } => {
+                let idx = fr.locals_base.saturating_add(slot as usize);
+                if wide {
+                    match pop1(&mut vstack, fr.stack_base) {
+                        Err(t) => Some(t),
+                        Ok(hi) => match pop1(&mut vstack, fr.stack_base) {
+                            Err(t) => Some(t),
+                            Ok(lo) => {
+                                if c20_set_copy(&mut locals_arena, idx, lo)
+                                    && c20_set_copy(&mut locals_arena, idx.saturating_add(1), hi)
+                                {
+                                    None
+                                } else {
+                                    Some(TrapCode::InvalidModule)
+                                }
+                            }
+                        },
+                    }
+                } else {
+                    match pop1(&mut vstack, fr.stack_base) {
+                        Err(t) => Some(t),
+                        Ok(lo) => {
+                            if c20_set_copy(&mut locals_arena, idx, lo) {
+                                None
+                            } else {
+                                Some(TrapCode::InvalidModule)
+                            }
+                        }
+                    }
+                }
+            }
+            C20Op::LocalTeeSlot { slot, wide } => {
+                let idx = fr.locals_base.saturating_add(slot as usize);
+                if wide {
+                    if vstack.len() < fr.stack_base.saturating_add(2) {
+                        Some(TrapCode::InvalidModule)
+                    } else {
+                        let lo = vstack[vstack.len() - 2];
+                        let hi = vstack[vstack.len() - 1];
+                        if c20_set_copy(&mut locals_arena, idx, lo)
+                            && c20_set_copy(&mut locals_arena, idx.saturating_add(1), hi)
+                        {
+                            None
+                        } else {
+                            Some(TrapCode::InvalidModule)
+                        }
+                    }
+                } else if vstack.len() < fr.stack_base.saturating_add(1) {
+                    Some(TrapCode::InvalidModule)
+                } else {
+                    let lo = vstack[vstack.len() - 1];
+                    if c20_set_copy(&mut locals_arena, idx, lo) {
+                        None
+                    } else {
+                        Some(TrapCode::InvalidModule)
+                    }
+                }
+            }
+            C20Op::GlobalGet { idx, wide } => {
+                let gaddr = match c20_get_ref(&store.instances, fr.inst_id) {
+                    Some(inst) => c20_get_copy(&inst.global_addrs, idx as usize).unwrap_or(0) as usize,
+                    None => 0,
+                };
+                match c20_get_copy(&store.globals, gaddr) {
+                    Some(g) => {
+                        vstack.push(g.lo);
+                        if wide {
+                            vstack.push(g.hi);
+                        }
+                        None
+                    }
+                    None => Some(TrapCode::InvalidModule),
+                }
+            }
+            C20Op::GlobalSet { idx, wide } => {
+                let gaddr = match c20_get_ref(&store.instances, fr.inst_id) {
+                    Some(inst) => c20_get_copy(&inst.global_addrs, idx as usize).unwrap_or(0) as usize,
+                    None => 0,
+                };
+                if wide {
+                    match pop1(&mut vstack, fr.stack_base) {
+                        Err(t) => Some(t),
+                        Ok(hi) => match pop1(&mut vstack, fr.stack_base) {
+                            Err(t) => Some(t),
+                            Ok(lo) => match c20_get_mut(&mut store.globals, gaddr) {
+                                Some(g) => {
+                                    g.lo = lo;
+                                    g.hi = hi;
+                                    None
+                                }
+                                None => Some(TrapCode::InvalidModule),
+                            },
+                        },
+                    }
+                } else {
+                    match pop1(&mut vstack, fr.stack_base) {
+                        Err(t) => Some(t),
+                        Ok(lo) => match c20_get_mut(&mut store.globals, gaddr) {
+                            Some(g) => {
+                                g.lo = lo;
+                                None
+                            }
+                            None => Some(TrapCode::InvalidModule),
+                        },
+                    }
+                }
+            }
+            C20Op::MemLoad { kind, offset } => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(addr) => match store.inst_mem0_addr(fr.inst_id) {
+                    Some(maddr) => match c20_get_ref(&store.memories, maddr) {
+                        Some(m) => match c20_mem_load(&m.bytes, kind, low32(addr), offset) {
+                            Ok(v) => {
+                                vstack.push(v);
+                                None
+                            }
+                            Err(t) => Some(t),
+                        },
+                        None => Some(TrapCode::InvalidModule),
+                    },
+                    None => Some(TrapCode::InvalidModule),
+                },
+            },
+            C20Op::MemStore { kind, offset } => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(val) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(addr) => match store.inst_mem0_addr(fr.inst_id) {
+                        Some(maddr) => match c20_get_mut(&mut store.memories, maddr) {
+                            Some(m) => c20_mem_store(&mut m.bytes, kind, low32(addr), offset, val).err(),
+                            None => Some(TrapCode::InvalidModule),
+                        },
+                        None => Some(TrapCode::InvalidModule),
+                    },
+                },
+            },
+            C20Op::MemorySize => match store.inst_mem0_addr(fr.inst_id) {
+                Some(maddr) => match c20_get_ref(&store.memories, maddr) {
+                    Some(m) => {
+                        vstack.push((m.bytes.len() / WASM_PAGE_BYTES) as u64);
+                        None
+                    }
+                    None => Some(TrapCode::InvalidModule),
+                },
+                None => Some(TrapCode::InvalidModule),
+            },
+            C20Op::MemoryGrow => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(delta) => {
+                    let old_p = store.memory_grow_op(fr.inst_id, low32(delta));
+                    vstack.push(old_p as u64);
+                    None
+                }
+            },
+            C20Op::MemoryCopy => match pop3_u32(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok((dst, src, len)) => match store.inst_mem0_addr(fr.inst_id) {
+                    Some(maddr) => match c20_get_mut(&mut store.memories, maddr) {
+                        Some(m) => exec_memory_copy(&mut m.bytes, dst, src, len).err(),
+                        None => Some(TrapCode::InvalidModule),
+                    },
+                    None => Some(TrapCode::InvalidModule),
+                },
+            },
+            C20Op::MemoryFill => match pop3_u32(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok((dst, val, len)) => match store.inst_mem0_addr(fr.inst_id) {
+                    Some(maddr) => match c20_get_mut(&mut store.memories, maddr) {
+                        Some(m) => exec_memory_fill(&mut m.bytes, dst, val, len).err(),
+                        None => Some(TrapCode::InvalidModule),
+                    },
+                    None => Some(TrapCode::InvalidModule),
+                },
+            },
+            C20Op::MemoryInit(didx) => match pop3_u32(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok((dst, src, len)) => store.memory_init_op(fr.inst_id, didx, dst, src, len).err(),
+            },
+            C20Op::DataDrop(didx) => {
+                store.data_drop_op(fr.inst_id, didx);
+                None
+            }
+            C20Op::RefNull => {
+                vstack.push(0);
+                None
+            }
+            C20Op::RefIsNull => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(r) => {
+                    vstack.push(if r == 0 { 1 } else { 0 });
+                    None
+                }
+            },
+            C20Op::RefFunc(fidx) => {
+                let faddr = match c20_get_ref(&store.instances, fr.inst_id) {
+                    Some(inst) => c20_get_copy(&inst.func_addrs, fidx as usize).unwrap_or(0),
+                    None => 0,
+                };
+                vstack.push((faddr as u64) + 1);
+                None
+            }
+            C20Op::TableGet(tidx) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(idx_raw) => {
+                    let idx = low32(idx_raw) as usize;
+                    match store.inst_table_addr(fr.inst_id, tidx) {
+                        Some(taddr) => match c20_get_ref(&store.tables, taddr) {
+                            Some(tab) => match c20_get_copy(&tab.entries, idx) {
+                                Some(val) => {
+                                    vstack.push(val);
+                                    None
+                                }
+                                None => Some(TrapCode::OutOfBoundsMemory),
+                            },
+                            None => Some(TrapCode::InvalidModule),
+                        },
+                        None => Some(TrapCode::InvalidModule),
+                    }
+                }
+            },
+            C20Op::TableSet(tidx) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(val) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(idx_raw) => {
+                        let idx = low32(idx_raw) as usize;
+                        match store.inst_table_addr(fr.inst_id, tidx) {
+                            Some(taddr) => match c20_get_mut(&mut store.tables, taddr) {
+                                Some(tab) => {
+                                    if c20_set_copy(&mut tab.entries, idx, val) {
+                                        None
+                                    } else {
+                                        Some(TrapCode::OutOfBoundsMemory)
+                                    }
+                                }
+                                None => Some(TrapCode::InvalidModule),
+                            },
+                            None => Some(TrapCode::InvalidModule),
+                        }
+                    }
+                },
+            },
+            C20Op::TableSize(tidx) => match store.inst_table_addr(fr.inst_id, tidx) {
+                Some(taddr) => match c20_get_ref(&store.tables, taddr) {
+                    Some(tab) => {
+                        vstack.push(tab.entries.len() as u64);
+                        None
+                    }
+                    None => Some(TrapCode::InvalidModule),
+                },
+                None => Some(TrapCode::InvalidModule),
+            },
+            C20Op::TableGrow(tidx) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(delta_raw) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(init_val) => {
+                        let res = store.table_grow_op(fr.inst_id, tidx, init_val, low32(delta_raw));
+                        vstack.push(res as u64);
+                        None
+                    }
+                },
+            },
+            C20Op::TableFill(tidx) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(len_raw) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(val) => match pop1(&mut vstack, fr.stack_base) {
+                        Err(t) => Some(t),
+                        Ok(dst_raw) => {
+                            store.table_fill_op(fr.inst_id, tidx, low32(dst_raw), val, low32(len_raw)).err()
+                        }
+                    },
+                },
+            },
+            C20Op::TableCopy { dst, src } => match pop3_u32(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok((d, s, n)) => store.table_copy_op(fr.inst_id, dst, src, d, s, n).err(),
+            },
+            C20Op::TableInit { table_idx, elem_idx } => match pop3_u32(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok((d, s, n)) => store.table_init_op(fr.inst_id, table_idx, elem_idx, d, s, n).err(),
+            },
+            C20Op::ElemDrop(eidx) => {
+                store.elem_drop_op(fr.inst_id, eidx);
+                None
+            }
+            C20Op::Block { param_slots: _, result_slots, base_slot, end_pc } => {
+                ctrls.push(C20RuntimeCtrl::Block {
+                    result_slots: result_slots as usize,
+                    base_sp: fr.stack_base.saturating_add(base_slot as usize),
+                    after_end_pc: (end_pc as usize) + 1,
+                });
+                None
+            }
+            C20Op::Loop { param_slots, result_slots: _, base_slot, start_pc, end_pc: _ } => {
+                ctrls.push(C20RuntimeCtrl::Loop {
+                    param_slots: param_slots as usize,
+                    base_sp: fr.stack_base.saturating_add(base_slot as usize),
+                    start_pc: start_pc as usize,
+                });
+                None
+            }
+            C20Op::If { param_slots: _, result_slots, base_slot, false_pc, end_pc } => {
+                match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(c) => {
+                        ctrls.push(C20RuntimeCtrl::Block {
+                            result_slots: result_slots as usize,
+                            base_sp: fr.stack_base.saturating_add(base_slot as usize),
+                            after_end_pc: (end_pc as usize) + 1,
+                        });
+                        if low32(c) == 0 {
+                            current.pc = false_pc as usize;
+                        }
+                        None
+                    }
+                }
+            }
+            C20Op::Br { depth, .. } => match exec_branch_depth(depth, ctrl_base, &mut ctrls, &mut vstack) {
+                Ok(target_pc) => {
+                    current.pc = target_pc;
+                    None
+                }
+                Err(t) => Some(t),
+            },
+            C20Op::BrIf { depth, .. } => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(c) => {
+                    if low32(c) != 0 {
+                        match exec_branch_depth(depth, ctrl_base, &mut ctrls, &mut vstack) {
+                            Ok(target_pc) => {
+                                current.pc = target_pc;
+                                None
+                            }
+                            Err(t) => Some(t),
+                        }
+                    } else {
+                        None
+                    }
+                }
+            },
+            C20Op::BrTable { first, count } => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(idx_raw) => {
+                    let idx = low32(idx_raw) as usize;
+                    let start = first as usize;
+                    let cnt = count as usize;
+                    let chosen = if idx < cnt { start + idx } else { start + cnt };
+                    let Some(lbl) = (match c20_get_ref(&store.instances, fr.inst_id) {
+                        Some(inst) => match c20_get_ref(&inst.module.defined_funcs, fr.def_func_idx) {
+                            Some(f) => c20_get_copy(&f.br_targets, chosen),
+                            None => None,
+                        },
+                        None => None,
+                    }) else {
+                        return make_trap_receipt(TrapCode::InvalidModule, initial_fuel, fuel);
+                    };
+                    match exec_branch_depth(lbl, ctrl_base, &mut ctrls, &mut vstack) {
+                        Ok(target_pc) => {
+                            current.pc = target_pc;
+                            None
+                        }
+                        Err(t) => Some(t),
+                    }
+                }
+            },
+            C20Op::Return { arity_slots } => {
+                current.pc = ops_len;
+                current.result_slots = arity_slots as usize;
+                None
+            }
+            C20Op::Call { func_idx } => {
+                if callers.len() >= MAX_C20_CALL_DEPTH {
+                    Some(TrapCode::CallStackExhausted)
+                } else {
+                    let faddr = match c20_get_ref(&store.instances, fr.inst_id) {
+                        Some(inst) => c20_get_copy(&inst.func_addrs, func_idx as usize).unwrap_or(u32::MAX) as usize,
+                        None => usize::MAX,
+                    };
+                    let callee_opt = match c20_get_ref(&store.funcs, faddr) {
+                        Some(C20FuncInst::HostNoop { sig }) => Some((true, 0usize, 0usize, sig.param_slots as usize, 0usize)),
+                        Some(C20FuncInst::Wasm { inst_id: c_inst, def_func_idx: c_def, sig }) => {
+                            Some((false, *c_inst, *c_def, sig.param_slots as usize, sig.result_slots as usize))
+                        }
+                        None => None,
+                    };
+                    match callee_opt {
+                        None => Some(TrapCode::InvalidModule),
+                        Some((true, _, _, ps, _)) => {
+                            if vstack.len() < fr.stack_base.saturating_add(ps) {
+                                Some(TrapCode::InvalidModule)
+                            } else {
+                                vstack.truncate(vstack.len() - ps);
+                                None
+                            }
+                        }
+                        Some((false, c_inst_id, c_def_idx, ps, rs)) => {
+                            if vstack.len() < fr.stack_base.saturating_add(ps) {
+                                Some(TrapCode::InvalidModule)
+                            } else {
+                                let new_lbase = locals_arena.len();
+                                let arg_start = vstack.len() - ps;
+                                let mut k: usize = 0;
+                                while k < ps {
+                                    let av = c20_get_copy(&vstack, arg_start.saturating_add(k)).unwrap_or(0);
+                                    locals_arena.push(av);
+                                    k += 1;
+                                }
+                                vstack.truncate(arg_start);
+                                let (tot_loc, c_ops_len) = match c20_get_ref(&store.instances, c_inst_id) {
+                                    Some(inst) => match c20_get_ref(&inst.module.defined_funcs, c_def_idx) {
+                                        Some(f) => (f.total_local_slots as usize, f.ops.len()),
+                                        None => (0, 0),
+                                    },
+                                    None => (0, 0),
+                                };
+                                if tot_loc > ps {
+                                    locals_arena.resize(new_lbase.saturating_add(tot_loc), 0u64);
+                                }
+                                callers.push((current, ctrl_base));
+                                ctrl_base = ctrls.len();
+                                ctrls.push(C20RuntimeCtrl::Function {
+                                    result_slots: rs,
+                                    base_sp: vstack.len(),
+                                    end_pc: c_ops_len,
+                                });
+                                current = C20Frame {
+                                    inst_id: c_inst_id,
+                                    def_func_idx: c_def_idx,
+                                    pc: 0,
+                                    locals_base: new_lbase,
+                                    stack_base: vstack.len(),
+                                    result_slots: rs,
+                                };
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+            C20Op::CallIndirect { type_idx, table_idx } => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(elem_idx_raw) => {
+                    let elem_idx = low32(elem_idx_raw) as usize;
+                    let ref_opt = match store.inst_table_addr(fr.inst_id, table_idx) {
+                        Some(taddr) => match c20_get_ref(&store.tables, taddr) {
+                            Some(tab) => c20_get_copy(&tab.entries, elem_idx),
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    match ref_opt {
+                        None => Some(TrapCode::IndirectCallFault),
+                        Some(0) => Some(TrapCode::IndirectCallFault),
+                        Some(ref_slot) => {
+                            let faddr = (ref_slot - 1) as usize;
+                            let sig_matches = match (
+                                c20_get_ref(&store.instances, fr.inst_id),
+                                c20_get_ref(&store.funcs, faddr),
+                            ) {
+                                (Some(inst), Some(fn_inst)) => match c20_get_ref(&inst.module.types, type_idx as usize) {
+                                    Some(exp_sig) => fn_inst.sig().eq_sig(exp_sig),
+                                    None => false,
+                                },
+                                _ => false,
+                            };
+                            if !sig_matches {
+                                Some(TrapCode::IndirectCallFault)
+                            } else if callers.len() >= MAX_C20_CALL_DEPTH {
+                                Some(TrapCode::CallStackExhausted)
+                            } else {
+                                let callee_opt = match c20_get_ref(&store.funcs, faddr) {
+                                    Some(C20FuncInst::HostNoop { sig }) => Some((true, 0usize, 0usize, sig.param_slots as usize, 0usize)),
+                                    Some(C20FuncInst::Wasm { inst_id: c_inst, def_func_idx: c_def, sig }) => {
+                                        Some((false, *c_inst, *c_def, sig.param_slots as usize, sig.result_slots as usize))
+                                    }
+                                    None => None,
+                                };
+                                match callee_opt {
+                                    None => Some(TrapCode::IndirectCallFault),
+                                    Some((true, _, _, ps, _)) => {
+                                        if vstack.len() < fr.stack_base.saturating_add(ps) {
+                                            Some(TrapCode::InvalidModule)
+                                        } else {
+                                            vstack.truncate(vstack.len() - ps);
+                                            None
+                                        }
+                                    }
+                                    Some((false, c_inst_id, c_def_idx, ps, rs)) => {
+                                        if vstack.len() < fr.stack_base.saturating_add(ps) {
+                                            Some(TrapCode::InvalidModule)
+                                        } else {
+                                            let new_lbase = locals_arena.len();
+                                            let arg_start = vstack.len() - ps;
+                                            let mut k: usize = 0;
+                                            while k < ps {
+                                                let av = c20_get_copy(&vstack, arg_start.saturating_add(k)).unwrap_or(0);
+                                                locals_arena.push(av);
+                                                k += 1;
+                                            }
+                                            vstack.truncate(arg_start);
+                                            let (tot_loc, c_ops_len) = match c20_get_ref(&store.instances, c_inst_id) {
+                                                Some(inst) => match c20_get_ref(&inst.module.defined_funcs, c_def_idx) {
+                                                    Some(f) => (f.total_local_slots as usize, f.ops.len()),
+                                                    None => (0, 0),
+                                                },
+                                                None => (0, 0),
+                                            };
+                                            if tot_loc > ps {
+                                                locals_arena.resize(new_lbase.saturating_add(tot_loc), 0u64);
+                                            }
+                                            callers.push((current, ctrl_base));
+                                            ctrl_base = ctrls.len();
+                                            ctrls.push(C20RuntimeCtrl::Function {
+                                                result_slots: rs,
+                                                base_sp: vstack.len(),
+                                                end_pc: c_ops_len,
+                                            });
+                                            current = C20Frame {
+                                                inst_id: c_inst_id,
+                                                def_func_idx: c_def_idx,
+                                                pc: 0,
+                                                locals_base: new_lbase,
+                                                stack_base: vstack.len(),
+                                                result_slots: rs,
+                                            };
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            C20Op::F32Abs => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    vstack.push(f32_abs_bits(low32(a)) as u64);
+                    None
+                }
+            },
+            C20Op::F32Neg => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    vstack.push(f32_neg_bits(low32(a)) as u64);
+                    None
+                }
+            },
+            C20Op::F32Copysign => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(b) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(a) => {
+                        vstack.push(f32_copysign_bits(low32(a), low32(b)) as u64);
+                        None
+                    }
+                },
+            },
+            C20Op::F64Abs => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    vstack.push(f64_abs_bits(a));
+                    None
+                }
+            },
+            C20Op::F64Neg => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    vstack.push(f64_neg_bits(a));
+                    None
+                }
+            },
+            C20Op::F64Copysign => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(b) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(a) => {
+                        vstack.push(f64_copysign_bits(a, b));
+                        None
+                    }
+                },
+            },
+            C20Op::FloatUn(kind) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => {
+                    vstack.push(eval_float_un(kind, a));
+                    None
+                }
+            },
+            C20Op::FloatBin(kind) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(b) => match pop1(&mut vstack, fr.stack_base) {
+                    Err(t) => Some(t),
+                    Ok(a) => {
+                        vstack.push(eval_float_bin(kind, a, b));
+                        None
+                    }
+                },
+            },
+            C20Op::FloatConvert(kind) => match pop1(&mut vstack, fr.stack_base) {
+                Err(t) => Some(t),
+                Ok(a) => match c20_eval_cast(kind, a) {
+                    Ok(v) => {
+                        vstack.push(v);
+                        None
+                    }
+                    Err(t) => Some(t),
+                },
+            },
+            C20Op::Simd(simd) => match store.inst_mem0_addr(fr.inst_id) {
+                None => {
+                    let mut empty_mem: [u8; 0] = [];
+                    step_simd(&mut empty_mem, &mut vstack, fr.stack_base, simd).err()
+                }
+                Some(maddr) => match c20_get_mut(&mut store.memories, maddr) {
+                    Some(m) => step_simd(&mut m.bytes, &mut vstack, fr.stack_base, simd).err(),
+                    None => Some(TrapCode::InvalidModule),
+                },
+            },
+            C20Op::End | C20Op::ElseJump { .. } => None,
+        };
+
+        if let Some(trap) = step_err {
+            return make_trap_receipt(trap, initial_fuel, fuel);
+        }
+    }
+
+    make_trap_receipt(TrapCode::None, initial_fuel, fuel)
+}

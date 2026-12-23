@@ -1,25 +1,45 @@
 //! C-ABI Shared Library Wrapper (`libverified_wasm.so`) over `verified_wasm_core`.
-//! Exports pure standard W3C WebAssembly C-ABI (`verified_wasm_*`) with:
-//!   - Strict `W^X` native x86-64 JIT execution (`mmap` RW -> `mprotect` RX)
-//!   - Thread-safe cross-thread global handle registry (`Instance: Send`) with 32-bit ABA generation IDs
-//!   - Demand-paged 4 GiB (`65,536`-page) linear-memory arena + 64 KiB `PROT_NONE` hardware guard page
-//!   - Dynamically sized demand-paged JIT scratch arena matching `MAX_CALL_DEPTH` across up to 4,096 locals
+//! Exports Full W3C WebAssembly Core 2.0 C-ABI (`verified_wasm_*`) with:
+//!   - Zero external fallback engines (100% native Rattle + x86-64 `W^X` JIT execution)
+//!   - Tier-0 fast path (Rung-5 validator + Rung-8 register-pinned JIT) for pure scalar modules
+//!   - Tier-1 Full W3C Core 2.0 Store, two-phase linker, multi-value/v128/ref interpreter & SSE2/SSE4.1 `W^X` JIT
+//!   - Thread-safe cross-thread global handle & store registries with 32-bit ABA generation IDs
 
 use std::alloc::Heap;
 use std::sync::Mutex;
+use verified_wasm_core::core20_decoder::decode_and_validate_core20;
+use verified_wasm_core::core20_interp::{
+    C20ExternVal, C20FuncInst, Core20Store, exec_c20_func_addr, instantiate_c20_in_store,
+};
+use verified_wasm_core::core20_jit::{
+    C20_HOSTCALL_CALL_INDIRECT, C20_HOSTCALL_DATA_DROP, C20_HOSTCALL_ELEM_DROP,
+    C20_HOSTCALL_IMPORTED_CALL, C20_HOSTCALL_MEMORY_GROW, C20_HOSTCALL_MEMORY_INIT,
+    C20_HOSTCALL_TABLE_COPY, C20_HOSTCALL_TABLE_FILL, C20_HOSTCALL_TABLE_GET,
+    C20_HOSTCALL_TABLE_GROW, C20_HOSTCALL_TABLE_INIT, C20_HOSTCALL_TABLE_SET,
+    C20_HOSTCALL_TABLE_SIZE, compile_c20_module_x86_64,
+};
+use verified_wasm_core::core20_types::{
+    C20ExecReceipt, C20LinkErr, C20Val, C20ValType, c20_get_copy, c20_get_mut, c20_get_ref,
+    c20_set_copy,
+};
+use verified_wasm_core::validator_fast::decode_and_validate_module_fast;
 use verified_wasm_core::{
-    CompiledJitImage, EngineConfig, TrapCode, ValType, VerifiedInstance, WASM_PAGE_BYTES,
-    compile_module_x86_64, decode_and_validate_module, exec_func_metered,
+    CompiledJitImage, EngineConfig, TrapCode, ValType, VerifiedInstance, VerifiedModule,
+    WASM_PAGE_BYTES, compile_module_x86_64, decode_and_validate_module, exec_func_metered,
     instantiate_verified_module, resolve_exported_func,
 };
 
 #[global_allocator]
 static HEAP: Heap = Heap;
 
+const C20_SHARED_SCRATCH_BYTES: usize = 4352 * 68 * 8;
+
 unsafe extern "C" {
     safe fn vw_arena_map_guarded(rw_bytes: usize, out_map_len: *mut usize) -> usize;
     safe fn vw_arena_unmap(addr: usize, map_len: usize) -> i32;
     safe fn vw_arena_write_u64(base_addr: usize, slot_idx: usize, val: u64);
+    safe fn vw_arena_read_u64(base_addr: usize, slot_idx: usize) -> u64;
+    safe fn vw_arena_ensure_rw(addr: usize, len: usize);
     safe fn vw_arena_copy(dst_addr: usize, src_addr: usize, len: usize) -> i32;
     safe fn vw_wx_map_rx(code_ptr: *const u8, code_len: usize, out_map_len: *mut usize) -> usize;
     safe fn vw_wx_unmap(rx_addr: usize, map_len: usize) -> i32;
@@ -37,6 +57,35 @@ unsafe extern "C" {
         out_rem_fuel: *mut u64,
         out_new_mem_len: *mut u64,
     ) -> u32;
+    safe fn vw_wx_invoke_c20(
+        rx_addr: usize,
+        entry_offset: u32,
+        mem_base_addr: usize,
+        mem_len: u64,
+        mem_cap_pages: u64,
+        scratch_base_addr: usize,
+        scratch_byte_cap: u64,
+        globals_base: *mut u64,
+        hostcall_ctx: u64,
+        initial_call_depth: u64,
+        initial_fuel: u64,
+        out_ret_val: *mut u64,
+        out_rem_fuel: *mut u64,
+        out_new_mem_len: *mut u64,
+    ) -> u32;
+    safe fn vw_ctx_get_hostcall_ctx(ctx_addr: usize) -> u64;
+    safe fn vw_ctx_get_saved_rsi(ctx_addr: usize) -> usize;
+    safe fn vw_ctx_set_saved_rsi(ctx_addr: usize, val: usize);
+    safe fn vw_ctx_get_fuel(ctx_addr: usize) -> u64;
+    safe fn vw_ctx_set_fuel(ctx_addr: usize, val: u64);
+    safe fn vw_ctx_get_call_depth(ctx_addr: usize) -> u64;
+    safe fn vw_ctx_get_mem_base(ctx_addr: usize) -> usize;
+    safe fn vw_ctx_get_mem_len(ctx_addr: usize) -> u64;
+    safe fn vw_ctx_set_mem_len(ctx_addr: usize, val: u64);
+    safe fn vw_ctx_set_trap_code(ctx_addr: usize, trap: u32);
+    safe fn vw_ctx_get_scratch_base(ctx_addr: usize) -> usize;
+    safe fn vw_ctx_get_scratch_cap(ctx_addr: usize) -> u64;
+    safe fn vw_ctx_get_globals_base(ctx_addr: usize) -> usize;
     safe fn vw_wx_audit_proc_maps() -> i32;
     safe fn vw_c_read_config(
         cfg_addr: usize,
@@ -56,6 +105,29 @@ unsafe extern "C" {
         fuel_remaining: u64,
         fuel_consumed: u64,
     ) -> i32;
+    safe fn vw_c_read_val(
+        base_addr: usize,
+        idx: usize,
+        out_val_type: *mut u32,
+        out_is_null: *mut u32,
+        out_lo: *mut u64,
+        out_hi: *mut u64,
+    ) -> i32;
+    safe fn vw_c_write_val(
+        base_addr: usize,
+        idx: usize,
+        val_type: u32,
+        is_null: u32,
+        lo: u64,
+        hi: u64,
+    ) -> i32;
+    safe fn vw_c_write_multi_receipt(
+        out_addr: usize,
+        trap_code: u32,
+        num_values: u32,
+        fuel_remaining: u64,
+        fuel_consumed: u64,
+    ) -> i32;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,7 +138,962 @@ enum MemOwner {
 }
 
 #[derive(Drop)]
-struct LiveHandle {
+struct C20MemArena {
+    jit_mem_addr: usize,
+    jit_mem_map_len: usize,
+    logical_len: usize,
+    owner: MemOwner,
+}
+
+#[derive(Drop)]
+struct C20InstJit {
+    jit: Option<CompiledJitImage>,
+    rx_addr: usize,
+    rx_map_len: usize,
+}
+
+#[derive(Drop)]
+struct LiveStore {
+    store: Core20Store,
+    mem_arenas: Vec<C20MemArena>,
+    inst_jits: Vec<C20InstJit>,
+    globals_slab: Vec<u64>,
+    scratch_addr: usize,
+    scratch_byte_cap: usize,
+    scratch_map_len: usize,
+}
+
+impl LiveStore {
+    fn new(include_spectest: bool) -> Option<LiveStore> {
+        let store = if include_spectest {
+            Core20Store::new_with_spectest()
+        } else {
+            Core20Store::new_empty()
+        };
+        let mut mem_arenas: Vec<C20MemArena> = Vec::new();
+        let mut mi: usize = 0;
+        while mi < store.memories.len() {
+            mem_arenas.push(C20MemArena {
+                jit_mem_addr: 0,
+                jit_mem_map_len: 0,
+                logical_len: store.memories[mi].bytes.len(),
+                owner: MemOwner::InterpDirty,
+            });
+            mi += 1;
+        }
+        Some(LiveStore {
+            store,
+            mem_arenas,
+            inst_jits: Vec::new(),
+            globals_slab: Vec::new(),
+            scratch_addr: 0,
+            scratch_byte_cap: C20_SHARED_SCRATCH_BYTES,
+            scratch_map_len: 0,
+        })
+    }
+
+    fn release_mappings(&mut self) {
+        let mut i: usize = 0;
+        while i < self.inst_jits.len() {
+            if self.inst_jits[i].rx_addr != 0 {
+                let _ = vw_wx_unmap(self.inst_jits[i].rx_addr, self.inst_jits[i].rx_map_len);
+                self.inst_jits[i].rx_addr = 0;
+                self.inst_jits[i].rx_map_len = 0;
+            }
+            i += 1;
+        }
+        let mut mi: usize = 0;
+        while mi < self.mem_arenas.len() {
+            if self.mem_arenas[mi].jit_mem_addr != 0 {
+                let _ = vw_arena_unmap(
+                    self.mem_arenas[mi].jit_mem_addr,
+                    self.mem_arenas[mi].jit_mem_map_len,
+                );
+                self.mem_arenas[mi].jit_mem_addr = 0;
+                self.mem_arenas[mi].jit_mem_map_len = 0;
+            }
+            mi += 1;
+        }
+        if self.scratch_addr != 0 {
+            let _ = vw_arena_unmap(self.scratch_addr, self.scratch_map_len);
+            self.scratch_addr = 0;
+            self.scratch_map_len = 0;
+        }
+    }
+
+    fn ensure_scratch_mapped(&mut self) -> bool {
+        if self.scratch_addr != 0 {
+            return true;
+        }
+        let mut map_len: usize = 0;
+        let addr = vw_arena_map_guarded(self.scratch_byte_cap, &mut map_len);
+        if addr == 0 {
+            return false;
+        }
+        self.scratch_addr = addr;
+        self.scratch_map_len = map_len;
+        true
+    }
+
+    fn sync_all_to_interp(&mut self) {
+        let mut mi: usize = 0;
+        while mi < self.mem_arenas.len() && mi < self.store.memories.len() {
+            if self.mem_arenas[mi].owner == MemOwner::JitDirty {
+                let len = self.mem_arenas[mi].logical_len;
+                if self.store.memories[mi].bytes.len() != len {
+                    self.store.memories[mi].bytes.resize(len, 0u8);
+                }
+                if len > 0 && self.mem_arenas[mi].jit_mem_addr != 0 {
+                    let _ = vw_c_copy_in_u8(
+                        self.mem_arenas[mi].jit_mem_addr,
+                        self.store.memories[mi].bytes.as_mut_ptr(),
+                        len,
+                    );
+                }
+                self.mem_arenas[mi].owner = MemOwner::BothSynced;
+            }
+            mi += 1;
+        }
+    }
+
+    fn mark_all_interp_dirty(&mut self) {
+        while self.mem_arenas.len() < self.store.memories.len() {
+            let idx = self.mem_arenas.len();
+            self.mem_arenas.push(C20MemArena {
+                jit_mem_addr: 0,
+                jit_mem_map_len: 0,
+                logical_len: self.store.memories[idx].bytes.len(),
+                owner: MemOwner::InterpDirty,
+            });
+        }
+        let mut mi: usize = 0;
+        while mi < self.mem_arenas.len() && mi < self.store.memories.len() {
+            self.mem_arenas[mi].logical_len = self.store.memories[mi].bytes.len();
+            self.mem_arenas[mi].owner = MemOwner::InterpDirty;
+            mi += 1;
+        }
+    }
+
+    fn ensure_all_jit_synced(&mut self) -> bool {
+        while self.mem_arenas.len() < self.store.memories.len() {
+            let idx = self.mem_arenas.len();
+            self.mem_arenas.push(C20MemArena {
+                jit_mem_addr: 0,
+                jit_mem_map_len: 0,
+                logical_len: self.store.memories[idx].bytes.len(),
+                owner: MemOwner::InterpDirty,
+            });
+        }
+        let mut mi: usize = 0;
+        while mi < self.store.memories.len() {
+            if self.mem_arenas[mi].jit_mem_addr == 0 {
+                let cap_bytes = (self.store.memories[mi].cap_pages as usize) * WASM_PAGE_BYTES;
+                let alloc_cap = if cap_bytes == 0 { WASM_PAGE_BYTES } else { cap_bytes };
+                let mut map_len: usize = 0;
+                let addr = vw_arena_map_guarded(alloc_cap, &mut map_len);
+                if addr == 0 {
+                    return false;
+                }
+                self.mem_arenas[mi].jit_mem_addr = addr;
+                self.mem_arenas[mi].jit_mem_map_len = map_len;
+                self.mem_arenas[mi].owner = MemOwner::InterpDirty;
+            }
+            if self.mem_arenas[mi].owner == MemOwner::InterpDirty {
+                let len = self.store.memories[mi].bytes.len();
+                self.mem_arenas[mi].logical_len = len;
+                if len > 0 {
+                    let _ = vw_c_copy_out_u8(
+                        self.store.memories[mi].bytes.as_ptr(),
+                        self.mem_arenas[mi].jit_mem_addr,
+                        len,
+                    );
+                }
+                self.mem_arenas[mi].owner = MemOwner::BothSynced;
+            }
+            mi += 1;
+        }
+        true
+    }
+
+    fn instantiate_bytes(&mut self, wasm_buf: &[u8], cfg: EngineConfig) -> Result<usize, i32> {
+        let module = match decode_and_validate_core20(wasm_buf, cfg) {
+            Ok(m) => m,
+            Err(e) => return Err(e.to_code()),
+        };
+        self.sync_all_to_interp();
+        let inst_id = match instantiate_c20_in_store(&mut self.store, module) {
+            Ok(id) => id,
+            Err(C20LinkErr::UnknownImport) => return Err(-200),
+            Err(C20LinkErr::IncompatibleImportType) => return Err(-201),
+            Err(C20LinkErr::Trap(t)) => return Err(-(100 + (t.to_u32() as i32))),
+        };
+        self.mark_all_interp_dirty();
+
+        let jit_opt = compile_c20_module_x86_64(
+            &self.store.instances[inst_id].module,
+            &self.store.instances[inst_id].func_addrs,
+            &self.store.instances[inst_id].global_addrs,
+        );
+        let mut rx_addr: usize = 0;
+        let mut rx_map_len: usize = 0;
+        if let Some(ref jit_img) = jit_opt {
+            rx_addr = vw_wx_map_rx(jit_img.code.as_ptr(), jit_img.code.len(), &mut rx_map_len);
+            if rx_addr == 0 {
+                return Err(-51);
+            }
+        }
+        while self.inst_jits.len() <= inst_id {
+            self.inst_jits.push(C20InstJit {
+                jit: None,
+                rx_addr: 0,
+                rx_map_len: 0,
+            });
+        }
+        self.inst_jits[inst_id] = C20InstJit {
+            jit: jit_opt,
+            rx_addr,
+            rx_map_len,
+        };
+        Ok(inst_id)
+    }
+
+    fn mem_len_of_inst(&self, inst_id: usize) -> usize {
+        let Some(inst) = c20_get_ref(&self.store.instances, inst_id) else {
+            return 0;
+        };
+        let Some(maddr_u32) = c20_get_copy(&inst.mem_addrs, 0) else {
+            return 0;
+        };
+        let maddr = maddr_u32 as usize;
+        if maddr < self.mem_arenas.len() {
+            if self.mem_arenas[maddr].owner == MemOwner::InterpDirty && maddr < self.store.memories.len() {
+                self.store.memories[maddr].bytes.len()
+            } else {
+                self.mem_arenas[maddr].logical_len
+            }
+        } else if maddr < self.store.memories.len() {
+            self.store.memories[maddr].bytes.len()
+        } else {
+            0
+        }
+    }
+
+    fn read_mem_of_inst(&self, inst_id: usize, offset: u32, dst_addr: usize, len: usize) -> i32 {
+        let total = self.mem_len_of_inst(inst_id);
+        let off = offset as usize;
+        let Some(end) = off.checked_add(len) else {
+            return -3;
+        };
+        if end > total {
+            return -3;
+        }
+        if len == 0 {
+            return 0;
+        }
+        let maddr = self.store.instances[inst_id].mem_addrs[0] as usize;
+        if self.mem_arenas[maddr].owner == MemOwner::InterpDirty || self.mem_arenas[maddr].jit_mem_addr == 0 {
+            vw_c_copy_out_u8(self.store.memories[maddr].bytes[off..end].as_ptr(), dst_addr, len)
+        } else {
+            vw_arena_copy(dst_addr, self.mem_arenas[maddr].jit_mem_addr + off, len)
+        }
+    }
+
+    fn write_mem_of_inst(&mut self, inst_id: usize, offset: u32, src_addr: usize, len: usize) -> i32 {
+        let total = self.mem_len_of_inst(inst_id);
+        let off = offset as usize;
+        let Some(end) = off.checked_add(len) else {
+            return -3;
+        };
+        if end > total {
+            return -3;
+        }
+        if len == 0 {
+            return 0;
+        }
+        let maddr = self.store.instances[inst_id].mem_addrs[0] as usize;
+        if self.mem_arenas[maddr].owner == MemOwner::InterpDirty || self.mem_arenas[maddr].jit_mem_addr == 0 {
+            let r = vw_c_copy_in_u8(src_addr, self.store.memories[maddr].bytes[off..end].as_mut_ptr(), len);
+            self.mem_arenas[maddr].owner = MemOwner::InterpDirty;
+            r
+        } else {
+            let r = vw_arena_copy(self.mem_arenas[maddr].jit_mem_addr + off, src_addr, len);
+            self.mem_arenas[maddr].owner = MemOwner::JitDirty;
+            r
+        }
+    }
+}
+
+static ACTIVE_JIT_STORES: Mutex<Option<Vec<Option<Box<LiveStore>>>>> = Mutex::new(None);
+
+fn alloc_active_jit_slot(ls: Box<LiveStore>) -> usize {
+    let mut guard = ACTIVE_JIT_STORES.lock();
+    if guard.is_none() {
+        *guard = Some(Vec::new());
+    }
+    let Some(ref mut vec) = *guard else {
+        return 0;
+    };
+    let mut i: usize = 0;
+    while i < vec.len() {
+        if vec[i].is_none() {
+            vec[i] = Some(ls);
+            return i;
+        }
+        i += 1;
+    }
+    let idx = vec.len();
+    vec.push(Some(ls));
+    idx
+}
+
+fn take_active_jit_slot(slot: usize) -> Option<Box<LiveStore>> {
+    let mut guard = ACTIVE_JIT_STORES.lock();
+    let Some(ref mut vec) = *guard else {
+        return None;
+    };
+    if slot < vec.len() {
+        vec[slot].take()
+    } else {
+        None
+    }
+}
+
+fn put_active_jit_slot(slot: usize, ls: Box<LiveStore>) {
+    let mut guard = ACTIVE_JIT_STORES.lock();
+    if let Some(ref mut vec) = *guard {
+        if slot < vec.len() {
+            vec[slot] = Some(ls);
+        }
+    }
+}
+
+fn encode_hc_ctx(active_slot: usize, inst_id: usize) -> u64 {
+    (((active_slot as u32) as u64) << 32) | ((inst_id as u32) as u64)
+}
+
+fn decode_hc_ctx(raw: u64) -> (usize, usize) {
+    (((raw >> 32) as u32) as usize, ((raw & 0xFFFF_FFFF) as u32) as usize)
+}
+
+fn fail_hostcall(ctx_addr: usize, trap: TrapCode) -> u32 {
+    let code = trap.to_u32();
+    vw_ctx_set_trap_code(ctx_addr, code);
+    code
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_c20_jit_hostcall(
+    ctx_addr: usize,
+    op_id: u32,
+    arg_a: u64,
+    arg_b: u64,
+) -> u32 {
+    let (active_slot, caller_inst_id) = decode_hc_ctx(vw_ctx_get_hostcall_ctx(ctx_addr));
+    let saved_rsi = vw_ctx_get_saved_rsi(ctx_addr);
+    let scratch_base = vw_ctx_get_scratch_base(ctx_addr);
+
+    let Some(mut ls) = take_active_jit_slot(active_slot) else {
+        return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+    };
+
+    match op_id {
+        C20_HOSTCALL_MEMORY_GROW => {
+            if saved_rsi < scratch_base + 8 {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            }
+            let delta = (vw_arena_read_u64(saved_rsi - 8, 0) & 0xFFFF_FFFF) as u32;
+            let Some(inst) = c20_get_ref(&ls.store.instances, caller_inst_id) else {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            };
+            let Some(maddr_u32) = c20_get_copy(&inst.mem_addrs, 0) else {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            };
+            let maddr = maddr_u32 as usize;
+            let cur_len = ls.mem_arenas[maddr].logical_len;
+            let old_pages = (cur_len / WASM_PAGE_BYTES) as u64;
+            let new_pages = old_pages + (delta as u64);
+            let cap_pages = ls.store.memories[maddr].cap_pages as u64;
+            let res: u32 = if new_pages > cap_pages || new_pages > 65536 {
+                0xFFFF_FFFFu32
+            } else {
+                let new_bytes = (new_pages as usize) * WASM_PAGE_BYTES;
+                if new_bytes > cur_len {
+                    vw_arena_ensure_rw(ls.mem_arenas[maddr].jit_mem_addr, new_bytes);
+                    ls.mem_arenas[maddr].logical_len = new_bytes;
+                    ls.mem_arenas[maddr].owner = MemOwner::JitDirty;
+                    vw_ctx_set_mem_len(ctx_addr, new_bytes as u64);
+                }
+                (old_pages & 0xFFFF_FFFF) as u32
+            };
+            vw_arena_write_u64(saved_rsi - 8, 0, res as u64);
+            put_active_jit_slot(active_slot, ls);
+            0
+        }
+        C20_HOSTCALL_MEMORY_INIT => {
+            if saved_rsi < scratch_base + 24 {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            }
+            let dst = (vw_arena_read_u64(saved_rsi - 24, 0) & 0xFFFF_FFFF) as u64;
+            let src = (vw_arena_read_u64(saved_rsi - 16, 0) & 0xFFFF_FFFF) as u64;
+            let len = (vw_arena_read_u64(saved_rsi - 8, 0) & 0xFFFF_FFFF) as u64;
+            let data_idx = (arg_a & 0xFFFF_FFFF) as usize;
+            let Some(inst) = c20_get_ref(&ls.store.instances, caller_inst_id) else {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            };
+            let Some(daddr_u32) = c20_get_copy(&inst.data_addrs, data_idx) else {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            };
+            let Some(maddr_u32) = c20_get_copy(&inst.mem_addrs, 0) else {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            };
+            let daddr = daddr_u32 as usize;
+            let maddr = maddr_u32 as usize;
+            let seg_len = ls.store.datas[daddr].len() as u64;
+            let mem_len = vw_ctx_get_mem_len(ctx_addr);
+            if src + len > seg_len || dst + len > mem_len {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::OutOfBoundsMemory);
+            }
+            if len > 0 {
+                let mem_base = vw_ctx_get_mem_base(ctx_addr);
+                let su = src as usize;
+                let lu = len as usize;
+                let _ = vw_c_copy_out_u8(
+                    ls.store.datas[daddr][su..su + lu].as_ptr(),
+                    mem_base + (dst as usize),
+                    lu,
+                );
+                ls.mem_arenas[maddr].owner = MemOwner::JitDirty;
+            }
+            vw_ctx_set_saved_rsi(ctx_addr, saved_rsi - 24);
+            put_active_jit_slot(active_slot, ls);
+            0
+        }
+        C20_HOSTCALL_DATA_DROP => {
+            ls.store.data_drop_op(caller_inst_id, (arg_a & 0xFFFF_FFFF) as u32);
+            put_active_jit_slot(active_slot, ls);
+            0
+        }
+        C20_HOSTCALL_TABLE_GET => {
+            if saved_rsi < scratch_base + 8 {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            }
+            let idx = (vw_arena_read_u64(saved_rsi - 8, 0) & 0xFFFF_FFFF) as usize;
+            let tidx = (arg_a & 0xFFFF_FFFF) as usize;
+            let taddr = ls.store.instances[caller_inst_id].table_addrs[tidx] as usize;
+            if idx >= ls.store.tables[taddr].entries.len() {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::OutOfBoundsMemory);
+            }
+            let val = ls.store.tables[taddr].entries[idx];
+            vw_arena_write_u64(saved_rsi - 8, 0, val);
+            put_active_jit_slot(active_slot, ls);
+            0
+        }
+        C20_HOSTCALL_TABLE_SET => {
+            if saved_rsi < scratch_base + 16 {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            }
+            let idx = (vw_arena_read_u64(saved_rsi - 16, 0) & 0xFFFF_FFFF) as usize;
+            let val = vw_arena_read_u64(saved_rsi - 8, 0);
+            let tidx = (arg_a & 0xFFFF_FFFF) as usize;
+            let taddr = ls.store.instances[caller_inst_id].table_addrs[tidx] as usize;
+            if idx >= ls.store.tables[taddr].entries.len() {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::OutOfBoundsMemory);
+            }
+            ls.store.tables[taddr].entries[idx] = val;
+            vw_ctx_set_saved_rsi(ctx_addr, saved_rsi - 16);
+            put_active_jit_slot(active_slot, ls);
+            0
+        }
+        C20_HOSTCALL_TABLE_SIZE => {
+            let tidx = (arg_a & 0xFFFF_FFFF) as usize;
+            let taddr = ls.store.instances[caller_inst_id].table_addrs[tidx] as usize;
+            let sz = ls.store.tables[taddr].entries.len() as u64;
+            vw_arena_write_u64(saved_rsi, 0, sz);
+            vw_ctx_set_saved_rsi(ctx_addr, saved_rsi + 8);
+            put_active_jit_slot(active_slot, ls);
+            0
+        }
+        C20_HOSTCALL_TABLE_GROW => {
+            if saved_rsi < scratch_base + 16 {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            }
+            let init_val = vw_arena_read_u64(saved_rsi - 16, 0);
+            let delta = (vw_arena_read_u64(saved_rsi - 8, 0) & 0xFFFF_FFFF) as u32;
+            let res = ls.store.table_grow_op(
+                caller_inst_id,
+                (arg_a & 0xFFFF_FFFF) as u32,
+                init_val,
+                delta,
+            );
+            vw_arena_write_u64(saved_rsi - 16, 0, res as u64);
+            vw_ctx_set_saved_rsi(ctx_addr, saved_rsi - 8);
+            put_active_jit_slot(active_slot, ls);
+            0
+        }
+        C20_HOSTCALL_TABLE_FILL => {
+            if saved_rsi < scratch_base + 24 {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            }
+            let dst = (vw_arena_read_u64(saved_rsi - 24, 0) & 0xFFFF_FFFF) as u32;
+            let val = vw_arena_read_u64(saved_rsi - 16, 0);
+            let len = (vw_arena_read_u64(saved_rsi - 8, 0) & 0xFFFF_FFFF) as u32;
+            let r = ls.store.table_fill_op(
+                caller_inst_id,
+                (arg_a & 0xFFFF_FFFF) as u32,
+                dst,
+                val,
+                len,
+            );
+            put_active_jit_slot(active_slot, ls);
+            match r {
+                Ok(()) => {
+                    vw_ctx_set_saved_rsi(ctx_addr, saved_rsi - 24);
+                    0
+                }
+                Err(t) => fail_hostcall(ctx_addr, t),
+            }
+        }
+        C20_HOSTCALL_TABLE_COPY => {
+            if saved_rsi < scratch_base + 24 {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            }
+            let dst = (vw_arena_read_u64(saved_rsi - 24, 0) & 0xFFFF_FFFF) as u32;
+            let src = (vw_arena_read_u64(saved_rsi - 16, 0) & 0xFFFF_FFFF) as u32;
+            let len = (vw_arena_read_u64(saved_rsi - 8, 0) & 0xFFFF_FFFF) as u32;
+            let r = ls.store.table_copy_op(
+                caller_inst_id,
+                (arg_a & 0xFFFF_FFFF) as u32,
+                (arg_b & 0xFFFF_FFFF) as u32,
+                dst,
+                src,
+                len,
+            );
+            put_active_jit_slot(active_slot, ls);
+            match r {
+                Ok(()) => {
+                    vw_ctx_set_saved_rsi(ctx_addr, saved_rsi - 24);
+                    0
+                }
+                Err(t) => fail_hostcall(ctx_addr, t),
+            }
+        }
+        C20_HOSTCALL_TABLE_INIT => {
+            if saved_rsi < scratch_base + 24 {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            }
+            let dst = (vw_arena_read_u64(saved_rsi - 24, 0) & 0xFFFF_FFFF) as u32;
+            let src = (vw_arena_read_u64(saved_rsi - 16, 0) & 0xFFFF_FFFF) as u32;
+            let len = (vw_arena_read_u64(saved_rsi - 8, 0) & 0xFFFF_FFFF) as u32;
+            let r = ls.store.table_init_op(
+                caller_inst_id,
+                (arg_a & 0xFFFF_FFFF) as u32,
+                (arg_b & 0xFFFF_FFFF) as u32,
+                dst,
+                src,
+                len,
+            );
+            put_active_jit_slot(active_slot, ls);
+            match r {
+                Ok(()) => {
+                    vw_ctx_set_saved_rsi(ctx_addr, saved_rsi - 24);
+                    0
+                }
+                Err(t) => fail_hostcall(ctx_addr, t),
+            }
+        }
+        C20_HOSTCALL_ELEM_DROP => {
+            ls.store.elem_drop_op(caller_inst_id, (arg_a & 0xFFFF_FFFF) as u32);
+            put_active_jit_slot(active_slot, ls);
+            0
+        }
+        C20_HOSTCALL_IMPORTED_CALL | C20_HOSTCALL_CALL_INDIRECT => {
+            let cur_depth = vw_ctx_get_call_depth(ctx_addr);
+            let mut arg_end = saved_rsi;
+            let faddr: usize;
+
+            if op_id == C20_HOSTCALL_IMPORTED_CALL {
+                if cur_depth >= 64 {
+                    put_active_jit_slot(active_slot, ls);
+                    return fail_hostcall(ctx_addr, TrapCode::CallStackExhausted);
+                }
+                let fidx = (arg_a & 0xFFFF_FFFF) as usize;
+                faddr = ls.store.instances[caller_inst_id].func_addrs[fidx] as usize;
+            } else {
+                if saved_rsi < scratch_base + 8 {
+                    put_active_jit_slot(active_slot, ls);
+                    return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+                }
+                let elem_idx = (vw_arena_read_u64(saved_rsi - 8, 0) & 0xFFFF_FFFF) as usize;
+                arg_end = saved_rsi - 8;
+                let type_idx = (arg_a & 0xFFFF_FFFF) as usize;
+                let table_idx = (arg_b & 0xFFFF_FFFF) as usize;
+                let taddr = ls.store.instances[caller_inst_id].table_addrs[table_idx] as usize;
+                if elem_idx >= ls.store.tables[taddr].entries.len() {
+                    put_active_jit_slot(active_slot, ls);
+                    return fail_hostcall(ctx_addr, TrapCode::IndirectCallFault);
+                }
+                let raw_ref = ls.store.tables[taddr].entries[elem_idx];
+                if raw_ref == 0 {
+                    put_active_jit_slot(active_slot, ls);
+                    return fail_hostcall(ctx_addr, TrapCode::IndirectCallFault);
+                }
+                let cand_faddr = (raw_ref - 1) as usize;
+                if cand_faddr >= ls.store.funcs.len() {
+                    put_active_jit_slot(active_slot, ls);
+                    return fail_hostcall(ctx_addr, TrapCode::IndirectCallFault);
+                }
+                let exp_sig = &ls.store.instances[caller_inst_id].module.types[type_idx];
+                if !ls.store.funcs[cand_faddr].sig().eq_sig(exp_sig) {
+                    put_active_jit_slot(active_slot, ls);
+                    return fail_hostcall(ctx_addr, TrapCode::IndirectCallFault);
+                }
+                if cur_depth >= 64 {
+                    put_active_jit_slot(active_slot, ls);
+                    return fail_hostcall(ctx_addr, TrapCode::CallStackExhausted);
+                }
+                faddr = cand_faddr;
+            }
+
+            let callee_info = match &ls.store.funcs[faddr] {
+                C20FuncInst::HostNoop { sig } => (true, 0usize, 0usize, sig.param_slots as usize, 0usize),
+                C20FuncInst::Wasm { inst_id: c_inst, def_func_idx: c_def, sig } => (
+                    false,
+                    *c_inst,
+                    *c_def,
+                    sig.param_slots as usize,
+                    sig.result_slots as usize,
+                ),
+            };
+
+            let ps_bytes = callee_info.3 * 8;
+            if arg_end < scratch_base + ps_bytes {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            }
+            let arg_frame_addr = arg_end - ps_bytes;
+
+            if callee_info.0 {
+                vw_ctx_set_saved_rsi(ctx_addr, arg_frame_addr);
+                put_active_jit_slot(active_slot, ls);
+                return 0;
+            }
+
+            let c_inst_id = callee_info.1;
+            let c_def_idx = callee_info.2;
+            let rs_bytes = callee_info.4 * 8;
+
+            let c_rx_addr = ls.inst_jits[c_inst_id].rx_addr;
+            let c_entry_off = match ls.inst_jits[c_inst_id].jit {
+                Some(ref img) => {
+                    if c_def_idx < img.trampoline_offsets.len() {
+                        img.trampoline_offsets[c_def_idx]
+                    } else {
+                        put_active_jit_slot(active_slot, ls);
+                        return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+                    }
+                }
+                None => {
+                    put_active_jit_slot(active_slot, ls);
+                    return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+                }
+            };
+            if c_rx_addr == 0 {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::InvalidModule);
+            }
+
+            let (has_c_mem, c_maddr, c_mem_addr, c_mem_len, c_mem_cap) =
+                if ls.store.instances[c_inst_id].mem_addrs.is_empty() {
+                    (false, 0usize, 0usize, 0u64, 0u64)
+                } else {
+                    let ma = ls.store.instances[c_inst_id].mem_addrs[0] as usize;
+                    (
+                        true,
+                        ma,
+                        ls.mem_arenas[ma].jit_mem_addr,
+                        ls.mem_arenas[ma].logical_len as u64,
+                        ls.store.memories[ma].cap_pages as u64,
+                    )
+                };
+
+            let caller_scratch_cap = vw_ctx_get_scratch_cap(ctx_addr);
+            let used_scratch = (arg_frame_addr - scratch_base) as u64;
+            if used_scratch >= caller_scratch_cap {
+                put_active_jit_slot(active_slot, ls);
+                return fail_hostcall(ctx_addr, TrapCode::CallStackExhausted);
+            }
+            let rem_scratch_cap = caller_scratch_cap - used_scratch;
+            let globals_ptr = vw_ctx_get_globals_base(ctx_addr) as *mut u64;
+            let cur_fuel = vw_ctx_get_fuel(ctx_addr);
+
+            // Put `ls` back into `active_slot` BEFORE entering nested JIT execution!
+            put_active_jit_slot(active_slot, ls);
+
+            let mut nested_ret: u64 = 0;
+            let mut nested_rem_fuel: u64 = cur_fuel;
+            let mut nested_new_mem_len: u64 = c_mem_len;
+
+            let nested_trap = vw_wx_invoke_c20(
+                c_rx_addr,
+                c_entry_off,
+                c_mem_addr,
+                c_mem_len,
+                c_mem_cap,
+                arg_frame_addr,
+                rem_scratch_cap,
+                globals_ptr,
+                encode_hc_ctx(active_slot, c_inst_id),
+                cur_depth + 1,
+                cur_fuel,
+                &mut nested_ret,
+                &mut nested_rem_fuel,
+                &mut nested_new_mem_len,
+            );
+
+            vw_ctx_set_fuel(ctx_addr, nested_rem_fuel);
+
+            if let Some(mut ls_after) = take_active_jit_slot(active_slot) {
+                if has_c_mem {
+                    let max_b = (ls_after.store.memories[c_maddr].cap_pages as usize) * WASM_PAGE_BYTES;
+                    if (nested_new_mem_len as usize) <= max_b {
+                        ls_after.mem_arenas[c_maddr].logical_len = nested_new_mem_len as usize;
+                    }
+                    ls_after.mem_arenas[c_maddr].owner = MemOwner::JitDirty;
+                }
+                if !ls_after.store.instances[caller_inst_id].mem_addrs.is_empty() {
+                    let caller_ma = ls_after.store.instances[caller_inst_id].mem_addrs[0] as usize;
+                    vw_ctx_set_mem_len(ctx_addr, ls_after.mem_arenas[caller_ma].logical_len as u64);
+                }
+                put_active_jit_slot(active_slot, ls_after);
+            }
+
+            if nested_trap != 0 {
+                vw_ctx_set_trap_code(ctx_addr, nested_trap);
+                return nested_trap;
+            }
+            vw_ctx_set_saved_rsi(ctx_addr, arg_frame_addr + rs_bytes);
+            0
+        }
+        _ => {
+            put_active_jit_slot(active_slot, ls);
+            fail_hostcall(ctx_addr, TrapCode::InvalidModule)
+        }
+    }
+}
+
+fn exec_c20_on_live_store(
+    mut ls: Box<LiveStore>,
+    faddr: u32,
+    args: &[C20Val],
+    initial_fuel: u64,
+    use_jit: bool,
+) -> (Box<LiveStore>, Result<C20ExecReceipt, i32>) {
+    let fu = faddr as usize;
+    if fu >= ls.store.funcs.len() {
+        return (ls, Err(-5));
+    }
+    let sig = ls.store.funcs[fu].sig().clone();
+    if args.len() != sig.params.len() {
+        return (ls, Err(-7));
+    }
+    let mut ai: usize = 0;
+    while ai < args.len() {
+        if args[ai].val_type() != sig.params[ai] {
+            return (ls, Err(-7));
+        }
+        ai += 1;
+    }
+
+    if !use_jit {
+        ls.sync_all_to_interp();
+        let rec = exec_c20_func_addr(&mut ls.store, faddr, args, initial_fuel);
+        ls.mark_all_interp_dirty();
+        return (ls, Ok(rec));
+    }
+
+    // Native Stage-3 `W^X` x86-64 JIT execution.
+    let (target_inst_id, def_func_idx) = match &ls.store.funcs[fu] {
+        C20FuncInst::HostNoop { .. } => {
+            return (
+                ls,
+                Ok(C20ExecReceipt {
+                    trap: TrapCode::None,
+                    values: Vec::new(),
+                    fuel_remaining: initial_fuel,
+                    fuel_consumed: 0,
+                }),
+            );
+        }
+        C20FuncInst::Wasm {
+            inst_id,
+            def_func_idx,
+            ..
+        } => (*inst_id, *def_func_idx),
+    };
+
+    if !ls.ensure_scratch_mapped() || !ls.ensure_all_jit_synced() {
+        return (ls, Err(-52));
+    }
+
+    let rx_addr = ls.inst_jits[target_inst_id].rx_addr;
+    let entry_off = match ls.inst_jits[target_inst_id].jit {
+        Some(ref img) => {
+            if def_func_idx >= img.trampoline_offsets.len() {
+                return (ls, Err(-6));
+            }
+            img.trampoline_offsets[def_func_idx]
+        }
+        None => return (ls, Err(-1300)),
+    };
+    if rx_addr == 0 {
+        return (ls, Err(-1300));
+    }
+
+    // Write parameter slots into `[scratch_addr .. scratch_addr + 8*param_slots)`.
+    let mut arg_slots: Vec<u64> = Vec::with_capacity(sig.param_slots as usize);
+    let mut k: usize = 0;
+    while k < args.len() {
+        args[k].push_slots(&mut arg_slots);
+        k += 1;
+    }
+    let mut si: usize = 0;
+    while si < arg_slots.len() {
+        vw_arena_write_u64(ls.scratch_addr, si, arg_slots[si]);
+        si += 1;
+    }
+
+    // Populate 16-byte-stride `globals_slab` (`[lo, hi]` per global in `ls.store.globals`).
+    let num_globals = ls.store.globals.len();
+    ls.globals_slab.resize(num_globals * 2, 0u64);
+    let mut gi: usize = 0;
+    while gi < num_globals {
+        ls.globals_slab[gi * 2] = ls.store.globals[gi].lo;
+        ls.globals_slab[gi * 2 + 1] = ls.store.globals[gi].hi;
+        gi += 1;
+    }
+    let globals_ptr = if ls.globals_slab.is_empty() {
+        core::ptr::null_mut()
+    } else {
+        ls.globals_slab.as_mut_ptr()
+    };
+
+    let (has_mem, maddr, mem_addr, mem_len, mem_cap_pages) =
+        if ls.store.instances[target_inst_id].mem_addrs.is_empty() {
+            (false, 0usize, 0usize, 0u64, 0u64)
+        } else {
+            let ma = ls.store.instances[target_inst_id].mem_addrs[0] as usize;
+            (
+                true,
+                ma,
+                ls.mem_arenas[ma].jit_mem_addr,
+                ls.mem_arenas[ma].logical_len as u64,
+                ls.store.memories[ma].cap_pages as u64,
+            )
+        };
+
+    let scratch_addr = ls.scratch_addr;
+    let scratch_cap = ls.scratch_byte_cap as u64;
+    let active_slot = alloc_active_jit_slot(ls);
+
+    let mut ret_val: u64 = 0;
+    let mut rem_fuel: u64 = initial_fuel;
+    let mut new_mem_len: u64 = mem_len;
+
+    let trap_u32 = vw_wx_invoke_c20(
+        rx_addr,
+        entry_off,
+        mem_addr,
+        mem_len,
+        mem_cap_pages,
+        scratch_addr,
+        scratch_cap,
+        globals_ptr,
+        encode_hc_ctx(active_slot, target_inst_id),
+        0,
+        initial_fuel,
+        &mut ret_val,
+        &mut rem_fuel,
+        &mut new_mem_len,
+    );
+
+    let Some(mut ls_out) = take_active_jit_slot(active_slot) else {
+        return (Box::new(LiveStore::new(false).unwrap()), Err(-54));
+    };
+
+    // Write back global mutations into `ls_out.store.globals`.
+    let mut gback: usize = 0;
+    while gback < num_globals && gback * 2 + 1 < ls_out.globals_slab.len() {
+        ls_out.store.globals[gback].lo = ls_out.globals_slab[gback * 2];
+        ls_out.store.globals[gback].hi = ls_out.globals_slab[gback * 2 + 1];
+        gback += 1;
+    }
+
+    if has_mem {
+        let max_b = (ls_out.store.memories[maddr].cap_pages as usize) * WASM_PAGE_BYTES;
+        if (new_mem_len as usize) <= max_b {
+            ls_out.mem_arenas[maddr].logical_len = new_mem_len as usize;
+        }
+        ls_out.mem_arenas[maddr].owner = MemOwner::JitDirty;
+    }
+    // Mark any other memories touched via cross-instance calls as `JitDirty` if already mapped.
+    let mut omi: usize = 0;
+    while omi < ls_out.mem_arenas.len() {
+        if ls_out.mem_arenas[omi].jit_mem_addr != 0 {
+            ls_out.mem_arenas[omi].owner = MemOwner::JitDirty;
+        }
+        omi += 1;
+    }
+
+    let trap = TrapCode::from_u32(trap_u32);
+    let mut out_vals: Vec<C20Val> = Vec::new();
+    if trap == TrapCode::None && sig.result_slots > 0 {
+        let rs = sig.result_slots as usize;
+        let mut raw_res: Vec<u64> = Vec::with_capacity(rs);
+        let mut ri: usize = 0;
+        while ri < rs {
+            raw_res.push(vw_arena_read_u64(ls_out.scratch_addr, ri));
+            ri += 1;
+        }
+        let mut spos: usize = 0;
+        let mut ti: usize = 0;
+        while ti < sig.results.len() {
+            if let Some((v, next_pos)) = C20Val::read_slots(sig.results[ti], &raw_res, spos) {
+                out_vals.push(v);
+                spos = next_pos;
+            }
+            ti += 1;
+        }
+    }
+
+    (
+        ls_out,
+        Ok(C20ExecReceipt {
+            trap,
+            values: out_vals,
+            fuel_remaining: rem_fuel,
+            fuel_consumed: initial_fuel.wrapping_sub(rem_fuel),
+        }),
+    )
+}
+
+#[derive(Drop)]
+struct Tier0Handle {
     inst: VerifiedInstance,
     logical_mem_len: usize,
     mem_owner: MemOwner,
@@ -80,7 +1107,7 @@ struct LiveHandle {
     rx_map_len: usize,
 }
 
-impl LiveHandle {
+impl Tier0Handle {
     fn release_mappings(&mut self) {
         if self.rx_addr != 0 {
             let _ = vw_wx_unmap(self.rx_addr, self.rx_map_len);
@@ -117,7 +1144,10 @@ impl LiveHandle {
 
     fn ensure_jit_synced(&mut self) {
         if self.mem_owner == MemOwner::InterpDirty && self.inst.module.memory.is_some() {
-            if self.logical_mem_len > 0 && self.jit_mem_addr != 0 && self.inst.memory.len() >= self.logical_mem_len {
+            if self.logical_mem_len > 0
+                && self.jit_mem_addr != 0
+                && self.inst.memory.len() >= self.logical_mem_len
+            {
                 let _ = vw_c_copy_out_u8(
                     self.inst.memory.as_ptr(),
                     self.jit_mem_addr,
@@ -125,6 +1155,21 @@ impl LiveHandle {
                 );
             }
             self.mem_owner = MemOwner::BothSynced;
+        }
+    }
+}
+
+#[derive(Drop)]
+enum LiveHandle {
+    Tier0(Tier0Handle),
+    Core20(Box<LiveStore>, usize),
+}
+
+impl LiveHandle {
+    fn release_mappings(&mut self) {
+        match self {
+            LiveHandle::Tier0(h) => h.release_mappings(),
+            LiveHandle::Core20(ls, _) => ls.release_mappings(),
         }
     }
 }
@@ -141,7 +1186,20 @@ struct HandleRegistry {
     slots: Vec<RegistrySlot>,
 }
 
+#[derive(Drop)]
+struct StoreSlot {
+    generation: u32,
+    busy: bool,
+    live: Option<Box<LiveStore>>,
+}
+
+#[derive(Drop)]
+struct StoreRegistry {
+    slots: Vec<StoreSlot>,
+}
+
 static REGISTRY: Mutex<Option<HandleRegistry>> = Mutex::new(None);
+static STORE_REGISTRY: Mutex<Option<StoreRegistry>> = Mutex::new(None);
 
 fn encode_handle(slot_idx: usize, generation: u32) -> u64 {
     ((generation as u64) << 32) | (((slot_idx + 1) as u32) as u64)
@@ -216,6 +1274,66 @@ fn checkin_handle(slot_idx: usize, g_id: u32, live: Box<LiveHandle>) {
     }
 }
 
+fn insert_store(live: LiveStore) -> u64 {
+    let mut guard = STORE_REGISTRY.lock();
+    if guard.is_none() {
+        *guard = Some(StoreRegistry { slots: Vec::new() });
+    }
+    let Some(ref mut reg) = *guard else {
+        return 0;
+    };
+    let boxed = Box::new(live);
+    let mut idx: usize = 0;
+    while idx < reg.slots.len() {
+        if !reg.slots[idx].busy && reg.slots[idx].live.is_none() {
+            let next_gen = reg.slots[idx].generation.wrapping_add(1);
+            let g_id = if next_gen == 0 { 1 } else { next_gen };
+            reg.slots[idx].generation = g_id;
+            reg.slots[idx].live = Some(boxed);
+            return encode_handle(idx, g_id);
+        }
+        idx += 1;
+    }
+    let slot_idx = reg.slots.len();
+    reg.slots.push(StoreSlot {
+        generation: 1,
+        busy: false,
+        live: Some(boxed),
+    });
+    encode_handle(slot_idx, 1)
+}
+
+fn checkout_store(raw_store: u64) -> Result<(usize, u32, Box<LiveStore>), i32> {
+    let Some((slot_idx, g_id)) = decode_handle(raw_store) else {
+        return Err(-1);
+    };
+    let mut guard = STORE_REGISTRY.lock();
+    let Some(ref mut reg) = *guard else {
+        return Err(-2);
+    };
+    if slot_idx >= reg.slots.len() || reg.slots[slot_idx].generation != g_id {
+        return Err(-2);
+    }
+    if reg.slots[slot_idx].busy {
+        return Err(-8);
+    }
+    let Some(boxed) = reg.slots[slot_idx].live.take() else {
+        return Err(-2);
+    };
+    reg.slots[slot_idx].busy = true;
+    Ok((slot_idx, g_id, boxed))
+}
+
+fn checkin_store(slot_idx: usize, g_id: u32, live: Box<LiveStore>) {
+    let mut guard = STORE_REGISTRY.lock();
+    if let Some(ref mut reg) = *guard {
+        if slot_idx < reg.slots.len() && reg.slots[slot_idx].generation == g_id {
+            reg.slots[slot_idx].live = Some(live);
+            reg.slots[slot_idx].busy = false;
+        }
+    }
+}
+
 fn read_cfg(cfg_addr: usize) -> EngineConfig {
     let mut floats: u32 = 1;
     let mut max_pages: u32 = 256;
@@ -236,6 +1354,140 @@ fn valtype_to_u32(vt: ValType) -> u32 {
     }
 }
 
+fn module_uses_v128_storage(m: &VerifiedModule) -> bool {
+    let mut ti: usize = 0;
+    while ti < m.types.len() {
+        let mut pi: usize = 0;
+        while pi < m.types[ti].params.len() {
+            if m.types[ti].params[pi] == ValType::V128 {
+                return true;
+            }
+            pi += 1;
+        }
+        let mut ri: usize = 0;
+        while ri < m.types[ti].results.len() {
+            if m.types[ti].results[ri] == ValType::V128 {
+                return true;
+            }
+            ri += 1;
+        }
+        ti += 1;
+    }
+    let mut gi: usize = 0;
+    while gi < m.globals.len() {
+        if m.globals[gi].val_type == ValType::V128 {
+            return true;
+        }
+        gi += 1;
+    }
+    let mut fi: usize = 0;
+    while fi < m.funcs.len() {
+        let mut li: usize = 0;
+        while li < m.funcs[fi].local_types.len() {
+            if m.funcs[fi].local_types[li] == ValType::V128 {
+                return true;
+            }
+            li += 1;
+        }
+        fi += 1;
+    }
+    false
+}
+
+fn c_val_to_c20(val_type: u32, is_null: u32, lo: u64, hi: u64) -> Option<C20Val> {
+    match val_type {
+        0 => Some(C20Val::I32((lo & 0xFFFF_FFFF) as u32)),
+        1 => Some(C20Val::I64(lo)),
+        2 => Some(C20Val::F32((lo & 0xFFFF_FFFF) as u32)),
+        3 => Some(C20Val::F64(lo)),
+        4 => Some(C20Val::V128(lo, hi)),
+        5 => {
+            if is_null != 0 {
+                Some(C20Val::FuncRef(None))
+            } else {
+                Some(C20Val::FuncRef(Some((lo & 0xFFFF_FFFF) as u32)))
+            }
+        }
+        6 => {
+            if is_null != 0 {
+                Some(C20Val::ExternRef(None))
+            } else {
+                Some(C20Val::ExternRef(Some((lo & 0xFFFF_FFFF) as u32)))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn c20_to_c_val(v: C20Val) -> (u32, u32, u64, u64) {
+    match v {
+        C20Val::I32(x) => (0, 0, x as u64, 0),
+        C20Val::I64(x) => (1, 0, x, 0),
+        C20Val::F32(x) => (2, 0, x as u64, 0),
+        C20Val::F64(x) => (3, 0, x, 0),
+        C20Val::V128(lo, hi) => (4, 0, lo, hi),
+        C20Val::FuncRef(None) => (5, 1, 0, 0),
+        C20Val::FuncRef(Some(a)) => (5, 0, a as u64, 0),
+        C20Val::ExternRef(None) => (6, 1, 0, 0),
+        C20Val::ExternRef(Some(a)) => (6, 0, a as u64, 0),
+    }
+}
+
+fn read_c20_args(args_addr: usize, args_len: usize) -> Result<Vec<C20Val>, i32> {
+    let mut out: Vec<C20Val> = Vec::with_capacity(args_len);
+    let mut i: usize = 0;
+    while i < args_len {
+        let mut vt: u32 = 0;
+        let mut nul: u32 = 0;
+        let mut lo: u64 = 0;
+        let mut hi: u64 = 0;
+        if vw_c_read_val(args_addr, i, &mut vt, &mut nul, &mut lo, &mut hi) != 0 {
+            return Err(-4);
+        }
+        let Some(v) = c_val_to_c20(vt, nul, lo, hi) else {
+            return Err(-7);
+        };
+        out.push(v);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn write_c20_multi_out(
+    rec: &C20ExecReceipt,
+    out_vals_addr: usize,
+    out_vals_cap: usize,
+    out_rec_addr: usize,
+) -> i32 {
+    if rec.trap == TrapCode::None && out_vals_addr != 0 {
+        let n = if rec.values.len() < out_vals_cap {
+            rec.values.len()
+        } else {
+            out_vals_cap
+        };
+        let mut i: usize = 0;
+        while i < n {
+            let (vt, nul, lo, hi) = c20_to_c_val(rec.values[i]);
+            if vw_c_write_val(out_vals_addr, i, vt, nul, lo, hi) != 0 {
+                return -4;
+            }
+            i += 1;
+        }
+    }
+    let num_v = if rec.trap == TrapCode::None {
+        rec.values.len() as u32
+    } else {
+        0
+    };
+    vw_c_write_multi_receipt(
+        out_rec_addr,
+        rec.trap.to_u32(),
+        num_v,
+        rec.fuel_remaining,
+        rec.fuel_consumed,
+    )
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn verified_wasm_validate(
     wasm_addr: usize,
@@ -251,10 +1503,104 @@ pub extern "C" fn verified_wasm_validate(
     if wasm_len > 0 && vw_c_copy_in_u8(wasm_addr, wasm_buf.as_mut_ptr(), wasm_len) != 0 {
         return -1;
     }
-    match decode_and_validate_module(&wasm_buf, cfg) {
+    if wasm_len >= 8192 {
+        if decode_and_validate_module_fast(&wasm_buf, cfg).is_ok() {
+            return 0;
+        }
+    }
+    match decode_and_validate_core20(&wasm_buf, cfg) {
         Ok(_) => 0,
         Err(e) => e.to_code(),
     }
+}
+
+fn try_instantiate_tier0(wasm_buf: &[u8], cfg: EngineConfig) -> Option<Tier0Handle> {
+    let module = match decode_and_validate_module(wasm_buf, cfg) {
+        Ok(m) => m,
+        Err(_) => return None,
+    };
+    if !module.imports.items.is_empty()
+        || !module.tables.is_empty()
+        || !module.elements.is_empty()
+        || module.start.is_some()
+        || module_uses_v128_storage(&module)
+    {
+        return None;
+    }
+    let jit_img = match compile_module_x86_64(&module) {
+        Some(img) => img,
+        None => return None,
+    };
+    let inst = match instantiate_verified_module(module) {
+        Ok(i) => i,
+        Err(_) => return None,
+    };
+
+    let logical_mem_len = inst.memory.len();
+    let mut jit_mem_addr: usize = 0;
+    let mut jit_mem_map_len: usize = 0;
+    if inst.module.memory.is_some() {
+        let max_bytes = (inst.max_pages as usize) * WASM_PAGE_BYTES;
+        let alloc_cap = if max_bytes == 0 { WASM_PAGE_BYTES } else { max_bytes };
+        jit_mem_addr = vw_arena_map_guarded(alloc_cap, &mut jit_mem_map_len);
+        if jit_mem_addr == 0 {
+            return None;
+        }
+        let mut di: usize = 0;
+        while di < inst.module.datas.len() {
+            let seg = &inst.module.datas[di];
+            if !seg.bytes.is_empty() {
+                let dst = jit_mem_addr + (seg.offset as usize);
+                let _ = vw_c_copy_out_u8(seg.bytes.as_ptr(), dst, seg.bytes.len());
+            }
+            di += 1;
+        }
+    }
+
+    let mut max_frame_slots: usize = 256;
+    let mut fi: usize = 0;
+    while fi < inst.module.funcs.len() {
+        let f_slots = (inst.module.funcs[fi].total_locals as usize)
+            + (inst.module.funcs[fi].max_stack as usize)
+            + 8;
+        if f_slots > max_frame_slots {
+            max_frame_slots = f_slots;
+        }
+        fi += 1;
+    }
+    let scratch_byte_cap = max_frame_slots * 68 * 8;
+    let mut scratch_map_len: usize = 0;
+    let scratch_addr = vw_arena_map_guarded(scratch_byte_cap, &mut scratch_map_len);
+    if scratch_addr == 0 {
+        if jit_mem_addr != 0 {
+            let _ = vw_arena_unmap(jit_mem_addr, jit_mem_map_len);
+        }
+        return None;
+    }
+
+    let mut rx_map_len: usize = 0;
+    let rx_addr = vw_wx_map_rx(jit_img.code.as_ptr(), jit_img.code.len(), &mut rx_map_len);
+    if rx_addr == 0 {
+        let _ = vw_arena_unmap(scratch_addr, scratch_map_len);
+        if jit_mem_addr != 0 {
+            let _ = vw_arena_unmap(jit_mem_addr, jit_mem_map_len);
+        }
+        return None;
+    }
+
+    Some(Tier0Handle {
+        inst,
+        logical_mem_len,
+        mem_owner: MemOwner::BothSynced,
+        jit_mem_addr,
+        jit_mem_map_len,
+        scratch_addr,
+        scratch_byte_cap,
+        scratch_map_len,
+        jit: Some(jit_img),
+        rx_addr,
+        rx_map_len,
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -275,211 +1621,81 @@ pub extern "C" fn verified_wasm_instantiate(
         vw_c_write_i32(out_err_addr, -1);
         return 0;
     }
-    let module = match decode_and_validate_module(&wasm_buf, cfg) {
-        Ok(m) => m,
-        Err(e) => {
+
+    // For modules < 8 KiB, enforce strict Core-2.0 validation upfront; for >= 8 KiB bundles, try fast Tier-0 first!
+    if wasm_len < 8192 {
+        if let Err(e) = decode_and_validate_core20(&wasm_buf, cfg) {
             vw_c_write_i32(out_err_addr, e.to_code());
             return 0;
         }
-    };
-    let jit_opt = compile_module_x86_64(&module);
-    let inst = match instantiate_verified_module(module) {
-        Ok(i) => i,
-        Err(TrapCode::UnverifiedStubSocket) => {
-            vw_c_write_i32(out_err_addr, -1200);
-            return 0;
-        }
-        Err(t) => {
-            vw_c_write_i32(out_err_addr, -(100 + (t.to_u32() as i32)));
-            return 0;
-        }
-    };
-
-    let logical_mem_len = inst.memory.len();
-    let mut jit_mem_addr: usize = 0;
-    let mut jit_mem_map_len: usize = 0;
-    if inst.module.memory.is_some() {
-        let max_bytes = (inst.max_pages as usize) * WASM_PAGE_BYTES;
-        jit_mem_addr = vw_arena_map_guarded(max_bytes, &mut jit_mem_map_len);
-        if jit_mem_addr == 0 {
-            vw_c_write_i32(out_err_addr, -52);
-            return 0;
-        }
-        // Only copy active data segments into demand-paged zeroed `jit_mem_addr` (`O(datas)` instead of `O(min_pages)`!)
-        let mut di: usize = 0;
-        while di < inst.module.datas.len() {
-            let seg = &inst.module.datas[di];
-            if !seg.bytes.is_empty() {
-                let dst = jit_mem_addr + (seg.offset as usize);
-                let _ = vw_c_copy_out_u8(seg.bytes.as_ptr(), dst, seg.bytes.len());
-            }
-            di += 1;
-        }
     }
 
-    // Dynamically size demand-paged scratch arena for up to `MAX_CALL_DEPTH` (64) frames across up to 4,096 locals!
-    let mut max_frame_slots: usize = 256;
-    let mut fi: usize = 0;
-    while fi < inst.module.funcs.len() {
-        let f_slots = (inst.module.funcs[fi].total_locals as usize)
-            + (inst.module.funcs[fi].max_stack as usize)
-            + 8;
-        if f_slots > max_frame_slots {
-            max_frame_slots = f_slots;
-        }
-        fi += 1;
+    if let Some(t0) = try_instantiate_tier0(&wasm_buf, cfg) {
+        vw_c_write_i32(out_err_addr, 0);
+        return insert_handle(LiveHandle::Tier0(t0));
     }
-    let scratch_byte_cap = max_frame_slots * 68 * 8;
-    let mut scratch_map_len: usize = 0;
-    let scratch_addr = vw_arena_map_guarded(scratch_byte_cap, &mut scratch_map_len);
-    if scratch_addr == 0 {
-        if jit_mem_addr != 0 {
-            let _ = vw_arena_unmap(jit_mem_addr, jit_mem_map_len);
-        }
-        vw_c_write_i32(out_err_addr, -53);
+
+    let Some(mut ls) = LiveStore::new(false) else {
+        vw_c_write_i32(out_err_addr, -50);
         return 0;
-    }
-
-    let mut rx_map_len: usize = 0;
-    let mut rx_addr: usize = 0;
-    if let Some(ref jit_img) = jit_opt {
-        rx_addr = vw_wx_map_rx(jit_img.code.as_ptr(), jit_img.code.len(), &mut rx_map_len);
-        if rx_addr == 0 {
-            let _ = vw_arena_unmap(scratch_addr, scratch_map_len);
-            if jit_mem_addr != 0 {
-                let _ = vw_arena_unmap(jit_mem_addr, jit_mem_map_len);
-            }
-            vw_c_write_i32(out_err_addr, -51);
-            return 0;
+    };
+    match ls.instantiate_bytes(&wasm_buf, cfg) {
+        Ok(inst_id) => {
+            vw_c_write_i32(out_err_addr, 0);
+            insert_handle(LiveHandle::Core20(Box::new(ls), inst_id))
+        }
+        Err(rc) => {
+            ls.release_mappings();
+            vw_c_write_i32(out_err_addr, rc);
+            0
         }
     }
-
-    let live = LiveHandle {
-        inst,
-        logical_mem_len,
-        mem_owner: MemOwner::BothSynced,
-        jit_mem_addr,
-        jit_mem_map_len,
-        scratch_addr,
-        scratch_byte_cap,
-        scratch_map_len,
-        jit: jit_opt,
-        rx_addr,
-        rx_map_len,
-    };
-
-    vw_c_write_i32(out_err_addr, 0);
-    insert_handle(live)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn verified_wasm_call_metered(
-    handle: u64,
-    name_addr: usize,
-    name_len: usize,
-    args_addr: usize,
-    args_len: usize,
+fn call_tier0_scalar(
+    h: &mut Tier0Handle,
+    name_buf: &[u8],
+    args_buf: &[u64],
     initial_fuel: u64,
+    use_jit: bool,
     out_receipt_addr: usize,
 ) -> i32 {
-    if handle == 0 || name_len > 4096 || args_len > 128 {
-        return -1;
-    }
-    let mut name_buf: Vec<u8> = Vec::new();
-    name_buf.resize(name_len, 0u8);
-    if name_len > 0 && vw_c_copy_in_u8(name_addr, name_buf.as_mut_ptr(), name_len) != 0 {
-        return -3;
-    }
-    let mut args_buf: Vec<u64> = Vec::new();
-    args_buf.resize(args_len, 0u64);
-    if args_len > 0 && vw_c_copy_in_u64(args_addr, args_buf.as_mut_ptr(), args_len) != 0 {
-        return -4;
-    }
-
-    let (slot_idx, g_id, mut h) = match checkout_handle(handle) {
-        Ok(t) => t,
-        Err(rc) => return rc,
-    };
-
-    let Some(func_idx) = resolve_exported_func(&h.inst.module, &name_buf) else {
-        checkin_handle(slot_idx, g_id, h);
+    let Some(func_idx) = resolve_exported_func(&h.inst.module, name_buf) else {
         return -5;
     };
-
-    h.ensure_interp_synced();
-    let rec = exec_func_metered(&mut h.inst, func_idx, &args_buf, initial_fuel);
-    h.logical_mem_len = h.inst.memory.len();
-    if h.inst.module.memory.is_some() {
-        h.mem_owner = MemOwner::InterpDirty;
+    if !use_jit {
+        h.ensure_interp_synced();
+        let rec = exec_func_metered(&mut h.inst, func_idx, args_buf, initial_fuel);
+        h.logical_mem_len = h.inst.memory.len();
+        if h.inst.module.memory.is_some() {
+            h.mem_owner = MemOwner::InterpDirty;
+        }
+        return vw_c_write_receipt(
+            out_receipt_addr,
+            rec.trap.to_u32(),
+            if rec.has_value { 1 } else { 0 },
+            rec.value_bits,
+            valtype_to_u32(rec.result_type),
+            rec.fuel_remaining,
+            rec.fuel_consumed,
+        );
     }
 
-    let write_rc = vw_c_write_receipt(
-        out_receipt_addr,
-        rec.trap.to_u32(),
-        if rec.has_value { 1 } else { 0 },
-        rec.value_bits,
-        valtype_to_u32(rec.result_type),
-        rec.fuel_remaining,
-        rec.fuel_consumed,
-    );
-    checkin_handle(slot_idx, g_id, h);
-    write_rc
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn verified_wasm_call_jit_metered(
-    handle: u64,
-    name_addr: usize,
-    name_len: usize,
-    args_addr: usize,
-    args_len: usize,
-    initial_fuel: u64,
-    out_receipt_addr: usize,
-) -> i32 {
-    if handle == 0 || name_len > 4096 || args_len > 128 {
-        return -1;
-    }
-    let mut name_buf: Vec<u8> = Vec::new();
-    name_buf.resize(name_len, 0u8);
-    if name_len > 0 && vw_c_copy_in_u8(name_addr, name_buf.as_mut_ptr(), name_len) != 0 {
-        return -3;
-    }
-    let mut args_buf: Vec<u64> = Vec::new();
-    args_buf.resize(args_len, 0u64);
-    if args_len > 0 && vw_c_copy_in_u64(args_addr, args_buf.as_mut_ptr(), args_len) != 0 {
-        return -4;
-    }
-
-    let (slot_idx, g_id, mut h) = match checkout_handle(handle) {
-        Ok(t) => t,
-        Err(rc) => return rc,
-    };
-
-    let Some(func_idx) = resolve_exported_func(&h.inst.module, &name_buf) else {
-        checkin_handle(slot_idx, g_id, h);
-        return -5;
-    };
     let entry_off = match h.jit {
         Some(ref jit_img) => {
             if func_idx >= jit_img.trampoline_offsets.len() {
-                checkin_handle(slot_idx, g_id, h);
                 return -6;
             }
             jit_img.trampoline_offsets[func_idx]
         }
-        None => {
-            checkin_handle(slot_idx, g_id, h);
-            return -1300;
-        }
+        None => return -1300,
     };
     if h.rx_addr == 0 {
-        checkin_handle(slot_idx, g_id, h);
         return -1300;
     }
 
     let num_params = h.inst.module.funcs[func_idx].num_params as usize;
-    if args_len != num_params {
-        checkin_handle(slot_idx, g_id, h);
+    if args_buf.len() != num_params {
         return -7;
     }
     let tidx = h.inst.module.funcs[func_idx].type_idx as usize;
@@ -494,16 +1710,17 @@ pub extern "C" fn verified_wasm_call_jit_metered(
     };
 
     let mut ai: usize = 0;
-    while ai < args_len {
+    while ai < args_buf.len() {
         let raw_arg = args_buf[ai];
-        let norm_arg = if tidx < h.inst.module.types.len() && ai < h.inst.module.types[tidx].params.len() {
-            match h.inst.module.types[tidx].params[ai] {
-                ValType::I32 | ValType::F32 => (raw_arg & 0xFFFF_FFFF) as u64,
-                _ => raw_arg,
-            }
-        } else {
-            raw_arg
-        };
+        let norm_arg =
+            if tidx < h.inst.module.types.len() && ai < h.inst.module.types[tidx].params.len() {
+                match h.inst.module.types[tidx].params[ai] {
+                    ValType::I32 | ValType::F32 => (raw_arg & 0xFFFF_FFFF) as u64,
+                    _ => raw_arg,
+                }
+            } else {
+                raw_arg
+            };
         vw_arena_write_u64(h.scratch_addr, ai, norm_arg);
         ai += 1;
     }
@@ -553,7 +1770,7 @@ pub extern "C" fn verified_wasm_call_jit_metered(
         }
     };
 
-    let write_rc = vw_c_write_receipt(
+    vw_c_write_receipt(
         out_receipt_addr,
         trap.to_u32(),
         if has_val { 1 } else { 0 },
@@ -561,9 +1778,632 @@ pub extern "C" fn verified_wasm_call_jit_metered(
         valtype_to_u32(res_ty),
         rem_fuel,
         initial_fuel.wrapping_sub(rem_fuel),
-    );
+    )
+}
+
+fn call_c20_scalar(
+    ls: Box<LiveStore>,
+    inst_id: usize,
+    name_buf: &[u8],
+    args_buf: &[u64],
+    initial_fuel: u64,
+    use_jit: bool,
+    out_receipt_addr: usize,
+) -> (Box<LiveStore>, i32) {
+    let Some(C20ExternVal::Func(faddr)) = ls.store.resolve_export(inst_id, name_buf) else {
+        return (ls, -5);
+    };
+    let sig = ls.store.funcs[faddr as usize].sig().clone();
+    if sig.results.len() > 1
+        || (sig.results.len() == 1
+            && matches!(
+                sig.results[0],
+                C20ValType::V128 | C20ValType::FuncRef | C20ValType::ExternRef
+            ))
+    {
+        return (ls, -18);
+    }
+    if args_buf.len() != sig.params.len() {
+        return (ls, -7);
+    }
+    let mut c_args: Vec<C20Val> = Vec::with_capacity(args_buf.len());
+    let mut i: usize = 0;
+    while i < args_buf.len() {
+        let raw = args_buf[i];
+        let v = match sig.params[i] {
+            C20ValType::I32 => C20Val::I32((raw & 0xFFFF_FFFF) as u32),
+            C20ValType::I64 => C20Val::I64(raw),
+            C20ValType::F32 => C20Val::F32((raw & 0xFFFF_FFFF) as u32),
+            C20ValType::F64 => C20Val::F64(raw),
+            C20ValType::FuncRef => {
+                if raw == 0 {
+                    C20Val::FuncRef(None)
+                } else {
+                    C20Val::FuncRef(Some(((raw - 1) & 0xFFFF_FFFF) as u32))
+                }
+            }
+            C20ValType::ExternRef => {
+                if raw == 0 {
+                    C20Val::ExternRef(None)
+                } else {
+                    C20Val::ExternRef(Some(((raw - 1) & 0xFFFF_FFFF) as u32))
+                }
+            }
+            C20ValType::V128 => return (ls, -7),
+        };
+        c_args.push(v);
+        i += 1;
+    }
+
+    let (ls_out, res) = exec_c20_on_live_store(ls, faddr, &c_args, initial_fuel, use_jit);
+    match res {
+        Err(rc) => (ls_out, rc),
+        Ok(rec) => {
+            let has_val = rec.trap == TrapCode::None && !rec.values.is_empty();
+            let (res_ty, val_bits) = if has_val {
+                let (vt, nul, lo, _) = c20_to_c_val(rec.values[0]);
+                let bits = if (vt == 5 || vt == 6) && nul == 0 {
+                    lo + 1
+                } else {
+                    lo
+                };
+                (vt, bits)
+            } else {
+                (0u32, 0u64)
+            };
+            let wrc = vw_c_write_receipt(
+                out_receipt_addr,
+                rec.trap.to_u32(),
+                if has_val { 1 } else { 0 },
+                val_bits,
+                res_ty,
+                rec.fuel_remaining,
+                rec.fuel_consumed,
+            );
+            (ls_out, wrc)
+        }
+    }
+}
+
+fn call_metered_common(
+    handle: u64,
+    name_addr: usize,
+    name_len: usize,
+    args_addr: usize,
+    args_len: usize,
+    initial_fuel: u64,
+    use_jit: bool,
+    out_receipt_addr: usize,
+) -> i32 {
+    if handle == 0 || name_len > 4096 || args_len > 128 {
+        return -1;
+    }
+    let mut name_buf: Vec<u8> = Vec::new();
+    name_buf.resize(name_len, 0u8);
+    if name_len > 0 && vw_c_copy_in_u8(name_addr, name_buf.as_mut_ptr(), name_len) != 0 {
+        return -3;
+    }
+    let mut args_buf: Vec<u64> = Vec::new();
+    args_buf.resize(args_len, 0u64);
+    if args_len > 0 && vw_c_copy_in_u64(args_addr, args_buf.as_mut_ptr(), args_len) != 0 {
+        return -4;
+    }
+
+    let (slot_idx, g_id, boxed) = match checkout_handle(handle) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+
+    let (next_handle, rc) = match *boxed {
+        LiveHandle::Tier0(mut h) => {
+            let r = call_tier0_scalar(&mut h, &name_buf, &args_buf, initial_fuel, use_jit, out_receipt_addr);
+            (Box::new(LiveHandle::Tier0(h)), r)
+        }
+        LiveHandle::Core20(ls, inst_id) => {
+            let (ls_out, r) =
+                call_c20_scalar(ls, inst_id, &name_buf, &args_buf, initial_fuel, use_jit, out_receipt_addr);
+            (Box::new(LiveHandle::Core20(ls_out, inst_id)), r)
+        }
+    };
+
+    checkin_handle(slot_idx, g_id, next_handle);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_call_metered(
+    handle: u64,
+    name_addr: usize,
+    name_len: usize,
+    args_addr: usize,
+    args_len: usize,
+    initial_fuel: u64,
+    out_receipt_addr: usize,
+) -> i32 {
+    call_metered_common(
+        handle,
+        name_addr,
+        name_len,
+        args_addr,
+        args_len,
+        initial_fuel,
+        false,
+        out_receipt_addr,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_call_jit_metered(
+    handle: u64,
+    name_addr: usize,
+    name_len: usize,
+    args_addr: usize,
+    args_len: usize,
+    initial_fuel: u64,
+    out_receipt_addr: usize,
+) -> i32 {
+    call_metered_common(
+        handle,
+        name_addr,
+        name_len,
+        args_addr,
+        args_len,
+        initial_fuel,
+        true,
+        out_receipt_addr,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_call_multi_metered(
+    handle: u64,
+    use_jit: u32,
+    name_addr: usize,
+    name_len: usize,
+    args_addr: usize,
+    args_len: usize,
+    initial_fuel: u64,
+    out_vals_addr: usize,
+    out_vals_cap: usize,
+    out_rec_addr: usize,
+) -> i32 {
+    if handle == 0 || name_len > 4096 || args_len > 256 {
+        return -1;
+    }
+    let mut name_buf: Vec<u8> = Vec::new();
+    name_buf.resize(name_len, 0u8);
+    if name_len > 0 && vw_c_copy_in_u8(name_addr, name_buf.as_mut_ptr(), name_len) != 0 {
+        return -3;
+    }
+    let c20_args = match read_c20_args(args_addr, args_len) {
+        Ok(a) => a,
+        Err(rc) => return rc,
+    };
+
+    let (slot_idx, g_id, boxed) = match checkout_handle(handle) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+
+    let (next_handle, rc) = match *boxed {
+        LiveHandle::Tier0(mut h) => {
+            // Convert C20Val args to scalar u64 args for Tier-0 (Tier-0 functions only have scalar params & <= 1 scalar result).
+            let mut raw_args: Vec<u64> = Vec::with_capacity(c20_args.len());
+            let mut ok = true;
+            let mut i: usize = 0;
+            while i < c20_args.len() {
+                match c20_args[i] {
+                    C20Val::I32(v) => raw_args.push(v as u64),
+                    C20Val::I64(v) => raw_args.push(v),
+                    C20Val::F32(v) => raw_args.push(v as u64),
+                    C20Val::F64(v) => raw_args.push(v),
+                    _ => ok = false,
+                }
+                i += 1;
+            }
+            if !ok {
+                (Box::new(LiveHandle::Tier0(h)), -7)
+            } else {
+                let Some(func_idx) = resolve_exported_func(&h.inst.module, &name_buf) else {
+                    checkin_handle(slot_idx, g_id, Box::new(LiveHandle::Tier0(h)));
+                    return -5;
+                };
+                if use_jit == 0 {
+                    h.ensure_interp_synced();
+                    let rec = exec_func_metered(&mut h.inst, func_idx, &raw_args, initial_fuel);
+                    h.logical_mem_len = h.inst.memory.len();
+                    if h.inst.module.memory.is_some() {
+                        h.mem_owner = MemOwner::InterpDirty;
+                    }
+                    let mut vals = Vec::new();
+                    if rec.trap == TrapCode::None && rec.has_value {
+                        let cv = match rec.result_type {
+                            ValType::I32 => C20Val::I32((rec.value_bits & 0xFFFF_FFFF) as u32),
+                            ValType::I64 => C20Val::I64(rec.value_bits),
+                            ValType::F32 => C20Val::F32((rec.value_bits & 0xFFFF_FFFF) as u32),
+                            _ => C20Val::F64(rec.value_bits),
+                        };
+                        vals.push(cv);
+                    }
+                    let mrec = C20ExecReceipt {
+                        trap: rec.trap,
+                        values: vals,
+                        fuel_remaining: rec.fuel_remaining,
+                        fuel_consumed: rec.fuel_consumed,
+                    };
+                    let wrc = write_c20_multi_out(&mrec, out_vals_addr, out_vals_cap, out_rec_addr);
+                    (Box::new(LiveHandle::Tier0(h)), wrc)
+                } else {
+                    let num_params = h.inst.module.funcs[func_idx].num_params as usize;
+                    if raw_args.len() != num_params {
+                        (Box::new(LiveHandle::Tier0(h)), -7)
+                    } else {
+                        let entry_off = h.jit.as_ref().unwrap().trampoline_offsets[func_idx];
+                        let tidx = h.inst.module.funcs[func_idx].type_idx as usize;
+                        let num_results = h.inst.module.funcs[func_idx].num_results;
+                        let res_ty = if num_results == 1
+                            && tidx < h.inst.module.types.len()
+                            && !h.inst.module.types[tidx].results.is_empty()
+                        {
+                            h.inst.module.types[tidx].results[0]
+                        } else {
+                            ValType::I32
+                        };
+                        let mut ai: usize = 0;
+                        while ai < raw_args.len() {
+                            vw_arena_write_u64(h.scratch_addr, ai, raw_args[ai]);
+                            ai += 1;
+                        }
+                        h.ensure_jit_synced();
+                        let globals_ptr = if h.inst.globals.is_empty() {
+                            core::ptr::null_mut()
+                        } else {
+                            h.inst.globals.as_mut_ptr()
+                        };
+                        let mut ret_val: u64 = 0;
+                        let mut rem_fuel: u64 = initial_fuel;
+                        let mut new_mem_len: u64 = h.logical_mem_len as u64;
+                        let max_bytes = (h.inst.max_pages as usize) * WASM_PAGE_BYTES;
+                        let trap_u32 = vw_wx_invoke(
+                            h.rx_addr,
+                            entry_off,
+                            h.jit_mem_addr,
+                            h.logical_mem_len as u64,
+                            h.inst.max_pages as u64,
+                            h.scratch_addr,
+                            h.scratch_byte_cap as u64,
+                            globals_ptr,
+                            initial_fuel,
+                            &mut ret_val,
+                            &mut rem_fuel,
+                            &mut new_mem_len,
+                        );
+                        if (new_mem_len as usize) <= max_bytes {
+                            h.logical_mem_len = new_mem_len as usize;
+                        }
+                        if h.inst.module.memory.is_some() {
+                            h.mem_owner = MemOwner::JitDirty;
+                        }
+                        let trap = TrapCode::from_u32(trap_u32);
+                        let mut vals = Vec::new();
+                        if trap == TrapCode::None && num_results == 1 {
+                            let cv = match res_ty {
+                                ValType::I32 => C20Val::I32((ret_val & 0xFFFF_FFFF) as u32),
+                                ValType::I64 => C20Val::I64(ret_val),
+                                ValType::F32 => C20Val::F32((ret_val & 0xFFFF_FFFF) as u32),
+                                _ => C20Val::F64(ret_val),
+                            };
+                            vals.push(cv);
+                        }
+                        let mrec = C20ExecReceipt {
+                            trap,
+                            values: vals,
+                            fuel_remaining: rem_fuel,
+                            fuel_consumed: initial_fuel.wrapping_sub(rem_fuel),
+                        };
+                        let wrc = write_c20_multi_out(&mrec, out_vals_addr, out_vals_cap, out_rec_addr);
+                        (Box::new(LiveHandle::Tier0(h)), wrc)
+                    }
+                }
+            }
+        }
+        LiveHandle::Core20(ls, inst_id) => {
+            let Some(C20ExternVal::Func(faddr)) = ls.store.resolve_export(inst_id, &name_buf) else {
+                checkin_handle(slot_idx, g_id, Box::new(LiveHandle::Core20(ls, inst_id)));
+                return -5;
+            };
+            let (ls_out, res) =
+                exec_c20_on_live_store(ls, faddr, &c20_args, initial_fuel, use_jit != 0);
+            let wrc = match res {
+                Ok(ref rec) => write_c20_multi_out(rec, out_vals_addr, out_vals_cap, out_rec_addr),
+                Err(rc) => rc,
+            };
+            (Box::new(LiveHandle::Core20(ls_out, inst_id)), wrc)
+        }
+    };
+
+    checkin_handle(slot_idx, g_id, next_handle);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_get_global(
+    handle: u64,
+    name_addr: usize,
+    name_len: usize,
+    out_val_addr: usize,
+) -> i32 {
+    if handle == 0 || name_len > 4096 || out_val_addr == 0 {
+        return -1;
+    }
+    let mut name_buf: Vec<u8> = Vec::new();
+    name_buf.resize(name_len, 0u8);
+    if name_len > 0 && vw_c_copy_in_u8(name_addr, name_buf.as_mut_ptr(), name_len) != 0 {
+        return -3;
+    }
+    let (slot_idx, g_id, h) = match checkout_handle(handle) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+    let rc = match &*h {
+        LiveHandle::Tier0(t0) => {
+            let mut found: Option<C20Val> = None;
+            let mut i: usize = 0;
+            while i < t0.inst.module.exports.len() {
+                let e = &t0.inst.module.exports[i];
+                if e.name.as_slice() == name_buf.as_slice() {
+                    let gidx = e.index as usize;
+                    if gidx < t0.inst.globals.len() && gidx < t0.inst.module.globals.len() {
+                        let bits = t0.inst.globals[gidx];
+                        found = Some(match t0.inst.module.globals[gidx].val_type {
+                            ValType::I32 => C20Val::I32((bits & 0xFFFF_FFFF) as u32),
+                            ValType::I64 => C20Val::I64(bits),
+                            ValType::F32 => C20Val::F32((bits & 0xFFFF_FFFF) as u32),
+                            _ => C20Val::F64(bits),
+                        });
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            match found {
+                Some(v) => {
+                    let (vt, nul, lo, hi) = c20_to_c_val(v);
+                    vw_c_write_val(out_val_addr, 0, vt, nul, lo, hi)
+                }
+                None => -5,
+            }
+        }
+        LiveHandle::Core20(ls, inst_id) => match ls.store.read_export_global(*inst_id, &name_buf) {
+            Some(v) => {
+                let (vt, nul, lo, hi) = c20_to_c_val(v);
+                vw_c_write_val(out_val_addr, 0, vt, nul, lo, hi)
+            }
+            None => -5,
+        },
+    };
     checkin_handle(slot_idx, g_id, h);
-    write_rc
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_store_new(include_spectest: u32) -> u64 {
+    match LiveStore::new(include_spectest != 0) {
+        Some(ls) => insert_store(ls),
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_store_destroy(raw_store: u64) -> i32 {
+    if raw_store == 0 {
+        return 0;
+    }
+    let Some((slot_idx, g_id)) = decode_handle(raw_store) else {
+        return -1;
+    };
+    let taken = {
+        let mut guard = STORE_REGISTRY.lock();
+        let Some(ref mut reg) = *guard else {
+            return -1;
+        };
+        if slot_idx >= reg.slots.len()
+            || reg.slots[slot_idx].generation != g_id
+            || reg.slots[slot_idx].busy
+        {
+            return -1;
+        }
+        reg.slots[slot_idx].live.take()
+    };
+    if let Some(mut ls) = taken {
+        ls.release_mappings();
+        0
+    } else {
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_store_instantiate(
+    raw_store: u64,
+    wasm_addr: usize,
+    wasm_len: usize,
+    cfg_addr: usize,
+    out_err_addr: usize,
+) -> i32 {
+    if wasm_len > 64 * 1024 * 1024 {
+        vw_c_write_i32(out_err_addr, -1);
+        return -1;
+    }
+    let cfg = read_cfg(cfg_addr);
+    let mut wasm_buf: Vec<u8> = Vec::new();
+    wasm_buf.resize(wasm_len, 0u8);
+    if wasm_len > 0 && vw_c_copy_in_u8(wasm_addr, wasm_buf.as_mut_ptr(), wasm_len) != 0 {
+        vw_c_write_i32(out_err_addr, -1);
+        return -1;
+    }
+    let (slot_idx, g_id, mut ls) = match checkout_store(raw_store) {
+        Ok(t) => t,
+        Err(rc) => {
+            vw_c_write_i32(out_err_addr, rc);
+            return rc;
+        }
+    };
+    let rc = match ls.instantiate_bytes(&wasm_buf, cfg) {
+        Ok(inst_id) => {
+            vw_c_write_i32(out_err_addr, 0);
+            inst_id as i32
+        }
+        Err(e) => {
+            vw_c_write_i32(out_err_addr, e);
+            e
+        }
+    };
+    checkin_store(slot_idx, g_id, ls);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_store_register(
+    raw_store: u64,
+    mod_name_addr: usize,
+    mod_name_len: usize,
+    inst_id: u32,
+) -> i32 {
+    if mod_name_len > 4096 {
+        return -1;
+    }
+    let mut name_buf: Vec<u8> = Vec::new();
+    name_buf.resize(mod_name_len, 0u8);
+    if mod_name_len > 0 && vw_c_copy_in_u8(mod_name_addr, name_buf.as_mut_ptr(), mod_name_len) != 0 {
+        return -3;
+    }
+    let (slot_idx, g_id, mut ls) = match checkout_store(raw_store) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+    let ok = ls.store.register_instance(&name_buf, inst_id as usize);
+    checkin_store(slot_idx, g_id, ls);
+    if ok { 0 } else { -5 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_store_call_multi_metered(
+    raw_store: u64,
+    inst_id: u32,
+    use_jit: u32,
+    name_addr: usize,
+    name_len: usize,
+    args_addr: usize,
+    args_len: usize,
+    initial_fuel: u64,
+    out_vals_addr: usize,
+    out_vals_cap: usize,
+    out_rec_addr: usize,
+) -> i32 {
+    if name_len > 4096 || args_len > 256 {
+        return -1;
+    }
+    let mut name_buf: Vec<u8> = Vec::new();
+    name_buf.resize(name_len, 0u8);
+    if name_len > 0 && vw_c_copy_in_u8(name_addr, name_buf.as_mut_ptr(), name_len) != 0 {
+        return -3;
+    }
+    let c20_args = match read_c20_args(args_addr, args_len) {
+        Ok(a) => a,
+        Err(rc) => return rc,
+    };
+    let (slot_idx, g_id, ls) = match checkout_store(raw_store) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+    let Some(C20ExternVal::Func(faddr)) = ls.store.resolve_export(inst_id as usize, &name_buf) else {
+        checkin_store(slot_idx, g_id, ls);
+        return -5;
+    };
+    let (ls_out, res) =
+        exec_c20_on_live_store(ls, faddr, &c20_args, initial_fuel, use_jit != 0);
+    let rc = match res {
+        Ok(ref rec) => write_c20_multi_out(rec, out_vals_addr, out_vals_cap, out_rec_addr),
+        Err(e) => e,
+    };
+    checkin_store(slot_idx, g_id, ls_out);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_store_get_global(
+    raw_store: u64,
+    inst_id: u32,
+    name_addr: usize,
+    name_len: usize,
+    out_val_addr: usize,
+) -> i32 {
+    if name_len > 4096 || out_val_addr == 0 {
+        return -1;
+    }
+    let mut name_buf: Vec<u8> = Vec::new();
+    name_buf.resize(name_len, 0u8);
+    if name_len > 0 && vw_c_copy_in_u8(name_addr, name_buf.as_mut_ptr(), name_len) != 0 {
+        return -3;
+    }
+    let (slot_idx, g_id, ls) = match checkout_store(raw_store) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+    let rc = match ls.store.read_export_global(inst_id as usize, &name_buf) {
+        Some(v) => {
+            let (vt, nul, lo, hi) = c20_to_c_val(v);
+            vw_c_write_val(out_val_addr, 0, vt, nul, lo, hi)
+        }
+        None => -5,
+    };
+    checkin_store(slot_idx, g_id, ls);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_store_memory_len(raw_store: u64, inst_id: u32) -> usize {
+    let Ok((slot_idx, g_id, ls)) = checkout_store(raw_store) else {
+        return 0;
+    };
+    let len = ls.mem_len_of_inst(inst_id as usize);
+    checkin_store(slot_idx, g_id, ls);
+    len
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_store_read_memory(
+    raw_store: u64,
+    inst_id: u32,
+    offset: u32,
+    dst_addr: usize,
+    len: usize,
+) -> i32 {
+    let (slot_idx, g_id, ls) = match checkout_store(raw_store) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+    let rc = ls.read_mem_of_inst(inst_id as usize, offset, dst_addr, len);
+    checkin_store(slot_idx, g_id, ls);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn verified_wasm_store_write_memory(
+    raw_store: u64,
+    inst_id: u32,
+    offset: u32,
+    src_addr: usize,
+    len: usize,
+) -> i32 {
+    let (slot_idx, g_id, mut ls) = match checkout_store(raw_store) {
+        Ok(t) => t,
+        Err(rc) => return rc,
+    };
+    let rc = ls.write_mem_of_inst(inst_id as usize, offset, src_addr, len);
+    checkin_store(slot_idx, g_id, ls);
+    rc
 }
 
 #[unsafe(no_mangle)]
@@ -571,7 +2411,10 @@ pub extern "C" fn verified_wasm_memory_len(handle: u64) -> usize {
     let Ok((slot_idx, g_id, h)) = checkout_handle(handle) else {
         return 0;
     };
-    let len = h.logical_mem_len;
+    let len = match &*h {
+        LiveHandle::Tier0(t0) => t0.logical_mem_len,
+        LiveHandle::Core20(ls, inst_id) => ls.mem_len_of_inst(*inst_id),
+    };
     checkin_handle(slot_idx, g_id, h);
     len
 }
@@ -587,23 +2430,23 @@ pub extern "C" fn verified_wasm_read_memory(
         Ok(t) => t,
         Err(rc) => return rc,
     };
-    let off = offset as usize;
-    let Some(end) = off.checked_add(len) else {
-        checkin_handle(slot_idx, g_id, h);
-        return -3;
-    };
-    if end > h.logical_mem_len {
-        checkin_handle(slot_idx, g_id, h);
-        return -3;
-    }
-    if len == 0 {
-        checkin_handle(slot_idx, g_id, h);
-        return 0;
-    }
-    let rc = if h.mem_owner == MemOwner::InterpDirty {
-        vw_c_copy_out_u8(h.inst.memory[off..end].as_ptr(), dst_addr, len)
-    } else {
-        vw_arena_copy(dst_addr, h.jit_mem_addr + off, len)
+    let rc = match &*h {
+        LiveHandle::Tier0(t0) => {
+            let off = offset as usize;
+            match off.checked_add(len) {
+                None => -3,
+                Some(end) if end > t0.logical_mem_len => -3,
+                Some(_) if len == 0 => 0,
+                Some(end) => {
+                    if t0.mem_owner == MemOwner::InterpDirty {
+                        vw_c_copy_out_u8(t0.inst.memory[off..end].as_ptr(), dst_addr, len)
+                    } else {
+                        vw_arena_copy(dst_addr, t0.jit_mem_addr + off, len)
+                    }
+                }
+            }
+        }
+        LiveHandle::Core20(ls, inst_id) => ls.read_mem_of_inst(*inst_id, offset, dst_addr, len),
     };
     checkin_handle(slot_idx, g_id, h);
     rc
@@ -620,27 +2463,27 @@ pub extern "C" fn verified_wasm_write_memory(
         Ok(t) => t,
         Err(rc) => return rc,
     };
-    let off = offset as usize;
-    let Some(end) = off.checked_add(len) else {
-        checkin_handle(slot_idx, g_id, h);
-        return -3;
-    };
-    if end > h.logical_mem_len {
-        checkin_handle(slot_idx, g_id, h);
-        return -3;
-    }
-    if len == 0 {
-        checkin_handle(slot_idx, g_id, h);
-        return 0;
-    }
-    let rc = if h.mem_owner == MemOwner::InterpDirty {
-        let r = vw_c_copy_in_u8(src_addr, h.inst.memory[off..end].as_mut_ptr(), len);
-        h.mem_owner = MemOwner::InterpDirty;
-        r
-    } else {
-        let r = vw_arena_copy(h.jit_mem_addr + off, src_addr, len);
-        h.mem_owner = MemOwner::JitDirty;
-        r
+    let rc = match &mut *h {
+        LiveHandle::Tier0(t0) => {
+            let off = offset as usize;
+            match off.checked_add(len) {
+                None => -3,
+                Some(end) if end > t0.logical_mem_len => -3,
+                Some(_) if len == 0 => 0,
+                Some(end) => {
+                    if t0.mem_owner == MemOwner::InterpDirty {
+                        let r = vw_c_copy_in_u8(src_addr, t0.inst.memory[off..end].as_mut_ptr(), len);
+                        t0.mem_owner = MemOwner::InterpDirty;
+                        r
+                    } else {
+                        let r = vw_arena_copy(t0.jit_mem_addr + off, src_addr, len);
+                        t0.mem_owner = MemOwner::JitDirty;
+                        r
+                    }
+                }
+            }
+        }
+        LiveHandle::Core20(ls, inst_id) => ls.write_mem_of_inst(*inst_id, offset, src_addr, len),
     };
     checkin_handle(slot_idx, g_id, h);
     rc
@@ -651,9 +2494,21 @@ pub extern "C" fn verified_wasm_jit_code_len(handle: u64) -> usize {
     let Ok((slot_idx, g_id, h)) = checkout_handle(handle) else {
         return 0;
     };
-    let len = match h.jit {
-        Some(ref jit_img) => jit_img.code.len(),
-        None => 0,
+    let len = match &*h {
+        LiveHandle::Tier0(t0) => match t0.jit {
+            Some(ref jit_img) => jit_img.code.len(),
+            None => 0,
+        },
+        LiveHandle::Core20(ls, inst_id) => {
+            if *inst_id < ls.inst_jits.len() {
+                match ls.inst_jits[*inst_id].jit {
+                    Some(ref jit_img) => jit_img.code.len(),
+                    None => 0,
+                }
+            } else {
+                0
+            }
+        }
     };
     checkin_handle(slot_idx, g_id, h);
     len
@@ -669,20 +2524,43 @@ pub extern "C" fn verified_wasm_copy_jit_code(
         Ok(t) => t,
         Err(rc) => return rc,
     };
-    let rc = match h.jit {
-        Some(ref jit_img) => {
-            let n = if jit_img.code.len() < max_len {
-                jit_img.code.len()
+    let rc = match &*h {
+        LiveHandle::Tier0(t0) => match t0.jit {
+            Some(ref jit_img) => {
+                let n = if jit_img.code.len() < max_len {
+                    jit_img.code.len()
+                } else {
+                    max_len
+                };
+                if vw_c_copy_out_u8(jit_img.code.as_ptr(), dst_addr, n) != 0 {
+                    -3
+                } else {
+                    n as i32
+                }
+            }
+            None => 0,
+        },
+        LiveHandle::Core20(ls, inst_id) => {
+            if *inst_id < ls.inst_jits.len() {
+                match ls.inst_jits[*inst_id].jit {
+                    Some(ref jit_img) => {
+                        let n = if jit_img.code.len() < max_len {
+                            jit_img.code.len()
+                        } else {
+                            max_len
+                        };
+                        if vw_c_copy_out_u8(jit_img.code.as_ptr(), dst_addr, n) != 0 {
+                            -3
+                        } else {
+                            n as i32
+                        }
+                    }
+                    None => 0,
+                }
             } else {
-                max_len
-            };
-            if vw_c_copy_out_u8(jit_img.code.as_ptr(), dst_addr, n) != 0 {
-                -3
-            } else {
-                n as i32
+                0
             }
         }
-        None => 0,
     };
     checkin_handle(slot_idx, g_id, h);
     rc

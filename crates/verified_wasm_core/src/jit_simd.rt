@@ -292,6 +292,108 @@ fn emit_unary(code: &mut Vec<u8>, op: u16) {
             constant_splat(code, 1, if op == 237 { 0x8000_0000_0000_0000 } else { 0x8000_0000_8000_0000 });
             sse(code, 0xEF, 0, 1);
         }
+        94 => {
+            // f32x4.demote_f64x2_zero: cvtpd2ps xmm0, xmm0 (zeroes high 64 bits) + canonicalize NaNs in low 2 f32 lanes
+            sse(code, 0x5A, 0, 0);
+            copy(code, 2, 0);
+            code.extend_from_slice(&[0x0F, 0xC2, 0xD2, 0x03]); // cmpunordps xmm2, xmm2
+            constant(code, 3, 0x7FC0_0000_7FC0_0000, 0);
+            sse(code, 0xDB, 3, 2);
+            sse(code, 0xDF, 2, 0);
+            sse(code, 0xEB, 2, 3);
+            copy(code, 0, 2);
+        }
+        95 => {
+            // f64x2.promote_low_f32x4: cvtps2pd xmm0, xmm0 + canonicalize NaNs
+            packed(code, false, 0x5A, 0, 0);
+            canonicalize(code, true);
+        }
+        248 => {
+            // i32x4.trunc_sat_f32x4_s: zero NaN lanes, mask >= 2^31 (0x4F000000), cvttps2dq, xor overflow -> 0x7FFFFFFF
+            copy(code, 2, 0);
+            code.extend_from_slice(&[0x0F, 0xC2, 0xD0, 0x07]); // cmpordps xmm2, xmm0
+            sse(code, 0xDB, 0, 2); // pand xmm0, xmm2
+            constant_splat(code, 3, 0x4F00_0000_4F00_0000);
+            code.extend_from_slice(&[0x0F, 0xC2, 0xD8, 0x02]); // cmpleps xmm3, xmm0 (2^31 <= x)
+            code.extend_from_slice(&[0xF3, 0x0F, 0x5B, 0xC0]); // cvttps2dq xmm0, xmm0
+            sse(code, 0xEF, 0, 3); // pxor xmm0, xmm3
+        }
+        249 => {
+            // i32x4.trunc_sat_f32x4_u: maxps(x, +0.0) zeros NaN/<=0, handle [2^31, 2^32) and saturate >= 2^32
+            sse(code, 0xEF, 1, 1); // pxor xmm1, xmm1 (+0.0)
+            packed(code, false, 0x5F, 0, 1); // maxps xmm0, xmm1
+            constant_splat(code, 2, 0x4F00_0000_4F00_0000); // 2^31
+            constant_splat(code, 3, 0x4F80_0000_4F80_0000); // 2^32
+            code.extend_from_slice(&[0x0F, 0xC2, 0xD8, 0x02]); // cmpleps xmm3, xmm0 (2^32 <= x)
+            copy(code, 4, 2);
+            code.extend_from_slice(&[0x0F, 0xC2, 0xE0, 0x02]); // cmpleps xmm4, xmm0 (2^31 <= x)
+            sse(code, 0xDB, 2, 4); // pand xmm2, xmm4
+            packed(code, false, 0x5C, 0, 2); // subps xmm0, xmm2
+            code.extend_from_slice(&[0xF3, 0x0F, 0x5B, 0xC0]); // cvttps2dq xmm0, xmm0
+            shift_by(code, 0x72, 6, 4, 31); // pslld xmm4, 31
+            sse(code, 0xEF, 0, 4); // pxor xmm0, xmm4
+            sse(code, 0xEB, 0, 3); // por xmm0, xmm3
+        }
+        250 => {
+            // f32x4.convert_i32x4_s: cvtdq2ps xmm0, xmm0
+            packed(code, false, 0x5B, 0, 0);
+        }
+        251 => {
+            // f32x4.convert_i32x4_u: exact round-to-odd half-value path for lanes >= 2^31
+            copy(code, 1, 0);
+            shift_by(code, 0x72, 4, 1, 31); // psrad xmm1, 31 (mask for high bit)
+            copy(code, 2, 0);
+            constant_splat(code, 5, 0x7FFF_FFFF_7FFF_FFFF);
+            sse(code, 0xDB, 2, 5);
+            packed(code, false, 0x5B, 2, 2); // cvtdq2ps xmm2, (x & 0x7FFFFFFF)
+            copy(code, 3, 0);
+            shift_by(code, 0x72, 2, 3, 1); // psrld xmm3, 1
+            copy(code, 4, 0);
+            constant_splat(code, 5, 0x0000_0001_0000_0001);
+            sse(code, 0xDB, 4, 5);
+            sse(code, 0xEB, 3, 4); // (x >> 1) | (x & 1)
+            packed(code, false, 0x5B, 3, 3); // cvtdq2ps xmm3, xmm3
+            packed(code, false, 0x58, 3, 3); // addps xmm3, xmm3
+            sse(code, 0xDB, 3, 1); // pand xmm3, mask
+            sse(code, 0xDF, 1, 2); // pandn mask, xmm2
+            sse(code, 0xEB, 1, 3); // por
+            copy(code, 0, 1);
+        }
+        252 => {
+            // i32x4.trunc_sat_f64x2_s_zero: zero NaNs, clamp to [-2147483648.0, +2147483647.0] in f64, cvttpd2dq
+            copy(code, 1, 0);
+            code.extend_from_slice(&[0x66, 0x0F, 0xC2, 0xC8, 0x07]); // cmpordpd xmm1, xmm0
+            sse(code, 0xDB, 0, 1);
+            constant_splat(code, 2, 0x41DF_FFFF_FFC0_0000); // +2147483647.0
+            packed(code, true, 0x5D, 0, 2); // minpd xmm0, xmm2
+            constant_splat(code, 2, 0xC1E0_0000_0000_0000); // -2147483648.0
+            packed(code, true, 0x5F, 0, 2); // maxpd xmm0, xmm2
+            code.extend_from_slice(&[0x66, 0x0F, 0xE6, 0xC0]); // cvttpd2dq xmm0, xmm0 (zeroes high 64 bits)
+        }
+        253 => {
+            // i32x4.trunc_sat_f64x2_u_zero: maxpd(x, +0.0), roundpd(trunc), minpd(4294967295.0), +2^52 magic extract
+            sse(code, 0xEF, 1, 1);
+            packed(code, true, 0x5F, 0, 1); // maxpd xmm0, +0.0
+            code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x09, 0xC0, 0x0B]); // roundpd xmm0, xmm0, trunc
+            constant_splat(code, 2, 0x41EF_FFFF_FFE0_0000); // 4294967295.0
+            packed(code, true, 0x5D, 0, 2); // minpd xmm0, xmm2
+            constant_splat(code, 2, 0x4330_0000_0000_0000); // 2^52
+            packed(code, true, 0x58, 0, 2); // addpd xmm0, xmm2
+            sse(code, 0x70, 0, 0);
+            code.push(0x08); // pshufd xmm0, xmm0, 0x08 (pack low 32 bits of each f64 lane)
+            code.extend_from_slice(&[0xF3, 0x0F, 0x7E, 0xC0]); // movq xmm0, xmm0 (zero high 64 bits)
+        }
+        254 => {
+            // f64x2.convert_low_i32x4_s: cvtdq2pd xmm0, xmm0
+            code.extend_from_slice(&[0xF3, 0x0F, 0xE6, 0xC0]);
+        }
+        255 => {
+            // f64x2.convert_low_i32x4_u: punpckldq with 0x43300000 then subpd 2^52
+            constant_splat(code, 1, 0x4330_0000_4330_0000);
+            sse(code, 0x62, 0, 1); // punpckldq xmm0, xmm1
+            constant_splat(code, 2, 0x4330_0000_0000_0000);
+            packed(code, true, 0x5C, 0, 2); // subpd xmm0, xmm2
+        }
         _ => {
             packed(code, op == 239, 0x51, 0, 0); // sqrt
             canonicalize(code, op == 239);
@@ -343,7 +445,7 @@ fn lower_plain(code: &mut Vec<u8>, op: u16, index: u8) {
             emit_shift(code, op / 32 - 3, op % 32 - 11);
         }
         77 | 96..=98 | 103..=106 | 116 | 117 | 122 | 124..=129 | 135..=138 | 148 | 160 | 161 | 167..=170
-        | 192 | 193 | 199..=202 | 224..=227 | 236..=239 => {
+        | 94 | 95 | 192 | 193 | 199..=202 | 224..=227 | 236..=239 | 248..=255 => {
             load_vec(code, 0, 1);
             emit_unary(code, op);
         }
