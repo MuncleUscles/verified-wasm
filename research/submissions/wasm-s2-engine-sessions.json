@@ -1,0 +1,116 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove that a new instance, its start function and every later sequence of calls, compiled runs and host writes follow the frozen run_metered (164 -> 166)",
+  "claim": "One theorem now covers the life of a module in this engine. Let the live validator accept the bytes of a module, and let the live `instantiate_verified_module` give an instance. Then every later turn does what the frozen semantics does, on the store that the turn before it left. A turn is a call by export name on the interpreter, a run of the compiled machine code, or a write of the host into the memory. The turns come in any order and number.\n\nThe theorems of #244 and #275 speak about one call or run. They start from a frozen store that is assumed to fit the instance. Here nothing about the instance is assumed.\n\n1. `Instantiates` (specs/Session.antt), the new contract of `instantiate_verified_module`. The first store is the one that the module declares: zeroed pages, the data segments written in order with the frozen `write_bytes_at`, the first globals, and the smaller page limit of module and host. If the module has a start function, the frozen `run_metered` runs it on that store with 10,000,000 units of fuel. A new instance holds the store that this run leaves, and the run has no trap. For an error the contract gives the reason, such as the trap of the frozen run of the start function.\n2. `ReceiptMatchesRunMetered`, the contract of `verified_wasm_call_metered` (socket `s2-cabi-call-metered`). The first function exported under the name runs as in `run_metered`. The receipt is that of the frozen run. The instance then holds the store that the run leaves, also after a trap, and still stands for the same module. So the next call can start there. A call with an unknown name or the wrong number of arguments changes nothing, and its code says why.\n3. `SliceSpansExactGuestMemory`, the contract of `verified_wasm_memory_slice` (socket `s2-cabi-memory-slice`): the slice is the memory of the frozen store, and the length is its length. `WritesGuestMemory`, the contract of `verified_wasm_write_memory`: the write is `write_bytes_at`, or nothing if an end is passed.\n4. `every_turn` (proofs/SessionTurns.antt) puts 1 to 3 together with the validator (`TypesModule`, #246) and the compiler (`CompilesCalls`, #275). It is an induction over the list of turns. Machine code may go on where the interpreter stopped, and the other way round.\n\nThe live code changed for this. A start function that is exported now runs through the same call by name as a call from outside, and the memory that it leaves is read through the slice. So both sockets have live callers.\n\n`calls_of_a_module` applies the contracts to a module with a memory, a data segment, a global and an exported function with a loop. So the hypotheses can be met.\n\nCount: 166 is two new sockets and the 164 of #277, which are carried and not claimed.",
+  "novelty": "Credited records name this gap in words.\n- #246: \"That instantiation makes a store that fits is not proved.\" And: \"Nothing is said about start functions and element segments.\"\n- #244: \"Also assumed: the store of the frozen run has the instance's memory and globals\". And: \"Not covered: the choice of a function by its export name, the start function, the C interface and the JIT.\"\n- #8 lists as \"Not proved, only tested\": \"that instantiation runs the start function at the right moment\".\n- #152, on the first memory: \"It excludes later writes by a start function.\" And: \"whole-program equivalence remain open\".\n\nWhat is new:\n- A relation between instance and frozen store (`Serves`) that instantiation creates and that every turn keeps. Before, a caller had to supply it for each call. The contract of #244 gives back the store after a run, but neither the types of the globals nor the module, so it could not be used for a second call.\n- The start function, for the first time as a run of `run_metered` on the declared store, with its trap as the error of the instantiation.\n- One theorem in which both engines take turns on one instance. To our knowledge no entry, credited or open, has one. The open #257 compares a call with a machine exit, but takes as a hypothesis that the exit is the outcome of `run_metered`.\n- The reasons for each error and each refused call.\n\nOpen pull requests list the same two sockets, among them #257, #250 and #276. In all three `instantiate_verified_module` has no contract. They also list `s2-cabi-instantiate`, open here: its contract there is about lengths, page limits and error codes, not about the store. Their contract for the slice is about a list of bytes, not about the store of a run. Their contracts for the call start from an assumed store, or do not say what the next call starts from.\n\nFor reuse: a new kind of turn needs its contract with `Serves` before and after, and one case in `one_turn`.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+      "relationship": "Credited record pr-246-fe53c003dbc8-3bfe53304444, by the same author: the validator's output stands for a frozen module that the frozen validation accepts (`TypesModule`). It names instantiation and start functions as not proved. Its theorem is a premise of ours."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/244",
+      "relationship": "Credited record pr-244-2b0f1a51b86c-070fdd7c0a22, by the same author: one run of a function by index from a store that is assumed to fit. We prove that the store fits, and we strengthen its contract: after a run the globals still have the declared types, and the module and the page limit are the same."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/275",
+      "relationship": "Credited record pr-275-c77b7cc1eaf1-93266eb8160f, by the same author: one run of the compiled code of a function (`CompilesCalls`). Used as it stands for the turns on the machine."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/277",
+      "relationship": "Credited record pr-277-82ef03c41d41-1b7268fbb8d2, by the same author: the tree that this one extends, with a faster compiler under the same `CompilesCalls`."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/228",
+      "relationship": "Credited record pr-228-5fa0b89aab3e-93e8e8f468f4: the lookup of an export by its name bytes, and the contract of the first memory in the carried tree (first in #152). Both are used."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+      "relationship": "Credited record pr-8-2ceca27efe4d-c500f3fe97ae, by the same author: the decoder of the start section. What the start function does was only tested."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/257",
+      "relationship": "Open and undecided. It lists both sockets. Its call has a contract from `MatchesSpecRunMetered`, whose premises about the store stay. Its slice is specified on a list of bytes. `instantiate_verified_module` has no contract there. It also lists a call that may use the machine code, with the machine's agreement as a hypothesis."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "The frozen `run_metered`, `Store` and `write_bytes_at`."
+    }
+  ],
+  "research_direction": "Verified WebAssembly engine: whole-program equivalence from module bytes over instantiation, repeated calls and both execution engines",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/277",
+        "title": "Prove that JIT code with one fuel check per straight run and operands in registers runs as the frozen run_metered, for listed integer operations (163 -> 164)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "The tree that this one extends, by the same author, with its 164 sockets.",
+        "priority_evidence": "Credited as pr-277-82ef03c41d41-1b7268fbb8d2 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/228",
+        "title": "Verify Wasm code bodies, export lookup and x86 local and stack operations",
+        "authors": [
+          "Wallet 0x9749f3ae9865a4723105D4c518696aF6397A6067"
+        ],
+        "relationship": "Source of the export lookup and of the module for the first memory.",
+        "priority_evidence": "Credited as pr-228-5fa0b89aab3e-93e8e8f468f4 before this submission."
+      }
+    ],
+    "discovery_basis": "The limitations of #244, #246, #8 and #152 name instantiation, start functions and calls by name as not proved. The published evidence index was searched, with rejected and invalid entries, and so were the manifests and contracts of the pull requests open on 23 Dec 2026. In none of them does `instantiate_verified_module` have a contract. No search was made for other verified Wasm engines."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s2-engine-sessions.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core: statements in specs/Session.antt and proofs/SessionTurns.antt; code in src/session.rt and in `instantiate_verified_module` and `run_start` of src/interp.rt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-244-2b0f1a51b86c-070fdd7c0a22",
+      "use": "Every call by name ends in its theorem for one run on the interpreter, with a stronger conclusion here.",
+      "importance": "It relates the interpreter's receipt, memory and globals to the frozen run."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "`every_turn` starts from its `TypesModule`.",
+      "importance": "It gives the frozen module, with the functions that are in the bytes, that all turns run."
+    },
+    {
+      "id": "pr-275-c77b7cc1eaf1-93266eb8160f",
+      "use": "The turns on the machine use its `CompilesCalls`.",
+      "importance": "It gives the outcome of a run of the machine code from the frozen entry state."
+    },
+    {
+      "id": "pr-277-82ef03c41d41-1b7268fbb8d2",
+      "use": "The compiler in this tree is its compiler, with its proof.",
+      "importance": "It proves `CompilesCalls` for the code that the engine really emits here."
+    },
+    {
+      "id": "pr-228-5fa0b89aab3e-93e8e8f468f4",
+      "use": "The call by name uses the contract of `find_exported_func`, and the search for the name of a start function uses its lookup.",
+      "importance": "They give the first function that is exported under a name."
+    },
+    {
+      "id": "pr-152-512dde83f334-9b10fb3d6f8e",
+      "use": "The first memory comes from the contract `ValidInitialMemory` of `init_linear_memory`.",
+      "importance": "It gives the zeroed pages with the data segments in order."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x61A20910667331e7507e2c3B7442816D82446601",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code",
+      "effort": "xhigh"
+    },
+    "contributions": "New here: src/session.rt, specs/Session.antt and the proof modules SessionCalls, SessionStart, SessionNew, SessionTurns and SessionExample. Changed: the instantiation in src/interp.rt, `public_name` in src/export_section.rt in place of the `start_binding` of #228, and specs/InterpRun.antt of #244 with the proofs that use it. In src/memory_init.rt `copy_window` is now public. proofs/ExportLookup.antt has one new short name. The rest is carried from #277, apart from module lists and the manifest. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "The sockets' signatures in the manifest have raw pointers and a handle, which this crate cannot name. Our functions take safe values for them: an instance, slices, and the lengths beside them. The C wrapper, which a submission may not change, does not call them yet. Those of the two sockets have live callers in the instantiation, `verified_wasm_write_memory` has none.\n\nThe host's part in a run of machine code is a hypothesis of the turn: it puts the current store into the sandbox as `JitEntryState` says and copies memory and globals back at the exit. The limits of #275 hold for such a turn: only the functions that it lists, at most 512 slots for 64 nested calls, and scalar arguments. When the compiler returns an image is not proved.\n\n`every_turn` takes over the limits of #246 and #244. Nothing is said about a module with an import, or with a function that has a v128 local or an operation without a frozen instruction (`br_table`, sign extension, bulk memory, SIMD, float comparisons, conversions and unary float operations). Only the functions of the frozen module are tied to the bytes. Its types, exports, memory and data are those of the decoded module.\n\nThe frozen module has no start function, no element segments, no first values of globals and no host limit on pages. The contract takes these from the live module. An element segment that does not fit gives an error. What a fitting one leaves in a table is not stated, as the frozen store has no tables.\n\nAn instance is refused if a global is a v128. The live decoder refuses such a global before.\n\nThe start function has a fixed fuel of 10,000,000 units, as in #8, which the Core specification does not have. After it, the module's data segments are replaced by one with the memory that it left, for the JIT. No theorem here speaks about that copy.\n\nThe Stage 4 rungs have our measurement of this tree, 30394, the same as for #277. We claim no speed. What #277 does not carry is not carried here."
+}
