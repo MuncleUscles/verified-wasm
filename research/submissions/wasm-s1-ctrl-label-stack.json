@@ -1,0 +1,61 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the validator's branch-label lookup against the frozen spec's label list (s1-ctrl-label-stack)",
+  "claim": "Proves the open socket `s1-ctrl-label-stack`, and only that one.\n\nAdds a sealed `resolve_label_arity(labels, depth)` to `crates/verified_wasm_core`, returning the types a branch at `depth` must leave on the stack, or `None` when no such label is in scope, and proves it agrees with the frozen validation context's own label lookup at every depth and over every control stack.\n\nThe content of the proof is the representation change. The frozen `ValCtx.labels` is indexed from the innermost label outwards, while the validator's control stack pushes the innermost block last, so the two meet only through `len - 1 - depth`; and the engine's `ValType` is a different type from the frozen `Syntax.ValType`, so the labels cross constructor for constructor. The contract states one equality per result shape: a resolved label is the one the frozen lookup finds at that depth, and a refusal is exactly a depth the frozen lookup does not find. Stating only the first clause would be met by a function that refuses everything, which is why both are stated and both are proved.\n\nThe function is reachable from the live entry point: the branch arm of `validate_one_func` builds the label view from its control stack and routes the lookup through it, so the proof constrains the validator that `decode_and_validate_module` actually runs.",
+  "novelty": "The frozen `ValCtx.labels` is indexed from the innermost label outwards; the validator's control stack runs the other way, innermost last, and a branch reaches its target by subtracting the depth from the length. No submission relates the two orders. The law behind it — indexing a reversed list at `depth` is indexing the original at `length - 1 - depth`, and both are out of range together — is proved here, because the off-by-one at `depth = length - 1` is the case a bound-juggling tactic gets wrong silently.\n\nThe statement also crosses the engine's `ValType` (the Rust enum lowered from `crates/.../types`) to the frozen `VerifiedWasmSpec.Syntax.ValType` through a `toSpec` bridge, so the lookup is compared at the spec's own type, not the engine's.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Validation.antt",
+      "relationship": "The frozen `ValCtx.labels` and the `List.get? ctx.labels l` lookup of the branch rules."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/crates/verified_wasm_core/src/validator.rt",
+      "relationship": "The Day-0 branch arm whose open-coded index arithmetic `ctrls.len() - 1 - depth` this lookup is extracted from and proved to match, now routed through `resolve_label_arity`."
+    },
+    {
+      "reference": "VerifiedWasmLemmas.LabelArityAlgebra",
+      "relationship": "The merged spec-side label algebra over `List.get? ctx.labels l` (selection bound, out-of-range none, zero-arity). This socket is the engine-side refinement: it proves the validator's reversed control-stack lookup agrees with that forward spec lookup. Cited as prior art, not reused verbatim (this proof supplies the reverse-indexing bridge the algebra does not state)."
+    },
+    {
+      "reference": "VerifiedWasmLemmas.BranchCheckAlgebra",
+      "relationship": "The merged spec-side `check_instr` typing of br/br_if/return against `List.get? ctx.labels l`. This socket supplies the engine function those checks consume."
+    }
+  ],
+  "research_direction": "Stage 1 validator: branch-label resolution proved equal to the frozen validation context's label lookup at every depth",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "PLACEHOLDER at pack time: the live bricks artifact this one extends",
+        "title": "VerifiedWasm cumulative bricks artifact",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The artifact whose proved sockets are carried along and whose build and linking rules are used."
+      }
+    ]
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s1-ctrl-label-stack.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of the research branch, then: `bazelisk run //crates/verified_wasm_core:verified_wasm_core.dev -- --only val_labelstack` (the module passes its trial), `bazelisk build //crates/verified_wasm_core:verified_wasm_core` (the verdict build completes, 51 actions, no errors), and `python3 verifier/verify_submission.py --preflight-only --mode static-and-antt --target-brick s1-ctrl-label-stack` (passed: true, one newly proved swarm brick). For the full run: `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`."
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "crates/verified_wasm_core/src/val_labelstack.rt (new file, the sealed `resolve_label_arity` only) and the single `pub mod val_labelstack;` line in crates/verified_wasm_core/src/lib.rt. crates/verified_wasm_core/specs/LabelStack.antt (new file: the `MatchesSpecLabelLookup` contract, the `HoldsLabels` relation and the `toSpec` ValType bridge) and the `pub mod LabelStack` line in crates/verified_wasm_core/specs/Lib.antt. The two goal proofs `val_labelstack-resolve_label_arity-returns` and `val_labelstack-resolve_label_arity-returns-then-d_usize-len`, with their helper lemmas, added to crates/verified_wasm_core/proofs/Lib.antt.",
+    "agent": {
+      "harness": "claude-code"
+    }
+  },
+  "limitations": "One brick, one function. The other four sockets of the typechecker family are separate submissions, and the operand-stack representation change belongs to `s1-poly-operand-stack`.\n\nThe theorem is about `MatchesSpecLabelLookup`, the predicate this submission defines under the name the manifest gives it, stated over `List.get? ctx.labels depth`. It says which types a branch must leave on a well-formed label order, not that the branch then checks them (the `peek_label_arity` step, which belongs to the control-calls socket), and it does not itself build the label order from the control stack (what each block or loop pushes onto `labels` is upstream of the lookup).\n\nThe reverse-indexing and out-of-range facts reuse the core library's `at_reverse`, `length-reverse` and `get_elem?-eq-none`; the clone equality reuses the Clone trait's `all_equal`/`same`. These are core library, not VerifiedWasmLemmas bricks, so no brick royalty is due.\n\nRattle and AnTT are research previews.",
+  "royalty_chain": {
+    "impl_author": "PowerVANO",
+    "lemma_modules": [],
+    "cross_layer_royalty_bps": 2000
+  }
+}
