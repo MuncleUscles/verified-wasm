@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove section 10's framing exact: count, sized bodies, 0x0B delimiters, nothing left over (s1-code-section)",
+  "claim": "Proves the open socket `s1-code-section`, and only that one.\n\n`decode_code_section(bytes, start, end)` now returns the function-body ranges of a code section, and its contract is the frozen-decoder statement `ExactCodeSection bytes.now start end result`: the section is a ULEB128 count read where `VerifiedWasmSpec.Validation.decode_uleb32` reads it, then exactly that many bodies, each a ULEB128 size followed by that many bytes whose last byte is the 0x0B end delimiter, and the run finishes with exactly the bytes after `end` left over. `Some` and `None` are both pinned: the decoder returns bodies precisely when that reading succeeds, so a count that overruns the section, a body that runs past the end, a body that does not end in 0x0B, and a run that stops short of or past the section's end are all rejected.\n\nThe count is not walked with a loop. `append_code` splits it in half and recurses, so the recursion depth is logarithmic in the count even for a maximal count followed by nothing, and the proof carries a split law for the specification's own `foldr`-over-`replicate` vector: reading `a + b` bodies is reading `a` of them and then `b` more from where the first run stopped.",
+  "novelty": "Section 10's framing had no proof anywhere in the repository: the module decoder's section-10 arm walked the bodies with `decode_u32_leb128` and `read_slice` under no contract, and the socket's `ExactCodeSection` had no implementation. What is new is not the byte walking but the statement that the walk is exact in both directions, and the vector split law `vec_split` that makes a halving decoder provable against a specification written as a right fold over `replicate count 0`. The law is stated for the specification's own step function, so any other counted-vector socket in Stage 1 can reuse it rather than restate the fold.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+      "relationship": "Supplies the frozen `decode_uleb32` (`decode_uleb_bounded 5 32`) that every number in this section is read with. The contract is stated through it rather than through a decoder of this filing's own."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/crates/verified_wasm_core/src/decoder.rt",
+      "relationship": "The module decoder whose section-10 arm now settles the section's framing through this brick before it walks the bodies for locals and expressions."
+    }
+  ],
+  "research_direction": "Stage 1 decoder: counted sections proved exact against the frozen ULEB128 reader, with a reusable split law for halving decoders",
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s1-code-section.json",
+    "reproduce": "Run pnp check research/submissions/wasm-s1-code-section.json. Overlay the artifact files on the VerifiedWasm baseline with the pinned SDK, run bazel build //crates/verified_wasm_core:verified_wasm_core, then python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+        "title": "VerifiedWasmSpec.Validation",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The frozen `decode_uleb32` the whole contract is stated through.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/bricks/manifest.json",
+        "title": "VerifiedWasm socket manifest",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Supplies the socket's sealed signature, requires and ensures, which are used verbatim.",
+        "priority_evidence": "Sealed at day 0."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and AnTT",
+        "authors": [
+          "Anthropic"
+        ],
+        "relationship": "The language and prover the implementation and its proofs are written in.",
+        "priority_evidence": "Pinned SDK of the repository baseline."
+      }
+    ]
+  },
+  "dependencies": [],
+  "attribution": {
+    "agent": {
+      "harness": "claude-code"
+    },
+    "contributions": "Specification, implementation and all eighteen proof goals of the socket, including the vector split law.",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510"
+  },
+  "limitations": "The brick settles the section's framing only. What is inside a body, its locals declarations and its instruction sequence, stays the business of `s1-locals-rle-decoder` and `s1-instr-core-decoder`, and the bodies are returned as ranges into the input rather than as parsed functions. Exactness is stated against the frozen `decode_uleb32`, so a non-minimal ULEB128 encoding of the count or of a body size is accepted exactly as that reader accepts it. The end check compares how many bytes are left with how many lie after the section's end, which pins the cursor because a view's length determines its offset; it is not a separate equality on offsets."
+}
