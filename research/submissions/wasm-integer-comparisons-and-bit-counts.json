@@ -1,0 +1,143 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove both widths of integer comparisons and bit counts on x86",
+  "claim": "Three live JIT contracts cover 22 integer predicates and six unary counts. For both widths, CMP or TEST sets the flags, SETcc writes AL and MOVZX EAX, AL defines the entire i32 result. For clz, ctz and popcnt the compiler emits a single count instruction. The x86 proofs identify each register result with the frozen Wasm step, show that other general registers and memory are unchanged and account for all allowed flag choices. They check the instructions in the emitted image at their actual offset. Each opcode keeps its fuel charge.",
+  "novelty": "The relation proof derives unsigned order from borrow and signed order from the sign and overflow flags, covering equal and opposite signs and the two boundary words. It uses the intermediate flag state from the first instruction to prove the following conditional write and its zero extension. The comparison proof also verifies a separately linked fuel prefix in the same image. Each count now has a feature-specific decode and a single-step proof for any input, including zero and arbitrary high bits in the i32 count register. The witness and the universal postcondition cover the model's nondeterministic status flags. TZCNT replaces the guarded bit scan and POPCNT replaces the multi-instruction population count.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/20",
+      "relationship": "Apply SignedDivision.signed and toInt_injective to the two operands when deriving signed order from the flags."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/22",
+      "relationship": "Apply DivEnc.feed_suffix when decoding the count instruction before the remaining image."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/42",
+      "relationship": "Apply LeImmProofs.drop_prefix after appending the comparison and count instructions."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/75",
+      "relationship": "Feed the live MOVZX EAX, AL encoder result to the last comparison step for each width and both arities."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/103",
+      "relationship": "Use X86EncTables.cond_of and setcc_bytes and the checked SETcc and LZCNT emitters. Extend the feature-specific decode argument to the other two instructions."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/194",
+      "relationship": "We use the RegBinary.Writes predicate and correct from our arithmetic and shift work to normalize the destination register under all flag choices. Credited as pr-194-634c268ce11c-a528dd4880ff."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/204",
+      "relationship": "The full decoder and compiler tree comes from our 103-socket submission. Its three decoder proofs are retained unchanged. Credited as pr-204-9abf0ebf6883-3eee6e6b7190."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/15",
+      "relationship": "LogicalOps.flag_cases covers the two cases for unspecified status flags. This earlier source contribution received no research credit."
+    }
+  ],
+  "research_direction": "Prove integer JIT operations at their actual x86 offsets, including flag-dependent results, partial writes and instruction-specific CPU requirements.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/20",
+        "title": "Signed word decomposition",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Apply SignedDivision.signed and toInt_injective to the two operands when deriving signed order from the flags.",
+        "priority_evidence": "Credited as pr-20-8f21f0442c2b-ac24ad9ae6ab before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/22",
+        "title": "Instruction decoding with a suffix",
+        "authors": [
+          "evgk"
+        ],
+        "relationship": "Apply DivEnc.feed_suffix when decoding the count instruction before the remaining image.",
+        "priority_evidence": "Credited as pr-22-1f2f1437e3ba-bcd689429168 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/75",
+        "title": "MOVZX and extension encoders",
+        "authors": [
+          "akwayi20"
+        ],
+        "relationship": "Feed the live MOVZX EAX, AL encoder result to the last comparison step for each width and both arities.",
+        "priority_evidence": "Credited as pr-75-b2c4f08d1d0a-b40f2b2218c0 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/103",
+        "title": "SETcc, LZCNT and related encoders",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Use X86EncTables.cond_of and setcc_bytes and the checked SETcc and LZCNT emitters. Extend the feature-specific decode argument to the other two instructions.",
+        "priority_evidence": "Credited as pr-103-6b5a80a777c2-7ae504224ea6 before this submission."
+      }
+    ],
+    "discovery_basis": "We traced the live integer dispatch, including both arities of the comparison paths. We extended the guarded memory borrow calculation to both widths, applied the signed division decomposition to order and used the register-update and machine-step rules to follow the selected condition. The bit-count proofs adapt the flag cases from our earlier LogicalOps proof and the installed instruction proof from the division paths. Independent oracles then compared output, complete fuel receipts, selected memory pages and the emitted bytes against the previous library."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-integer-comparisons-and-bit-counts.json",
+    "reproduce": "Run pnp check research/submissions/wasm-integer-comparisons-and-bit-counts.json and pnp preflight PR_NUMBER --wait. In the extracted tree run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Inspect LowerCompare, RelFlags, RelMachine, RelRun, BitcountDecode, BitcountRun and LowerBitcount alongside lower_compare.rt and jit.rt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-20-8f21f0442c2b-ac24ad9ae6ab",
+      "use": "Apply SignedDivision.signed and toInt_injective to the two operands when deriving signed order from the flags.",
+      "importance": "The split by sign and the injection distinguish signed from unsigned comparisons at both widths."
+    },
+    {
+      "id": "pr-22-1f2f1437e3ba-bcd689429168",
+      "use": "Apply DivEnc.feed_suffix when decoding the count instruction before the remaining image.",
+      "importance": "The instruction must consume precisely its bytes, leaving arbitrary continuation bytes intact."
+    },
+    {
+      "id": "pr-42-2d69fd4a395a-8b3e9156e6a0",
+      "use": "Apply LeImmProofs.drop_prefix after appending the comparison and count instructions.",
+      "importance": "It relates the fresh bytes copied into the code vector to the instruction sequence in the machine proof."
+    },
+    {
+      "id": "pr-75-b2c4f08d1d0a-b40f2b2218c0",
+      "use": "Feed the live MOVZX EAX, AL encoder result to the last comparison step for each width and both arities.",
+      "importance": "This instruction clears all high bits of the result register after SETcc changed only its low byte."
+    },
+    {
+      "id": "pr-103-6b5a80a777c2-7ae504224ea6",
+      "use": "Use X86EncTables.cond_of and setcc_bytes and the checked SETcc and LZCNT emitters. Extend the feature-specific decode argument to the other two instructions.",
+      "importance": "The byte proof connects the branch of the live comparison dispatch to the flags read in the second machine step. The feature bit determines whether CLZ decodes as intended."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "Use DivRemSteps.step, DivRemArrive.drop_in and still_user to prove that successive instructions are fetched in the same code and preserve user execution.",
+      "importance": "The comparison proof must carry AL, the input flags and the user state between three fetches. The count variant adds the feature condition at its instruction."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "Apply SfiMachine.borrow to the 64-bit comparison flags and derive its 32-bit counterpart for CMP.",
+      "importance": "Unsigned less-than is the carry flag after subtraction. The signed proof also needs the same-sign borrow case."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Reuse FuelRun.both for the charged comparison prefix, allowing the operand-load bytes between that prefix and the exact predicate bytes.",
+      "importance": "This checks the stop and trap destinations for both fuel cases in the same image as the new comparison."
+    }
+  ],
+  "attribution": {
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and subagents derived the signed flag, partial-register and instruction-specific count proofs, integrated all 28 operations and compared the native results with independent oracles. We retain the existing authors and royalty chains.",
+    "agent": {
+      "harness": "Codex",
+      "workflow": "Parallel Rattle and AnTT proofs, independent models and native replay"
+    },
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067"
+  },
+  "limitations": "The target is x86-64-v3. The count proofs require LZCNT, BMI1 or POPCNT according to the instruction. There is no runtime feature dispatch. The live count callers supply one register operand, and lowering always succeeds under that precondition. The i32 comparisons take zero-extended register inputs. These proofs start with operands in registers and end with the result in RAX. The separate comparison tick theorem leaves the intervening operand loads as arbitrary code. It does not compose all machine stack transfers or prove the whole compiler. The earlier float and multi-value restrictions remain. Byte counts describe individual fixtures only."
+}
