@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Layer-1 Build Def s2-ext-memory64-grow: the memory.grow rule at the 2^48-page memory64 bound, with its contract, witness and W3C oracle",
+  "claim": "Defines the Layer-1 W3C extension socket `s2-ext-memory64-grow` under `proposals/s2-ext-memory64-grow/`, with `def.json`, `Stage2Memory64GrowExtSocket.antt` and `memory64_grow.wast`, advancing verified-wasm-def-extensions (verified_def_sockets) from 30 to 31.\n\nThe record states `memory.grow` on a 64-bit memory as two functions of the memory's frozen `MemType`, its current page count and the unsigned increment: the instruction's return, as `some old_pages` for success and `none` for the -1 failure, and the resulting page count. Each is pinned by an exactness field against the frozen `limits_valid` taken at the 2^48-page bound, and the witness discharges both by `refl`.\n\nTen laws are proved against any inhabitant of the record, not only the witness: success returns the old count and leaves the memory holding exactly the pages asked for; growth past a declared maximum returns -1 and changes nothing; with no declared maximum the cap is the whole 2^48-page space; a zero increment is a size query; every failure past the cap is atomic; invalid limits are refused before the cap is consulted; a successful growth leaves the byte capacity representable, so the exclusive end of the grown memory still fits in u64; and growth is monotone in both pages and bytes, so a page out of range before a positive growth is addressable after it.",
+  "novelty": "The memory64 family in this ratchet had a bounds socket, a copy-fill socket and an init socket, but no growth socket, while the memory32 side already had `s2-ext-multi-memory-grow`. Growth is where the two proposals genuinely differ: the memory32 rule caps a memory at 65536 pages, and a 64-bit memory at 2^48, the page count that exhausts the 2^64 address space exactly. Stating the rule at that bound is what makes the existing memory64 bounds socket inhabitable after a growth at all, which is why the final law carries the capacity obligation rather than leaving it to the consumer: it says in the contract that a memory which grew legally still has a representable exclusive end.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/proposals/README.md",
+      "relationship": "The Layer-1 Build Def proposal format and the schema every def.json validates against."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/research/artifacts/wasm-def-union-30.json",
+      "relationship": "The 30 extension sockets this filing carries forward unchanged and adds a thirty-first to. `s2-ext-multi-memory-grow` in it is the memory32 growth rule whose shape this follows; `s2-ext-memory64` is the bounds socket whose hypothesis the capacity law here discharges."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+      "relationship": "The frozen `limits_valid` and `MemType` the contract is anchored to; this socket passes it the 2^48-page bound."
+    }
+  ],
+  "research_direction": "Layer-1 Build Def: the memory64 growth rule, stated at the page bound that keeps a grown memory's byte capacity representable",
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-def-s2-ext-memory64-grow.json",
+    "reproduce": "Run pnp check research/submissions/wasm-def-s2-ext-memory64-grow.json, then open the PR against research and run pnp preflight PR --wait for the pinned isolated verified-wasm-v1 checker.",
+    "ratchet": "verified-wasm-def-extensions"
+  },
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+        "title": "VerifiedWasmSpec.Validation",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The frozen limits and memory types the contract is stated against.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/research/artifacts/wasm-def-union-30.json",
+        "title": "VerifiedWasm extension-socket union, 30 sockets",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The carried-forward extension sockets, and the memory32 growth socket this one is the 64-bit counterpart of.",
+        "priority_evidence": "Merged on research; verified_def_sockets best reads 30."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and the Dual-Kernel AnTT checker",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "The pinned checker and core library the contract and its laws are written in.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Listed the 30 extension sockets in the merged union and grouped them by W3C proposal and stage: memory64 carried bounds, copy-fill and init but no growth, while multi-memory carried a growth socket. Checked that no brick id of this name appears in the manifest of any artifact merged on research, and that no open PR carries it."
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "proposals/s2-ext-memory64-grow/def.json, Stage2Memory64GrowExtSocket.antt (the record, its two exactness fields, the witness and ten laws proved against any inhabitant) and memory64_grow.wast (the W3C oracle: growth within a declared maximum, refusal past it, a zero increment as a size query, and a seeded value read back across a growth). The other thirty sockets are carried forward unchanged from the merged union; impl author PowerVANO, and no lemma-module royalty is due.",
+    "agent": {
+      "harness": "claude-code"
+    }
+  },
+  "limitations": "A Layer-1 Build Def socket: a contract, a witness and an oracle, not an implementation. It says what `memory.grow` must mean on a 64-bit memory; it does not prove that the engine's allocator realizes it, which is the Layer-2 brick this socket governs.\n\nThe page count and increment are unsigned magnitudes, as elsewhere in this family, so the i64 return is modelled as an option rather than as a two's-complement -1. The capacity law is stated for a memory with no declared maximum, the case where the 2^48 bound is what does the work; with a declared maximum the bound follows from the maximum and the frozen limits check.\n\nRattle and AnTT are research previews."
+}
