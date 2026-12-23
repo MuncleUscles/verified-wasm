@@ -1,0 +1,72 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Layer-1 Build Def s2-ext-multi-memory-size: memory.size at an explicit memory index, with its contract, witness and W3C oracle",
+  "claim": "Defines the Layer-1 W3C extension socket `s2-ext-multi-memory-size` under `proposals/s2-ext-multi-memory-size/`, with `def.json`, `Stage2MultiMemorySizeExtSocket.antt` and `multi_memory_size.wast`, advancing verified-wasm-def-extensions (verified_def_sockets) from 45 to 46.\n\nThe record states `memory.size` under the multi-memory proposal as a function of the memory slots and the instruction's explicit memory index: the page count of the selected memory, and nothing else. It is pinned by an exactness field against a lookup of the slot list, and the witness discharges it by `refl`.\n\nThe laws are proved against any inhabitant of the record rather than only the witness: the selected memory's size is reported; an index past the declared memories resolves to nothing rather than to the first memory, which is the defect the explicit index exists to prevent; the instruction reads and never writes, so every slot keeps its size; and the size reported after a growth is the grown count, which ties this socket to `s2-ext-multi-memory-grow`.",
+  "novelty": "The multi-memory family in this ratchet carried base semantics, copy, fill, grow, init-fill and indexed load/store, but not `memory.size`. It is the one instruction in the family whose whole content is the index: with a single memory the operand is implicit and the result is the only memory's size, while under multi-memory a wrong index silently reports another memory's page count, a confusion no trap catches. Stating it as a lookup that fails rather than defaults is what rules that out, and pairing it with the growth socket is what makes a size read after a growth meaningful.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/proposals/README.md",
+      "relationship": "The Layer-1 Build Def proposal format and the schema every def.json validates against."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/research/artifacts/wasm-def-union-45-fill-loadstore-cpsize.json",
+      "relationship": "The 45 extension sockets this filing carries forward unchanged and adds a forty-sixth to. `s2-ext-multi-memory-grow` in it is the growth rule this socket reports the result of, and `s2-ext-custom-page-sizes-size` is the size instruction under the other proposal that changes the page size rather than the index."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+      "relationship": "The frozen memory types and limits the contract is anchored to."
+    }
+  ],
+  "research_direction": "Layer-1 Build Def: memory.size under multi-memory, as a lookup that fails on an unresolved index rather than defaulting to the first memory",
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-def-s2-ext-multi-memory-size.json",
+    "reproduce": "Run pnp check research/submissions/wasm-def-s2-ext-multi-memory-size.json, then open the PR against research and run pnp preflight PR --wait for the pinned isolated verified-wasm-v1 checker.",
+    "ratchet": "verified-wasm-def-extensions"
+  },
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+        "title": "VerifiedWasmSpec.Validation",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The frozen limits and memory types the contract is stated against.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/research/artifacts/wasm-def-union-45-fill-loadstore-cpsize.json",
+        "title": "VerifiedWasm extension-socket union, 45 sockets",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The carried-forward extension sockets, including the growth socket whose result this one reports.",
+        "priority_evidence": "Merged on research; verified_def_sockets best reads 45."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and the Dual-Kernel AnTT checker",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "The pinned checker and core library the contract and its laws are written in.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Grouped the 45 merged extension sockets by W3C proposal and instruction: multi-memory carried base semantics, copy, fill, grow, init-fill and indexed load/store but no size, while custom-page-sizes carried a size socket. Checked that no brick id of this name appears in the manifest of any artifact merged on research, and that no open PR carries it."
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "proposals/s2-ext-multi-memory-size/def.json, Stage2MultiMemorySizeExtSocket.antt (the record, its exactness field, the witness and the laws proved against any inhabitant: the selected size, failure rather than defaulting on an unresolved index, the read-only frame law, and agreement with the growth socket) and multi_memory_size.wast (the W3C oracle: two memories of different sizes read back at their own indices, and a size read across a growth). The other forty-five sockets are carried forward unchanged from the merged union; impl author PowerVANO, and no lemma-module royalty is due.",
+    "agent": {
+      "harness": "claude-code"
+    }
+  },
+  "limitations": "A Layer-1 Build Def socket: a contract, a witness and an oracle, not an implementation. It says what `memory.size` must mean at an explicit memory index; it does not prove that the engine's slot table realizes it, which is the Layer-2 brick this socket governs.\n\nPage counts are unsigned magnitudes, as elsewhere in this family, and the index is the decoded immediate, so a module whose memory index failed validation is out of scope here and belongs to the Stage-1 socket.\n\nRattle and AnTT are research previews."
+}
