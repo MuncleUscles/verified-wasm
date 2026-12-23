@@ -1,0 +1,130 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Restore the register cache of #267 and prove small leaf inlining in the live JIT (s4-ratchet-tos-reg-cache, s4-ratchet-leaf-call-inlining, 160 -> 162)",
+  "claim": "Restores one socket and proves one new one on top of #264 (160 -> 162).\n\nRestored: `s4-ratchet-tos-reg-cache`, credited to this wallet in #267 and missing from #264, which merged afterwards. In straight-line code the compiler keeps up to two operands in RAX and RCX. Each cached instruction and the flush are proved on x86-model against the frozen semantics. The driver is proved to append a chain of such instructions and the flush, but not that they are the ones in the program.\n\nNew: `s4-ratchet-leaf-call-inlining`. The live compiler replaces a direct call to a small leaf function by the function's body. The inliner has no measurable effect on the official speed workloads: the universal score is 32,576 with and without it. Both rung entries (`step`, 34,514 to 32,576) count from the day-0 score; #264, at 33,019, already met that limit.\n\nProved for `try_inline_leaf_call` on x86-model, against the whole call on the frozen machine (the step into the callee, every step of its body and the step back):\n- If it returns `false`, it has changed nothing.\n- If it returns `true` and the depth limit is reached with some fuel left, every finishing run ends at the call-depth exit, with the fuel of the frozen trap.\n- If the fuel does not cover the call and the body, it ends at the out-of-fuel exit, again with the fuel of the frozen trap.\n- Otherwise it ends right after the code with the arguments replaced by the result, and the frozen machine continues in the caller with exactly the fuel that the counter shows.\n- No byte changes at or above the top of the caller's operands. A finishing run exists on every processor of the model.\n\nAccepted callees: one to 4,096 parameters, one result, no declared locals, at most eight instructions and two live operands. Instructions: i32 and i64 constants, add, sub, mul, and, or, xor, eqz, all comparisons, local.get, local.set, local.tee and drop. Float parameters may be moved or dropped, and the theorem covers those values.\n\nNothing in the repository defines the predicates that the manifest names for the two sockets, so the definitions are ours. The inliner's signature takes `&LeafBody` where the manifest has `&WasmCodeBody`.",
+  "novelty": "The new part is the inliner. The register cache is restored from #267 and is not claimed as new.\n\nTo our knowledge this is the first proof in this repository that a call can be replaced by the callee's body in the live compiler. The title of #58, a merged speed entry, also names leaf call inlining. It was not used here.\n\nThe parts that took work:\n- One statement covers the whole frozen call, from the step into the callee to the step back, for any larger step budget.\n- Fuel and depth stay exact. The charges for all callee instructions are joined before the body, and the theorem shows that the frozen machine cannot tell: the same trap, in the same order, with the same fuel left.\n- The body runs on the caller's argument slots as its locals. The theorem says that nothing at or above the caller's operand top changes, which is why the inlined code needs no scratch check of its own.\n\nInlining small functions is a standard compiler optimisation. What is new is this proof, for this compiler, this frozen semantics and x86-model.",
+  "prior_art": [
+    {
+      "reference": "CompCert, https://compcert.org/",
+      "relationship": "A verified compiler with a proved function inlining pass, for its own languages. Known prior result. No code or proof reused."
+    },
+    {
+      "reference": "CakeML, https://cakeml.org/",
+      "relationship": "A verified compiler for an ML dialect whose optimisations include function inlining. Known prior result. No code or proof reused."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/58",
+      "relationship": "A merged speed entry whose title names leaf call inlining. Only the title was read. No code or proof reused."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/267",
+      "relationship": "Credited record pr-267-8686282d2da8-ed72dae5b68f: the register cache, restored here. The inliner reuses its instruction forms, its relation `HoldsCached` and its lemmas."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/238",
+      "relationship": "Credited record pr-238-721b3d6fc230-e12c45acc722: the call-depth test. This work reuses its lemmas on that test."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "The frozen `run_steps` on the other side of the statement."
+    },
+    {
+      "reference": "https://github.com/anthropics/rattle",
+      "relationship": "Rattle, AnTT and x86-model, with their library lemmas on numbers, machine words and runs."
+    }
+  ],
+  "research_direction": "Verified compiler optimisation: inlining of small leaf functions and a register cache in the x86-64 baseline JIT, against the frozen semantics",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/264",
+        "title": "Prove that the JIT's x86 code for call-free functions over a listed integer instruction set runs as the frozen run_metered, in the sandbox",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "The bricks artifact that this one extends. Its 160 proved sockets are carried along and not claimed.",
+        "priority_evidence": "Record pr-264-e06778957507-0d4f10d28156, merged as 776070e9 on 23 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/267",
+        "title": "Prove a register cache for the top two operands in the live x86-64 JIT",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "The register cache, by the same wallet. #264 did not carry it, and it is restored here.",
+        "priority_evidence": "Record pr-267-8686282d2da8-ed72dae5b68f, merged as f95e50bb on 23 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+        "title": "Verify structured decoding, control transfers, metered host calls and native execution",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "The compiler loop and the ordinary direct call that this work extends.",
+        "priority_evidence": "Record pr-256-b2dd92a61629-7ed44ae9ac1b, merged as 2f8bb35b on 23 Dec 2026."
+      }
+    ],
+    "discovery_basis": "A comparison of the merged artifacts of #267 and #264 showed that the register-cache socket was missing. The inlining socket was open in both. No systematic search was made for proofs of the same optimisations in other compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s4-reg-cache-restore-and-leaf-inlining.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core, inliner: src/jit_inline.rt, src/leaf_emit.rt, src/leaf_call.rt, specs/InlineLeaf.antt and proofs/Inline*.antt. Cache: src/tos_cache.rt, src/tos_run.rt, specs/TosCache.antt, proofs/TosCache.antt and proofs/Cache*.antt. Three lines in src/jit.rt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-264-e06778957507-0d4f10d28156",
+      "use": "The artifact is built on its tree and carries its 160 sockets unchanged. They are not claimed here.",
+      "importance": "It is the merged incumbent. Its own path compiles functions without calls, and the two sockets here work in the others."
+    },
+    {
+      "id": "pr-267-8686282d2da8-ed72dae5b68f",
+      "use": "Its register cache is restored: the same files, except that `tos_run.rt` reads a plain list of operations. The inliner uses its `CacheOp`, HoldsCached and lemmas from CacheMicro, CacheForm, CacheFrames, CacheBlocks, CacheDecode and CacheOps.",
+      "importance": "It is one of the two sockets, and it relates operands in registers to frozen frames for the other."
+    },
+    {
+      "id": "pr-256-b2dd92a61629-7ed44ae9ac1b",
+      "use": "The hook sits in its compiler loop, before its proved `lower_direct_call`, which still handles every other call. The code uses the compiler state of that function.",
+      "importance": "It is the call that the inliner replaces. The proofs also use modules that came with it: LocalFrames and LocalAccess (#228), ConstPayload (#178), BranchEnc (#134) and LeImmProofs (#42)."
+    },
+    {
+      "id": "pr-238-721b3d6fc230-e12c45acc722",
+      "use": "The proofs use its DepthMachine for the depth test.",
+      "importance": "It relates the comparison with the depth limit to the frozen limit."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "The proofs use its FuelMachine and the statement `Reaches`.",
+      "importance": "The call and every callee instruction pay their unit of fuel by the same kind of test."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "The proofs use its DivRemProgram, DivRemSteps, DivRemLink, DivRemLower and DivRemArrive, and the code its `TrapReloc`.",
+      "importance": "It gives the composition of runs, the jumps and the linking of exits."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "The proofs use its SfiMachine and SfiRun for the reads and writes of operand slots and locals.",
+      "importance": "It gives memory steps on x86-model together with what they leave unchanged."
+    },
+    {
+      "id": "pr-223-5db3f2057fad-5255498b38e6",
+      "use": "The register-cache lemmas used here rest on its RelMachine and RelFlags for the comparisons and `eqz`.",
+      "importance": "It relates the processor's flags to the frozen comparisons."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x8562799a4d8AC66F732fd47aF5c20018FF509f8F",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "Claude Code"
+    },
+    "contributions": "The inliner: src/jit_inline.rt, src/leaf_emit.rt, src/leaf_call.rt, one line in src/jit.rt, specs/InlineLeaf.antt and the eleven modules proofs/Inline*.antt. The register cache of #267, by the same wallet, ported to this tree: src/tos_cache.rt, src/tos_run.rt, two lines in src/jit.rt, specs/TosCache.antt and twelve proof modules. Everything else is carried from #264, apart from module lists and two manifest entries. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "The inliner, not proved:\n- `leaf_call.rt`, which picks and translates the callee, and the hook line in `jit.rt` have no contract. A wrong variant that drops the callee's last instruction passes the proofs; the random test caught it.\n- `LeafReturns` is a hypothesis, not derived from validation: the callee's body holds the given instructions and, run alone on the frozen machine, returns one value.\n- The contract does not say that any call is inlined. A function that always returns `false` would meet it.\n- There is no scratch check for the callee. That the code writes only over the caller's arguments is proved. That the caller's frame lies in scratch is a hypothesis.\n\nThe register cache, as in #267, not proved: that the driver picks the instructions of the program, one theorem for a whole run, and the two hook lines.\n\nBoth, not proved: the code at the exits, and whole functions that use them. The theorem of #264 covers only functions on its own path.\n\nOther hypotheses: a user-mode state in a sandbox that holds this image; exits after the chunk and below 2^31; an aligned context pointer at least 80 bytes below an aligned window of locals and operands. For the inliner, two kernel-checked examples outside the artifact meet all hypotheses at once.\n\nCallees without parameters are not inlined. Stage 1 costs 21 more than #264 (4,092, limit 4,167). Four of the 18 refused wrong variants of the inliner are weak evidence. The full official checker has not run on this artifact. The host requirement of #261 is carried along. The equivalence is with the frozen subset specification and x86-model, not the W3C text or hardware."
+}
