@@ -1,0 +1,71 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Keep typed global operations in validation runs and reuse bounded integer prefixes",
+  "claim": "Reduce the Stage 1 decode, validate and compile score from 748 in #225 to 703 on the pinned x86 Cachegrind workload. Preserve decoded operations, diagnostics and generated code in differential testing. Four runtime files change and both binaries fit the permitted size increase.",
+  "novelty": "For short global indices the numeric scanner checks bounds, mutability, exact types and room in its packed operand window. It consumes global.get and global.set alongside arithmetic. Longer indices and failures resume at the same opcode in the ordinary validator. Concrete runs protect outer operands at nested frames. Global writes cannot pop below the current frame. The scanner records the temporary height of a pushed constant even if it immediately consumes that constant with a binary operation. An unsigned reader checks its first two groups inline. A longer input enters the bounded decoder with the prefix and cursor already established. The signed reader counts trailing zeros to locate the first terminal, then uses sign extension to discard every later packed payload. The compiler batches short local and immediate sequences inside #225’s prepaid spans. Shared stack and fixup helpers keep both binary sizes within bounds.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/76",
+      "relationship": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+      "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation. Its record credits earlier work from pr-28-dd24cf860c6c-e5669d34c5f4, pr-34-f65008142265-4c3ac1236905, pr-35-8f1f9e59d414-8df65c9fffa9, pr-57-afcd397eaac4-bdfd84814562, pr-65-170741adff0a-42af52d38345."
+    }
+  ],
+  "research_direction": "Reduce repeated byte reads, type-stack movement and duplicated cold checks during single-pass validation.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/76",
+        "title": "Validator and module layout",
+        "authors": [
+          "Lord-Bogdanoff"
+        ],
+        "relationship": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225.",
+        "priority_evidence": "Credited as pr-76-88a2a617e22a-e1605214b952 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+        "title": "Packed validation and straight-line lowering",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+        "priority_evidence": "Credited as pr-225-fe3b10a8a09e-008d3a1db32e before this submission."
+      }
+    ],
+    "discovery_basis": "We replayed #225 and compared the four changed files against its overlay and #76. We tracked cursors, declaration indices, operand peaks, branch fixups and the operation spans on return to ordinary parsing. An earlier private variant reached 713 but exceeded the executable limit. We shared stack and frame helpers to recover space. Keeping global accesses in the same typed run then improved the score from 711 to 705. Combining an adjacent local and numeric consumer lost the gain. We discarded that change and moved the short unsigned length decode into the caller, retaining the fifth-byte legality check and full-width fallback. This gave 703. Portable comparisons covered both float settings. We also compared native validation, x86 images, metered execution, traps and global side effects against the credited #225 baseline."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-typed-global-runs-and-integer-prefixes.json",
+    "reproduce": "Run pnp check research/submissions/wasm-typed-global-runs-and-integer-prefixes.json and pnp preflight PR_NUMBER --wait. In the extracted tree run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000. Compare decode_validate_compile and the verdict and library byte counts with verifier/locks.json. Inspect leb128.rt, numeric_run.rt, straight_run.rt and validator.rt against #225. Include global indices 127 and 128, immutable writes, mismatched operand types, nested frames and truncated continuation groups."
+  },
+  "dependencies": [
+    {
+      "id": "pr-76-88a2a617e22a-e1605214b952",
+      "use": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225.",
+      "importance": "The packed path must rejoin the ordinary validator with its exact stack, cursor, local and control-frame conventions."
+    },
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+      "importance": "These are the active validation and code-generation paths. They provide the two stack representations, charge boundaries and fallbacks used by this optimization."
+    }
+  ],
+  "attribution": {
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and subagents extended the immediate readers, peak accounting, protected frame and global validation, straight-line batching and shared helpers, and ran differential tests. Existing authors retain their runtime and proof contributions.",
+    "agent": {
+      "harness": "Codex",
+      "workflow": "Rattle, x86 builds, differential validation, emitted bytes and Cachegrind"
+    },
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067"
+  },
+  "limitations": "This is a performance result for one target. It adds no theorem or socket. The portable Rust projections exercised 14,815 modules under both settings with 6,812 matching successful observations and 22,818 matching rejections. An additional global-operation corpus covered 6,752 modules with 2,298 equal images and 11,206 matching rejections. These are finite comparisons. The workload runner retains the existing fallback for branch sorting, IEEE floating point and SIMD. Results on other compilers, hardware and program distributions can differ."
+}
