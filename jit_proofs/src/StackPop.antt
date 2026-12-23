@@ -1,0 +1,202 @@
+-- Compose the pop from jit.rt with the condition test and its forward JE.
+-- The caller owns an aligned eight-byte operand slot ending at RSI.
+from VerifiedWasmJitProofs.ConditionalJump use before_exit, conditional_wp, destination, je
+from VerifiedWasmJitProofs.LoweringProofs use prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.RelativeJump use displacement, fetch_at, size
+from VerifiedWasmJitProofs.StackLoad use
+    destination as reg, load_code, load_instr, load_wp, low_stack_word, read_contained, with_ip
+from VerifiedWasmJitProofs.TestZero use decode_eax, decode_ecx
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes, x86_test32
+from VerifiedWasmSpec.Syntax use U32
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, IsUserState64, MemoryAccess, ModelWp, ProgWp, RegTable, SandboxRegions, SimulatesChunkOnModel,
+    X86MachineState, loc_to_accesses, x86_64_user_dialect
+from X86.Arith.Scalar use subFlags
+from X86.Base.Address use Contents, Contents-read
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Size use Size
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel, Vendor
+from X86.Decode.Decoder use decode
+from X86.Init use
+    Bool, List, Nat, [], addBits, addNat, eqBits, false, modNat, refl, some, subBits, true,
+    ◌#◌, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Address use zext_self
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.Sem.Sem use Env
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.General use AluOp, Arithmetic, FlagEffect
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Ndd, Reg, RegMemImm, RmwOperands
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, subst, ◌∙◌
+
+abbrev sub : List Byte
+sub = as_bytes [ 0x48, 0x81, 0xEE, 8, 0, 0, 0 ]
+
+abbrev adjust : Instr
+adjust = Instr.arithmetic (Arithmetic.alu AluOp.sub Size.b64
+    (Ndd.inPlace (RmwOperands.reg (Reg.low Gpr.rsi) (RegMemImm.imm (8 # 64)))) FlagEffect.set)
+
+abbrev Parses : List Byte → Instr → CpuModel → Bool → List Byte → Type 0
+Parses bytes ins cpu apx tail =
+    Parser-feed (decode (x86_64_user_dialect cpu apx)) (bytes ++ tail) ≡ some (ins, tail)
+
+decode_sub : (cpu : CpuModel) (apx : Bool) (tail : List Byte) → Parses sub adjust cpu apx tail
+unfolding Unfold.all Parser-feed
+decode_sub cpu apx tail =
+    elim cpu.vendor as (λ v. Parses sub adjust (record cpu { vendor = v }) apx tail) [
+      | Vendor.intel ↦ refl
+      | Vendor.amd ↦ refl
+    ]
+
+abbrev mov : Bool → List Byte
+mov cx = load_code cx (0 # 32)
+
+decode_mov : (cx : Bool) (cpu : CpuModel) (apx : Bool) (tail : List Byte) →
+    Parses (mov cx) (load_instr (reg cx) (0 # 64)) cpu apx tail
+unfolding Unfold.all Parser-feed Bits.toBytes
+decode_mov false cpu apx tail =
+    elim cpu.vendor as (λ v. Parses (mov false) (load_instr Gpr.rax (0 # 64)) (record cpu { vendor = v }) apx tail) [
+      | Vendor.intel ↦ refl
+      | Vendor.amd ↦ refl
+    ]
+decode_mov true cpu apx tail =
+    elim cpu.vendor as (λ v. Parses (mov true) (load_instr Gpr.rcx (0 # 64)) (record cpu { vendor = v }) apx tail) [
+      | Vendor.intel ↦ refl
+      | Vendor.amd ↦ refl
+    ]
+
+abbrev adjusted : Regs → Nat → Regs
+adjusted r slot = record r {
+    gpr = set r.gpr Gpr.rsi (Bits.ofNat 64 slot);
+    flags = subFlags (Bits.ofNat 64 (slot + 8)) (8 # 64) (Bits.ofNat 64 slot) r.flags;
+}
+
+adjust_wp : (sb : SandboxRegions) (code : List Byte) (env : Env) (r : Regs) (mem : Contents)
+    (slot : Nat) (Post : Regs → Contents → List MemoryAccess → Type 0) →
+    slot + 8 < 2 ^ 64 → get r.gpr Gpr.rsi ≡ Bits.ofNat 64 (slot + 8) →
+    Post (adjusted r slot) mem [] → ProgWp sb code (dispatch adjust env r) mem Post
+unfolding ProgWp Unfold.all
+adjust_wp _ _ _ r mem slot Post bound top post =
+    let x = Bits.ofNat 64 (slot + 8) in
+    let minus : x - (8 # 64) ≡ Bits.ofNat 64 slot =
+        unfold BitVec.sub BitVec.ofNat BitVec.toNat in BitVec.ext _ _ (omega only bound) in
+    let a = Bits.zext 64 (get r.gpr Gpr.rsi) in
+    let eq = zext_self 64 (get r.gpr Gpr.rsi) ∙ top in
+    let b = a - (8 # 64) in
+    let diff = ap (λ v. v - (8 # 64)) eq ∙ minus in
+    let final : record r {
+        gpr = set r.gpr Gpr.rsi (Bits.zext 64 b);
+        flags = subFlags a (8 # 64) b r.flags;
+    } ≡ adjusted r slot = λ i. record r {
+        gpr = set r.gpr Gpr.rsi ((zext_self 64 b ∙ diff) i);
+        flags = subFlags (eq i) (8 # 64) (diff i) r.flags;
+    } in
+    subst (λ u. Post u mem []) (sym final) post
+
+adjusted_user : (r : Regs) (slot : Nat) → IsUserState64 r → IsUserState64 (adjusted r slot)
+unfolding Unfold.all
+adjusted_user r slot u = record {
+    long_mode = u.long_mode; user_mode = u.user_mode; df_clear = u.df_clear;
+    no_tf = u.no_tf; no_ac = u.no_ac; no_breakpoints = u.no_breakpoints;
+    no_trap_pending = u.no_trap_pending; no_shadow = u.no_shadow; no_tracking = u.no_tracking;
+    no_uaie = u.no_uaie; no_ignores_tags = u.no_ignores_tags; no_pvi = u.no_pvi;
+    has_sse = u.has_sse; no_em = u.no_em; no_ts = u.no_ts; default_mxcsr = u.default_mxcsr;
+}
+
+-- Read just the low word. In particular no condition is needed on the
+-- upper four bytes of the slot, or on the previous contents of EAX/ECX.
+abbrev word : Contents → Nat → U32
+word mem slot = Contents-read mem 32 (List.range' slot 4)
+
+loaded : (cx : Bool) (g : RegTable) (mem : Contents) (slot : Nat) →
+    Bits.zext 32 (get (set g (reg cx) (low_stack_word mem slot)) (reg cx)) ≡ word mem slot
+unfolding get set Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+loaded false g mem slot = BitVec.ext _ _ (omega only (BitVec.toNat_lt (word mem slot)))
+loaded true g mem slot = BitVec.ext _ _ (omega only (BitVec.toNat_lt (word mem slot)))
+
+abbrev pub PopCondition : Bool → List Byte → Type 0
+PopCondition cx test =
+    (sb : SandboxRegions) (p tail : List Byte) (dst slot : Nat) (initial : X86MachineState) →
+    let prefix = (p ++ sub) ++ mov cx in
+    let next = List.length prefix + 8 in
+    let code = prefix ++ (test ++ (je (displacement next dst) ++ tail)) in
+    let zero = word initial.mem slot == (0 # 32) in
+    slot % 8 ≡ 0 → sb.scratch_base ≤ slot → slot + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    next ≤ dst → dst ≤ List.length code → dst < 2 ^ 31 →
+    SimulatesChunkOnModel sb code
+        (λ st. (st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + List.length p)) × (st ≡ initial)
+          × (get st.regs.gpr Gpr.rsi ≡ Bits.ofNat 64 (slot + 8)))
+        (destination zero (Bits.ofNat 64 (sb.code_base + next)) (Bits.ofNat 64 (sb.code_base + dst)))
+        (λ st. (st.regs.gpr ≡ set (set initial.regs.gpr Gpr.rsi (Bits.ofNat 64 slot))
+                  (reg cx) (low_stack_word initial.mem slot)) × (st.mem ≡ initial.mem))
+
+pop_condition : (cx : Bool) (test : List Byte) → List.length test ≡ 2 →
+    ((cpu : CpuModel) (apx : Bool) (tail : List Byte) → Parses test (x86_test32 (reg cx) (reg cx)) cpu apx tail) →
+    PopCondition cx test
+unfolding ModelWp Unfold.all Bits.toBytes
+pop_condition cx test width decode_test sb p tail dst slot initial aligned lo hi forward end cap =
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (start, same, top).
+      let prefix = (p ++ sub) ++ mov cx in
+      let next = List.length prefix + 8 in
+      let rest = test ++ (je (displacement next dst) ++ tail) in
+      let code = prefix ++ rest in
+      let value = word st.mem slot in
+      let zero = value == (0 # 32) in
+      let fall = Bits.ofNat 64 (sb.code_base + next) in
+      let target = Bits.ofNat 64 (sb.code_base + dst) in
+      let first_len : List.length (p ++ sub) ≡ List.length p + 7 = size p sub in
+      let second_len : List.length prefix ≡ List.length (p ++ sub) + 6 = size (p ++ sub) (mov cx) in
+      let low : sb.code_base + dst < 2 ^ 47 = omega only (end, fits, valid.code_canonical) in
+      let small : slot + 8 < 2 ^ 64 = omega only (hi, valid.scratch_canonical) in
+      let ip1 = Bits.ofNat 64 (sb.code_base + List.length (p ++ sub)) in
+      let ip2 = Bits.ofNat 64 (sb.code_base + List.length prefix) in
+      let first = before_exit st.regs.rip fall target zero
+        (rw start (grind_qf only (first_len, second_len, forward, low)))
+        (rw start (grind_qf only (first_len, second_len, forward, low))) in
+      let second = before_exit ip1 fall target zero
+        (grind_qf only (second_len, forward, low)) (grind_qf only (second_len, forward, low)) in
+      let advance1 : st.regs.rip + Bits.ofNat 64 7 ≡ ip1 =
+        rw start (BitVec.ext _ _ (omega only (first_len, low, second_len, forward))) in
+      let advance2 : ip1 + Bits.ofNat 64 6 ≡ ip2 =
+        BitVec.ext _ _ (omega only (low, second_len, forward)) in
+      let a = append_assoc (p ++ sub) (mov cx) rest in
+      let b = append_assoc p sub (mov cx ++ rest) in
+      let r = record st.regs { rip = ip1 } in
+      let t = adjusted r slot in
+      let u = record t { rip = ip2 } in
+      let room : List.length ((p ++ sub) ++ (mov cx ++ rest)) ≤ sb.code_len = rw (← a) fits in
+      let fetch_sub = fetch_at cpu sb st.regs p sub (mov cx ++ rest) adjust 7 refl omega
+        (λ apx. decode_sub cpu apx (mov cx ++ rest)) valid (rw (← b) room) start in
+      let fetch_mov = fetch_at cpu sb t (p ++ sub) (mov cx) rest (load_instr (reg cx) (0 # 64)) 6 refl omega
+        (λ apx. decode_mov cx cpu apx rest) valid room refl in
+      let after = adjusted_user r slot (with_ip st.regs ip1 usr) in
+      let pos : Bits.toNat (get u.gpr Gpr.rsi + (0 # 64)) ≡ slot =
+        unfold get set in omega only small in
+      let registers = set u.gpr (reg cx) (low_stack_word st.mem slot) in
+      let test_st : X86MachineState = record { regs = record u { gpr = registers }; mem = st.mem } in
+      let trace = loc_to_accesses false (List.range' slot 4) in
+      let inside = read_contained sb slot lo (omega only hi) in
+      (4, rw (← same, first, a, b, fetch_sub, advance1)
+        (adjust_wp sb _ (record { cpu = cpu; start = st.regs }) r st.mem slot _ small top
+          (rw (second, ← b, fetch_mov, advance2)
+            (load_wp sb _ (record { cpu = cpu; start = t }) u st.mem (reg cx) (0 # 64) slot _ valid (with_ip t ip2 after)
+              pos (omega only aligned) lo (omega only hi)
+              (rw (← a)
+                (conditional_wp (reg cx) test width decode_test sb prefix tail dst value cpu test_st
+                  (λ final acc. AllAccessesContained sb (trace ++ acc) ×
+                    ((final.regs.gpr ≡ registers) × (final.mem ≡ st.mem)))
+                  forward end cap valid fits after.long_mode refl (loaded cx u.gpr st.mem slot)
+                  (λ _ gpr mem. (rw (append-nil trace) inside, (gpr, mem)))))))))
+
+pub pop_if : PopCondition false (as_bytes [ 0x85, 0xC0 ])
+pop_if = pop_condition false (as_bytes [ 0x85, 0xC0 ]) refl decode_eax
+
+pub pop_br_if : PopCondition true (as_bytes [ 0x85, 0xC9 ])
+pop_br_if = pop_condition true (as_bytes [ 0x85, 0xC9 ]) refl decode_ecx

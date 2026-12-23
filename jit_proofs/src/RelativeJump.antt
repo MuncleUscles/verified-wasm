@@ -29,6 +29,7 @@ from X86.Proofs.Encode.Feed use Parser-feed, bits
 use X86.Proofs.Unfold
 use X86.Sem.Segmentation
 from X86.State.Regs use Regs
+from X86.Syntax.Instr use Instr
 from X86.State.Control use Cr4-linearBits
 use X86.Std.BitVec
 use X86.Std.List
@@ -57,36 +58,41 @@ skip : (p rest : List Byte) → List.drop (List.length p) (p ++ rest) ≡ rest
 skip [] _ = refl
 skip (_ ∷ p) rest = skip p rest
 
-size : (p rest : List Byte) → List.length (p ++ rest) ≡ List.length p + List.length rest
+pub size : (p rest : List Byte) → List.length (p ++ rest) ≡ List.length p + List.length rest
 size [] rest = omega
 size (_ ∷ p) rest = omega only (size p rest)
 
-fetch_jump : (cpu : CpuModel) (sb : SandboxRegions) (r : Regs) (p tail : List Byte) (d : U32) →
-    ValidSandbox sb → List.length (p ++ (jump d ++ tail)) ≤ sb.code_len →
+-- Fetch one instruction between an arbitrary prefix and suffix. A decoder
+-- must return exactly that suffix, even if it starts with another opcode.
+pub fetch_at : (cpu : CpuModel) (sb : SandboxRegions) (r : Regs) (p op tail : List Byte)
+    (ins : Instr) (n : Nat) → List.length op ≡ n → 0 < n →
+    ((apx : Bool) → Parser-feed (decode (x86_64_user_dialect cpu apx)) (op ++ tail) ≡ some (ins, tail)) →
+    ValidSandbox sb → List.length (p ++ (op ++ tail)) ≤ sb.code_len →
     r.rip ≡ Bits.ofNat 64 (sb.code_base + List.length p) →
-    fetch_decode_at_rip cpu sb (p ++ (jump d ++ tail)) r ≡ some (x86_jmp_rel32 (Bits.sext 64 d), 5)
-unfolding fetch_decode_at_rip Unfold.all Bits.toBytes
-fetch_jump cpu sb r p tail d valid fits start =
-    let len = size p (jump d ++ tail) in
+    fetch_decode_at_rip cpu sb (p ++ (op ++ tail)) r ≡ some (ins, n)
+unfolding fetch_decode_at_rip Unfold.all
+fetch_at cpu sb r p op tail ins n width positive decoded valid fits start =
+    let len = size p (op ++ tail) in
+    let rest = size op tail in
     let addr : Bits.toNat r.rip ≡ sb.code_base + List.length p =
         ap Bits.toNat start ∙ omega only (valid.code_canonical, fits, len) in
     let in_range : ((sb.code_base ≤ᵇ Bits.toNat r.rip) &&
-        (Bits.toNat r.rip <ᵇ sb.code_base + List.length (p ++ (jump d ++ tail)))) ≡ true =
-        rw (addr, len) grind_qf in
+        (Bits.toNat r.rip <ᵇ sb.code_base + List.length (p ++ (op ++ tail)))) ≡ true =
+        rw (addr, len, rest, width) (grind_qf only positive) in
     let off : Bits.toNat r.rip - sb.code_base ≡ List.length p = omega only addr in
-    let used : List.length (jump d ++ tail) - List.length tail ≡ 5 = omega in
-    rw (in_range, off, skip p (jump d ++ tail), decode_jump cpu (r.cr4.osxsave && r.xcr0.apx) d tail, used) refl
+    let used : List.length (op ++ tail) - List.length tail ≡ n = omega only (rest, width) in
+    rw (in_range, off, skip p (op ++ tail), decoded (r.cr4.osxsave && r.xcr0.apx), used) refl
 
 -- The production patcher bounds both endpoints by i32::MAX. Encode a
 -- negative difference using the residue at width 32, then sign extend it.
-abbrev displacement : Nat → Nat → U32
-displacement src dst = Bits.ofNat 32 (dst + 2 ^ 32 - (src + 5))
+abbrev pub displacement : Nat → Nat → U32
+displacement next dst = Bits.ofNat 32 (dst + 2 ^ 32 - next)
 
-relative : (base src dst : Nat) → src + 5 < 2 ^ 31 → dst < 2 ^ 31 →
+pub relative : (base next dst : Nat) → next < 2 ^ 31 → dst < 2 ^ 31 →
     base + dst < 2 ^ 47 →
-    Bits.ofNat 64 (base + (src + 5)) + Bits.sext 64 (displacement src dst) ≡ Bits.ofNat 64 (base + dst)
+    Bits.ofNat 64 (base + next) + Bits.sext 64 (displacement next dst) ≡ Bits.ofNat 64 (base + dst)
 unfolding bits Bits.sext BitVec.signExtend BitVec.ofInt BitVec.toInt BitVec.add
-relative base src dst hsrc hdst bound =
+relative base next dst hsrc hdst bound =
     BitVec.ext _ _ (grind_qf only (hsrc, hdst, bound))
 
 left_zero : (x : U64) → (0 # 64) + x ≡ x
@@ -106,7 +112,7 @@ low_canonical addr low r = grind_qf only low
 
 -- Model dispatch starts with RIP advanced past the immediate. Changing
 -- the instruction pointer is the only visible effect of this near jump.
-take_jump : (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel)
+pub take_jump : (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel)
     (start r : Regs) (mem : Contents) (off target : U64)
     (Post : Regs → Contents → List MemoryAccess → Type 0) →
     Regs-mode r ≡ Mode.long64 → r.rip + off ≡ target → Bits.toNat target < 2 ^ 47 →
@@ -134,11 +140,11 @@ pub jump_rel32 : (src dst : Nat) → src + 5 < 2 ^ 31 → dst < 2 ^ 31 →
     Stage3BranchLoweringSocket src dst
 unfolding ModelWp Unfold.all Bits.toBytes
 jump_rel32 src dst hsrc hdst = record {
-    emitted_bytes = jump (displacement src dst);
+    emitted_bytes = jump (displacement (src + 5) dst);
     exact_rel32_len = refl;
     simulates_branch_on_x86_model = λ sb p tail plen end distinct.
       prove_chunk_sim_via_wp λ cpu st valid fits usr start.
-        let d = displacement src dst in
+        let d = displacement (src + 5) dst in
         let assoc = append_assoc p (jump d) tail in
         let room : List.length (p ++ (jump d ++ tail)) ≤ sb.code_len = rw (← assoc) fits in
         let len = size p (jump d ++ tail) in
@@ -149,10 +155,12 @@ jump_rel32 src dst hsrc hdst = record {
         let at_p : st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + List.length p) = rw plen start in
         let next : st.regs.rip + Bits.ofNat 64 5 ≡ Bits.ofNat 64 (sb.code_base + (src + 5)) =
           rw start (BitVec.ext _ _ (omega only bound)) in
-        let reached = ap (λ ip. ip + Bits.sext 64 d) next ∙ relative sb.code_base src dst hsrc hdst low in
+        let reached = ap (λ ip. ip + Bits.sext 64 d) next ∙ relative sb.code_base (src + 5) dst hsrc hdst low in
         let valid_ip : Bits.toNat tgt < 2 ^ 47 = omega only low in
         let r = record st.regs { rip = st.regs.rip + Bits.ofNat 64 5 } in
-        (1, rw (neq, assoc, fetch_jump cpu sb st.regs p tail d valid room at_p)
+        let fetched = fetch_at cpu sb st.regs p (jump d) tail (x86_jmp_rel32 (Bits.sext 64 d)) 5 refl omega
+          (λ apx. decode_jump cpu apx d tail) valid room at_p in
+        (1, rw (neq, assoc, fetched)
           (take_jump sb _ cpu st.regs r st.mem (Bits.sext 64 d) tgt _ usr.long_mode reached valid_ip
             (refl, (tt, refl))));
 }

@@ -1,0 +1,160 @@
+-- The conditional register sequence in jit.rt, immediately after the i32
+-- operand pop. JE skips the then arm of if, or the branch sequence of br_if.
+from VerifiedWasmJitProofs.LoweringProofs use prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.RelativeJump use displacement, fetch_at, relative, size, take_jump
+from VerifiedWasmJitProofs.TestZero use decode_eax, decode_ecx, test_zero
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes, x86_jcc_rel32, x86_test32
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use
+    MemoryAccess, ModelWp, ProgWp, RegTable, SandboxRegions, SimulatesChunkOnModel, ValidSandbox,
+    X86MachineState, x86_64_user_dialect
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get
+from X86.Config.Config use CpuModel, Vendor
+from X86.Decode.Decoder use decode
+from X86.Init use
+    Bool, List, Nat, [], addBits, addNat, eqBits, false, refl, some, true,
+    ◌#◌, ◌++◌, ◌+◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Address use ofBytes_toBytes, zext_self
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.State.Mode use Mode, Regs-mode
+from X86.State.Regs use Gpr, Regs
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.Operand use Cond
+from X86.Syntax.Instr use Instr
+from std.List use append_assoc
+from std.Path use ap, ◌∙◌
+
+abbrev pub je : U32 → List Byte
+je d = (0x0F # 8) ∷ (0x84 # 8) ∷ Bits.toBytes d
+
+abbrev branch : U32 → Instr
+branch d = x86_jcc_rel32 Cond.equal (Bits.sext 64 d)
+
+abbrev Decoded : CpuModel → Bool → U32 → List Byte → Type 0
+Decoded cpu apx d tail =
+    Parser-feed (decode (x86_64_user_dialect cpu apx)) (je d ++ tail)
+    ≡ some (branch d, tail)
+
+decode_je : (cpu : CpuModel) (apx : Bool) (d : U32) (tail : List Byte) → Decoded cpu apx d tail
+unfolding Unfold.all Parser-feed Bits.toBytes
+decode_je cpu apx d tail =
+    let same = ofBytes_toBytes 32 refl 32 d ∙ zext_self 32 d in
+    let decoded = ap (λ x. some (branch x, tail)) same in
+    elim cpu.vendor as (λ v. Decoded (record cpu { vendor = v }) apx d tail) [
+      | Vendor.intel ↦ decoded
+      | Vendor.amd ↦ decoded
+    ]
+
+-- Zero selects the patched forward target. A nonzero value falls through
+-- to the next instruction, including when its sign bit is set.
+abbrev pub destination : Bool → U64 → U64 → U64
+destination true _ target = target
+destination false next _ = next
+
+-- A taken JE and JMP share the same jumpTo operation in the model.
+run_je : (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs)
+    (mem : Contents) (d : U32) (target : U64) (zero : Bool)
+    (Post : Regs → Contents → List MemoryAccess → Type 0) →
+    Regs-mode r ≡ Mode.long64 → r.rip + Bits.sext 64 d ≡ target → Bits.toNat target < 2 ^ 47 →
+    r.flags.zf ≡ zero → Post (record r { rip = destination zero r.rip target }) mem [] →
+    ProgWp sb code (dispatch (branch d) (record { cpu = cpu; start = start }) r) mem Post
+unfolding ProgWp Unfold.all
+run_je sb code cpu start r mem d target true Post mode reached low zf post =
+    simp zf (rw mode (take_jump sb code cpu start r mem (Bits.sext 64 d) target Post mode reached low post))
+run_je _ _ _ _ _ _ _ _ false _ _ _ _ zf post = simp zf post
+
+pub before_exit : (ip next target : U64) (zero : Bool) →
+    (ip == next) ≡ false → (ip == target) ≡ false → (ip == destination zero next target) ≡ false
+before_exit _ _ _ true _ h = h
+before_exit _ _ _ false h _ = h
+
+-- The caller may already have read the input from the operand stack.
+-- Keep the postcondition general so that read remains in the composed trace.
+pub conditional_wp : (g : Gpr) (test : List Byte) → List.length test ≡ 2 →
+    ((cpu : CpuModel) (apx : Bool) (tail : List Byte) →
+        Parser-feed (decode (x86_64_user_dialect cpu apx)) (test ++ tail) ≡ some (x86_test32 g g, tail)) →
+    (sb : SandboxRegions) (p tail : List Byte) (dst : Nat) (c : U32)
+    (cpu : CpuModel) (st : X86MachineState) (Post : X86MachineState → List MemoryAccess → Type 0) →
+    let src = List.length p in
+    let d = displacement (src + 8) dst in
+    let code = p ++ (test ++ (je d ++ tail)) in
+    src + 8 ≤ dst → dst ≤ List.length code → dst < 2 ^ 31 →
+    ValidSandbox sb → List.length code ≤ sb.code_len → Regs-mode st.regs ≡ Mode.long64 →
+    st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + src) → Bits.zext 32 (get st.regs.gpr g) ≡ c →
+    ((final : X86MachineState) → final.regs.gpr ≡ st.regs.gpr → final.mem ≡ st.mem → Post final []) →
+    ModelWp 2 cpu sb code
+        (destination (c == (0 # 32)) (Bits.ofNat 64 (sb.code_base + (src + 8))) (Bits.ofNat 64 (sb.code_base + dst))) st Post
+unfolding ModelWp Unfold.all Bits.toBytes
+conditional_wp g test width decode_test sb p tail dst c cpu st Post forward end cap valid fits long_mode start input finish =
+    let src = List.length p in
+    let d = displacement (src + 8) dst in
+    let code = p ++ (test ++ (je d ++ tail)) in
+    let low : sb.code_base + dst < 2 ^ 47 = omega only (end, fits, valid.code_canonical) in
+    let bound : sb.code_base + (src + 8) < 2 ^ 47 = omega only (forward, low) in
+    let next = Bits.ofNat 64 (sb.code_base + (src + 8)) in
+    let target = Bits.ofNat 64 (sb.code_base + dst) in
+    let zero = c == (0 # 32) in
+    let first = before_exit st.regs.rip next target zero
+      (rw start (grind_qf only bound)) (rw start (grind_qf only (forward, low))) in
+    let fetched = fetch_at cpu sb st.regs p test (je d ++ tail) (x86_test32 g g) 2 width omega
+      (λ apx. decode_test cpu apx (je d ++ tail)) valid fits start in
+    let mid : st.regs.rip + Bits.ofNat 64 2 ≡ Bits.ofNat 64 (sb.code_base + (src + 2)) =
+      rw start (BitVec.ext _ _ (omega only bound)) in
+    let assoc = append_assoc p test (je d ++ tail) in
+    let room : List.length ((p ++ test) ++ (je d ++ tail)) ≤ sb.code_len = rw assoc fits in
+    let len : List.length (p ++ test) ≡ src + 2 = rw (size p test, width) refl in
+    rw (first, fetched)
+      (test_zero g cpu st.regs _ sb code st.mem _ λ t here gpr mode zf.
+        let at_je = here ∙ mid in
+        let second = before_exit t.rip next target zero
+          (rw at_je (grind_qf only bound)) (rw at_je (grind_qf only (forward, low))) in
+        let in_code : t.rip ≡ Bits.ofNat 64 (sb.code_base + List.length (p ++ test)) = rw len at_je in
+        let read = fetch_at cpu sb t (p ++ test) (je d) tail (branch d) 6 refl omega
+          (λ apx. decode_je cpu apx d tail) valid room in_code in
+        let fall : t.rip + Bits.ofNat 64 6 ≡ next = rw at_je (BitVec.ext _ _ (omega only bound)) in
+        let reached = ap (λ ip. ip + Bits.sext 64 d) fall ∙ relative sb.code_base (src + 8) dst
+          (omega only (forward, cap)) cap low in
+        let valid_ip : Bits.toNat target < 2 ^ 47 = omega only low in
+        let r = record t { rip = t.rip + Bits.ofNat 64 6 } in
+        let flag = zf ∙ ap (λ v. v == (0 # 32)) input in
+        let stop = ap (λ ip. destination zero ip target) fall in
+        rw (second, ← assoc, read)
+          (run_je sb _ cpu t r st.mem d target zero _ (mode ∙ long_mode) reached valid_ip flag
+            (stop, finish _ gpr refl)))
+
+-- The stop address is fixed by the Wasm operand, independently of any
+-- incoming flags. Both candidate exits lie beyond both instruction starts.
+abbrev pub Conditional : Gpr → List Byte → Type 0
+Conditional g test =
+    (sb : SandboxRegions) (p tail : List Byte) (dst : Nat) (c : U32) (g0 : RegTable) (m : Contents) →
+    let src = List.length p in
+    let d = displacement (src + 8) dst in
+    let code = p ++ (test ++ (je d ++ tail)) in
+    src + 8 ≤ dst → dst ≤ List.length code → dst < 2 ^ 31 →
+    SimulatesChunkOnModel sb code
+        (λ st. (st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + src)) × (st.regs.gpr ≡ g0)
+          × (st.mem ≡ m) × (Bits.zext 32 (get st.regs.gpr g) ≡ c))
+        (destination (c == (0 # 32)) (Bits.ofNat 64 (sb.code_base + (src + 8))) (Bits.ofNat 64 (sb.code_base + dst)))
+        (λ st. (st.regs.gpr ≡ g0) × (st.mem ≡ m))
+
+conditional : (g : Gpr) (test : List Byte) → List.length test ≡ 2 →
+    ((cpu : CpuModel) (apx : Bool) (tail : List Byte) →
+        Parser-feed (decode (x86_64_user_dialect cpu apx)) (test ++ tail) ≡ some (x86_test32 g g, tail)) →
+    Conditional g test
+conditional g test width decode_test sb p tail dst c g0 m forward end cap =
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (start, same, memory, input).
+      (2, conditional_wp g test width decode_test sb p tail dst c cpu st _ forward end cap valid fits
+        usr.long_mode start input (λ _ gpr mem. (tt, (gpr ∙ same, mem ∙ memory))))
+
+-- if: zero transfers to false_pc. br_if: zero skips the stack reset and JMP.
+pub if_condition : Conditional Gpr.rax (as_bytes [ 0x85, 0xC0 ])
+if_condition = conditional Gpr.rax (as_bytes [ 0x85, 0xC0 ]) refl decode_eax
+
+pub br_if_condition : Conditional Gpr.rcx (as_bytes [ 0x85, 0xC9 ])
+br_if_condition = conditional Gpr.rcx (as_bytes [ 0x85, 0xC9 ]) refl decode_ecx

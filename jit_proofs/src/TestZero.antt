@@ -1,0 +1,67 @@
+-- TEST r32,r32 derives ZF from the low word. In particular, a nonzero
+-- upper half of the 64-bit register cannot make a zero low word nonzero.
+from native.Bits use bit_and_self
+use X86.Std.BitVec
+from std.Path use ap, ◌∙◌
+from VerifiedWasmJitProofs.LogicalOps use flag_cases
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes, x86_test32
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use MemoryAccess, ProgWp, SandboxRegions, x86_64_user_dialect
+from X86.Arith.Scalar use resultFlags
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get
+from X86.Config.Config use CpuModel, Vendor
+from X86.Decode.Decoder use decode
+from X86.Init use Bool, List, [], eqBits, refl, some, ◌#◌, ◌&&&◌, ◌++◌, ◌==◌, ◌∷◌, ◌≡◌
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.State.Mode use Regs-mode
+from X86.State.Regs use Gpr, Regs
+
+and_self : (x : U32) → (x &&& x) ≡ x
+unfolding ◌&&&◌ BitVec.toNat BitVec.ofNat
+and_self x =
+    ap (BitVec.ofNat 32) (bit_and_self (BitVec.toNat x))
+      ∙ BitVec.ext _ _ (omega (BitVec.toNat_lt x))
+
+pub test_zero :
+    (g : Gpr) (cpu : CpuModel) (r : Regs) (next : U64)
+    (sb : SandboxRegions) (code : List Byte) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ((t : Regs) → t.rip ≡ next → t.gpr ≡ r.gpr → Regs-mode t ≡ Regs-mode r
+        → t.flags.zf ≡ (Bits.zext 32 (get r.gpr g) == (0 # 32)) → Post t mem [])
+    → ProgWp sb code (dispatch (x86_test32 g g) (record { cpu = cpu; start = r })
+        (record r { rip = next })) mem Post
+unfolding ProgWp Unfold.all Regs-mode resultFlags
+test_zero g _ r _ _ _ _ _ done =
+    let word = Bits.zext 32 (get r.gpr g) in
+    let zero = ap (λ x. x == (0 # 32)) (and_self word) in
+    flag_cases (done _ refl refl refl zero)
+      (λ _ _. done _ refl refl refl zero)
+
+pub decode_eax : (cpu : CpuModel) (apx : Bool) (tail : List Byte)
+    → Parser-feed (decode (x86_64_user_dialect cpu apx)) (as_bytes [ 0x85, 0xC0 ] ++ tail)
+      ≡ some (x86_test32 Gpr.rax Gpr.rax, tail)
+unfolding Unfold.all Parser-feed
+decode_eax cpu apx tail =
+    elim cpu.vendor as (λ v.
+      Parser-feed (decode (x86_64_user_dialect (record cpu { vendor = v }) apx))
+        (as_bytes [ 0x85, 0xC0 ] ++ tail) ≡ some (x86_test32 Gpr.rax Gpr.rax, tail)) [
+      | Vendor.intel ↦ refl
+      | Vendor.amd ↦ refl
+    ]
+
+pub decode_ecx : (cpu : CpuModel) (apx : Bool) (tail : List Byte)
+    → Parser-feed (decode (x86_64_user_dialect cpu apx)) (as_bytes [ 0x85, 0xC9 ] ++ tail)
+      ≡ some (x86_test32 Gpr.rcx Gpr.rcx, tail)
+unfolding Unfold.all Parser-feed
+decode_ecx cpu apx tail =
+    elim cpu.vendor as (λ v.
+      Parser-feed (decode (x86_64_user_dialect (record cpu { vendor = v }) apx))
+        (as_bytes [ 0x85, 0xC9 ] ++ tail) ≡ some (x86_test32 Gpr.rcx Gpr.rcx, tail)) [
+      | Vendor.intel ↦ refl
+      | Vendor.amd ↦ refl
+    ]

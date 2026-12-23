@@ -1,0 +1,216 @@
+-- The baseline i32 stack pop loads its low word with a signed disp32 MOV.
+-- The separately emitted adjustment of RSI is outside this load contract.
+from VerifiedWasmJitProofs.LoweringProofs use prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use DecodesBoth, disp32_addr, universal_decode, vendor_pair_decode
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, IsUserState64, MemoryAccess, ModelWp, ProgWp, SandboxRegions,
+    SimulatesChunkOnModel, ValidSandbox, X86MachineState, fetch_decode_at_rip, flat_translate,
+    loc_to_accesses, sandbox_allows_access
+from X86.Base.Address use Contents, Contents-read, Size32Up-wrap
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Base.Size use Size, Size32Up, bytes as Size-bytes
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use
+    Bool, List, Nat, [], addBits, addNat, eqBits, eqNat, false, inr, min, modNat, refl,
+    some, subNat, true, ◌#◌, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<<<◌, ◌<◌, ◌==◌, ◌^◌, ◌|||◌, ◌∷◌, ◌≡◌, ◌≤◌
+use X86.Insn.ExecUnit
+use X86.Insn.General.Move as MoveSem
+from X86.Insn.Instr use dispatch, exec
+use X86.Insn.ReadWrite
+use X86.Machine.Prog
+from X86.Proofs.Basics use or_true
+from X86.Proofs.Encode.Address use ofBytes_toBytes, zext_self
+from X86.Proofs.Encode.Feed use Parser-feed, bits
+use X86.Proofs.Unfold
+use X86.Sem.Access
+use X86.Sem.Physical
+use X86.Sem.Registers
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+from X86.Sem.Sem use Env
+from X86.State.Control use Cr4-linearBits
+from X86.State.Mode use Regs-addressWidth, Regs-in64BitMode, is64Bit
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+from X86.State.Translation use Access-isFetch, Access-isShadow, Access-isUser, AccessKind, Privilege, Translation
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.General use Move
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Reg, RegMemImm, TwoOperands
+from native.Bits use zero-bit_or
+from std.Bool use and-false
+from std.List use append-nil
+from std.Path use ap, ◌∙◌
+
+abbrev pub destination : Bool → Gpr
+destination false = Gpr.rax
+destination true = Gpr.rcx
+
+abbrev load_modrm : Bool → Byte
+load_modrm false = 0x86 # 8
+load_modrm true = 0x8E # 8
+
+abbrev pub load_code : Bool → U32 → List Byte
+load_code into_ecx bits32 = (0x8B # 8) ∷ load_modrm into_ecx ∷ Bits.toBytes bits32
+
+abbrev pub load_instr : Gpr → U64 → Instr
+load_instr dst disp = Instr.move (Move.mov Size.b32
+    (TwoOperands.reg (Reg.low dst) (RegMemImm.mem (disp32_addr Gpr.rsi Seg.ds disp))))
+
+decode_load : (into_ecx : Bool) (bits32 : U32) →
+    DecodesBoth (load_code into_ecx bits32) (load_instr (destination into_ecx) (Bits.sext 64 bits32))
+unfolding Unfold.all vendor_pair_decode Parser-feed Bits.toBytes
+decode_load false bits32 =
+    let restored = ofBytes_toBytes 32 refl 32 bits32 ∙ zext_self 32 bits32 in
+    refl ∙ ap (λ word (_ : CpuModel) (_ : Bool).
+        let instr = load_instr Gpr.rax (Bits.sext 64 word) in
+        (some (instr, []), some (instr, []))) restored
+decode_load true bits32 =
+    let restored = ofBytes_toBytes 32 refl 32 bits32 ∙ zext_self 32 bits32 in
+    refl ∙ ap (λ word (_ : CpuModel) (_ : Bool).
+        let instr = load_instr Gpr.rcx (Bits.sext 64 word) in
+        (some (instr, []), some (instr, []))) restored
+
+-- The address width is 64 bits. MOV reads four bytes at that address.
+abbrev read32 : X86.State.Translation.Access
+read32 = record { kind = AccessKind.read; privilege = Privilege.user; width = Size32Up.b64 }
+
+translate : (sb : SandboxRegions) (len : Nat) (la : U64) (slot : Nat) →
+    Bits.toNat la ≡ slot → sb.scratch_base ≤ slot → slot + 4 ≤ sb.scratch_base + sb.scratch_cap →
+    flat_translate sb len la read32 ≡ Translation.ok slot
+unfolding flat_translate sandbox_allows_access Access-isUser Access-isShadow
+translate sb len la slot position lo hi =
+    let inside : ((sb.scratch_base ≤ᵇ slot) && (slot <ᵇ sb.scratch_base + sb.scratch_cap)) ≡ true =
+        grind_qf only (lo, hi) in
+    rw (position, inside, or_true ((sb.mem_base ≤ᵇ slot) && (slot <ᵇ sb.mem_base + sb.mem_cap)))
+
+canonical : (r : Regs) (x : U64) → Bits.toNat x < 2 ^ 47 → Segmentation.canonical r x ≡ true
+unfolding Segmentation.canonical Cr4-linearBits bits
+canonical r x low = grind_qf only low
+
+user_half : (r : Regs) (la : U64) → Bits.toNat la < 2 ^ 47 →
+    Bits.toNat (Segmentation.lastByte la 4) < 2 ^ 47 →
+    Segmentation.lassViolation r read32 la 4 ≡ false
+unfolding Segmentation.lassViolation Segmentation.wrongHalf Access-isUser bits Bits.msb
+user_half r la first last = grind_qf only (first, last)
+
+or_zero : (x : U32) → ((0 # 32) ||| x) ≡ x
+unfolding ◌|||◌ BitVec.toNat BitVec.ofNat
+or_zero x =
+    ap (BitVec.ofNat 32) (zero-bit_or (BitVec.toNat x))
+      ∙ BitVec.ext _ _ (omega only (BitVec.toNat_lt x))
+
+abbrev pub low_stack_word : Contents → Nat → U64
+low_stack_word mem slot = Bits.zext 64 (Contents-read mem 32 (List.range' slot 4))
+
+pub load_wp : (sb : SandboxRegions) (code : List Byte) (env : Env)
+    (r : Regs) (mem : Contents) (dst : Gpr) (disp : U64) (slot : Nat)
+    (Post : Regs → Contents → List MemoryAccess → Type 0) →
+    ValidSandbox sb → IsUserState64 r →
+    Bits.toNat (get r.gpr Gpr.rsi + disp) ≡ slot → slot % 4 ≡ 0 →
+    sb.scratch_base ≤ slot → slot + 4 ≤ sb.scratch_base + sb.scratch_cap →
+    Post (record r { gpr = set r.gpr dst (low_stack_word mem slot) }) mem
+        (loc_to_accesses false (List.range' slot 4)) →
+    ProgWp sb code (dispatch (load_instr dst disp) env r) mem Post
+unfolding ProgWp dispatch exec ExecUnit.Instr-unit ExecUnit.enter MoveSem.run
+    ReadWrite.TwoOperands-left ReadWrite.TwoOperands-readRight ReadWrite.RegMem-read
+    ReadWrite.RegMem-write ReadWrite.RegMemImm-read ReadWrite.RegImm-read
+    ReadWrite.readReg ReadWrite.writeReg ReadWrite.readGpr
+    ReadWrite.writeGpr ReadWrite.writeGprZx ReadWrite.readMem ReadWrite.locateMem
+    ReadWrite.effectiveAddress ReadWrite.AddrOrigin-value
+    Access.locate Access.linearAligned Access.linearAddress Access.checkLass
+    Access.checkAlignment Access.programAccess Access.load Access.loadAs Access.fence Access.baseCheck
+    Segmentation.linear Segmentation.flat Segmentation.checked Segmentation.canonicalRange
+    Segmentation.start Segmentation.longModeBase Segmentation.fault Segmentation.canonicalBase
+    Segmentation.wrapsUp Physical.locate Physical.locateLines Physical.locateInPage Physical.translate
+    Physical.load Physical.loadPieces Physical.loadPiece Physical.mayRepeat Physical.split
+    Physical.tears Physical.tearing Physical.within Physical.Atomicity-isMove
+    Registers.gpr Registers.setGpr Sem.pure Sem.◌>>=◌ Sem.regs Sem.cpu Sem.modifyRegs
+    Sem.lift Sem.detach Sem.when Sem.void Sem.attempt Sem.raiseIf Sem.raise Sem.ask
+    Sem.usuallyIf Sem.whenShown Prog.bind Prog.request Prog.attempt Prog.mapM Prog.forM Prog.shows
+    Regs-in64BitMode is64Bit Regs-addressWidth Size32Up-wrap Size-bytes
+    Access-isUser Access-isShadow Access-isFetch
+load_wp sb code env r mem dst disp slot _ valid user pos aligned lo hi post =
+    let x = get r.gpr Gpr.rsi in
+    let la = x + disp in
+    let plus_zero : x + (0 # 64) ≡ x =
+        unfold BitVec.add BitVec.ofNat BitVec.toNat in BitVec.ext _ _ (omega only (BitVec.toNat_lt x)) in
+    let end : Bits.toNat la + 3 < 2 ^ 47 = omega only (pos, hi, valid.scratch_canonical) in
+    let first : Bits.toNat la < 2 ^ 47 = omega only end in
+    let last : Bits.toNat (Segmentation.lastByte la 4) < 2 ^ 47 =
+        unfold BitVec.add BitVec.ofNat BitVec.toNat in omega only end in
+    let wrap = ap (Bits.zext 64) (zext_self 64 la) ∙ zext_self 64 la in
+    let same : (0 # 64) + la ≡ la =
+        unfold BitVec.add BitVec.ofNat BitVec.toNat in BitVec.ext _ _ (omega only (BitVec.toNat_lt la)) in
+    let no_ac : Access.checksAlignment r ≡ false =
+        unfold Access.checksAlignment in rw (user.no_ac, and-false r.cr0.am) in
+    let page : (min 4 (4096 - Bits.toNat la % 4096) == 4) ≡ true = grind_qf only (pos, aligned) in
+    let line : (4 ≤ᵇ 64 - Bits.toNat la % 64) ≡ true = grind_qf only (pos, aligned) in
+    let full : (slot % 8 + 4 ≤ᵇ 8) ≡ true = grind_qf only aligned in
+    let translated = translate sb (List.length code) la slot pos lo hi in
+    let raw = Contents-read mem 32 (List.range' slot 4) in
+    let shift : (raw <<< 0) ≡ raw =
+        unfold BitVec.◌<<<◌ BitVec.ofNat BitVec.toNat in BitVec.ext _ _ (omega only (BitVec.toNat_lt raw)) in
+    let assemble : ((0 # 32) ||| (Bits.zext 32 raw <<< 0)) ≡ raw =
+        ap (λ x. (0 # 32) ||| (x <<< 0)) (zext_self 32 raw)
+        ∙ ap (λ x. (0 # 32) ||| x) shift ∙ or_zero raw in
+    rw (plus_zero, user.long_mode, user.no_ignores_tags, wrap, same, wrap,
+        canonical r la first, canonical r _ last, user.user_mode, user.long_mode,
+        user_half r la first last, no_ac, page, line, user.user_mode, user.long_mode,
+        wrap, translated, full, assemble,
+        append-nil (loc_to_accesses false (List.range' slot 4))) post
+
+pub with_ip : (r : Regs) (ip : U64) → IsUserState64 r → IsUserState64 (record r { rip = ip })
+unfolding Unfold.all
+with_ip r ip u = record {
+    long_mode = u.long_mode; user_mode = u.user_mode; df_clear = u.df_clear;
+    no_tf = u.no_tf; no_ac = u.no_ac; no_breakpoints = u.no_breakpoints;
+    no_trap_pending = u.no_trap_pending; no_shadow = u.no_shadow; no_tracking = u.no_tracking;
+    no_uaie = u.no_uaie; no_ignores_tags = u.no_ignores_tags; no_pvi = u.no_pvi;
+    has_sse = u.has_sse; no_em = u.no_em; no_ts = u.no_ts; default_mxcsr = u.default_mxcsr;
+}
+
+pub read_contained : (sb : SandboxRegions) (slot : Nat) →
+    sb.scratch_base ≤ slot → slot + 4 ≤ sb.scratch_base + sb.scratch_cap →
+    AllAccessesContained sb (loc_to_accesses false (List.range' slot 4))
+unfolding loc_to_accesses Unfold.all
+read_contained sb slot lo hi =
+    (inr (omega, omega), (inr (omega, omega), (inr (omega, omega), (inr (omega, omega), tt))))
+
+-- False selects EAX and true selects ECX. At displacement zero the bytes
+-- are the load suffixes of the baseline emitter's i32 operand stack pops.
+pub load_on_model :
+    (into_ecx : Bool) (bits32 : U32) (sb : SandboxRegions) (initial : X86MachineState) (slot : Nat) →
+    slot % 4 ≡ 0 → sb.scratch_base ≤ slot → slot + 4 ≤ sb.scratch_base + sb.scratch_cap →
+    SimulatesChunkOnModel sb (load_code into_ecx bits32)
+        (λ st. (st.regs.rip ≡ Bits.ofNat 64 sb.code_base) × (st ≡ initial)
+            × (Bits.toNat (get st.regs.gpr Gpr.rsi + Bits.sext 64 bits32) ≡ slot))
+        (Bits.ofNat 64 (sb.code_base + 6))
+        (λ final. (final.regs.gpr ≡ set initial.regs.gpr (destination into_ecx) (low_stack_word initial.mem slot))
+            × (final.regs.flags ≡ initial.regs.flags) × (final.mem ≡ initial.mem))
+unfolding ModelWp fetch_decode_at_rip Unfold.all Bits.toBytes
+load_on_model into_ecx bits32 sb initial slot aligned lo hi =
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (start, same, pos).
+        let code = load_code into_ecx bits32 in
+        let stop = Bits.ofNat 64 (sb.code_base + 6) in
+        let r = record st.regs { rip = stop } in
+        let env : Env = record { cpu = cpu; start = st.regs } in
+        let small : sb.code_base + 6 < 2 ^ 64 = omega only (valid.code_canonical, fits) in
+        let ip : Bits.toNat st.regs.rip ≡ sb.code_base = ap Bits.toNat start ∙ omega only small in
+        let neq : (st.regs.rip == stop) ≡ false = rw ip (grind_qf only small) in
+        let in_code : ((sb.code_base ≤ᵇ Bits.toNat st.regs.rip) && (Bits.toNat st.regs.rip <ᵇ sb.code_base + 6)) ≡ true =
+            rw ip grind_qf in
+        let off : Bits.toNat st.regs.rip - sb.code_base ≡ 0 = omega only ip in
+        let next : st.regs.rip + Bits.ofNat 64 6 ≡ stop =
+            rw start (BitVec.ext _ _ (omega only small)) in
+        let dec = universal_decode _ (decode_load into_ecx bits32) cpu in
+        let trace = loc_to_accesses false (List.range' slot 4) in
+        (1, rw (neq, in_code, off, dec.out (st.regs.cr4.osxsave && st.regs.xcr0.apx), next)
+            (load_wp sb code env r st.mem (destination into_ecx) (Bits.sext 64 bits32) slot
+                _ valid (with_ip st.regs stop usr) pos aligned lo hi
+                (refl, (rw (append-nil trace) (read_contained sb slot lo hi),
+                    rw (← same) (refl, refl, refl)))))
