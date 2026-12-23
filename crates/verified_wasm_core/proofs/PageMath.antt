@@ -1,0 +1,82 @@
+-- Page arithmetic uses a 64-bit total and preserves DF for every
+-- permitted value of the flags after the two multi-bit shifts.
+from RattleGenerated.Prelude use ThisTarget
+mod PageMath {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.PageCode {𝓁} use shift
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use steps
+from RattleX86Words.Proofs.Words use zext_self
+from VerifiedWasmJitProofs.LogicalOps use flag_cases
+from VerifiedWasmJitProofs.X86EncoderProofs use x86_alu64
+from VerifiedWasmSpec.Semantics use WasmVal
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use MemoryAccess, ProgWp, SandboxRegions, encode_wasm_val64
+from X86.Arith.Scalar use ShiftOp-apply
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use List, Nat, [], addBits, refl, ◌≡◌, ◌+◌ as add_bits
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Feed use bits
+use X86.Proofs.Unfold
+from X86.State.Control use Flags
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.BitVec
+from X86.Syntax.General use AluOp, ShiftOp
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub as_result : (n : Nat) → n ≤ 65536 →
+    Bits.ofNat 64 n ≡ encode_wasm_val64 (WasmVal.v32 (Bits.ofNat 32 n))
+unfolding encode_wasm_val64 Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+as_result n small = BitVec.ext _ _ (omega only small)
+
+divided : (x : U64) (n : Nat) → toNat x ≡ n →
+    Bits.zext 64 (ShiftOp-apply (Bits.zext 64 x) 16 ShiftOp.shr) ≡ Bits.ofNat 64 (n / 65536)
+unfolding ShiftOp-apply BitVec.◌>>>◌
+divided x n held =
+    zext_self _ ∙ ap (λ y. ShiftOp-apply y 16 ShiftOp.shr) (zext_self x)
+    ∙ ap (λ k. Bits.ofNat 64 (k / 65536)) held
+
+scaled : (x : U64) (n : Nat) → toNat x ≡ n →
+    Bits.zext 64 (ShiftOp-apply (Bits.zext 64 x) 16 ShiftOp.shl) ≡ Bits.ofNat 64 (n * 65536)
+unfolding ShiftOp-apply BitVec.◌<<<◌
+scaled x n held =
+    zext_self _ ∙ ap (λ y. ShiftOp-apply y 16 ShiftOp.shl) (zext_self x)
+    ∙ ap (λ k. Bits.ofNat 64 (k * 65536)) held
+
+pub added : (n : Nat) (d : U32) →
+    add_bits (Bits.ofNat 64 n) (Bits.zext 64 d) ≡ Bits.ofNat 64 (n + toNat d)
+unfolding BitVec.add Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+added n d = BitVec.ext _ _ (omega only (BitVec.toNat_lt d))
+
+module _ (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0) where
+  abbrev Holds : Gpr → U64 → Type 0
+  Holds dst value = (f : Flags) → f.df ≡ r.flags.df →
+      Post (record r { gpr = set r.gpr dst value; flags = f }) m []
+
+  pub divide : (n : Nat) → toNat (get r.gpr Gpr.rax) ≡ n →
+      Holds Gpr.rax (Bits.ofNat 64 (n / 65536)) →
+      ProgWp sb code (dispatch (shift ShiftOp.shr Gpr.rax) (record { cpu = cpu; start = start }) r) m Post
+  unfolding ProgWp Unfold.all bits
+  divide n held post =
+      let finish = subst (Holds Gpr.rax) (sym (divided (get r.gpr Gpr.rax) n held)) post in
+      flag_cases (finish _ refl) (λ _ _ _ _. finish _ refl)
+
+  pub scale : (n : Nat) → toNat (get r.gpr Gpr.rdi) ≡ n →
+      Holds Gpr.rdi (Bits.ofNat 64 (n * 65536)) →
+      ProgWp sb code (dispatch (shift ShiftOp.shl Gpr.rdi) (record { cpu = cpu; start = start }) r) m Post
+  unfolding ProgWp Unfold.all bits
+  scale n held post =
+      let finish = subst (Holds Gpr.rdi) (sym (scaled (get r.gpr Gpr.rdi) n held)) post in
+      flag_cases (finish _ refl) (λ _ _ _ _. finish _ refl)
+
+  pub total : Holds Gpr.rdi (add_bits (get r.gpr Gpr.rdi) (get r.gpr Gpr.rcx)) →
+      ProgWp sb code (dispatch (x86_alu64 AluOp.add Gpr.rdi Gpr.rcx) (record { cpu = cpu; start = start }) r) m Post
+  unfolding ProgWp steps
+  total post =
+      rw (zext_self (get r.gpr Gpr.rdi), zext_self (get r.gpr Gpr.rcx),
+          zext_self (add_bits (get r.gpr Gpr.rdi) (get r.gpr Gpr.rcx))) (post _ refl)

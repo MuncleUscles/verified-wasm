@@ -1,0 +1,140 @@
+-- A validated structured arm already ends with the declared results on
+-- top of its saved prefix. Control markers therefore need no slot shuffle.
+from Prim.Native.Nat use suc, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.specs.FuelStep use Metered, Reaches, SimulatesSpecFuelTickOnX86Model
+from Rattle.verified_wasm_core.types use
+    reloc-JitCtrlKind as Kind, reloc-JitFuncState as State, jit_divrem-TrapPadKind as Pad
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use
+    CtrlKind, Frame, InstrOutcome, StepResult, Store, WasmVal, exec_instr, step
+from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, U32, ValType, WasmModule
+from VerifiedWasmSpec.Validation use resolve_block_type
+from VerifiedWasmSpec.X86JitSpec use HasSlotVals, IsUserState64, SandboxRegions, X86MachineState, read_u64_mem
+from X86.Base.Address use Contents-read
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get
+from X86.Init use
+    List, Nat, [], some, eqBits, if◌then◌else◌, ◌#◌, ◌!=◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.State.Regs use Gpr
+use X86.Std.List
+from std.List use reverse
+from std.Logic use ◌≢◌
+
+-- Include the physical slot order for any completed block or loop. The
+-- empty source step restores the saved prefix without charging even at zero.
+abbrev pub Closing : Nat → List Nat → State → List Nat → State → Type 0
+Closing arity chunk new payload expected =
+    (m : WasmModule) (s : Store) (f : Frame) (body rest : InstrSeq) (saved : List WasmVal) (n : Nat) →
+    (let block = record f { ctrls = record {
+        kind = CtrlKind.block_k arity; saved_stack = saved; rest_code = rest } ∷ f.ctrls } in
+    let loop = record f { ctrls = record {
+        kind = CtrlKind.loop_k 0 arity body; saved_stack = saved; rest_code = rest } ∷ f.ctrls } in
+    let resumed = StepResult.Running n s (record f { stack = List.take arity f.stack ++ saved }) rest in
+    let observed : (StepResult × StepResult × List Nat × State) =
+        (step m n s block InstrSeq.snil, step m n s loop InstrSeq.snil, chunk, new) in
+    observed ≡ (resumed, resumed, payload, expected))
+    × ((entry : X86MachineState) (base : Nat) → List.length f.stack ≡ arity →
+        HasSlotVals entry.mem base (reverse saved ++ reverse f.stack) →
+        HasSlotVals entry.mem base (reverse (List.take arity f.stack ++ saved)))
+
+-- JE's destination is the resolved false PC. The fall-through and the
+-- destination may coincide. The actual linker patches PCs before traps.
+abbrev pub IfExecution : Nat → State → List Nat → Type 0
+IfExecution arity old chunk =
+    (m : WasmModule) (s : Store) (f : Frame) →
+    (sb : SandboxRegions) (before after : List Byte) (offsets : Nat → Nat) (trap : Nat) →
+    let start = List.length before in
+    let target = offsets old.target_pc in
+    let raw = before ++ (as_bytes chunk ++ after) in
+    let field = start + 35 in
+    let split = List.take field raw ++ (Bits.toBytes (Bits.ofNat 32 (target + 2 ^ 32 - (field + 4)))
+        ++ List.drop (field + 4) raw) in
+    let tick = start + 10 in
+    let image = List.take tick split ++ (Bits.toBytes (Bits.ofNat 32 (trap + 2 ^ 32 - (tick + 4)))
+        ++ List.drop (tick + 4) split) in
+    start ≡ List.length old.code → start + List.length chunk ≤ target → offsets old.target_pc ≤ List.length raw → offsets old.target_pc < 2 ^ 31 →
+    start + List.length chunk < trap → trap < List.length raw → trap < 2 ^ 31 →
+    Metered sb image start (start + 18) trap
+    × ((bt : BlockType) (results : List ValType)
+       (yes_arm no_arm rest : InstrSeq) (c : U32) (entry : X86MachineState) (base n : Nat) →
+        let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+        let slot = ctx + 24 in
+        let addr = base + 8 * List.length (reverse f.stack) in
+        let selected = if c != 0 # 32 then yes_arm else no_arm in
+        let stop = if c != 0 # 32 then start + List.length chunk else target in
+        let source = record f { stack = WasmVal.v32 c ∷ f.stack } in
+        let opened = record f { stack = []; ctrls = record {
+            kind = CtrlKind.block_k arity; saved_stack = f.stack; rest_code = rest } ∷ f.ctrls } in
+        resolve_block_type m.types bt ≡ some (record { params = []; results = results }) →
+        List.length results ≡ arity →
+        toNat (get entry.regs.gpr Gpr.rbx) % 8 ≡ 0 → sb.scratch_base ≤ ctx → ctx + 80 ≤ base →
+        base % 8 ≡ 0 → addr + 8 ≤ sb.scratch_base + sb.scratch_cap →
+        toNat (get entry.regs.gpr Gpr.rsi) ≡ addr + 8 →
+        HasSlotVals entry.mem base (reverse f.stack) →
+        Contents-read entry.mem 32 (List.range' addr 4) ≡ c →
+        toNat (read_u64_mem entry.mem slot) ≡ suc n →
+        Reaches sb image start stop entry (λ final.
+          let actual = toNat (read_u64_mem final.mem slot) in
+          (step m (suc n) s source (InstrSeq.scons (Instr.if_else bt yes_arm no_arm) rest)
+             ≡ StepResult.Running actual s opened selected)
+          × (actual ≡ n) × IsUserState64 final.regs
+          × (get final.regs.gpr Gpr.rsi ≡ Bits.ofNat 64 addr)
+          × (get final.regs.gpr Gpr.rax ≡ Bits.zext 64 c)
+          × ((r : Gpr) → r ≢ Gpr.rax → r ≢ Gpr.rsi → get final.regs.gpr r ≡ get entry.regs.gpr r)
+          × HasSlotVals final.mem base (reverse f.stack)
+          × ((p : Nat) → (p < slot) ⊎ (slot + 8 ≤ p) → get final.mem p ≡ get entry.mem p)))
+
+abbrev pub SkipElse : State → List Nat → Type 0
+SkipElse old chunk =
+    (sb : SandboxRegions) (before after : List Byte) (offsets : Nat → Nat) (entry : X86MachineState) →
+    let start = List.length before in
+    let target = offsets old.target_pc in
+    let raw = before ++ (as_bytes chunk ++ after) in
+    let field = start + 1 in
+    let image = List.take field raw ++ (Bits.toBytes (Bits.ofNat 32 (target + 2 ^ 32 - (field + 4)))
+        ++ List.drop (field + 4) raw) in
+    start ≡ List.length old.code → start + List.length chunk ≤ target → offsets old.target_pc ≤ List.length raw → offsets old.target_pc < 2 ^ 31 →
+    Reaches sb image start target entry (λ final.
+      IsUserState64 final.regs × (final.mem ≡ entry.mem) × (final.regs.gpr ≡ entry.regs.gpr)
+      × (final.regs.flags ≡ entry.regs.flags))
+
+abbrev pub SimulatesCtrlFrameChunkOnX86Model : Kind → Nat → List Nat → State → State → Type 0
+SimulatesCtrlFrameChunkOnX86Model Kind.Block arity chunk old new =
+    ((m : WasmModule) (s : Store) (f : Frame) (bt : BlockType) (results : List ValType) (body rest : InstrSeq) →
+      resolve_block_type m.types bt ≡ some (record { params = []; results = results }) → List.length results ≡ arity →
+      exec_instr m (Instr.block bt body) rest s f ≡ InstrOutcome.Next s
+        (record f { stack = []; ctrls = record {
+            kind = CtrlKind.block_k arity; saved_stack = f.stack; rest_code = rest } ∷ f.ctrls }) body)
+    × SimulatesSpecFuelTickOnX86Model chunk old.traps new.traps old.code new.code
+    × Closing arity chunk new [ 0x48, 0x8B, 0x43, 24, 0x48, 0x83, 0xE8, 1, 0x0F, 0x82, 0, 0, 0, 0, 0x48, 0x89, 0x43, 24 ]
+        (record old { code = old.code ++ chunk; traps = old.traps ++ [
+            record { patch_pos = List.length old.code + 10; kind = Pad.OutOfFuel } ] })
+SimulatesCtrlFrameChunkOnX86Model Kind.Loop arity chunk old new =
+    ((m : WasmModule) (s : Store) (f : Frame) (bt : BlockType) (results : List ValType) (body rest : InstrSeq) →
+      resolve_block_type m.types bt ≡ some (record { params = []; results = results }) → arity ≡ 0 →
+      exec_instr m (Instr.loop bt body) rest s f ≡ InstrOutcome.Next s
+        (record f { stack = []; ctrls = record {
+            kind = CtrlKind.loop_k arity (List.length results) body; saved_stack = f.stack; rest_code = rest } ∷ f.ctrls }) body)
+    × SimulatesSpecFuelTickOnX86Model chunk old.traps new.traps old.code new.code
+    × ((count : Nat) → Closing count chunk new [ 0x48, 0x8B, 0x43, 24, 0x48, 0x83, 0xE8, 1, 0x0F, 0x82, 0, 0, 0, 0, 0x48, 0x89, 0x43, 24 ]
+        (record old { code = old.code ++ chunk; traps = old.traps ++ [
+            record { patch_pos = List.length old.code + 10; kind = Pad.OutOfFuel } ] }))
+SimulatesCtrlFrameChunkOnX86Model Kind.If arity chunk old new =
+    Closing arity chunk new
+        [ 0x48, 0x8B, 0x43, 24, 0x48, 0x83, 0xE8, 1, 0x0F, 0x82, 0, 0, 0, 0, 0x48, 0x89, 0x43, 24,
+          0x48, 0x81, 0xEE, 8, 0, 0, 0, 0x8B, 0x86, 0, 0, 0, 0, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0 ]
+        (record old { code = old.code ++ chunk; traps = old.traps ++ [
+            record { patch_pos = List.length old.code + 10; kind = Pad.OutOfFuel } ];
+            pcs = old.pcs ++ [ record { patch_pos = List.length old.code + 35; target_pc = old.target_pc } ] })
+    × IfExecution arity old chunk
+SimulatesCtrlFrameChunkOnX86Model Kind.Else arity chunk old new =
+    ((count : Nat) → Closing count chunk new [ 0xE9, 0, 0, 0, 0 ]
+        (record old { code = old.code ++ chunk;
+            pcs = old.pcs ++ [ record { patch_pos = List.length old.code + 1; target_pc = old.target_pc } ] }))
+    × SkipElse old chunk
+SimulatesCtrlFrameChunkOnX86Model Kind.End arity chunk old new =
+    ((count : Nat) → Closing count chunk new [] old)
+    × ((sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) →
+        Reaches sb (before ++ (as_bytes chunk ++ after)) (List.length before) (List.length before) entry
+          (λ final. final ≡ entry))

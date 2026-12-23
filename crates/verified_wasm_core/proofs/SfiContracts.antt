@@ -21,24 +21,16 @@ from std.Path use ap, sym, ◌∙◌
 flat : (a p q r s : List Nat) → (((a ++ p) ++ q) ++ r) ++ s ≡ a ++ (p ++ (q ++ (r ++ s)))
 flat a p q r s = append_assoc ((a ++ p) ++ q) r s ∙ append_assoc (a ++ p) q (r ++ s) ∙ append_assoc a p (q ++ (r ++ s))
 
-flat_more : (a p q r s t u v : List Nat) →
-    ((((((a ++ p) ++ q) ++ r) ++ s) ++ t) ++ u) ++ v ≡ a ++ (p ++ (q ++ (r ++ (s ++ (t ++ (u ++ v))))))
-flat_more a p q r s t u v = flat (((a ++ p) ++ q) ++ r) s t u v ∙ flat a p q r (s ++ (t ++ (u ++ v)))
+with_offset : (a p q r s t : List Nat) →
+    ((((a ++ p) ++ q) ++ r) ++ s) ++ t ≡ a ++ (p ++ (q ++ (r ++ (s ++ t))))
+with_offset a p q r s t = flat (a ++ p) q r s t ∙ append_assoc a p (q ++ (r ++ (s ++ t)))
 
 pub jit_sfi-emit_guard-returns : needs.jit_sfi-emit_guard-returns-goal
 jit_sfi-emit_guard-returns it =
-    elim it.if-offset-ne0.branch [
-      | inl w ↦ (let some : (it.args.offset == 0) ≡ false = grind_qf only w.if-offset-ne0.is in
-          rw (it.extend_from_bytes-5.ensures.value, it.extend_from_bytes-4.ensures.value, it.extend_from_bytes-3.ensures.value,
-              it.to_le_bytes-2.ensures.value, it.extend_from_bytes-2.ensures.value, w.buf-is,
-              w.extend_from_bytes-then-offset-ne0-2.ensures.value, w.extend_from_bytes-then-offset-ne0.ensures.value,
-              w.to_le_bytes.ensures.value, w.extend_from_bytes.ensures.value, some)
-            (flat_more it.args.buf.old _ _ _ _ _ _ _))
-      | inr w ↦ (let zero : (it.args.offset == 0) ≡ true = rw w.if-offset-ne0.is refl in
-          rw (it.extend_from_bytes-5.ensures.value, it.extend_from_bytes-4.ensures.value, it.extend_from_bytes-3.ensures.value,
-              it.to_le_bytes-2.ensures.value, it.extend_from_bytes-2.ensures.value, w.buf-is, zero)
-            (flat it.args.buf.old _ _ _ _))
-    ]
+    rw (it.extend_from_bytes-4.ensures.value, it.extend_from_bytes-3.ensures.value,
+        it.extend_from_bytes-2.ensures.value, it.to_le_bytes.ensures.value,
+        it.extend_from_bytes.ensures.value, it.emit_sfi_addr_offset.ensures.value)
+      (with_offset it.args.buf.old _ _ _ _ _)
 
 drop_prefix : (old more : List Nat) → List.drop (List.length old) (old ++ more) ≡ more
 drop_prefix [] more = refl

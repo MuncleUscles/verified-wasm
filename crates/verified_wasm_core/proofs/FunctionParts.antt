@@ -1,0 +1,55 @@
+-- Slice identities for the actual half-open bounds of the control
+-- checker. In particular, both interior slices of an if can be empty.
+from RattleGenerated.Prelude use ThisTarget
+mod FunctionParts {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use singleton
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌
+from Rattle.verified_wasm_core.types use block_type-WasmInstr as Token
+from X86.Init use List, [], some, ◌++◌, ◌∷◌
+from native.List use drop, get_elem?, length, take
+from std.List use append_assoc
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+last_stop : (xs : List Token) (k : ℕ) → k + 1 ≡ length xs → get_elem? xs k ≡ some Token.Stop →
+    xs ≡ take k xs ++ [ Token.Stop ]
+last_stop [] _ bad _ = absurd (omega only bad)
+last_stop (x ∷ xs) zero size stop = singleton (x ∷ xs) Token.Stop (sym size) stop
+last_stop (x ∷ xs) (suc k) size stop =
+    ap (λ rest. x ∷ rest) (last_stop xs k (omega only size) stop)
+
+pub block_parts : (xs : List Token) (h : Token) (k : ℕ) →
+    0 < k → k + 1 ≡ length xs → get_elem? xs 0 ≡ some h → get_elem? xs k ≡ some Token.Stop →
+    xs ≡ h ∷ (drop 1 (take k xs) ++ [ Token.Stop ])
+block_parts [] _ _ _ bad _ _ = absurd (omega only bad)
+block_parts (_ ∷ _) _ zero bad _ _ _ = absurd (omega only bad)
+block_parts (x ∷ xs) h (suc k) _ size head stop =
+    let same : x ≡ h = cc only head in
+    ap (λ rest. x ∷ rest) (last_stop xs k (omega only size) stop) ∙
+      ap (λ op. op ∷ (take k xs ++ [ Token.Stop ])) same
+
+middle : (xs : List Token) (i k : ℕ) →
+    i < k → get_elem? xs i ≡ some Token.Stop →
+    take k xs ≡ take i xs ++ Token.Stop ∷ drop (i + 1) (take k xs)
+middle [] _ _ _ bad = absurd (cc only bad)
+middle (_ ∷ _) _ zero bad _ = absurd (omega only bad)
+middle (x ∷ xs) zero (suc k) _ stop =
+    let same : x ≡ Token.Stop = cc only stop in
+    ap (λ op. op ∷ take k xs) same
+middle (x ∷ xs) (suc i) (suc k) inside stop =
+    let shift : suc i + 1 ≡ suc (i + 1) = omega only in
+    rw shift (ap (λ rest. x ∷ rest) (middle xs i k (omega only inside) stop))
+
+pub if_parts : (xs : List Token) (h : Token) (i k : ℕ) →
+    0 < i → i < k → k + 1 ≡ length xs → get_elem? xs 0 ≡ some h →
+    get_elem? xs i ≡ some Token.Stop → get_elem? xs k ≡ some Token.Stop →
+    xs ≡ h ∷ (drop 1 (take i xs) ++ Token.Stop ∷ (drop (i + 1) (take k xs) ++ [ Token.Stop ]))
+if_parts [] _ _ _ _ _ bad _ _ _ = absurd (omega only bad)
+if_parts (_ ∷ _) _ zero _ bad _ _ _ _ _ = absurd (omega only bad)
+if_parts (_ ∷ _) _ (suc _) zero _ bad _ _ _ _ = absurd (omega only bad)
+if_parts (x ∷ xs) h (suc i) (suc k) _ inside size head mid stop =
+    let parts = block_parts (x ∷ xs) h (suc k) omega size head stop in
+    let split = middle xs i k (omega only inside) mid in
+    let shift : suc i + 1 ≡ suc (i + 1) = omega only in
+    rw shift (parts ∙ ap (λ rest. h ∷ (rest ++ [ Token.Stop ])) split ∙
+      ap (λ rest. h ∷ rest) (append_assoc (take i xs) (Token.Stop ∷ drop (i + 1) (take k xs)) [ Token.Stop ]))

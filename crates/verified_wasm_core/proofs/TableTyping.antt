@@ -1,0 +1,268 @@
+-- Read-only inspection has the acceptance condition of a destructive
+-- pop of a scalar, including unknowns at a polymorphic frame boundary.
+from RattleGenerated.Prelude use ThisTarget
+mod TableTyping {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ℕ, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.TypeViews {𝓁} use vector_view, entry_view
+from Rattle.verified_wasm_core.crate.proofs.TableEntry {𝓁} use project
+from Rattle.verified_wasm_core.types use
+    types-WasmTableType as Decl, types-FuncTypeDef as LiveSig, typecheck-PolyStack as PolyStack, typecheck-ValContext as ValContext
+from Rattle.verified_wasm_core.specs.Typecheck use Represents
+from VerifiedWasmSpec.Syntax use TableType
+from Rattle.verified_wasm_core.crate.proofs.TypecheckModel use
+    represents, spec_type, spec_state, state_is, type_is, popped
+from Rattle.verified_wasm_core.crate.proofs.Typecheck {𝓁} use
+    nothing_above, pop_empty, pop_unknown, pop_known, same_type, top_of, accepted, refused
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use empty, singleton
+from Rattle.verified_wasm_core.specs.Typecheck use SameTypes, Steps, MatchesSpecStepSig
+from Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} use past
+from Rattle.verified_wasm_core.types use types-ValType as LiveType
+from VerifiedWasmSpec.Syntax use Instr, ValType, eqValType
+from VerifiedWasmSpec.Validation use StackState, ValCtx, check_instr, poly_stack, pop_list, pop_one
+from X86.Init use Bool, List, Option, [], false, none, some, true, ◌++◌, ◌∷◌
+use X86.Std.List
+from X86.Proofs.Basics use by_cases
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length, take, take-append-drop
+from std.Bool use cond
+from std.List use map, foldr, reverse
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev ok : Option StackState → Bool
+ok = elim [ none ↦ false | some _ ↦ true ]
+
+accepted_if : (s : StackState) (b : Bool) → b ≡ ok (cond b (some s) none)
+accepted_if _ false = refl
+accepted_if _ true = refl
+
+same_view : (t : LiveType) → vector_view t ≡ spec_type t
+unfolding SameTypes
+same_view t = sym (type_is t (vector_view t) refl)
+
+pub label_arity-accepts_top-returns-then-len-base :
+    needs.label_arity-accepts_top-returns-then-len-base-goal
+label_arity-accepts_top-returns-then-len-base it s is =
+    let st = it.args.st.now in
+    let gone = nothing_above st.stack st.base (omega only (it.len-len.ensures.value, it.if-len-base.is)) in
+    rw (state_is _ _ is, gone, pop_empty (vector_view it.args.expected) st.poly) (accepted_if _ _)
+
+pub label_arity-accepts_top-returns : needs.label_arity-accepts_top-returns-goal
+label_arity-accepts_top-returns it s is =
+    let st = it.args.st.now in
+    let t = it.args.expected in
+    let top = top_of st.stack st.base it.len-len.result it.element-value.value it.len-len.ensures.value it.if-len-base.is
+        (cc only (it.element-value.is, it.deref.ensures.value)) in
+    let rest = reverse (drop st.base (take (it.len-len.result - 1) st.stack)) in
+    elim it.match-deref.branch [
+      | inl way ↦
+        let actual = way.in-Some.field-0 in
+        let same = same_type it.this-call actual t way.eq.result way.eq.ensures.value in
+        rw (way.value-is, state_is _ _ is, top, way.in-Some.is, same_view t,
+            pop_known t actual st.poly rest way.eq.result same) (accepted_if _ _)
+      | inr way ↦
+        rw (way.value-is, state_is _ _ is, top, way.in-None.is,
+            pop_unknown (vector_view t) st.poly rest) (accepted_if _ _)
+    ]
+
+-- Expose the width only after the actual frozen br judgment succeeds.
+abbrev pub route : ValCtx → StackState → ℕ → Option ℕ
+route C s d = elim (List.get? C.labels d) [
+    | none ↦ none
+    | some row ↦ cond (leb (length row) 1)
+        (elim (check_instr C (Instr.br d) s) [ none ↦ none | some _ ↦ some (length row) ]) none
+  ]
+
+empty_arm : (C : ValCtx) (s : StackState) (d : ℕ)
+    → List.get? C.labels d ≡ some [] → some 0 ≡ route C s d
+unfolding check_instr pop_list
+empty_arm C s d found = rw found refl
+
+scalar : (C : ValCtx) (s : StackState) (d : ℕ) (t : ValType) (b : Bool)
+    → List.get? C.labels d ≡ some [ t ] → b ≡ ok (pop_one t s)
+    → let width : Option ℕ = some 1 in cond b width none ≡ route C s d
+unfolding check_instr pop_list
+scalar C s d t b found takes = rw (found, takes) (consume (pop_one t s))
+  where
+    consume : (out : Option StackState) →
+      let remaining : Option StackState = elim out [ none ↦ none | some s ↦ some s ] in
+      let branched : Option StackState = elim remaining [ none ↦ none | some _ ↦ some poly_stack ] in
+      let width : Option ℕ = some 1 in
+      let observed : Option ℕ = elim branched [ none ↦ none | some _ ↦ width ] in
+      cond (ok out) width none ≡ observed
+    consume none = refl
+    consume (some _) = refl
+
+pub label_arity-arm-returns-then-n-eq0 : needs.label_arity-arm-returns-then-n-eq0-goal
+label_arity-arm-returns-then-n-eq0 it C s labels _ =
+    let row = it.in-Some.field-0.now in
+    let got = rw (it.in-Some.is, it.deref.ensures.value) at it.resolve_label_arity-row.ensures.value in
+    let nothing = empty row (sym it.len-n.ensures.value ∙ it.if-n-eq0.is) in
+    empty_arm C s it.args.depth (rw labels (rw nothing at got))
+
+pub label_arity-arm-returns-then-not-accepts_top : needs.label_arity-arm-returns-then-not-accepts_top-goal
+label_arity-arm-returns-then-not-accepts_top it C s labels is =
+    let t = it.element-row.value in
+    let one = singleton it.in-Some.field-0.now t
+      (omega only (it.len-n.ensures.value, it.if-n-gt1.is, it.if-n-eq0.is)) it.element-row.is in
+    let got = rw (it.in-Some.is, it.deref.ensures.value) at it.resolve_label_arity-row.ensures.value in
+    scalar C s it.args.depth (vector_view t) false (rw labels (rw one at got))
+      (sym it.if-not-accepts_top.is ∙ it.accepts_top.ensures.value s is)
+
+pub label_arity-arm-returns : needs.label_arity-arm-returns-goal
+label_arity-arm-returns it C s labels is =
+    let t = it.element-row.value in
+    let one = singleton it.in-Some.field-0.now t
+      (omega only (it.len-n.ensures.value, it.if-n-gt1.is, it.if-n-eq0.is)) it.element-row.is in
+    let got = rw (it.in-Some.is, it.deref.ensures.value) at it.resolve_label_arity-row.ensures.value in
+    scalar C s it.args.depth (vector_view t) true (rw labels (rw one at got))
+      (sym it.if-not-accepts_top.is ∙ it.accepts_top.ensures.value s is)
+
+-- Validation splits the physical slice at its midpoint. This is equivalent
+-- to checking the full list in order, even when a depth occurs repeatedly.
+abbrev pub all_routes : ValCtx → StackState → ℕ → List ℕ → Bool
+all_routes C s n = foldr (λ d ok. elim (route C s d) [ none ↦ false | some k ↦ cond (eqb k n) ok false ]) true
+
+join : (p : Option ℕ) (n : ℕ) (x y : Bool)
+    → elim p [ none ↦ false | some k ↦ cond (eqb k n) (cond x y false) false ]
+      ≡ cond (elim p [ none ↦ false | some k ↦ cond (eqb k n) x false ]) y false
+join none n x y = refl
+join (some k) n x y = by_cases (eqb k n) (λ h. rw h refl) (λ h. rw h refl)
+
+append : (C : ValCtx) (s : StackState) (n : ℕ) (xs ys : List ℕ)
+    → all_routes C s n (xs ++ ys) ≡ cond (all_routes C s n xs) (all_routes C s n ys) false
+append C s n [] ys = refl
+append C s n (d ∷ xs) ys =
+    rw (append C s n xs ys) (join (route C s d) n (all_routes C s n xs) (all_routes C s n ys))
+
+split : (C : ValCtx) (s : StackState) (n : ℕ) (rows : List ℕ) (cut : ℕ)
+    → all_routes C s n rows ≡ cond (all_routes C s n (take cut rows)) (all_routes C s n (drop cut rows)) false
+split C s n rows cut = ap (all_routes C s n) (sym (take-append-drop cut rows)) ∙ append C s n (take cut rows) (drop cut rows)
+
+pub label_arity-arms-returns-then-not-arms : needs.label_arity-arms-returns-then-not-arms-goal
+label_arity-arms-returns-then-not-arms it C s labels is =
+    let half = it.arms.ensures.value C s labels is in
+    let left = rw (it.index.ensures.value, it.if-not-arms.is) at half in
+    rw (split C s it.args.arity it.args.targets.now it.cut.result, left) refl
+
+pub label_arity-arms-returns : needs.label_arity-arms-returns-goal
+label_arity-arms-returns it C s labels is =
+    let half = it.arms.ensures.value C s labels is in
+    let left = rw (it.index.ensures.value, it.if-not-arms.is) at half in
+    let right = it.arms-2.ensures.value C s labels is in
+    rw (split C s it.args.arity it.args.targets.now it.cut.result, left) (rw it.index-2.ensures.value at right)
+
+-- Truncation does not assume the nominal floor is inside the vector.
+cleared : {A : Type 0} (xs : List A) (base : ℕ) → drop base (take base xs) ≡ []
+cleared xs zero = refl
+cleared [] (suc n) = refl
+cleared (_ ∷ xs) (suc n) = cleared xs n
+
+pub label_arity-check_br_table-returns-then-not-pop_type :
+    needs.label_arity-check_br_table-returns-then-not-pop_type-goal
+label_arity-check_br_table-returns-then-not-pop_type it C before after labels b a =
+    let rejected = refused _ _ _ (popped _ _ _ _ it.pop_type.ensures.popped) it.if-not-pop_type.is in
+    rw (state_is _ _ b, rejected) refl
+
+pub label_arity-check_br_table-returns-else-arm : needs.label_arity-check_br_table-returns-else-arm-goal
+label_arity-check_br_table-returns-else-arm it C before after labels b a =
+    let selector = accepted _ _ _ (popped _ _ _ _ it.pop_type.ensures.popped) it.if-not-pop_type.is in
+    let frame_view = represents it.borrow-pop_type.new in
+    let target = it.arm-arity.ensures.value C _ labels frame_view in
+    let missing : none ≡ route C (spec_state it.borrow-pop_type.new) it.args.default_lbl = rw it.in-None.is at target in
+    rw (state_is _ _ b, selector, sym missing) refl
+
+pub label_arity-check_br_table-returns-then-not-arms : needs.label_arity-check_br_table-returns-then-not-arms-goal
+label_arity-check_br_table-returns-then-not-arms it C before after labels b a =
+    let selector = accepted _ _ _ (popped _ _ _ _ it.pop_type.ensures.popped) it.if-not-pop_type.is in
+    let frame_view = represents it.borrow-pop_type.new in
+    let target = it.arm-arity.ensures.value C _ labels frame_view in
+    let good : some it.in-Some.field-0 ≡ route C (spec_state it.borrow-pop_type.new) it.args.default_lbl =
+        rw it.in-Some.is at target in
+    let checked = it.arms.ensures.value C _ labels frame_view in
+    rw (state_is _ _ b, selector, sym good, checked, it.if-not-arms.is) refl
+
+pub label_arity-check_br_table-returns : needs.label_arity-check_br_table-returns-goal
+label_arity-check_br_table-returns it C before after labels b a =
+    let selector = accepted _ _ _ (popped _ _ _ _ it.pop_type.ensures.popped) it.if-not-pop_type.is in
+    let frame = it.borrow-pop_type.new in
+    let frame_view = represents frame in
+    let target = it.arm-arity.ensures.value C _ labels frame_view in
+    let good : some it.in-Some.field-0 ≡ route C (spec_state frame) it.args.default_lbl =
+        rw it.in-Some.is at target in
+    let checked = it.arms.ensures.value C _ labels frame_view in
+    rw (state_is _ _ b, selector, sym good, checked, it.if-not-arms.is,
+        state_is _ _ a, it.end-st, it.truncate.ensures.keeps, cleared frame.stack frame.base) refl
+
+pub label_arity-has_funcref-returns-then-i-len : needs.label_arity-has_funcref-returns-then-i-len-goal
+label_arity-has_funcref-returns-then-i-len it =
+    rw (past it.args.tables.now it.args.table (omega only (it.i.is, it.if-i-len.is, it.len.ensures.value))) refl
+
+-- The table check is stronger than non-emptiness of the entire table
+-- vector. The projected context contains a table only for a valid choice.
+pub label_arity-check_indirect-returns-then-not-has_funcref :
+    needs.label_arity-check_indirect-returns-then-not-has_funcref-goal
+unfolding check_instr
+label_arity-check_indirect-returns-then-not-has_funcref it C before after table types b a =
+    rw (table, sym it.has_funcref.ensures.value, it.if-not-has_funcref.is) refl
+
+pub label_arity-check_indirect-returns-then-not-pop_type :
+    needs.label_arity-check_indirect-returns-then-not-pop_type-goal
+unfolding check_instr
+label_arity-check_indirect-returns-then-not-pop_type it C before after table types b a =
+    let rejected = refused _ _ _ (popped _ _ _ _ it.pop_type.ensures.popped) it.if-not-pop_type.is in
+    rw (table, sym it.has_funcref.ensures.value, it.if-not-has_funcref.is, state_is _ _ b, rejected) refl
+
+pub label_arity-check_indirect-returns-then-i-len :
+    needs.label_arity-check_indirect-returns-then-i-len-goal
+unfolding check_instr
+label_arity-check_indirect-returns-then-i-len it C before after table types b a =
+    let selector = accepted _ _ _ (popped _ _ _ _ it.pop_type.ensures.popped) it.if-not-pop_type.is in
+    let missing = past it.args.types.now it.args.ty (omega only (it.i.is, it.if-i-len.is, it.len.ensures.value)) in
+    rw (table, sym it.has_funcref.ensures.value, it.if-not-has_funcref.is, state_is _ _ b, selector, types, missing) refl
+
+pub label_arity-check_indirect-returns : needs.label_arity-check_indirect-returns-goal
+unfolding check_instr MatchesSpecStepSig Steps SameTypes
+label_arity-check_indirect-returns it C before after table types b a =
+    let pop = popped LiveType.I32 it.args.st.old it.borrow-pop_type.new it.pop_type.result it.pop_type.ensures.popped in
+    let selector = accepted (pop_one ValType.i32 (spec_state it.args.st.old)) (spec_state it.borrow-pop_type.new)
+        it.pop_type.result pop it.if-not-pop_type.is in
+    let found = rw it.i.is at it.element-types.is in
+    let checked = rw (it.deref.ensures.value, it.deref-2.ensures.value) at it.stack_step_sig.ensures.value in
+    let sig = it.element-types.value in
+    rw (table, sym it.has_funcref.ensures.value, it.if-not-has_funcref.is, state_is _ _ b, selector, types, found)
+      (checked (spec_state it.borrow-pop_type.new) after (map vector_view sig.params) (map vector_view sig.results) (represents it.borrow-pop_type.new) a refl refl)
+
+-- Both contracts can be instantiated for every live input, even when
+-- either index is missing. Keep the actual limits on the chosen table.
+abbrev visible : Option Decl → List TableType
+visible none = []
+visible (some row) = cond (eqb row.tag 112) [ (project row).1 ] []
+
+visible_count : (selection : Option Decl) → List.isEmpty (visible selection)
+    ≡ cond (elim selection [ none ↦ false | some row ↦ eqb row.tag 112 ]) false true
+visible_count none = refl
+visible_count (some row) = by_cases (eqb row.tag 112) (λ h. rw h refl) (λ h. rw h refl)
+
+signature_at : (types : List LiveSig) (i : ℕ) → List.get? (map entry_view types) i
+    ≡ elim (get_elem? types i) [ none ↦ none | some ft ↦ some (entry_view ft) ]
+unfolding List.get?
+signature_at [] _ = refl
+signature_at (_ ∷ _) zero = refl
+signature_at (_ ∷ xs) (suc i) = signature_at xs i
+
+pub contexts_exist : (ctx : ValContext) (types : List LiveSig) (tables : List Decl) (ty table : ℕ)
+    (old new : PolyStack) → (C : ValCtx) × (before after : StackState)
+    × (C.labels ≡ reverse (map (map vector_view) ctx.labels))
+    × (List.isEmpty C.tables ≡ cond (elim (get_elem? tables table) [ none ↦ false | some row ↦ eqb row.tag 112 ]) false true)
+    × (List.get? C.types ty ≡ elim (get_elem? types ty) [ none ↦ none | some ft ↦ some (entry_view ft) ])
+    × Represents old before × Represents new after
+contexts_exist ctx types tables ty table old new =
+    let C : ValCtx = record {
+      types = map entry_view types; funcs = []; tables = visible (get_elem? tables table); mems = []; globals = []; elems = []; datas = 0; refs = [];
+      locals = map vector_view ctx.locals; labels = reverse (map (map vector_view) ctx.labels); return_ty = none;
+    } in
+    (C, spec_state old, spec_state new, refl, visible_count (get_elem? tables table), signature_at types ty,
+      represents old, represents new)

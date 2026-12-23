@@ -1,0 +1,117 @@
+-- The body may clobber RBX and RBP. The epilogue needs only the saved
+-- slots, RSP and the untouched callee-saved registers in Saved, along
+-- with the ordinary user-mode, address and code placement hypotheses.
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.CallMachine use pushed
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.SysVStack use contained, reads, restore, restored, return_to, up
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use Post, Saved, advance, at_offset, one, pc, separated, traced
+from Rattle.verified_wasm_core.specs.SysV use RestoresSysVOnX86Model
+from VerifiedWasmJitProofs.LoweringProofs use accesses_contained_append, epilogue_decodes_on_x86_model, prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use
+    LowGpr, as_bytes, decode_pop64, decode_ret, x86_pop64, x86_ret
+from VerifiedWasmSpec.Syntax use U64, WasmModule
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, DecodeJitExit, IsUserState64, ModelWp,
+    SandboxRegions, SysVReturnPreserved, X86MachineState
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get, set
+from X86.Init use List, Nat, [], addBits, refl, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.List
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev returned : List Nat → SandboxRegions → X86MachineState → X86MachineState → U64 → X86MachineState → Type 0
+returned chunk sb caller body target final =
+    (chunk ≡ [ 0x5D, 0x5B, 0xC3 ]) × SysVReturnPreserved caller.regs.gpr final.regs.gpr
+      × (final.regs.rip ≡ target) × (get final.regs.gpr Gpr.rax ≡ get body.regs.gpr Gpr.rax)
+      × (final.mem ≡ body.mem) × (final.regs.flags ≡ body.regs.flags) × IsUserState64 final.regs
+      × ((m : WasmModule) (fn : Nat) → DecodeJitExit m fn sb caller final ≡ DecodeJitExit m fn sb caller body)
+
+abbrev resume : X86MachineState → X86MachineState → Nat → U64 → X86MachineState
+resume caller st a target =
+    let r1 = restored st.regs a Gpr.rbp (get caller.regs.gpr Gpr.rbp) in
+    let r2 = restored r1 (a + 8) Gpr.rbx (get caller.regs.gpr Gpr.rbx) in
+    record { regs = record (pushed r2 (a + 8 + 8 + 8)) { rip = target }; mem = st.mem }
+
+finish : (sb : SandboxRegions) (caller st : X86MachineState) (a : Nat) (target : U64) →
+    IsUserState64 st.regs → a + 24 < 2 ^ 47 → Saved caller a target st →
+    returned [ 0x5D, 0x5B, 0xC3 ] sb caller st target (resume caller st a target)
+finish sb caller st a target usr low saved =
+    let out = resume caller st a target in
+    let (original, _, _, _, _, r12, r13, r14, r15) = saved in
+    let sp = ap (λ x. add_bits x (8 # 64)) original ∙ up (a + 8 + 8) (omega only low) in
+    (refl, record {
+       rbx_eq = unfold get set in refl;
+       rbp_eq = unfold get set in refl;
+       r12_eq = unfold get set in r12;
+       r13_eq = unfold get set in r13;
+       r14_eq = unfold get set in r14;
+       r15_eq = unfold get set in r15;
+       rsp_popped = unfold get set in sym sp;
+     }, refl, (unfold get set in refl), refl, refl,
+     still_user st.regs target out.regs.gpr st.regs.flags refl usr,
+     λ m fn. unfold DecodeJitExit get set in refl)
+
+abbrev emitted : List Nat
+emitted = [ 0x5D, 0x5B, 0xC3 ]
+
+abbrev code_bytes : List Byte
+code_bytes = as_bytes emitted
+
+pub exit_proof : RestoresSysVOnX86Model [ 0x5D, 0x5B, 0xC3 ]
+unfolding ModelWp
+exit_proof = (epilogue_decodes_on_x86_model, λ sb before after caller body a target.
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip, aligned, lo, hi, canonical, outside, saved).
+      let (_, sp, bp_saved, bx_saved, link, _, _, _, _) = saved in
+      let n = List.length before in
+      let buf = code_bytes ++ after in
+      let image = before ++ buf in
+      let low : sb.code_base + List.length image < 2 ^ 47 = omega only (valid.code_canonical, fits) in
+      let room : n + 3 ≤ List.length image =
+        omega only (length_append before buf, length_append code_bytes after) in
+      let bp = get caller.regs.gpr Gpr.rbp in
+      let bx = get caller.regs.gpr Gpr.rbx in
+      let next1 = advance sb (n + 1) st.regs in
+      let r1 = restored next1 a Gpr.rbp bp in
+      let next2 = advance sb (n + 1 + 1) r1 in
+      let r2 = restored next2 (a + 8) Gpr.rbx bx in
+      let next3 = advance sb (n + 1 + 1 + 1) r2 in
+      let final = resume caller st a target in
+      let t1 = reads a in
+      let t2 = reads (a + 8) in
+      let t3 = reads (a + 8 + 8) in
+      let post : Post = λ out trace. AllAccessesContained sb trace × returned emitted sb caller body target out in
+      let cert = subst (λ prev. returned emitted sb caller prev target final) same
+        (finish sb caller st a target usr (omega only (hi, valid.scratch_canonical)) saved) in
+      let contains : AllAccessesContained sb (t1 ++ (t2 ++ t3)) =
+        accesses_contained_append sb t1 (t2 ++ t3)
+          (contained sb a 8 lo (omega only hi))
+          (accesses_contained_append sb t2 t3
+            (contained sb (a + 8) 8 (omega only lo) (omega only hi))
+            (contained sb (a + 8 + 8) 8 (omega only lo) (omega only hi))) in
+      (3, one cpu sb image st.regs st.mem 2 n target (as_bytes [ 0x5D ])
+        (as_bytes [ 0x5B, 0xC3 ] ++ after) (x86_pop64 Gpr.rbp) post r1 st.mem t1
+        low (decode_pop64 LowGpr.rbp) omega (at_offset before buf n 0 omega)
+        (separated sb n target (omega only (room, fits)) outside) (omega only room) rip
+        (λ P. restore sb image cpu st.regs next1 st.mem P a Gpr.rbp bp valid
+          (still_user st.regs next1.rip st.regs.gpr st.regs.flags refl usr) sp
+          aligned lo (omega only hi) bp_saved)
+        (one cpu sb image r1 st.mem 1 (n + 1) target (as_bytes [ 0x5B ])
+          (as_bytes [ 0xC3 ] ++ after) (x86_pop64 Gpr.rbx) (traced t1 post) r2 st.mem t2
+          low (decode_pop64 LowGpr.rbx) omega (at_offset before buf (n + 1) 1 omega)
+          (separated sb (n + 1) target (omega only (room, fits)) outside) (omega only room) refl
+          (λ P. restore sb image cpu r1 next2 st.mem P (a + 8) Gpr.rbx bx valid
+            (still_user st.regs next2.rip r1.gpr st.regs.flags refl usr)
+            (unfold get set in refl) (omega only aligned) (omega only lo) (omega only hi) bx_saved)
+          (one cpu sb image r2 st.mem 0 (n + 1 + 1) target (as_bytes [ 0xC3 ])
+            after x86_ret (traced t2 (traced t1 post)) final.regs st.mem t3
+            low decode_ret omega (at_offset before buf (n + 1 + 1) 2 omega)
+            (separated sb (n + 1 + 1) target (omega only (room, fits)) outside) (omega only room) refl
+            (λ P. return_to sb image cpu r2 next3 st.mem P (a + 8 + 8) target valid
+              (still_user st.regs next3.rip r2.gpr st.regs.flags refl usr)
+              (unfold get set in refl) (omega only aligned) (omega only lo) (omega only hi) link canonical)
+            (refl, rw (append-nil t3) (contains, cert))))))

@@ -1,0 +1,43 @@
+-- The frozen evaluator has no table store. Its call_indirect arm models
+-- the fault. A resolved funcref uses its ordinary call arm with the
+-- selector removed. This resolution rule extends the model with an
+-- explicit table input. It leaves the frozen fault arm unchanged.
+from Prim.Native.Nat use ℕ
+from Rattle.verified_wasm_core.types use
+    callframe-WasmFuncType as Signature, types-ValType as LiveType, types-TrapCode as TrapCode
+from RattleGenerated.Prelude use Err, Ok, Result as Actual, Option, Some, None
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, ValType, WasmModule
+from VerifiedWasmSpec.Semantics use Frame, StepResult, Store, step
+from VerifiedWasmSpec.Validation use finish_frame
+from X86.Init use List, false
+from native.List use get_elem?
+from std.Bool use cond
+from std.List use map, reverse
+from std.Path use ◌≡◌
+
+abbrev pub MatchesSpecCallIndirect : List (Option ℕ) → ℕ → Signature → Actual ℕ TrapCode → Type 0
+MatchesSpecCallIndirect table elem_idx sig result =
+    (m : WasmModule) (s : Store) (f : Frame) (fuel type_idx : ℕ) (rest : InstrSeq) →
+    let view : (LiveType → ValType) = elim [
+      | LiveType.I32 ↦ ValType.i32 | LiveType.I64 ↦ ValType.i64
+      | LiveType.F32 ↦ ValType.f32 | LiveType.F64 ↦ ValType.f64 | LiveType.V128 ↦ ValType.v128
+    ] in
+    let matches = λ (xs ys : List LiveType).
+        finish_frame (reverse (map view xs)) (record { poly = false; stack = map view ys }) in
+    let fault : Actual ℕ TrapCode = Err TrapCode.IndirectCallFault in
+    let chosen : Actual ℕ TrapCode = elim (get_elem? table elem_idx) [
+      | Some (Some i) ↦ elim (get_elem? sig.funcs.now i) [
+          | None ↦ fault
+          | Some body ↦ elim (get_elem? sig.types.now body.type_idx) [
+              | None ↦ fault
+              | Some ft ↦ cond (matches sig.params.now ft.params)
+                  (cond (matches sig.results.now ft.results) (Ok i) fault) fault
+            ]
+        ]
+      | _ ↦ fault
+    ] in
+    let run : (Actual ℕ TrapCode → StepResult) = λ choice.
+        let instr : Instr = elim choice [ Ok i ↦ Instr.call i | Err _ ↦ Instr.call_indirect type_idx ] in
+        step m fuel s f (InstrSeq.scons instr rest) in
+    let actual : (Actual ℕ TrapCode × StepResult) = (result, run result) in
+    actual ≡ (chosen, run chosen)

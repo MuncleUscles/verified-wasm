@@ -1,0 +1,101 @@
+-- The five-instruction register chunk, from the end of the operand moves
+-- through CMOVP. XMM0 is the lower operand, XMM1 the top operand.
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
+from Rattle.verified_wasm_core.types use
+    jit_divrem-JitFuncState as State, jit-FloatBinOp as Kind, jit-JitCompileErr as Error
+from RattleGenerated.Prelude use Ok, Result as Actual
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use
+    CANON_F32_NAN, CANON_F64_NAN, Frame, InstrOutcome, Store, WasmVal,
+    eval_f32_binop, eval_f64_binop, exec_instr
+from VerifiedWasmSpec.Syntax use FloatBinOp, Instr, InstrSeq, U64, WasmModule
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, ExecutesOnModel, IsUserState64, MemoryAccess, ModelWp, SandboxRegions, ValidSandbox, X86MachineState
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel, CpuModel-has
+from X86.Config.Feature use sse, sse2, cmov
+from X86.Init use Bool, List, Nat, [], true, eqBits, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.List
+from std.Bool use cond
+
+-- Only RAX, RCX, XMM0, arithmetic flags and sticky exceptions may change.
+-- The result has a fully specified upper half even in the f32 case.
+abbrev pub FpFrame : X86MachineState → U64 → U64 → U64 → X86MachineState → List MemoryAccess → Type 0
+FpFrame entry stop out quiet final trace =
+    (let observed : (X86MachineState × U64 × Bool × List MemoryAccess) =
+      (final, get final.regs.gpr Gpr.rax, final.regs.flags.df, trace) in
+    observed ≡ (record { regs = record entry.regs {
+          rip = stop; flags = final.regs.flags;
+          gpr = set (set entry.regs.gpr Gpr.rcx quiet) Gpr.rax out;
+          vec = set entry.regs.vec (0 # 5) (get final.regs.vec (0 # 5));
+          mxcsr = record entry.regs.mxcsr { raised = final.regs.mxcsr.raised };
+        }; mem = entry.mem }, out, entry.regs.flags.df, []))
+    × IsUserState64 final.regs
+
+-- Include both a concrete terminating run and the result for every run.
+abbrev pub FpExecution :
+    CpuModel → SandboxRegions → List Byte → U64 → X86MachineState → U64 → U64 → Type 0
+FpExecution cpu sb image stop entry word quiet =
+    ModelWp 5 cpu sb image stop entry (FpFrame entry stop word quiet)
+    × ((final : X86MachineState) × (trace : List MemoryAccess)
+        × ExecutesOnModel cpu sb image stop entry final trace × FpFrame entry stop word quiet final trace)
+    × ((final : X86MachineState) (trace : List MemoryAccess) →
+        ExecutesOnModel cpu sb image stop entry final trace →
+        AllAccessesContained sb trace × FpFrame entry stop word quiet final trace)
+
+abbrev pub SimulatesFpCanonBinopChunkOnX86Model :
+    Bool → Kind → List Nat → State → State → Actual (Unit {0}) Error → Type 0
+SimulatesFpCanonBinopChunkOnX86Model wide op chunk old new result =
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq) (tl : List WasmVal)
+    (a b : Bits.Bits 512) →
+    (let k : FloatBinOp = elim op [
+      | Kind.Add ↦ FloatBinOp.add | Kind.Sub ↦ FloatBinOp.sub
+      | Kind.Mul ↦ FloatBinOp.mul | Kind.Div ↦ FloatBinOp.div ] in
+    let x = cond wide (WasmVal.vf64 (Bits.zext 64 a)) (WasmVal.vf32 (Bits.zext 32 a)) in
+    let y = cond wide (WasmVal.vf64 (Bits.zext 64 b)) (WasmVal.vf32 (Bits.zext 32 b)) in
+    let raw32 = eval_f32_binop k (Bits.zext 32 a) (Bits.zext 32 b) in
+    let raw64 = eval_f64_binop k (Bits.zext 64 a) (Bits.zext 64 b) in
+    let ins = cond wide (Instr.f64_binop k) (Instr.f32_binop k) in
+    let answer = cond wide (WasmVal.vf64 raw64) (WasmVal.vf32 raw32) in
+    let opcode : Nat = elim op [
+      | Kind.Add ↦ 0x58 | Kind.Sub ↦ 0x5C | Kind.Mul ↦ 0x59 | Kind.Div ↦ 0x5E ] in
+    let body : List Nat = cond wide
+      [ 0xF2, 0x0F, opcode, 0xC1, 0x66, 0x0F, 0x2E, 0xC0,
+        0x66, 0x48, 0x0F, 0x7E, 0xC0, 0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0xF8, 0x7F, 0x48, 0x0F, 0x4A, 0xC1 ]
+      [ 0xF3, 0x0F, opcode, 0xC1, 0x0F, 0x2E, 0xC0,
+        0x66, 0x0F, 0x7E, 0xC0, 0xB9, 0, 0, 0xC0, 0x7F, 0x0F, 0x4A, 0xC1 ] in
+    let observed : (InstrOutcome × List Nat × State × Actual (Unit {0}) Error) =
+      (exec_instr m ins rest s (record fr { stack = y ∷ x ∷ tl }), chunk, new, result) in
+    observed ≡ (InstrOutcome.Next s (record fr { stack = answer ∷ tl }) rest,
+      body, record { code = old.code ++ chunk; traps = old.traps; sp = old.sp - 1 }, Ok tt))
+    × ((cpu : CpuModel) (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) →
+        let image = before ++ (as_bytes chunk ++ after) in
+        let stop = Bits.ofNat 64 (sb.code_base + (List.length before + List.length (as_bytes chunk))) in
+        CpuModel-has cpu sse ≡ true → CpuModel-has cpu sse2 ≡ true → CpuModel-has cpu cmov ≡ true →
+        ValidSandbox sb → List.length image ≤ sb.code_len → IsUserState64 entry.regs →
+        entry.regs.rip ≡ Bits.ofNat 64 (sb.code_base + List.length before) →
+        get entry.regs.vec (0 # 5) ≡ a → get entry.regs.vec (1 # 5) ≡ b →
+        FpExecution cpu sb image stop entry
+          (let k : FloatBinOp = elim op [
+            | Kind.Add ↦ FloatBinOp.add | Kind.Sub ↦ FloatBinOp.sub
+            | Kind.Mul ↦ FloatBinOp.mul | Kind.Div ↦ FloatBinOp.div ] in
+          cond wide (eval_f64_binop k (Bits.zext 64 a) (Bits.zext 64 b))
+            (Bits.zext 64 (eval_f32_binop k (Bits.zext 32 a) (Bits.zext 32 b))))
+          (cond wide CANON_F64_NAN (Bits.zext 64 CANON_F32_NAN)))
+    × ((cpu : CpuModel) (sb : SandboxRegions) (tail : List Byte) (entry : X86MachineState) →
+        let image = as_bytes new.code ++ tail in
+        let stop = Bits.ofNat 64 (sb.code_base + List.length (as_bytes new.code)) in
+        CpuModel-has cpu sse ≡ true → CpuModel-has cpu sse2 ≡ true → CpuModel-has cpu cmov ≡ true →
+        ValidSandbox sb → List.length image ≤ sb.code_len → IsUserState64 entry.regs →
+        entry.regs.rip ≡ Bits.ofNat 64 (sb.code_base + List.length (as_bytes old.code)) →
+        get entry.regs.vec (0 # 5) ≡ a → get entry.regs.vec (1 # 5) ≡ b →
+        FpExecution cpu sb image stop entry
+          (let k : FloatBinOp = elim op [
+            | Kind.Add ↦ FloatBinOp.add | Kind.Sub ↦ FloatBinOp.sub
+            | Kind.Mul ↦ FloatBinOp.mul | Kind.Div ↦ FloatBinOp.div ] in
+          cond wide (eval_f64_binop k (Bits.zext 64 a) (Bits.zext 64 b))
+            (Bits.zext 64 (eval_f32_binop k (Bits.zext 32 a) (Bits.zext 32 b))))
+          (cond wide CANON_F64_NAN (Bits.zext 64 CANON_F32_NAN)))

@@ -1,0 +1,371 @@
+-- Wide-arithmetic addition past 128 bits with an explicit
+-- incoming carry: `i64.add128` consumes two limbs per operand
+-- and exposes no carry-out limb, so a 192-bit addition is a
+-- carry chain through low, middle and high i64 limbs. This
+-- socket states that chain as one exact judgment: the three
+-- limbs of the first addend plus the three limbs of the second
+-- addend plus an incoming carry bit, reduced modulo 2^192 and
+-- returned through the frozen `Result` vocabulary, together
+-- with the outgoing carry bit of the whole chain (1 exactly
+-- when the unreduced sum reaches 2^192). The witness computes
+-- limb by limb, splitting each limb sum into its digit and its
+-- outgoing carry bit, so the carry really is chained through
+-- the middle limb into the high limb; the carried add192
+-- socket has no incoming carry and exposes no carry-out, and
+-- the sub192 chain is the borrow dual of this judgment.
+from X86.Init use
+    Bool, Nat, addNat, false, mulNat, refl, subNat, true,
+    zero, suc,
+    if◌then◌else◌, ◌#◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Path use ap, sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.Semantics use Result
+
+abbrev pub a192c_limb_base : Nat
+a192c_limb_base = 18446744073709551616
+
+abbrev pub a192c_modulus128 : Nat
+a192c_modulus128 = 340282366920938463463374607431768211456
+
+abbrev pub a192c_modulus192 : Nat
+a192c_modulus192 =
+    6277101735386680763835789423207666416102355444464034512896
+
+abbrev pub a192c_pack : Nat → Nat → Nat → Nat
+a192c_pack l m h = l + a192c_limb_base * m + a192c_modulus128 * h
+
+abbrev pub a192c_unsigned : U64 → U64 → U64 → Nat
+a192c_unsigned a b c =
+    a192c_pack (Bits.toNat a) (Bits.toNat b) (Bits.toNat c)
+
+abbrev pub a192c_threshold : Nat → Nat → Nat
+a192c_threshold m n = (n - (m - 1)) - (n - m)
+
+abbrev pub a192c_reduce : Nat → Nat
+a192c_reduce n =
+    n - a192c_modulus192 * a192c_threshold a192c_modulus192 n
+
+abbrev pub a192c_bit : Bool → Nat
+a192c_bit carry = if carry then 1 else 0
+
+abbrev pub A192cLimbSplit : Nat → Type 0
+A192cLimbSplit n =
+    (d : Nat) × (k : Nat) × (d < a192c_limb_base) × (k ≤ 1)
+      × (d + a192c_limb_base * k ≡ n)
+
+pub a192c_limb_split :
+    (n : Nat) → n < 2 * a192c_limb_base → A192cLimbSplit n
+a192c_limb_split n bound =
+    let k = a192c_threshold a192c_limb_base n in
+    (n - a192c_limb_base * k, k, omega, omega, omega)
+
+pub a192c_limb_carry :
+    (a b c : Nat) → a < a192c_limb_base → b < a192c_limb_base
+    → c ≤ 1 → A192cLimbSplit (a + b + c)
+a192c_limb_carry a b c ha hb hc =
+    a192c_limb_split (a + b + c) (omega only (ha, hb, hc))
+
+pub a192c_add_chain :
+    (a b c x y z : U64) → (carry : Bool)
+    → (l : Nat) × (m : Nat) × (h : Nat) × (k : Nat)
+        × (l < a192c_limb_base) × (m < a192c_limb_base)
+        × (h < a192c_limb_base) × (k ≤ 1)
+        × (a192c_pack l m h + a192c_modulus192 * k
+            ≡ a192c_unsigned a b c + a192c_unsigned x y z
+              + a192c_bit carry)
+a192c_add_chain a b c x y z carry =
+    let lo = a192c_limb_carry (Bits.toNat a) (Bits.toNat x)
+        (a192c_bit carry)
+        (BitVec.toNat_lt a) (BitVec.toNat_lt x)
+        (grind) in
+    let mid = a192c_limb_carry (Bits.toNat b) (Bits.toNat y)
+        lo.1 (BitVec.toNat_lt b) (BitVec.toNat_lt y) lo.3 in
+    let hi = a192c_limb_carry (Bits.toNat c) (Bits.toNat z)
+        mid.1 (BitVec.toNat_lt c) (BitVec.toNat_lt z) mid.3 in
+    (lo.0, mid.0, hi.0, hi.1, lo.2, mid.2, hi.2, hi.3,
+     omega only (lo.4, mid.4, hi.4))
+
+pub a192c_canonical :
+    (l m h k n : Nat)
+    → l < a192c_limb_base → m < a192c_limb_base
+    → h < a192c_limb_base → k ≤ 1
+    → a192c_pack l m h + a192c_modulus192 * k ≡ n
+    → a192c_pack l m h ≡ a192c_reduce n
+a192c_canonical l m h zero n hl hm hh hk e =
+    omega only (hl, hm, hh, e)
+a192c_canonical l m h (suc k) n hl hm hh hk e =
+    omega only (hl, hm, hh, hk, e)
+
+pub a192c_unsigned_lt :
+    (a b c : U64) → a192c_unsigned a b c < a192c_modulus192
+a192c_unsigned_lt a b c =
+    omega only
+        (BitVec.toNat_lt a, BitVec.toNat_lt b,
+         BitVec.toNat_lt c)
+
+pub a192c_sum_exact :
+    (a b c x y z : U64) → (carry : Bool)
+    → a192c_pack (a192c_add_chain a b c x y z carry).0
+          (a192c_add_chain a b c x y z carry).1
+          (a192c_add_chain a b c x y z carry).2
+        ≡ a192c_reduce
+            (a192c_unsigned a b c + a192c_unsigned x y z
+              + a192c_bit carry)
+a192c_sum_exact a b c x y z carry =
+    let p = a192c_add_chain a b c x y z carry in
+    a192c_canonical p.0 p.1 p.2 p.3
+        (a192c_unsigned a b c + a192c_unsigned x y z
+          + a192c_bit carry)
+        p.4 p.5 p.6 p.7 p.8
+
+pub a192c_carry_out_of :
+    U64 → U64 → U64 → U64 → U64 → U64 → Bool → Result Nat
+a192c_carry_out_of a b c x y z carry =
+    Result.ok
+      (if a192c_modulus192
+            ≤ᵇ (a192c_unsigned a b c + a192c_unsigned x y z
+                  + a192c_bit carry)
+       then 1 else 0)
+
+pub record Stage2WideArithmeticAdd192CarryInExtSocket
+    : Type 0 where
+  pub add192_carry :
+    U64 → U64 → U64 → U64 → U64 → U64 → Bool → Result Nat
+  pub carry_out192 :
+    U64 → U64 → U64 → U64 → U64 → U64 → Bool → Result Nat
+  pub exact_add192_carry :
+    (a b c x y z : U64) → (carry : Bool)
+    → add192_carry a b c x y z carry
+        ≡ Result.ok
+            (a192c_reduce
+              (a192c_unsigned a b c + a192c_unsigned x y z
+                + a192c_bit carry))
+  pub exact_carry_out192 :
+    (a b c x y z : U64) → (carry : Bool)
+    → carry_out192 a b c x y z carry
+        ≡ Result.ok
+            (if a192c_modulus192
+                  ≤ᵇ (a192c_unsigned a b c
+                        + a192c_unsigned x y z
+                        + a192c_bit carry)
+             then 1 else 0)
+
+pub socket_witness :
+    Stage2WideArithmeticAdd192CarryInExtSocket
+unfolding a192c_carry_out_of
+socket_witness = record {
+    add192_carry = λ a b c x y z carry.
+        let p = a192c_add_chain a b c x y z carry in
+        Result.ok (a192c_pack p.0 p.1 p.2);
+    carry_out192 = a192c_carry_out_of;
+    exact_add192_carry = λ a b c x y z carry.
+        ap Result.ok (a192c_sum_exact a b c x y z carry);
+    exact_carry_out192 = λ a b c x y z carry. refl
+}
+
+pub a192c_reduce_small :
+    (n : Nat) → n < a192c_modulus192 → a192c_reduce n ≡ n
+a192c_reduce_small n h = omega only h
+
+pub a192c_reduce_mod_add :
+    (k : Nat) → k < a192c_modulus192
+    → a192c_reduce (a192c_modulus192 + k) ≡ k
+a192c_reduce_mod_add k h = omega only h
+
+-- Adding zero with no incoming carry is the identity on the
+-- whole 192-bit value, for every choice of limbs.
+pub a192c_zero_identity :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    (a b c : U64)
+    → s.add192_carry a b c (0 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok (a192c_unsigned a b c)
+unfolding BitVec.toNat BitVec.ofNat
+a192c_zero_identity s a b c =
+    s.exact_add192_carry a b c (0 # 64) (0 # 64) (0 # 64)
+        false
+      ∙ ap Result.ok
+          (omega only
+              (a192c_reduce_small
+                  (a192c_unsigned a b c
+                    + a192c_unsigned (0 # 64) (0 # 64) (0 # 64)
+                    + 0)
+                  (omega only (a192c_unsigned_lt a b c)),
+               a192c_unsigned_lt a b c))
+
+-- The two addends commute through the whole chain, incoming
+-- carry included, for every choice of limbs.
+pub a192c_add_comm :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    (a b c x y z : U64) → (carry : Bool)
+    → s.add192_carry a b c x y z carry
+        ≡ s.add192_carry x y z a b c carry
+a192c_add_comm s a b c x y z carry =
+    s.exact_add192_carry a b c x y z carry
+      ∙ ap Result.ok (omega)
+      ∙ sym (s.exact_add192_carry x y z a b c carry)
+
+-- An incoming carry alone, on two zero addends, is worth
+-- exactly one and carries out of no limb.
+pub a192c_carry_in_alone :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    → s.add192_carry (0 # 64) (0 # 64) (0 # 64)
+          (0 # 64) (0 # 64) (0 # 64) true
+        ≡ Result.ok 1
+unfolding BitVec.toNat BitVec.ofNat
+a192c_carry_in_alone s =
+    s.exact_add192_carry (0 # 64) (0 # 64) (0 # 64)
+        (0 # 64) (0 # 64) (0 # 64) true
+      ∙ ap Result.ok
+          (a192c_reduce_small
+              (a192c_unsigned (0 # 64) (0 # 64) (0 # 64)
+                + a192c_unsigned (0 # 64) (0 # 64) (0 # 64)
+                + 1)
+              (omega)
+            ∙ omega)
+
+-- Concrete low carry: (2^64 - 1, 0, 0) + (1, 0, 0) carries
+-- out of the low limb into the middle limb, giving 2^64.
+pub a192c_low_carry_concrete :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    → s.add192_carry (18446744073709551615 # 64) (0 # 64)
+          (0 # 64) (1 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok 18446744073709551616
+unfolding BitVec.toNat BitVec.ofNat
+a192c_low_carry_concrete s =
+    s.exact_add192_carry (18446744073709551615 # 64) (0 # 64)
+        (0 # 64) (1 # 64) (0 # 64) (0 # 64) false
+      ∙ ap Result.ok
+          (a192c_reduce_small
+              (a192c_unsigned (18446744073709551615 # 64)
+                  (0 # 64) (0 # 64)
+                + a192c_unsigned (1 # 64) (0 # 64) (0 # 64)
+                + 0)
+              (omega)
+            ∙ omega)
+
+-- Concrete middle carry: (0, 2^64 - 1, 0) + (0, 1, 0)
+-- carries out of the middle limb into the high limb, giving
+-- exactly 2^128.
+pub a192c_mid_carry_concrete :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    → s.add192_carry (0 # 64) (18446744073709551615 # 64)
+          (0 # 64) (0 # 64) (1 # 64) (0 # 64) false
+        ≡ Result.ok
+            340282366920938463463374607431768211456
+unfolding BitVec.toNat BitVec.ofNat
+a192c_mid_carry_concrete s =
+    s.exact_add192_carry (0 # 64)
+        (18446744073709551615 # 64) (0 # 64) (0 # 64)
+        (1 # 64) (0 # 64) false
+      ∙ ap Result.ok
+          (a192c_reduce_small
+              (a192c_unsigned (0 # 64)
+                  (18446744073709551615 # 64) (0 # 64)
+                + a192c_unsigned (0 # 64) (1 # 64) (0 # 64)
+                + 0)
+              (omega)
+            ∙ omega)
+
+-- The incoming carry alone pushes the all-ones value through
+-- every limb and wraps the whole chain to zero.
+pub a192c_carry_in_wraps_all :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    → s.add192_carry (18446744073709551615 # 64)
+          (18446744073709551615 # 64)
+          (18446744073709551615 # 64) (0 # 64) (0 # 64)
+          (0 # 64) true
+        ≡ Result.ok 0
+unfolding BitVec.toNat BitVec.ofNat
+a192c_carry_in_wraps_all s =
+    s.exact_add192_carry (18446744073709551615 # 64)
+        (18446744073709551615 # 64)
+        (18446744073709551615 # 64) (0 # 64) (0 # 64)
+        (0 # 64) true
+      ∙ ap Result.ok
+          (omega only
+              (a192c_reduce_mod_add 0 (omega)))
+
+-- Without the incoming carry the all-ones value stays put:
+-- the carry bit is the only thing that wraps it.
+pub a192c_all_ones_no_carry :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    → s.add192_carry (18446744073709551615 # 64)
+          (18446744073709551615 # 64)
+          (18446744073709551615 # 64) (0 # 64) (0 # 64)
+          (0 # 64) false
+        ≡ Result.ok
+            6277101735386680763835789423207666416102355444464034512895
+unfolding BitVec.toNat BitVec.ofNat
+a192c_all_ones_no_carry s =
+    s.exact_add192_carry (18446744073709551615 # 64)
+        (18446744073709551615 # 64)
+        (18446744073709551615 # 64) (0 # 64) (0 # 64)
+        (0 # 64) false
+      ∙ ap Result.ok
+          (a192c_reduce_small
+              (a192c_unsigned (18446744073709551615 # 64)
+                  (18446744073709551615 # 64)
+                  (18446744073709551615 # 64)
+                + a192c_unsigned (0 # 64) (0 # 64) (0 # 64)
+                + 0)
+              (omega)
+            ∙ omega)
+
+-- Carry-out is 1 exactly at the wrap: all-ones plus the
+-- incoming carry reaches 2^192.
+pub a192c_carry_out_wrap :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    → s.carry_out192 (18446744073709551615 # 64)
+          (18446744073709551615 # 64)
+          (18446744073709551615 # 64) (0 # 64) (0 # 64)
+          (0 # 64) true
+        ≡ Result.ok 1
+unfolding BitVec.toNat BitVec.ofNat
+a192c_carry_out_wrap s =
+    s.exact_carry_out192 (18446744073709551615 # 64)
+      (18446744073709551615 # 64)
+      (18446744073709551615 # 64) (0 # 64) (0 # 64)
+      (0 # 64) true
+
+-- The same all-ones value without the incoming carry does
+-- not carry out: the sum is 2^192 - 1, one short.
+pub a192c_carry_out_one_short :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    → s.carry_out192 (18446744073709551615 # 64)
+          (18446744073709551615 # 64)
+          (18446744073709551615 # 64) (0 # 64) (0 # 64)
+          (0 # 64) false
+        ≡ Result.ok 0
+unfolding BitVec.toNat BitVec.ofNat
+a192c_carry_out_one_short s =
+    s.exact_carry_out192 (18446744073709551615 # 64)
+      (18446744073709551615 # 64)
+      (18446744073709551615 # 64) (0 # 64) (0 # 64)
+      (0 # 64) false
+
+pub a192c_carry_out_none_concrete :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    → s.carry_out192 (5 # 64) (0 # 64) (0 # 64)
+          (3 # 64) (0 # 64) (0 # 64) true
+        ≡ Result.ok 0
+unfolding BitVec.toNat BitVec.ofNat
+a192c_carry_out_none_concrete s =
+    s.exact_carry_out192 (5 # 64) (0 # 64) (0 # 64)
+      (3 # 64) (0 # 64) (0 # 64) true
+
+-- A carry out of the low and middle limbs alone never sets
+-- the chain carry-out: (2^128 - 1) + 1 stays inside 192 bits.
+pub a192c_carry_out_low_chain_only :
+    (s : Stage2WideArithmeticAdd192CarryInExtSocket)
+    → s.carry_out192 (18446744073709551615 # 64)
+          (18446744073709551615 # 64) (0 # 64) (1 # 64)
+          (0 # 64) (0 # 64) false
+        ≡ Result.ok 0
+unfolding BitVec.toNat BitVec.ofNat
+a192c_carry_out_low_chain_only s =
+    s.exact_carry_out192 (18446744073709551615 # 64)
+      (18446744073709551615 # 64) (0 # 64) (1 # 64)
+      (0 # 64) (0 # 64) false

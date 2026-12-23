@@ -1,0 +1,155 @@
+-- Lift the scratch access rules through the actual instruction stream,
+-- retaining every read and write in the sandbox access proof.
+from RattleGenerated.Prelude use ThisTarget
+mod ContextSteps {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.DirectTrap {𝓁} use run_to
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemProgram use Frame, Here, Runs, one, pos, regs_at
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use readback, save_reg, store_contained, written
+from Rattle.verified_wasm_core.crate.proofs.PageCode {𝓁} use inc_op, load, store
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use load_slot, right_zero, steps
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use frame, other, same, settle
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches
+from Rattle.verified_wasm_core.specs.GlobalPages use Arrived
+from RattleX86Words.Proofs.Words use zext_self
+from VerifiedWasmJitProofs.X86EncoderProofs use DecodesBoth, as_bytes
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    IsUserState64, MemoryAccess, ModelWp, ProgWp, RegTable, SandboxRegions,
+    ValidSandbox, X86MachineState, read_u64_mem
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use List, Nat, [], addBits, inl, refl, ◌#◌, ◌++◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Control use Flags
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from std.Logic use ◌≢◌
+from std.Path use ap, ◌∙◌
+
+pub record Window : Type 1 where
+  pub sb : SandboxRegions
+  pub before : List Byte
+  pub body : List Byte
+  pub after : List Byte
+  pub entry : X86MachineState
+  pub good : X86MachineState → Type 0
+  pub cpu : CpuModel
+  pub valid : ValidSandbox sb
+  pub fits : List.length (before ++ (body ++ after)) ≤ sb.code_len
+  pub usr : IsUserState64 entry.regs
+
+abbrev pub env : (sb : SandboxRegions) (before body after : List Byte)
+    (entry : X86MachineState) (good : X86MachineState → Type 0) (cpu : CpuModel) → ValidSandbox sb →
+    List.length (before ++ (body ++ after)) ≤ sb.code_len → IsUserState64 entry.regs → Window
+env sb before body after entry good cpu valid fits usr =
+    record { sb = sb; before = before; body = body; after = after; entry = entry; good = good;
+      cpu = cpu; valid = valid; fits = fits; usr = usr }
+
+abbrev pub stop : Window → Nat
+stop w = List.length w.before + List.length w.body
+
+pub inside : (w : Window) → stop w ≤ List.length (w.before ++ (w.body ++ w.after))
+inside w = omega only (length_append w.before (w.body ++ w.after), length_append w.body w.after)
+
+abbrev pub C : Window → Contents → Frame
+C w = frame w.sb w.valid w.cpu w.before w.body w.after (stop w) w.entry.regs w.usr
+        w.good w.fits omega (inside w)
+
+abbrev pub At : Window → Contents → Nat → Nat → RegTable → Flags → Type 0
+At w m k o g f = Runs (C w m) k (regs_at (C w m) o g f)
+
+pub launch : (sb : SandboxRegions) (before body after : List Byte) (entry : X86MachineState)
+    (good : X86MachineState → Type 0) (k : Nat) →
+    ((cpu : CpuModel) (valid : ValidSandbox sb)
+      (fits : List.length (before ++ (body ++ after)) ≤ sb.code_len) (usr : IsUserState64 entry.regs) →
+      At (env sb before body after entry good cpu valid fits usr) entry.mem k 0 entry.regs.gpr entry.regs.flags) →
+    Reaches sb (before ++ (body ++ after)) (List.length before) (List.length before + List.length body) entry good
+launch sb before body after entry good k =
+    run_to sb before body after entry (List.length before + List.length body) k good omega
+      (omega only (length_append before (body ++ after), length_append body after))
+
+pub fetch : (w : Window) (m : Contents) (o n : Nat) (bytes : List Nat) {ins : Instr} →
+    DecodesBoth (as_bytes bytes) ins → List.length (as_bytes bytes) ≡ n →
+    0 < n → o + n ≤ List.length w.body →
+    List.drop o (w.body ++ w.after) ≡ as_bytes bytes ++ List.drop (o + n) (w.body ++ w.after) →
+    Here (C w m) o n ins
+fetch w m o n bytes decode size filled fits found =
+    record { bytes = as_bytes bytes; rest = List.drop (o + n) (w.body ++ w.after);
+      sized = size; filled = filled; fits = fits; found = found; both = decode }
+
+pub read : (w : Window) (m : Contents) (k o : Nat) (g : RegTable) (f : Flags)
+    (dst base : Gpr) (d : U64) (a : Nat) (v : U64) →
+    Here (C w m) o 7 (load dst base d) → f.df ≡ w.entry.regs.flags.df →
+    toNat (add_bits (get g base) d) ≡ a →
+    a % 8 ≡ 0 → w.sb.scratch_base ≤ a → a + 8 ≤ w.sb.scratch_base + w.sb.scratch_cap →
+    read_u64_mem m a ≡ v →
+    At w m k (o + 7) (set g dst v) f → At w m (suc k) o g f
+read w m k o g f dst base d a v here df addr aligned lo hi value next =
+    one (C w m) k o 7 g f _ here
+      (load_slot w.sb _ w.cpu _ _ m _ w.valid (still_user w.entry.regs _ g f df w.usr)
+        base d a addr aligned lo hi dst λ acc safe.
+          settle w.sb w.valid w.cpu w.before w.body w.after (stop w) w.entry.regs w.usr
+            w.good w.fits omega (inside w) m m k _ acc safe (rw value next))
+
+pub write : (w : Window) (m : Contents) (k o : Nat) (g : RegTable) (f : Flags)
+    (src base : Gpr) (d : U64) (a : Nat) (v : U64) →
+    Here (C w m) o 7 (store src base d) → f.df ≡ w.entry.regs.flags.df →
+    toNat (add_bits (get g base) d) ≡ a →
+    a % 8 ≡ 0 → w.sb.scratch_base ≤ a → a + 8 ≤ w.sb.scratch_base + w.sb.scratch_cap →
+    get g src ≡ v →
+    At w (written m a v) k (o + 7) g f → At w m (suc k) o g f
+write w m k o g f src base d a v here df addr aligned lo hi held next =
+    let full = ap (λ x. toNat (add_bits x d)) (right_zero (get g base)) ∙ addr in
+    one (C w m) k o 7 g f _ here
+      (save_reg src Seg.ds (inl refl) w.sb _ w.cpu _ _ m _ a v base d w.valid
+        (still_user w.entry.regs _ g f df w.usr) full aligned lo hi held
+        (settle w.sb w.valid w.cpu w.before w.body w.after (stop w) w.entry.regs w.usr
+          w.good w.fits omega (inside w) m (written m a v) k _ _ (store_contained w.sb a v lo hi) next))
+increment : (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0) →
+    ((f : Flags) → f.df ≡ r.flags.df →
+      Post (record r { gpr = set r.gpr Gpr.rsi (add_bits (get r.gpr Gpr.rsi) (8 # 64)); flags = f }) m []) →
+    ProgWp sb code (dispatch inc_op (record { cpu = cpu; start = start }) r) m Post
+unfolding ProgWp steps
+increment sb code cpu start r m post done =
+    rw (zext_self (get r.gpr Gpr.rsi), zext_self (add_bits (get r.gpr Gpr.rsi) (8 # 64))) (done _ refl)
+
+pub bump : (w : Window) (m : Contents) (o : Nat) (g : RegTable) (f : Flags) →
+    Here (C w m) o 7 inc_op → f.df ≡ w.entry.regs.flags.df →
+    ((fl : Flags) → fl.df ≡ w.entry.regs.flags.df →
+      At w m 0 (o + 7) (set g Gpr.rsi (add_bits (get g Gpr.rsi) (8 # 64))) fl) →
+    At w m 1 o g f
+bump w m o g f it df done =
+    one (C w m) 0 o 7 g f _ it
+      (increment w.sb _ w.cpu _ _ m _ λ flags kept. done flags (kept ∙ df))
+
+abbrev pub Keep : RegTable → RegTable → Type 0
+Keep old new = (r : Gpr) → r ≢ Gpr.rax → r ≢ Gpr.rcx → r ≢ Gpr.rdx → r ≢ Gpr.rsi → r ≢ Gpr.rdi →
+    get new r ≡ get old r
+
+pub arrive : (w : Window) (next slot : Nat) (v : U64) (m : Contents) (g : RegTable) (f : Flags) →
+    f.df ≡ w.entry.regs.flags.df → toNat (get g Gpr.rsi) ≡ next → Keep w.entry.regs.gpr g →
+    Arrived w.entry next slot v m
+      (record { regs = regs_at (C w m) (List.length w.body) g f; mem = written m slot v })
+arrive w next slot v m g f df at kept =
+    let found = readback m slot v in
+    (still_user w.entry.regs _ g f df w.usr, (λ i. (at i, found i, written m slot v)),
+      λ r a c d s j i. (kept r a c d s j i, found i))
+
+pub slot : (x : U64) (a d : Nat) → toNat x ≡ a → a + d < 2 ^ 47 →
+    toNat (add_bits x (Bits.ofNat 64 d)) ≡ a + d
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+slot x a d at low = omega only (at, low)
+
+pub word : (n : Nat) → n < 2 ^ 47 → toNat (Bits.ofNat 64 n) ≡ n
+unfolding BitVec.ofNat BitVec.toNat
+word n small = omega only small

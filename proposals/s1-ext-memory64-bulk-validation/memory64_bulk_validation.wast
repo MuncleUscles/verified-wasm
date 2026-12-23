@@ -1,5 +1,5 @@
 ;; Bulk memory on a 64-bit memory: memory.copy, memory.fill and
-;; memory.init take i64 memory addresses with i32 byte counts.
+;; memory.init take i64 memory addresses; fill/copy take i64 byte counts, init an i32 count.
 ;; Rejected by strict Core 2.0, accepted with memory64 enabled.
 (module
   (memory i64 1)

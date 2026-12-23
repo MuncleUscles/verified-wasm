@@ -1,0 +1,246 @@
+-- Memory64 atomic read-modify-write add: i32.atomic.rmw.sub at
+-- an i64 address on a shared 64-bit memory. The carried
+-- memory64 sockets state load/store range, grow and size, and
+-- the carried atomic sockets name memory32 cells; this socket
+-- states the i64-addressed atomic cell judgment. The operation
+-- succeeds exactly when the memory is shared, its limits are
+-- valid at the memory64 bound 2^48 = 281474976710656 pages,
+-- the page count does not pass that bound, the effective
+-- address addr + offset (unsigned i64 magnitudes, computed
+-- without wraparound) is naturally aligned for the 4-byte
+-- cell, the whole cell lies inside pages * 65536, and the old
+-- cell and the delta are i32 magnitudes: it then returns the
+-- old cell value and leaves (old - delta) modulo 2^32. An
+-- unaligned, out-of-bounds or unshared access traps and
+-- returns none for both the returned value and the new cell,
+-- including an offset that pushes the cell past 2^64 even on
+-- a full 2^48-page memory.
+from X86.Init use Bool, Nat, Option, addNat, eqNat, false,
+    modNat, mulNat, none, subNat, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌+◌, ◌*◌, ◌%◌, ◌-◌, ◌≤◌, ◌≡◌, ◌==◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Path use ◌∙◌
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+
+pub m64s_cond : MemType → Bool → Nat → Nat → Nat → Bool
+m64s_cond mt shared pages addr offset =
+    limits_valid 281474976710656 mt.limits && shared
+    && (pages ≤ᵇ 281474976710656)
+    && (((addr + offset) % 4) == 0)
+    && ((addr + offset + 4) ≤ᵇ (pages * 65536))
+
+pub m64s_rmw_of : MemType → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+m64s_rmw_of mt shared pages addr offset old_cell delta =
+    if m64s_cond mt shared pages addr offset
+        && (old_cell ≤ᵇ 4294967295) && (delta ≤ᵇ 4294967295)
+    then some old_cell else none
+
+pub m64s_new_of : MemType → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+m64s_new_of mt shared pages addr offset old_cell delta =
+    if m64s_cond mt shared pages addr offset
+        && (old_cell ≤ᵇ 4294967295) && (delta ≤ᵇ 4294967295)
+    then some ((old_cell + 4294967296 - delta) % 4294967296) else none
+
+pub record Stage2Memory64AtomicRmwSubExtSocket : Type 0 where
+  pub atomic_rmw_sub : MemType → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+  pub atomic_rmw_new : MemType → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+  pub exact_rmw : (mt : MemType) → (shared : Bool) → (pages addr offset old_cell delta : Nat) →
+    atomic_rmw_sub mt shared pages addr offset old_cell delta ≡
+      (if (limits_valid 281474976710656 mt.limits && shared
+           && (pages ≤ᵇ 281474976710656)
+           && (((addr + offset) % 4) == 0)
+           && ((addr + offset + 4) ≤ᵇ (pages * 65536)))
+          && (old_cell ≤ᵇ 4294967295)
+          && (delta ≤ᵇ 4294967295)
+       then some old_cell else none)
+  pub exact_new : (mt : MemType) → (shared : Bool) → (pages addr offset old_cell delta : Nat) →
+    atomic_rmw_new mt shared pages addr offset old_cell delta ≡
+      (if (limits_valid 281474976710656 mt.limits && shared
+           && (pages ≤ᵇ 281474976710656)
+           && (((addr + offset) % 4) == 0)
+           && ((addr + offset + 4) ≤ᵇ (pages * 65536)))
+          && (old_cell ≤ᵇ 4294967295)
+          && (delta ≤ᵇ 4294967295)
+       then some ((old_cell + 4294967296 - delta) % 4294967296) else none)
+
+pub socket_witness : Stage2Memory64AtomicRmwSubExtSocket
+unfolding m64s_rmw_of m64s_new_of m64s_cond
+socket_witness = record {
+  atomic_rmw_sub = m64s_rmw_of;
+  atomic_rmw_new = m64s_new_of;
+  exact_rmw = λ mt shared pages addr offset old_cell delta. refl;
+  exact_new = λ mt shared pages addr offset old_cell delta. refl
+}
+
+pub m64s_mt : MemType
+m64s_mt = record { limits = record { min = 1; max = some 2 } }
+
+-- The rmw returns the old cell at every i32 old value and
+-- every i32 delta, at an i64 address in a shared memory.
+pub m64s_returns_old :
+    (s : Stage2Memory64AtomicRmwSubExtSocket)
+    (old_cell delta : Nat)
+    → old_cell ≤ 4294967295 → delta ≤ 4294967295
+    → s.atomic_rmw_sub m64s_mt true 1 0 0 old_cell delta
+        ≡ some old_cell
+unfolding m64s_mt limits_valid
+m64s_returns_old s old_cell delta ho hd =
+    s.exact_rmw m64s_mt true 1 0 0 old_cell delta
+      ∙ grind
+
+-- Without wraparound the new cell is the plain sum; past
+-- the largest i32 magnitude it wraps modulo 2^32.
+pub m64s_new_no_wrap :
+    (s : Stage2Memory64AtomicRmwSubExtSocket)
+    (old_cell delta : Nat)
+    → old_cell ≤ 4294967295 → delta ≤ 4294967295
+    → delta ≤ old_cell
+    → s.atomic_rmw_new m64s_mt true 1 0 0 old_cell delta
+        ≡ some (old_cell - delta)
+unfolding m64s_mt limits_valid
+m64s_new_no_wrap s old_cell delta ho hd hsum =
+    s.exact_new m64s_mt true 1 0 0 old_cell delta
+      ∙ grind
+
+pub m64s_new_wraps :
+    (s : Stage2Memory64AtomicRmwSubExtSocket)
+    (old_cell delta : Nat)
+    → old_cell ≤ 4294967295 → delta ≤ 4294967295
+    → old_cell + 1 ≤ delta
+    → s.atomic_rmw_new m64s_mt true 1 0 0 old_cell delta
+        ≡ some (old_cell + 4294967296 - delta)
+unfolding m64s_mt limits_valid
+m64s_new_wraps s old_cell delta ho hd hsum =
+    s.exact_new m64s_mt true 1 0 0 old_cell delta
+      ∙ grind
+
+-- Subtracting zero returns and leaves the old cell.
+pub m64s_zero_delta :
+    (s : Stage2Memory64AtomicRmwSubExtSocket)
+    (old_cell : Nat) → old_cell ≤ 4294967295
+    → (s.atomic_rmw_sub m64s_mt true 1 0 0 old_cell 0
+        ≡ some old_cell)
+    × (s.atomic_rmw_new m64s_mt true 1 0 0 old_cell 0
+        ≡ some old_cell)
+unfolding m64s_mt limits_valid
+m64s_zero_delta s old_cell ho =
+    (s.exact_rmw m64s_mt true 1 0 0 old_cell 0
+       ∙ grind,
+     s.exact_new m64s_mt true 1 0 0 old_cell 0
+       ∙ grind)
+
+-- An unshared memory traps the rmw at every cell value:
+-- atomic operations require a shared memory.
+pub m64s_unshared_traps :
+    (s : Stage2Memory64AtomicRmwSubExtSocket)
+    (old_cell delta : Nat) →
+    (s.atomic_rmw_sub m64s_mt false 1 0 0 old_cell delta
+        ≡ none)
+    × (s.atomic_rmw_new m64s_mt false 1 0 0 old_cell delta
+        ≡ none)
+unfolding m64s_mt limits_valid
+m64s_unshared_traps s old_cell delta =
+    (s.exact_rmw m64s_mt false 1 0 0 old_cell delta ∙ refl,
+     s.exact_new m64s_mt false 1 0 0 old_cell delta ∙ refl)
+
+-- A cell flush with the page end is rmw'd, and the static
+-- offset can carry the i64 address to that cell; addresses
+-- past the memory32 ceiling are ordinary.
+pub m64s_flush_and_wide_address :
+    (s : Stage2Memory64AtomicRmwSubExtSocket) →
+    (s.atomic_rmw_new m64s_mt true 1 65532 0 41 1 ≡ some 40)
+    × (s.atomic_rmw_new m64s_mt true 1 65528 4 41 1
+        ≡ some 40)
+    × (s.atomic_rmw_new
+        (record { limits = record { min = 0; max = none } })
+        true 281474976710656 18446744073709551612 0 41 1
+        ≡ some 40)
+unfolding m64s_mt limits_valid
+m64s_flush_and_wide_address s =
+    (s.exact_new m64s_mt true 1 65532 0 41 1 ∙ refl,
+     s.exact_new m64s_mt true 1 65528 4 41 1 ∙ refl,
+     s.exact_new
+        (record { limits = record { min = 0; max = none } })
+        true 281474976710656 18446744073709551612 0 41 1
+      ∙ refl)
+
+-- Past the end, unaligned, and an offset overflowing the
+-- i64 address space all trap, even at full size.
+pub m64s_bounds_and_alignment_trap :
+    (s : Stage2Memory64AtomicRmwSubExtSocket) →
+    (s.atomic_rmw_sub m64s_mt true 1 65536 0 41 1 ≡ none)
+    × (s.atomic_rmw_new m64s_mt true 1 65532 4 41 1 ≡ none)
+    × (s.atomic_rmw_sub m64s_mt true 1 2 0 41 1 ≡ none)
+    × (s.atomic_rmw_new
+        (record { limits = record { min = 0; max = none } })
+        true 281474976710656 18446744073709551612 4 41 1
+        ≡ none)
+    × (s.atomic_rmw_sub
+        (record { limits = record { min = 0; max = none } })
+        true 281474976710657 0 0 41 1 ≡ none)
+unfolding m64s_mt limits_valid
+m64s_bounds_and_alignment_trap s =
+    (s.exact_rmw m64s_mt true 1 65536 0 41 1 ∙ refl,
+     s.exact_new m64s_mt true 1 65532 4 41 1 ∙ refl,
+     s.exact_rmw m64s_mt true 1 2 0 41 1 ∙ refl,
+     s.exact_new
+        (record { limits = record { min = 0; max = none } })
+        true 281474976710656 18446744073709551612 4 41 1
+      ∙ refl,
+     s.exact_rmw
+        (record { limits = record { min = 0; max = none } })
+        true 281474976710657 0 0 41 1 ∙ refl)
+
+-- The largest i32 magnitude is legal for cell and delta;
+-- one past it is not.
+pub m64s_cell_and_delta_bounds :
+    (s : Stage2Memory64AtomicRmwSubExtSocket) →
+    (s.atomic_rmw_new m64s_mt true 1 0 0 4294967295 1
+        ≡ some 4294967294)
+    × (s.atomic_rmw_sub m64s_mt true 1 0 0 4294967296 1
+        ≡ none)
+    × (s.atomic_rmw_new m64s_mt true 1 0 0 7 4294967296
+        ≡ none)
+unfolding m64s_mt limits_valid
+m64s_cell_and_delta_bounds s =
+    (s.exact_new m64s_mt true 1 0 0 4294967295 1 ∙ refl,
+     s.exact_rmw m64s_mt true 1 0 0 4294967296 1 ∙ refl,
+     s.exact_new m64s_mt true 1 0 0 7 4294967296 ∙ refl)
+
+-- Invalid limits trap even an otherwise well-formed rmw:
+-- a maximum below the minimum, or past the 2^48 bound.
+pub m64s_invalid_limits_trap :
+    (s : Stage2Memory64AtomicRmwSubExtSocket)
+    (old_cell delta : Nat) →
+    (s.atomic_rmw_sub
+        (record { limits = record { min = 5; max = some 4 } })
+        true 5 0 0 old_cell delta ≡ none)
+    × (s.atomic_rmw_new
+        (record
+          { limits =
+              record { min = 1; max = some 281474976710657 } })
+        true 1 0 0 old_cell delta ≡ none)
+unfolding limits_valid
+m64s_invalid_limits_trap s old_cell delta =
+    (s.exact_rmw
+        (record { limits = record { min = 5; max = some 4 } })
+        true 5 0 0 old_cell delta ∙ refl,
+     s.exact_new
+        (record
+          { limits =
+              record { min = 1; max = some 281474976710657 } })
+        true 1 0 0 old_cell delta ∙ refl)
+
+-- At the flush cell the rmw still returns the old value at
+-- every i32 old value and delta.
+pub m64s_returns_old_flush :
+    (s : Stage2Memory64AtomicRmwSubExtSocket)
+    (old_cell delta : Nat)
+    → old_cell ≤ 4294967295 → delta ≤ 4294967295
+    → s.atomic_rmw_sub m64s_mt true 1 65532 0 old_cell delta
+        ≡ some old_cell
+unfolding m64s_mt limits_valid
+m64s_returns_old_flush s old_cell delta ho hd =
+    s.exact_rmw m64s_mt true 1 65532 0 old_cell delta
+      ∙ grind

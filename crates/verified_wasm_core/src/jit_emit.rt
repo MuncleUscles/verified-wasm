@@ -289,12 +289,12 @@ pub fn fill_args(code: &mut Vec<u8>, n: u32, depth: u8) {
 pub fn param_plan(func: &VerifiedFunc) -> u8 {
     let n = func.num_params;
     if n == 0 || n > 4 { return 0; }
-    let mut ordered = func.num_extra_locals == 0 && func.ops.len() >= n as usize;
+    let mut ordered = func.num_extra_locals == 0 && func.ops.direct.len() >= n as usize;
     let mut pins: u8 = 3;
     let mut loops = false;
     let mut i: usize = 0;
-    while i < func.ops.len() {
-        let op = func.ops[i];
+    while i < func.ops.direct.len() {
+        let op = func.ops.direct[i];
         if i < n as usize {
             match op {
                 WasmOp::LocalGet(x) => { if x as usize != i { ordered = false; } }
@@ -348,14 +348,14 @@ pub fn bind_args(code: &mut Vec<u8>, n: u32, plan: u8) {
 pub fn register_leaf(func: &VerifiedFunc) -> bool {
     let mut pushes: u8 = 0;
     let mut i: usize = 0;
-    while i < func.ops.len() {
-        match func.ops[i] {
+    while i < func.ops.direct.len() {
+        match func.ops.direct[i] {
             WasmOp::LocalGet(_) | WasmOp::GlobalGet(_) | WasmOp::MemorySize
             | WasmOp::I32Const(_) | WasmOp::I64Const(_) | WasmOp::F32Const(_) | WasmOp::F64Const(_) => {
                 if pushes >= 4 { return false; }
                 pushes += 1;
             }
-            WasmOp::End => return i + 1 == func.ops.len(),
+            WasmOp::End => return i + 1 == func.ops.direct.len(),
             WasmOp::I32Bin(_) | WasmOp::I64Bin(_) | WasmOp::I32Rel(_) | WasmOp::I64Rel(_)
             | WasmOp::I32Un(_) | WasmOp::I64Un(_) | WasmOp::I32Eqz | WasmOp::I64Eqz
             | WasmOp::LocalSet(_) | WasmOp::LocalTee(_) | WasmOp::GlobalSet(_) | WasmOp::Drop

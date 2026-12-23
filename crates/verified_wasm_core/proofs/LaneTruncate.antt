@@ -1,0 +1,70 @@
+from RattleGenerated.Prelude use ThisTarget
+mod LaneTruncate {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.CanonNan {𝓁} use field32_exp, field32_mant
+from Rattle.verified_wasm_core.specs.LaneTruncate use SignedLane
+from VerifiedWasmSpec.Semantics use is_nan_f32
+from X86.Init use Bool, eqNat, false, true, ◌#◌, ◌!=◌, ◌&&◌, ◌==◌
+from native.Bool use eqb, leb
+from std.Bool use cond
+from std.Logic use inl, inr
+from std.Path use refl, ◌≡◌
+
+abbrev biased : ℕ → ℕ
+biased x = (x / 8388608) % 256
+
+nan_fields : (x : ℕ) → x < 2 ^ 32 →
+    is_nan_f32 (x # 32) ≡ ((biased x == 255) && ((x % 8388608) != 0))
+unfolding is_nan_f32
+nan_fields x h = rw (field32_exp x h, field32_mant x h) refl
+
+ge : (a b : ℕ) → a ≤ b → leb a b ≡ true
+ge a b h = grind_qf only h
+
+lt : (a b : ℕ) → b < a → leb a b ≡ false
+lt a b h = grind_qf only h
+
+pub simd_float-trunc_word-returns-then-x-ne0 : needs.simd_float-trunc_word-returns-then-x-ne0-goal
+simd_float-trunc_word-returns-then-x-ne0 it =
+    let x = it.args.x in
+    let exp : (biased x == 255) ≡ true = grind_qf only (it.exponent.is, it.if-exponent-eq255.is) in
+    let frac : ((x % 8388608) != 0) ≡ true = grind_qf only it.if-x-ne0.is in
+    rw (nan_fields x it.ranges.x, exp, frac) refl
+
+pub simd_float-trunc_word-returns-then-exponent-ge158 :
+    needs.simd_float-trunc_word-returns-then-exponent-ge158-goal
+simd_float-trunc_word-returns-then-exponent-ge158 it =
+    let x = it.args.x in
+    let finite_or_inf : is_nan_f32 (x # 32) ≡ false =
+      elim it.not-then-exponent-eq255.branch [
+        | inl a ↦
+            let e : (biased x == 255) ≡ false = grind_qf only (it.exponent.is, a.if-exponent-eq255.is) in
+            rw (nan_fields x it.ranges.x, e) refl
+        | inr b ↦
+            let e : (biased x == 255) ≡ true = grind_qf only (it.exponent.is, b.if-exponent-eq255.is) in
+            rw (nan_fields x it.ranges.x, e, b.if-x-ne0.is) refl
+      ] in
+    let hi = ge 158 (biased x) (omega only (it.exponent.is, it.if-exponent-ge158.is)) in
+    elim it.if-x-ge2147483648.branch [
+      | inl a ↦ rw (finite_or_inf, hi, ge 2147483648 x a.if-x-ge2147483648.is,
+                    a.value-is, a.cast_signed.ensures.value) refl
+      | inr b ↦ rw (finite_or_inf, hi, lt 2147483648 x b.if-x-ge2147483648.is, b.value-is) refl
+    ]
+
+pub simd_float-trunc_word-returns : needs.simd_float-trunc_word-returns-goal
+simd_float-trunc_word-returns it =
+    let x = it.args.x in
+    let small : biased x < 158 = omega only (it.exponent.is, it.if-exponent-ge158.is) in
+    let e : (biased x == 255) ≡ false = grind_qf only small in
+    let normal = ge 127 (biased x) (omega only (it.exponent.is, it.if-exponent-lt127.is)) in
+    let out = it.cast_signed-2.ensures.value in
+    elim it.if-x-ge2147483648-2.branch [
+      | inl a ↦ rw (nan_fields x it.ranges.x, e, lt 158 (biased x) small, normal,
+                    ge 2147483648 x a.if-x-ge2147483648-2.is, out, a.word-is,
+                    a.wrapping_sub-word.ensures.value, it.n.is, it.scaled.is, it.exponent.is) refl
+      | inr b ↦ rw (nan_fields x it.ranges.x, e, lt 158 (biased x) small, normal,
+                    lt 2147483648 x b.if-x-ge2147483648-2.is, out, b.word-is,
+                    it.n.is, it.scaled.is, it.exponent.is) refl
+    ]

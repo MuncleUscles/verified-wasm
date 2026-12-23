@@ -1,0 +1,119 @@
+from X86.Init use List, Nat, Option, [], none,
+    refl, some, if◌then◌else◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use FuncType, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, empty_stack, finish_frame, pop_list,
+    pop_one, push_list, step_sig
+
+-- Stage-1 tail-call direct typing: return_call names its
+-- callee by function index, and that index must resolve in
+-- ctx.funcs before the stack judgment applies. The callee
+-- parameters are consumed by the frozen step_sig, extra
+-- caller values below them are discarded with the caller
+-- frame, and the resulting stack is exactly the callee
+-- results, which must finish the caller frame at the
+-- caller return types. An unknown function index, a
+-- missing or mistyped operand, or a result mismatch has
+-- no typing. The carried tail-call typing socket is given
+-- the signature directly and the indirect socket resolves
+-- table and type indices; none resolves the direct callee
+-- index in the context.
+
+pub tcdt_step : ValCtx → Nat → List ValType
+    → StackState → Option StackState
+tcdt_step ctx funcidx rtys st =
+    elim (List.get? ctx.funcs funcidx) [
+      | none ↦ none
+      | some ft ↦ elim (step_sig ft.params [] st) [
+          | none ↦ none
+          | some _ ↦
+              if finish_frame rtys
+                   (push_list ft.results empty_stack)
+              then some (push_list ft.results empty_stack)
+              else none
+        ]
+    ]
+
+pub record Stage1TailCallDirectTypingExtSocket
+    : Type 0 where
+  pub check_direct : ValCtx → Nat → List ValType
+    → StackState → Option StackState
+  pub exact_direct : (ctx : ValCtx) → (funcidx : Nat) →
+    (rtys : List ValType) → (st : StackState) →
+    check_direct ctx funcidx rtys st ≡
+      (elim (List.get? ctx.funcs funcidx) [
+         | none ↦ none
+         | some ft ↦ elim (step_sig ft.params [] st) [
+             | none ↦ none
+             | some _ ↦
+                 if finish_frame rtys
+                      (push_list ft.results empty_stack)
+                 then some (push_list ft.results
+                              empty_stack)
+                 else none
+           ]
+       ])
+
+pub socket_witness :
+    Stage1TailCallDirectTypingExtSocket
+unfolding tcdt_step
+socket_witness = record {
+  check_direct = tcdt_step;
+  exact_direct = λ ctx funcidx rtys st. refl
+}
+
+pub tcdt_ctx : ValCtx
+tcdt_ctx = record {
+  types = [];
+  funcs = [
+    record { params = [ ValType.i32 ];
+             results = [ ValType.i32 ] },
+    record { params = [ ValType.i32 ];
+             results = [ ValType.i64 ] }
+  ];
+  tables = []; mems = []; globals = []; locals = [];
+  labels = []; return_ty = none
+}
+
+-- Function 0 resolves: its parameter is consumed and the
+-- result stack is exactly the callee results, discarding
+-- a caller value below the parameter.
+pub tcdt_resolved_matching :
+    tcdt_step tcdt_ctx 0 [ ValType.i32 ]
+        (push_list [ ValType.f64, ValType.i32 ]
+           empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding tcdt_step tcdt_ctx step_sig pop_list pop_one
+  push_list finish_frame
+tcdt_resolved_matching = refl
+
+-- An unknown function index rejects however well typed
+-- the stack is.
+pub tcdt_unknown_func_rejected :
+    tcdt_step tcdt_ctx 2 [ ValType.i32 ]
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ none
+unfolding tcdt_step tcdt_ctx
+tcdt_unknown_func_rejected = refl
+
+-- Function 1 resolves but its i64 result does not finish
+-- a caller frame returning i32.
+pub tcdt_result_mismatch_rejected :
+    tcdt_step tcdt_ctx 1 [ ValType.i32 ]
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ none
+unfolding tcdt_step tcdt_ctx step_sig pop_list pop_one
+  push_list finish_frame
+tcdt_result_mismatch_rejected = refl
+
+-- A missing parameter and a mistyped parameter reject.
+pub tcdt_missing_and_mistyped_rejected :
+    (tcdt_step tcdt_ctx 0 [ ValType.i32 ] empty_stack
+      ≡ none)
+    × (tcdt_step tcdt_ctx 0 [ ValType.i32 ]
+         (push_list [ ValType.i64 ] empty_stack)
+       ≡ none)
+unfolding tcdt_step tcdt_ctx step_sig pop_list pop_one
+  push_list
+tcdt_missing_and_mistyped_rejected = (refl, refl)

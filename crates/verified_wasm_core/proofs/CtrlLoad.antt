@@ -1,0 +1,100 @@
+-- A low-word variant of SfiMachine.load_from for a scratch-slot
+-- condition. No hypothesis is needed about the other four bytes.
+from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌, ◌-◌, ◌^◌, ◌%◌
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use left_zero, nothing_or, right_zero, steps, wrap_same
+from Rattle.verified_wasm_core.crate.proofs.SfiPlaces use user_access
+from Rattle.verified_wasm_core.crate.proofs.SfiQuiet use Quiet, quiet_then
+from RattleX86Words.Proofs.Addresses use canonical_of_low, not-lassViolation_of_low
+from RattleX86Words.Proofs.Words use zext_self
+from VerifiedWasmJitProofs.LoweringProofs use accesses_contained_append
+from VerifiedWasmJitProofs.X86EncoderProofs use disp32_addr
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    AccessContained, AllAccessesContained, IsUserState64, MemoryAccess, ProgWp, SandboxRegions, ValidSandbox, flat_translate,
+    loc_to_accesses, sandbox_allows_access
+from X86.Base.Address use Contents, Contents-read, Size32Up-wrap
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Base.Size use Size
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use
+    List, [], Nat, addBits, eqNat, min, modNat, true, false, inr, refl, ◌++◌, ◌#◌, ◌&&◌, ◌<<<◌, ◌==◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Insn.Instr use dispatch
+use X86.Machine.Prog
+from X86.Proofs.Basics use or_true
+from X86.Proofs.Monad use Prog-bind_assoc
+use X86.Sem.Access
+use X86.Sem.Physical
+from X86.Sem.Physical use Atomicity
+use X86.Sem.Segmentation
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+from X86.State.Translation use Access-isShadow, Access-isUser, AccessKind
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.General use Move
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Reg, RegMemImm, TwoOperands
+from std.Bool use and-false
+from std.List use append-nil
+from std.Path use ap, ◌∙◌
+
+module _ (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (s r : Regs) (m : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0) (valid : ValidSandbox sb) (u : IsUserState64 r) where
+  abbrev pub Runs : Instr → Type 0
+  Runs ins = ProgWp sb code (dispatch ins (record { cpu = cpu; start = s }) r) m Post
+
+  module _ (base : Gpr) (disp : U64) (a : Nat) (here : Bits.toNat (add_bits (get r.gpr base) disp) ≡ a) (aligned : a % 8 ≡ 0)
+      (starts : sb.scratch_base ≤ a) (ends : a + 8 ≤ sb.scratch_base + sb.scratch_cap) where
+    la : U64
+    la = add_bits (get r.gpr base) disp
+
+    -- The low four bytes of an aligned eight-byte scratch slot. The
+    -- condition read by a lowered if is independent of its high word.
+    low_found : Quiet sb code m (Physical.locate la 4 (user_access AccessKind.read)) (◌≡ List.range' a 4)
+    unfolding la Physical.locate Physical.locateLines Physical.locateInPage Physical.translate Size32Up-wrap Prog.request Prog.bind
+        flat_translate sandbox_allows_access Access-isUser Access-isShadow
+    low_found =
+        let page : (min 4 (4096 - Bits.toNat la % 4096) == 4) ≡ true = grind_qf only (here, aligned) in
+        let line : (4 ≤ᵇ 64 - Bits.toNat la % 64) ≡ true = grind_qf only (here, aligned) in
+        let scratch : ((sb.scratch_base ≤ᵇ a) && (a <ᵇ sb.scratch_base + sb.scratch_cap)) ≡ true = grind_qf only (starts, ends) in
+        rw (page, line) (tt, λ t found. rw (found, wrap_same la, here, scratch, or_true ((sb.mem_base ≤ᵇ a) && (a <ᵇ sb.mem_base + sb.mem_cap))) refl)
+
+    low_read : Quiet sb code m (Physical.load cpu Atomicity.ordinary 32 (List.range' a 4))
+        (◌≡ Contents-read m 32 (List.range' a 4))
+    unfolding Physical.load Physical.loadPieces Physical.loadPiece Physical.split Physical.tears Physical.tearing Physical.within
+        Prog.mapM Prog.request Prog.bind loc_to_accesses
+    low_read =
+        let byte : (k : Nat) → k < 4 → (x : Nat) → a + k ≡ x →
+              AccessContained sb (record { addr = x; width = 1; is_write = false }) =
+          λ k small x is. inr (omega only (starts, is), omega only (ends, small, is)) in
+        let whole : (a % 8 + 4 ≤ᵇ 8) ≡ true = grind_qf only aligned in
+        let unshifted : (x : Bits 32) → (x <<< 0) ≡ x =
+          λ x. unfold BitVec.◌<<<◌ BitVec.toNat BitVec.ofNat in BitVec.ext _ _ (omega (BitVec.toNat_lt x)) in
+        rw whole
+          ((byte 0 omega _ omega, (byte 1 omega _ omega, (byte 2 omega _ omega, (byte 3 omega _ omega, tt)))),
+            λ v same. nothing_or _ ∙ unshifted _ ∙ zext_self v ∙ same)
+
+    pub load_low_slot : (dst : Gpr) →
+        ((acc : List MemoryAccess) → AllAccessesContained sb acc →
+          Post (record r { gpr = set r.gpr dst (Bits.zext 64 (Contents-read m 32 (List.range' a 4))) }) m acc) →
+        Runs (Instr.move (Move.mov Size.b32 (TwoOperands.reg (Reg.low dst)
+          (RegMemImm.mem (disp32_addr base Seg.ds disp)))))
+    unfolding ProgWp steps
+    load_low_slot dst post =
+        let low_end : Bits.toNat la + (4 - 1) < 2 ^ 47 = unfold la in omega only (here, ends, valid.scratch_canonical) in
+        let low_start : Bits.toNat la < 2 ^ 47 = omega only low_end in
+        let low_last : Bits.toNat (Segmentation.lastByte la 4) < 2 ^ 47 =
+          unfold BitVec.add BitVec.ofNat BitVec.toNat in omega only low_end in
+        let no_lass = not-lassViolation_of_low r la 4 low_end (user_access AccessKind.read) refl in
+        let unaligned : Access.checksAlignment r ≡ false = unfold Access.checksAlignment in rw (u.no_ac, and-false r.cr0.am) in
+        let based : add_bits (add_bits (get r.gpr base) (0 # 64)) disp ≡ la =
+          unfold la in ap (λ x. add_bits x disp) (right_zero (get r.gpr base)) in
+        rw (u.long_mode, u.no_ignores_tags, based, wrap_same la, left_zero la, wrap_same la,
+           canonical_of_low la low_start r, canonical_of_low (Segmentation.lastByte la 4) low_last r,
+           u.user_mode, u.long_mode, no_lass, unaligned, u.user_mode, u.long_mode)
+          (simp Prog-bind_assoc
+            (quiet_then sb code m _ _ {P = ◌≡ List.range' a 4} Post low_found λ loc before found kept. rw found
+              (quiet_then sb code m _ _ {P = ◌≡ Contents-read m 32 (List.range' a 4)} _ low_read λ v more same held.
+                rw (same, append-nil more) (post (before ++ more) (accesses_contained_append sb before more kept held)))))

@@ -1,0 +1,133 @@
+-- Relocate just the JMP field, with arbitrary surrounding instructions.
+-- A landing before the fragment is as valid as one after the fragment.
+from RattleGenerated.Prelude use ThisTarget
+mod BranchLinked {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.BranchShuffle {𝓁} use execute, linked, raw, site, steps
+from Rattle.verified_wasm_core.crate.proofs.BranchSource {𝓁} use selected
+from Rattle.verified_wasm_core.crate.proofs.BranchTrace use Chain, Span
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use drop_in, still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemChunks use small
+from Rattle.verified_wasm_core.crate.proofs.DivRemLink use patch, patch_in
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use elsewhere, written
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use pc
+from Rattle.verified_wasm_core.crate.proofs.VStack {𝓁} use materialize
+from Rattle.verified_wasm_core.specs.LowerBranch use SelectedEdge, ShuffledEdge
+from VerifiedWasmJitProofs.LoweringProofs use prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use WasmVal
+from VerifiedWasmSpec.X86JitSpec use
+    HasSlotVals, IsUserState64, X86MachineState, encode_wasm_val64
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get
+from X86.Init use ◌∷◌, Bool, List, Nat, [], false, inl, inr, refl, true, ◌#◌, ◌++◌, ◌≡◌, ◌⊎◌
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Regs use Gpr
+use X86.Std.BitVec
+use X86.Std.List
+from std.Bool use cond
+from std.List use reverse, reverse-append
+from std.Logic use ◌≢◌
+from std.Path use ap, sym, ◌∙◌
+
+sizes : (shift carry : Bool) (d p dest : Nat) →
+    (p + List.length (raw shift carry d) ≡ site shift carry p + 5)
+    × (List.length (linked shift carry d p dest) ≡ List.length (raw shift carry d))
+unfolding Bits.toBytes
+sizes false false _ _ _ = (omega only, refl)
+sizes true false _ _ _ = (omega only, refl)
+sizes false true _ _ _ = (omega only, refl)
+sizes true true _ _ _ = (omega only, refl)
+
+inside : (shift carry : Bool) (d p dest : Nat) (after : List Byte) →
+    patch (List.length (raw shift carry d) - 4) (rel32 (site shift carry p + 1) dest)
+        (as_bytes (raw shift carry d) ++ after) ≡ linked shift carry d p dest ++ after
+unfolding Bits.toBytes
+inside false false _ _ _ _ = refl
+inside true false _ _ _ _ = refl
+inside false true _ _ _ _ = refl
+inside true true _ _ _ _ = refl
+
+enough : (shift carry : Bool) (d : Nat) → 4 ≤ List.length (raw shift carry d)
+enough false false _ = omega only
+enough false true _ = omega only
+enough true false _ = omega only
+enough true true _ = omega only
+
+place : (shift carry : Bool) (d dest : Nat) (before after : List Byte) →
+    let p = List.length before in
+    let field = p + List.length (raw shift carry d) - 4 in
+    patch field (rel32 field dest) (before ++ (as_bytes (raw shift carry d) ++ after))
+        ≡ before ++ (linked shift carry d p dest ++ after)
+place shift carry d dest before after =
+    let p = List.length before in
+    let n = List.length (raw shift carry d) in
+    let j = site shift carry p in
+    let size = (sizes shift carry d p dest).0 in
+    let field : p + n - 4 ≡ j + 1 = omega only size in
+    let local : p + n - 4 ≡ p + (n - 4) =
+      omega only (enough shift carry d) in
+    ap (λ k. patch (p + n - 4) (rel32 k dest) (before ++ (as_bytes (raw shift carry d) ++ after))) field
+      ∙ ap (λ k. patch k (rel32 (j + 1) dest) (before ++ (as_bytes (raw shift carry d) ++ after))) local
+      ∙ patch_in before (as_bytes (raw shift carry d) ++ after) (n - 4) (rel32 (j + 1) dest)
+      ∙ ap (λ bytes. before ++ bytes) (inside shift carry d p dest after)
+
+module _ (m : Contents) (base a : Nat) (word : WasmVal) (saved : List WasmVal) where
+  abbrev mem : Bool → Contents
+  mem carry = cond carry (written m a (encode_wasm_val64 word)) m
+
+  commit : (carry : Bool) → a ≡ base + 8 * List.length (reverse saved) →
+      HasSlotVals m base (reverse saved) →
+      HasSlotVals (mem carry) base (reverse (cond carry [ word ] [] ++ saved))
+      × ((p : Nat) → (p < a) ⊎ (cond carry (a + 8) a ≤ p) → get (mem carry) p ≡ get m p)
+  commit false _ held = (held, λ _ _. refl)
+  commit true addr held =
+      (rw (reverse-append [ word ] saved)
+         (materialize m base a (reverse saved) word (encode_wasm_val64 word) addr refl held),
+       elsewhere m a (encode_wasm_val64 word))
+
+abbrev Good : Nat → Bool → X86MachineState → Nat → Nat → List WasmVal → WasmVal → X86MachineState → Type 0
+Good depth carry entry base a saved word final =
+    let end = cond carry (a + 8) a in
+    IsUserState64 final.regs × (get final.regs.gpr Gpr.rsi ≡ (end # 64))
+    × ((r : Gpr) → r ≢ Gpr.rax → r ≢ Gpr.rsi → get final.regs.gpr r ≡ get entry.regs.gpr r)
+    × HasSlotVals final.mem base (reverse (cond carry [ word ] [] ++ saved))
+    × ((p : Nat) → (p < a) ⊎ (end ≤ p) → get final.mem p ≡ get entry.mem p)
+    × SelectedEdge depth carry word saved
+
+pub shuffle : (depth target d : Nat) (shift carry : Bool) → d < 2 ^ 31 →
+    ShuffledEdge depth carry (cond shift d 0) target (raw shift carry d)
+shuffle depth target d shift carry short sb before after offsets entry bp base top saved word
+    bound near fits_target apart frame pos lo aligned hi held read =
+    let p = List.length before in
+    let dest = offsets target in
+    let j = site shift carry p in
+    let bytes = linked shift carry d p dest in
+    let image = before ++ (bytes ++ after) in
+    let (end, size) = sizes shift carry d p dest in
+    let addr = bp + cond shift d 0 in
+    let (slots, outside) = commit entry.mem base addr word saved carry pos held in
+    let here = place shift carry d dest before after in
+    let room : dest ≤ List.length image = rw here at fits_target in
+    rw here (prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip).
+      let C : Chain = record { cpu = cpu; sb = sb; image = image; stop = pc sb dest;
+          good = Good depth carry entry base addr saved word; valid = valid; fits = fits } in
+      let landed : toNat C.stop ≡ sb.code_base + dest =
+          small (omega only (room, valid.code_canonical, fits)) in
+      let span : Span C p (j + 5) bytes = record {
+          rest = after; seen = drop_in before (bytes ++ after);
+          sized = omega only (end, size);
+          room = omega only (end, size, length_append before (bytes ++ after), length_append bytes after);
+          outside = elim apart [
+             | inl earlier ↦ inl (omega only (landed, earlier))
+             | inr later ↦ inr (omega only (landed, end, later)) ] } in
+      (steps shift carry, rw same
+        (execute C shift carry p dest bp d top (encode_wasm_val64 word) entry.regs entry.mem
+          span (rw same at usr) (rw same at rip) frame short (omega only (bound, end)) near room refl
+          (omega only (lo, pos)) aligned hi read λ out user at_end kept.
+          (still_user out C.stop out.gpr out.flags refl user, at_end, kept, slots, outside,
+            selected depth carry word saved))))

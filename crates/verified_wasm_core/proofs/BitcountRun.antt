@@ -3,7 +3,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod BitcountRun {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.verified_wasm_core.crate.proofs.BitcountDecode use bytes, decode_count, filled, machine, need
 from Rattle.verified_wasm_core.crate.proofs.DivEnc {𝓁} use feed_suffix
 from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
@@ -83,7 +83,7 @@ zero64 Kind.Clz = refl
 zero64 Kind.Ctz = refl
 zero64 Kind.Popcnt = refl
 
-fetch_one : (cpu : CpuModel) (sb : SandboxRegions) (code : List Byte) (r : Regs) (m : Contents)
+pub fetch_one : {steps : Nat} (cpu : CpuModel) (sb : SandboxRegions) (code : List Byte) (r : Regs) (m : Contents)
     (here stop : Nat) (chunk rest : List Byte) (ins : Instr)
     (Q : X86MachineState → List MemoryAccess → Type 0) →
     sb.code_base + List.length code < 2 ^ 47 →
@@ -95,9 +95,9 @@ fetch_one : (cpu : CpuModel) (sb : SandboxRegions) (code : List Byte) (r : Regs)
     ProgWp sb code
       (dispatch ins (record { cpu = cpu; start = r })
         (record r { rip = Bits.ofNat 64 (sb.code_base + (here + List.length chunk)) })) m
-      (λ r' m' a1. ModelWp 0 cpu sb code (Bits.ofNat 64 (sb.code_base + stop))
+      (λ r' m' a1. ModelWp steps cpu sb code (Bits.ofNat 64 (sb.code_base + stop))
         (record { regs = r'; mem = m' }) (λ final a2. Q final (a1 ++ a2))) →
-    ModelWp 1 cpu sb code (Bits.ofNat 64 (sb.code_base + stop)) (record { regs = r; mem = m }) Q
+    ModelWp (suc steps) cpu sb code (Bits.ofNat 64 (sb.code_base + stop)) (record { regs = r; mem = m }) Q
 unfolding ModelWp fetch_decode_at_rip bits BitVec.add
 fetch_one cpu sb code r m here stop chunk rest ins Q low both positive at_here before inside fits at_rip next =
     let addr : Bits.toNat r.rip ≡ sb.code_base + here = ap Bits.toNat at_rip ∙ omega only (low, before, inside) in
@@ -146,7 +146,7 @@ execute wide op x cpu sb before after entry has valid fits user rip ax =
     let post = Done entry ip out in
     let next = λ (r : Regs) (m : Contents) (trace : List MemoryAccess).
       ModelWp 0 cpu sb image ip (record { regs = r; mem = m }) (λ final more. post final (trace ++ more)) in
-    fetch_one cpu sb image entry.regs entry.mem (List.length before) stop body after (machine wide op) post
+    fetch_one {steps = 0} cpu sb image entry.regs entry.mem (List.length before) stop body after (machine wide op) post
       (omega only (valid.code_canonical, fits)) (decode_count wide op cpu has) (filled wide op) (cut before (body ++ after))
       (omega only (filled wide op)) inside inside rip
       (writes wide op cpu entry.regs ip sb image entry.mem next

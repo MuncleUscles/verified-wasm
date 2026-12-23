@@ -1,0 +1,342 @@
+-- A flat stream of delimiters and decoded atoms reconstructs a frozen
+-- structured InstrSeq when its stack of pending else arms closes exactly.
+from Prim.Native.Nat use ℕ, ◌-◌
+from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, I32BinOp, I32RelOp, I32UnOp, I64BinOp, I64RelOp, I64UnOp, MemArg, MemWidth, ValType
+from X86.Init use Bool, List, Option, [], false, none, some, true, ◌++◌, ◌∷◌, ◌||◌
+use X86.Std.List
+from native.Bool use eqb, leb
+from std.Bool use cond
+from std.List use append-nil, foldr, map, map-append, reverse, reverse-append
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The scanner crosses each immediate exactly once, in wire order.
+abbrev pub Tracks : {A : Type 0} → (ℕ → A → ℕ → Type 0) → ℕ → List A → ℕ → Type 0
+Tracks one p [] q = p ≡ q
+Tracks one p (x ∷ xs) q = (mid : ℕ) × one p x mid × Tracks one mid xs q
+
+pub extend_track : {A : Type 0} (one : ℕ → A → ℕ → Type 0) (p m q : ℕ)
+    (xs : List A) (x : A) → Tracks one p xs m → one m x q → Tracks one p (xs ++ [ x ]) q
+extend_track one p m q [] x h a = (q, (rw h a), refl)
+extend_track one p m q (y ∷ ys) x h a =
+    let (b, first, tail) = h in
+    (b, first, extend_track one b m q ys x tail a)
+
+abbrev pub Event : Type 0
+Event = ℕ × BlockType × Instr
+
+-- An if without an else closes to an empty else sequence. After an
+-- else, save the completed then-body until the matching end arrives.
+pub data Region : Type 0 where
+    region_block : BlockType → Region
+    region_loop : BlockType → Region
+    waiting : BlockType → Region
+    alternate : BlockType → InstrSeq → Region
+
+pub record Tape : Type 0 where
+    pub path : List (Region × List Instr)
+    pub body : List Instr
+
+abbrev pub series : List Instr → InstrSeq
+series rev = foldr InstrSeq.scons InstrSeq.snil (reverse rev)
+
+abbrev pub close : Region → InstrSeq → Instr
+close (Region.region_block bt) body = Instr.block bt body
+close (Region.region_loop bt) body = Instr.loop bt body
+close (Region.waiting bt) body = Instr.if_else bt body InstrSeq.snil
+close (Region.alternate bt left) body = Instr.if_else bt left body
+
+abbrev pending : Region → Bool
+pending (Region.region_block _) = false
+pending (Region.region_loop _) = false
+pending (Region.waiting _) = true
+pending (Region.alternate _ _) = false
+
+abbrev pub flags : Tape → List Bool
+flags state = map (λ row. pending row.0) state.path
+
+abbrev reopen : Tape → Option Tape
+reopen state = elim state.path [
+    | (Region.waiting bt, outer) ∷ below ↦
+        some (record { path = (Region.alternate bt (series state.body), outer) ∷ below; body = [] })
+    | _ ↦ none
+]
+
+abbrev finish : Tape → Option Tape
+finish state = elim state.path [
+    | [] ↦ none
+    | (k, outer) ∷ below ↦ some (record { path = below; body = close k (series state.body) ∷ outer })
+]
+
+abbrev enter : Region → Tape → Option Tape
+enter k state = some (record { path = (k, state.body) ∷ state.path; body = [] })
+
+abbrev dispatch : {A : Type 0} → ℕ → A → A → A → A → A → A → A
+dispatch tag block loop branch alt end atom =
+    cond (eqb tag 2) block
+    (cond (eqb tag 3) loop
+    (cond (eqb tag 4) branch
+    (cond (eqb tag 5) alt
+    (cond (eqb tag 11) end atom))))
+
+abbrev pub step : Event → Tape → Option Tape
+step ev state =
+    dispatch ev.0 (enter (Region.region_block ev.1) state) (enter (Region.region_loop ev.1) state)
+      (enter (Region.waiting ev.1) state) (reopen state) (finish state)
+      (some (record state { body = ev.2 ∷ state.body }))
+
+abbrev events : Event → Option Tape → Option Tape
+events ev = elim [ none ↦ none | some s ↦ step ev s ]
+
+abbrev pub empty : Tape
+empty = record { path = []; body = [] }
+
+abbrev pub build : List Event → Option Tape
+build xs = foldr events (some empty) (reverse xs)
+
+abbrev frozen : Option Tape → Option InstrSeq
+frozen = elim [
+  | none ↦ none
+  | some s ↦ elim s.path [ [] ↦ some (series s.body) | _ ∷ _ ↦ none ]
+]
+
+abbrev pub complete : List Event → Option InstrSeq
+complete xs = frozen (build xs)
+
+abbrev branch_else : List Bool → Option (List Bool)
+branch_else (true ∷ rest) = some (false ∷ rest)
+branch_else (false ∷ _) = none
+branch_else [] = none
+
+abbrev branch_end : List Bool → Option (List Bool)
+branch_end (_ ∷ rest) = some rest
+branch_end [] = none
+
+abbrev pub marks : ℕ → List Bool → Option (List Bool)
+marks tag path =
+    dispatch tag (some (false ∷ path)) (some (false ∷ path))
+        (some (true ∷ path)) (branch_else path) (branch_end path) (some path)
+
+abbrev pub Shape : ℕ → List Bool → List Bool → Type 0
+Shape tag before after = marks tag (reverse before) ≡ some (reverse after)
+
+abbrev pub observed : Option Tape → Option (List Bool)
+observed = elim [ none ↦ none | some s ↦ some (flags s) ]
+
+commute : (path : List (Region × List Instr)) (body : List Instr) →
+    let s : Tape = record { path = path; body = body } in
+    observed (reopen s) ≡ branch_else (flags s)
+commute [] _ = refl
+commute ((Region.waiting bt, outer) ∷ tail) _ = refl
+commute ((Region.alternate bt left, outer) ∷ tail) _ = refl
+commute ((Region.region_block bt, outer) ∷ tail) _ = refl
+commute ((Region.region_loop bt, outer) ∷ tail) _ = refl
+
+leave : (path : List (Region × List Instr)) (body : List Instr) →
+    let s : Tape = record { path = path; body = body } in
+    observed (finish s) ≡ branch_end (flags s)
+leave [] _ = refl
+leave ((k, outer) ∷ tail) _ = refl
+
+-- By projecting the parser state we can validate delimiter structure
+-- with one bit per active block and allocate no tree at run time.
+pick : (b : Bool) (x y : Option Tape) (a c : Option (List Bool)) →
+    observed x ≡ a → observed y ≡ c → observed (cond b x y) ≡ cond b a c
+pick true _ _ _ _ left _ = left
+pick false _ _ _ _ _ right = right
+
+pub project_step : (e : Event) (s : Tape) → observed (step e s) ≡ marks e.0 (flags s)
+project_step e s =
+    pick (eqb e.0 2) _ _ _ _ refl
+    (pick (eqb e.0 3) _ _ _ _ refl
+    (pick (eqb e.0 4) _ _ _ _ refl
+    (pick (eqb e.0 5) _ _ _ _ (commute s.path s.body)
+    (pick (eqb e.0 11) _ _ _ _ (leave s.path s.body) refl))))
+
+pub append_event : (xs : List Event) (e : Event) →
+    build (xs ++ [ e ]) ≡ events e (build xs)
+append_event xs e = ap (foldr events (some empty)) (reverse-append xs [ e ])
+
+abbrev on_mark : ℕ → Option (List Bool) → Option (List Bool)
+on_mark op = elim [ none ↦ none | some path ↦ marks op path ]
+
+commute_event : (e : Event) (s : Option Tape) → observed (events e s) ≡ on_mark e.0 (observed s)
+commute_event e none = refl
+commute_event e (some s) = project_step e s
+
+pub balanced_snoc : (xs : List Event) (e : Event) (before after : List Bool) →
+    observed (build xs) ≡ some (reverse before) →
+    Shape e.0 before after →
+    observed (build (xs ++ [ e ])) ≡ some (reverse after)
+balanced_snoc xs e before after was accepted =
+    ap observed (append_event xs e)
+      ∙ commute_event e (build xs)
+      ∙ ap (on_mark e.0) was ∙ accepted
+
+accept : (p : List (Region × List Instr)) (xs : List Instr) →
+    let s : Tape = record { path = p; body = xs } in
+    flags s ≡ [] → (program : InstrSeq) × (frozen (some s) ≡ some program)
+accept [] xs _ = (series xs, refl)
+accept (x ∷ p) xs bad = absurd (cc only bad)
+
+extract : (s : Option Tape) → observed s ≡ some [] →
+    (program : InstrSeq) × (frozen s ≡ some program)
+extract none bad = absurd (cc only bad)
+extract (some s) eq = accept s.path s.body (cc only eq)
+
+pub balanced_program : (xs : List Event) → observed (build xs) ≡ some [] →
+    (program : InstrSeq) × (complete xs ≡ some program)
+balanced_program xs = extract (build xs)
+
+-- The proof runs over the wire decoder chosen by the client. A successful
+-- run extends any well-formed prefix of the same expression.
+abbrev pub Prefix : {A : Type 0} → (ℕ → A → ℕ → Type 0) → (A → Event)
+    → ℕ → ℕ → List A → List Bool → Type 0
+Prefix one view start next items active =
+    Tracks one start items next × (observed (build (map view items)) ≡ some (reverse active))
+
+abbrev pub Updates : {A : Type 0} → (ℕ → A → ℕ → Type 0) → (A → Event)
+    → ℕ → ℕ → List A → List Bool → List A → List Bool → Type 0
+Updates one view p q old before new after =
+    (start : ℕ) → Prefix one view start p old before → Prefix one view start q new after
+
+abbrev pub CompleteProgram : {A : Type 0} → (ℕ → A → ℕ → Type 0) → (A → Event)
+    → ℕ → ℕ → List A → InstrSeq → Type 0
+CompleteProgram one view p q items prog =
+    Tracks one p items q × (complete (map view items) ≡ some prog)
+
+pub continue_one : {A : Type 0} (one : ℕ → A → ℕ → Type 0) (view : A → Event)
+    (p q : ℕ) (old : List A) (before after : List Bool) (x : A) →
+    one p x q → Shape (view x).0 before after →
+    Updates one view p q old before (old ++ [ x ]) after
+continue_one one view p q old before after x row shape start prev =
+    (extend_track one start p q old x prev.0 row,
+      rw (map-append view old [ x ]) (balanced_snoc (map view old) (view x) before after prev.1 shape))
+
+pub completed : {A : Type 0} (one : ℕ → A → ℕ → Type 0) (view : A → Event)
+    (p q : ℕ) (items : List A) → Updates one view p q [] [] items [] →
+    (prog : InstrSeq) × CompleteProgram one view p q items prog
+completed one view p q items built =
+    let parsed = built p (refl, refl) in
+    let (program, same) = balanced_program (map view items) parsed.1 in
+    (program, (parsed.0, same))
+
+abbrev pub Continues : {A : Type 0} → (ℕ → A → ℕ → Type 0) → (A → ℕ)
+    → ℕ → ℕ → List A → List Bool → List A → List Bool → Type 0
+Continues {A = A} one code p q old before new after =
+    (view : A → Event) → ((t : A) → (view t).0 ≡ code t) → Updates one view p q old before new after
+
+-- The two contiguous opcode tables are indexed only at codes certified
+-- by ParsesWire. Structural end and else are separators consumed by
+-- StructuredCore.step, so their atom slot is never emitted.
+abbrev pub bare : ℕ → Instr
+bare op =
+    let rel : List Instr = [
+      Instr.i32_eqz,
+      Instr.i32_relop I32RelOp.eq,
+      Instr.i32_relop I32RelOp.ne,
+      Instr.i32_relop I32RelOp.lt_s,
+      Instr.i32_relop I32RelOp.lt_u,
+      Instr.i32_relop I32RelOp.gt_s,
+      Instr.i32_relop I32RelOp.gt_u,
+      Instr.i32_relop I32RelOp.le_s,
+      Instr.i32_relop I32RelOp.le_u,
+      Instr.i32_relop I32RelOp.ge_s,
+      Instr.i32_relop I32RelOp.ge_u,
+      Instr.i64_eqz,
+      Instr.i64_relop I64RelOp.eq,
+      Instr.i64_relop I64RelOp.ne,
+      Instr.i64_relop I64RelOp.lt_s,
+      Instr.i64_relop I64RelOp.lt_u,
+      Instr.i64_relop I64RelOp.gt_s,
+      Instr.i64_relop I64RelOp.gt_u,
+      Instr.i64_relop I64RelOp.le_s,
+      Instr.i64_relop I64RelOp.le_u,
+      Instr.i64_relop I64RelOp.ge_s,
+      Instr.i64_relop I64RelOp.ge_u
+    ] in
+    let alu : List Instr = [
+      Instr.i32_unop I32UnOp.clz,
+      Instr.i32_unop I32UnOp.ctz,
+      Instr.i32_unop I32UnOp.popcnt,
+      Instr.i32_binop I32BinOp.add,
+      Instr.i32_binop I32BinOp.sub,
+      Instr.i32_binop I32BinOp.mul,
+      Instr.i32_binop I32BinOp.div_s,
+      Instr.i32_binop I32BinOp.div_u,
+      Instr.i32_binop I32BinOp.rem_s,
+      Instr.i32_binop I32BinOp.rem_u,
+      Instr.i32_binop I32BinOp.and,
+      Instr.i32_binop I32BinOp.or,
+      Instr.i32_binop I32BinOp.xor,
+      Instr.i32_binop I32BinOp.shl,
+      Instr.i32_binop I32BinOp.shr_s,
+      Instr.i32_binop I32BinOp.shr_u,
+      Instr.i32_binop I32BinOp.rotl,
+      Instr.i32_binop I32BinOp.rotr,
+      Instr.i64_unop I64UnOp.clz,
+      Instr.i64_unop I64UnOp.ctz,
+      Instr.i64_unop I64UnOp.popcnt,
+      Instr.i64_binop I64BinOp.add,
+      Instr.i64_binop I64BinOp.sub,
+      Instr.i64_binop I64BinOp.mul,
+      Instr.i64_binop I64BinOp.div_s,
+      Instr.i64_binop I64BinOp.div_u,
+      Instr.i64_binop I64BinOp.rem_s,
+      Instr.i64_binop I64BinOp.rem_u,
+      Instr.i64_binop I64BinOp.and,
+      Instr.i64_binop I64BinOp.or,
+      Instr.i64_binop I64BinOp.xor,
+      Instr.i64_binop I64BinOp.shl,
+      Instr.i64_binop I64BinOp.shr_s,
+      Instr.i64_binop I64BinOp.shr_u,
+      Instr.i64_binop I64BinOp.rotl,
+      Instr.i64_binop I64BinOp.rotr
+    ] in
+    cond (eqb op 0) Instr.unreachable
+    (cond (eqb op 1) Instr.nop
+    (cond (eqb op 15) Instr.return_instr
+    (cond (eqb op 26) Instr.drop
+    (cond (eqb op 27) Instr.select
+    (cond (eqb op 167) Instr.i32_wrap_i64
+    (cond (eqb op 172) Instr.i64_extend_i32_s
+    (cond (eqb op 173) Instr.i64_extend_i32_u
+    (cond (leb op 90) (List.getD rel (op - 69) Instr.nop) (List.getD alu (op - 103) Instr.nop)))))))))
+
+abbrev pub indexed : ℕ → ℕ → Instr
+indexed op n =
+    cond (eqb op 12) (Instr.br n)
+    (cond (eqb op 13) (Instr.br_if n)
+    (cond (eqb op 16) (Instr.call n)
+    (cond (eqb op 32) (Instr.local_get n)
+    (cond (eqb op 33) (Instr.local_set n)
+    (cond (eqb op 34) (Instr.local_tee n)
+    (cond (eqb op 35) (Instr.global_get n) (Instr.global_set n)))))))
+
+abbrev pub slot : ℕ → MemArg → Instr
+slot op arg =
+    let slots : List Instr = [
+      Instr.mem_load ValType.i32 MemWidth.w32 arg,
+      Instr.mem_load ValType.i64 MemWidth.w64 arg,
+      Instr.nop,
+      Instr.nop,
+      Instr.mem_load ValType.i32 MemWidth.w8_s arg,
+      Instr.mem_load ValType.i32 MemWidth.w8_u arg,
+      Instr.mem_load ValType.i32 MemWidth.w16_s arg,
+      Instr.mem_load ValType.i32 MemWidth.w16_u arg,
+      Instr.mem_load ValType.i64 MemWidth.w8_s arg,
+      Instr.mem_load ValType.i64 MemWidth.w8_u arg,
+      Instr.mem_load ValType.i64 MemWidth.w16_s arg,
+      Instr.mem_load ValType.i64 MemWidth.w16_u arg,
+      Instr.mem_load ValType.i64 MemWidth.w32_s arg,
+      Instr.mem_load ValType.i64 MemWidth.w32_u arg,
+      Instr.mem_store ValType.i32 MemWidth.w32 arg,
+      Instr.mem_store ValType.i64 MemWidth.w64 arg,
+      Instr.nop,
+      Instr.nop,
+      Instr.mem_store ValType.i32 MemWidth.w8_u arg,
+      Instr.mem_store ValType.i32 MemWidth.w16_u arg,
+      Instr.mem_store ValType.i64 MemWidth.w8_u arg,
+      Instr.mem_store ValType.i64 MemWidth.w16_u arg,
+      Instr.mem_store ValType.i64 MemWidth.w32_u arg
+    ] in
+    List.getD slots (op - 40) Instr.nop

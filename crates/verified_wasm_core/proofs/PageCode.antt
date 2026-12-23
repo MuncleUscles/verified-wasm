@@ -1,0 +1,201 @@
+-- Complete bodies and the exact operand forms accepted by both decoders.
+from RattleGenerated.Prelude use ThisTarget
+mod PageCode {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌*◌, ◌<◌, ◌^◌
+from Rattle.verified_wasm_core.crate.proofs.DropStep {𝓁} use discard
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use reg_to
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use le32_bytes
+from Rattle.verified_wasm_core.crate.proofs.LocalAccess {𝓁} use back, offset
+from Rattle.verified_wasm_core.crate.proofs.X86EncFlow {𝓁} use word_roundtrip
+from VerifiedWasmJitProofs.X86EncoderProofs use
+    DecodesBoth, as_bytes, disp32_addr, vendor_pair_decode, x86_alu64, x86_jcc_rel32,
+    x86_jmp_rel32, x86_mov32, x86_mov64, x86_mov_imm32
+from VerifiedWasmSpec.Syntax use U64
+use X86.Base.Bits
+from X86.Base.Size use Size
+from X86.Init use List, Nat, [], refl, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use Parser-feed, bits
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Seg
+use X86.Std.BitVec
+from X86.Syntax.General use AluOp, Arithmetic, FlagEffect, Move, Shift, ShiftOp
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Cond, Ndd, Reg, RegMem, RegMemImm, RmwOperands, ShiftCount, TwoOperands
+from std.Path use ap, subst, ◌∙◌
+
+abbrev pub load : Gpr → Gpr → U64 → Instr
+load dst base d = Instr.move (Move.mov Size.b64
+    (TwoOperands.reg (Reg.low dst) (RegMemImm.mem (disp32_addr base Seg.ds d))))
+
+abbrev pub store : Gpr → Gpr → U64 → Instr
+store src base d = reg_to src Seg.ds base d
+
+abbrev pub inc_op : Instr
+inc_op = Instr.arithmetic (Arithmetic.alu AluOp.add Size.b64
+    (Ndd.inPlace (RmwOperands.reg (Reg.low Gpr.rsi) (RegMemImm.imm (8 # 64)))) FlagEffect.set)
+
+abbrev pub comparison : Instr
+comparison = Instr.arithmetic (Arithmetic.cmp Size.b64
+    (TwoOperands.reg (Reg.low Gpr.rdi) (RegMemImm.mem (disp32_addr Gpr.rbx Seg.ds (72 # 64)))))
+
+abbrev pub shift : ShiftOp → Gpr → Instr
+shift op r = Instr.shift (Shift.shift op Size.b64 (Ndd.inPlace (RegMem.reg (Reg.low r)))
+    (ShiftCount.imm (16 # 8)) FlagEffect.set)
+
+abbrev pub ptr : List Nat
+ptr = [ 0x48, 0x8B, 0x93, 0x38, 0x00, 0x00, 0x00 ]
+
+pub ptr_ok : DecodesBoth (as_bytes ptr) (load Gpr.rdx Gpr.rbx (56 # 64))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+ptr_ok = refl
+
+abbrev pub stack : List Nat
+stack = [ 0x48, 0x8B, 0x86, 0x00, 0x00, 0x00, 0x00 ]
+
+pub stack_ok : DecodesBoth (as_bytes stack) (load Gpr.rax Gpr.rsi (0 # 64))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+stack_ok = refl
+
+abbrev pub put : List Nat
+put = [ 0x48, 0x89, 0x86, 0x00, 0x00, 0x00, 0x00 ]
+
+pub put_ok : DecodesBoth (as_bytes put) (store Gpr.rax Gpr.rsi (0 # 64))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+put_ok = refl
+
+abbrev pub inc : List Nat
+inc = [ 0x48, 0x81, 0xC6, 0x08, 0x00, 0x00, 0x00 ]
+
+pub inc_ok : DecodesBoth (as_bytes inc) (inc_op)
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+inc_ok = refl
+
+abbrev pub pages : List Nat
+pages = [ 0x48, 0x8B, 0x83, 0x08, 0x00, 0x00, 0x00 ]
+
+pub pages_ok : DecodesBoth (as_bytes pages) (load Gpr.rax Gpr.rbx (8 # 64))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+pages_ok = refl
+
+abbrev pub right : List Nat
+right = [ 0x48, 0xC1, 0xE8, 0x10 ]
+
+pub right_ok : DecodesBoth (as_bytes right) (shift ShiftOp.shr Gpr.rax)
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+right_ok = refl
+
+abbrev pub delta : List Nat
+delta = [ 0x48, 0x8B, 0x8E, 0xF8, 0xFF, 0xFF, 0xFF ]
+
+pub delta_ok : DecodesBoth (as_bytes delta) (load Gpr.rcx Gpr.rsi back)
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+delta_ok = refl
+
+abbrev pub narrow : List Nat
+narrow = [ 0x89, 0xC9 ]
+
+pub narrow_ok : DecodesBoth (as_bytes narrow) (x86_mov32 Gpr.rcx Gpr.rcx)
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+narrow_ok = refl
+
+abbrev pub copy : List Nat
+copy = [ 0x48, 0x89, 0xC7 ]
+
+pub copy_ok : DecodesBoth (as_bytes copy) (x86_mov64 Gpr.rdi Gpr.rax)
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+copy_ok = refl
+
+abbrev pub add : List Nat
+add = [ 0x48, 0x01, 0xCF ]
+
+pub add_ok : DecodesBoth (as_bytes add) (x86_alu64 AluOp.add Gpr.rdi Gpr.rcx)
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+add_ok = refl
+
+abbrev pub limit : List Nat
+limit = [ 0x48, 0x3B, 0xBB, 0x48, 0x00, 0x00, 0x00 ]
+
+pub limit_ok : DecodesBoth (as_bytes limit) (comparison)
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+limit_ok = refl
+
+abbrev pub reject : List Nat
+reject = [ 0x0F, 0x87, 0x10, 0x00, 0x00, 0x00 ]
+
+pub reject_ok : DecodesBoth (as_bytes reject) (x86_jcc_rel32 Cond.above (16 # 64))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+reject_ok = refl
+
+abbrev pub left : List Nat
+left = [ 0x48, 0xC1, 0xE7, 0x10 ]
+
+pub left_ok : DecodesBoth (as_bytes left) (shift ShiftOp.shl Gpr.rdi)
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+left_ok = refl
+
+abbrev pub commit : List Nat
+commit = [ 0x48, 0x89, 0xBB, 0x08, 0x00, 0x00, 0x00 ]
+
+pub commit_ok : DecodesBoth (as_bytes commit) (store Gpr.rdi Gpr.rbx (8 # 64))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+commit_ok = refl
+
+abbrev pub skip : List Nat
+skip = [ 0xE9, 0x05, 0x00, 0x00, 0x00 ]
+
+pub skip_ok : DecodesBoth (as_bytes skip) (x86_jmp_rel32 (5 # 64))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+skip_ok = refl
+
+abbrev pub minus : List Nat
+minus = [ 0xB8, 0xFF, 0xFF, 0xFF, 0xFF ]
+
+pub minus_ok : DecodesBoth (as_bytes minus) (x86_mov_imm32 Gpr.rax (0xFFFFFFFF # 32))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+minus_ok = refl
+
+abbrev pub answer : List Nat
+answer = [ 0x48, 0x89, 0x86, 0xF8, 0xFF, 0xFF, 0xFF ]
+
+pub answer_ok : DecodesBoth (as_bytes answer) (store Gpr.rax Gpr.rsi back)
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+answer_ok = refl
+
+abbrev pub global_in : Nat → List Nat
+global_in i = [ 0x48, 0x8B, 0x82 ] ++ le32_bytes (8 * i)
+
+abbrev pub global_out : Nat → List Nat
+global_out i = [ 0x48, 0x89, 0x82 ] ++ le32_bytes (8 * i)
+
+-- LocalAccess proved the analogous signed displacement fact for RBP.
+-- Here the pointer to the mutable globals comes from the context via RDX.
+field : (i : Nat) → i < 2 ^ 28 →
+    Bits.sext 64 (Bits.ofBytes 32 (as_bytes (le32_bytes (8 * i)))) ≡ offset i
+unfolding bits Bits.sext BitVec.signExtend BitVec.ofInt BitVec.toInt
+field i small =
+    ap (Bits.sext 64) (word_roundtrip (8 * i)) ∙ BitVec.ext _ _ (grind_qf only small)
+
+pub global_in_ok : (i : Nat) → i < 2 ^ 28 →
+    DecodesBoth (as_bytes (global_in i)) (load Gpr.rax Gpr.rdx (offset i))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+global_in_ok i small =
+    subst (λ d. DecodesBoth (as_bytes (global_in i)) (load Gpr.rax Gpr.rdx d)) (field i small) refl
+
+pub global_out_ok : (i : Nat) → i < 2 ^ 28 →
+    DecodesBoth (as_bytes (global_out i)) (store Gpr.rax Gpr.rdx (offset i))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+global_out_ok i small =
+    subst (λ d. DecodesBoth (as_bytes (global_out i)) (store Gpr.rax Gpr.rdx d)) (field i small) refl
+
+abbrev pub get_code : Nat → List Nat
+get_code i = ptr ++ (global_in i ++ (put ++ inc))
+
+abbrev pub set_code : Nat → List Nat
+set_code i = discard ++ (stack ++ (ptr ++ global_out i))
+
+abbrev pub size_code : List Nat
+size_code = pages ++ (right ++ (put ++ inc))
+
+abbrev pub grow_code : List Nat
+grow_code = delta ++ narrow ++ pages ++ right ++ copy ++ add ++ limit ++ reject ++ left ++ commit ++ skip ++ minus ++ answer

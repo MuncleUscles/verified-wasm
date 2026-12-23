@@ -1,0 +1,201 @@
+-- PUSH shares the aligned physical store with CallMachine. POP and RET
+-- share one read in arbitrary code, generalizing the fixed-image RET
+-- reduction in verifier/nonvacuity/AddFuncWitness.antt.
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌≤◌, ◌<◌, ◌-◌, ◌^◌, ◌%◌
+from Rattle.verified_wasm_core.crate.proofs.CallMachine use accesses, check, push, pushed, replace_rsp
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use written
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use left_zero, right_zero, steps, shift_none, wrap_same
+from RattleX86Words.Proofs.Addresses use canonical_of_low, not-lassViolation_of_low
+from RattleX86Words.Proofs.Bits use bitwise_rules, same_bits
+from RattleX86Words.Proofs.Words use slice_lowest, zext_self
+from VerifiedWasmJitProofs.X86EncoderProofs use x86_push64, x86_pop64, x86_ret
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, IsUserState64, MemoryAccess, ProgWp, SandboxRegions, ValidSandbox,
+    flat_translate, loc_to_accesses, read_u64_mem, sandbox_allows_access
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌, ◌<ᵇ◌
+from X86.Base.Size use Size, Size32Up
+use X86.Base.Table
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use
+    List, Nat, [], addBits, eqBits, eqNat, min, modNat, true, false, inr, refl, ◌#◌,
+    ◌&&◌, ◌==◌, ◌++◌, ◌≡◌, ◌+◌ as add_bits, ◌|||◌, ◌<<<◌
+use X86.Insn.ExecUnit
+use X86.Insn.General.Branch as BranchSem
+use X86.Insn.General.StackInstr
+from X86.Insn.Instr use dispatch, exec
+use X86.Insn.ReadWrite
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Proofs.Basics use get_set_same, or_true
+use X86.Sem.Access
+use X86.Sem.Physical
+use X86.Sem.Registers
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+use X86.Sem.Stack
+from X86.State.Mode use Regs-in64BitMode, is64Bit
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.State.Translation use Access-isShadow, Access-isUser, AccessKind, Privilege, Translation
+use X86.Std.BitVec
+use X86.Std.List
+from std.Bool use and-false
+from std.List use append-nil
+from std.Path use ap, subst, ◌∙◌
+
+-- PUSH has no trailing branch. Erase CALL's continuation with the
+-- right identity of the free program monad.
+identity : {A : Type 0} (p : Prog A) → Prog.bind p Prog.ret ≡ p
+unfolding Prog.bind
+identity (Prog.ret a) = refl
+identity (Prog.exit x) = refl
+identity (Prog.ask q k) = ap (Prog.ask q) (λ i a. identity (k a) i)
+
+pub save : (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
+    (post : Regs → Contents → List MemoryAccess → Type 0) (slot : Nat) (src : Gpr) →
+    ValidSandbox sb → IsUserState64 r →
+    get r.gpr Gpr.rsp ≡ Bits.ofNat 64 (slot + 8) → slot % 8 ≡ 0 →
+    sb.scratch_base ≤ slot → slot + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    post (pushed r slot) (written m slot (get r.gpr src)) (accesses slot (get r.gpr src)) →
+    ProgWp sb code (dispatch (x86_push64 src) (record { cpu = cpu; start = start }) r) m post
+unfolding ProgWp steps StackInstr.run
+save sb code cpu start r m post slot src valid u sp aligned lo hi done =
+    let env : Sem.Env = record { cpu = cpu; start = start } in
+    let value = get r.gpr src in
+    rw (zext_self value)
+      (subst (λ p. ProgWp sb code p m post) (identity (Stack.pushValue value env r))
+        (push sb code env r m post slot value Prog.ret valid u sp aligned lo hi
+          (rw (append-nil (accesses slot value)) done)))
+
+abbrev pub reads : Nat → List MemoryAccess
+reads a = loc_to_accesses false (List.range' a 8)
+
+pub contained : (sb : SandboxRegions) (a k : Nat) →
+    sb.scratch_base ≤ a → a + k ≤ sb.scratch_base + sb.scratch_cap →
+    AllAccessesContained sb (loc_to_accesses false (List.range' a k))
+unfolding loc_to_accesses
+contained _ _ zero _ _ = tt
+contained sb a (suc n) lo hi =
+    (inr (lo, omega only hi), contained sb (suc a) n (omega only lo) (omega only hi))
+
+translate : (sb : SandboxRegions) (len : Nat) (la : U64) (addr : Nat) →
+    toNat la ≡ addr → sb.scratch_base ≤ addr → addr + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    flat_translate sb len la (record { kind = AccessKind.read; privilege = Privilege.user; width = Size32Up.b64 })
+      ≡ Translation.ok addr
+unfolding flat_translate sandbox_allows_access Access-isUser Access-isShadow
+translate sb len la addr here lo hi =
+    let inside : ((sb.scratch_base ≤ᵇ addr) && (addr <ᵇ sb.scratch_base + sb.scratch_cap)) ≡ true =
+      grind_qf only (lo, hi) in
+    rw (here, inside, or_true ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap)))
+
+pub up : (slot : Nat) → slot + 8 < 2 ^ 47 →
+    add_bits (Bits.ofNat 64 slot) (8 # 64) ≡ Bits.ofNat 64 (slot + 8)
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+up slot low = BitVec.ext _ _ (omega only low)
+
+assemble : (v : U64) → ((0 # 64) ||| (Bits.zext 64 v <<< 0)) ≡ v
+assemble v =
+    let zero_or : (0 # 64) ||| v ≡ v = same_bits _ _ λ _ _. simp bitwise_rules grind_qf in
+    ap (λ x. (0 # 64) ||| (x <<< 0)) (zext_self v)
+      ∙ ap (λ x. (0 # 64) ||| x) (shift_none v) ∙ zero_or
+
+read_word : (sb : SandboxRegions) (code : List Byte) (env : Sem.Env) (r : Regs) (m : Contents)
+    (post : Regs → Contents → List MemoryAccess → Type 0) (a : Nat) (v : U64)
+    (k : U64 × Regs → Prog (Unit {0} × Regs)) →
+    ValidSandbox sb → IsUserState64 r →
+    get r.gpr Gpr.rsp ≡ Bits.ofNat 64 a → a % 8 ≡ 0 →
+    sb.scratch_base ≤ a → a + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    read_u64_mem m a ≡ v →
+    ProgWp sb code (k (v, pushed r (a + 8))) m (λ r' m' acc. post r' m' (reads a ++ acc)) →
+    ProgWp sb code (Prog.bind (Stack.popValue 64 env r) k) m post
+unfolding ProgWp steps read_u64_mem
+    Physical.locate Physical.locateLines Physical.locateInPage Physical.translate
+    Physical.load Physical.loadPieces Physical.loadPiece Physical.mayRepeat Physical.split Physical.tears
+    Physical.tearing Physical.within Physical.Atomicity-isMove
+read_word sb code env r m post a v k valid u sp aligned lo hi value next =
+    let addr = Bits.ofNat 64 a in
+    let here : toNat addr ≡ a =
+      unfold BitVec.ofNat BitVec.toNat in omega only (hi, valid.scratch_canonical) in
+    let low : toNat addr + (8 - 1) < 2 ^ 47 = omega only (here, hi, valid.scratch_canonical) in
+    let first = canonical_of_low addr (omega only low) r in
+    let last = canonical_of_low (Segmentation.lastByte addr 8)
+      (unfold BitVec.add BitVec.ofNat BitVec.toNat in omega only low) r in
+    let off : Bits.zext 64 (Bits.slice (add_bits addr (0 # 64)) 0 64) ≡ addr =
+      ap (λ x. Bits.zext 64 (Bits.slice x 0 64)) (right_zero addr)
+        ∙ ap (Bits.zext 64) (slice_lowest addr 64) ∙ wrap_same addr in
+    let lass = not-lassViolation_of_low r addr 8 low
+      (record { kind = AccessKind.read; privilege = Privilege.user; width = Size32Up.b64 }) refl in
+    let unrestricted : Access.checksAlignment r ≡ false =
+      unfold Access.checksAlignment in rw (u.no_ac, and-false r.cr0.am) in
+    let page : (min 8 (4096 - toNat addr % 4096) == 8) ≡ true = grind_qf only (here, aligned) in
+    let line : (8 ≤ᵇ 64 - toNat addr % 64) ≡ true = grind_qf only (here, aligned) in
+    let whole : (a % 8 + 8 ≤ᵇ 8) ≡ true = grind_qf only aligned in
+    rw (u.long_mode, sp, off, u.no_ignores_tags, left_zero addr, wrap_same addr, first, last,
+        u.user_mode, u.long_mode, lass, unrestricted, page, line,
+        u.user_mode, u.long_mode, wrap_same addr, translate sb (List.length code) addr a here lo hi,
+        whole, value, assemble v, u.long_mode, sp, replace_rsp addr (add_bits addr (8 # 64)),
+        up a (omega only (hi, valid.scratch_canonical))) next
+
+abbrev pub restored : Regs → Nat → Gpr → U64 → Regs
+restored r a dst v = record r { gpr = set (pushed r (a + 8)).gpr dst v }
+
+pub restore : (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
+    (post : Regs → Contents → List MemoryAccess → Type 0) (a : Nat) (dst : Gpr) (v : U64) →
+    ValidSandbox sb → IsUserState64 r →
+    get r.gpr Gpr.rsp ≡ Bits.ofNat 64 a → a % 8 ≡ 0 →
+    sb.scratch_base ≤ a → a + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    read_u64_mem m a ≡ v → post (restored r a dst v) m (reads a) →
+    ProgWp sb code (dispatch (x86_pop64 dst) (record { cpu = cpu; start = start }) r) m post
+unfolding ProgWp steps StackInstr.run StackInstr.popInto
+restore sb code cpu start r m post a dst v valid u sp aligned lo hi value done =
+    let env : Sem.Env = record { cpu = cpu; start = start } in
+    read_word sb code env r m post a v
+      (λ x. ReadWrite.writeGpr Size.b64 dst x.0 env x.1) valid u sp aligned lo hi value
+      (rw (zext_self v, append-nil (reads a)) done)
+
+abbrev leave : U64 → Sem.Sem Unit
+leave dest = Sem.◌>>◌ (BranchSem.jumpTo Size.b64 dest) (Stack.moveStack (Bits.zext 64 (0 # 16)))
+
+-- RET consumes no argument bytes. It checks the destination, discards
+-- rewritten fetches and applies a zero adjustment after the pop.
+land : (sb : SandboxRegions) (code : List Byte) (env : Sem.Env) (r : Regs) (m : Contents)
+    (post : Regs → Contents → List MemoryAccess → Type 0) (a : Nat) (dest : U64) →
+    IsUserState64 r → toNat dest < 2 ^ 47 →
+    post (record (pushed r a) { rip = dest }) m [] →
+    ProgWp sb code (leave dest env (pushed r a)) m post
+unfolding ProgWp BranchSem.jumpTo Stack.jump Sem.◌>>=◌ Sem.regs Sem.lift Sem.pure Sem.ask
+    Sem.modifyRegs Access.fence Prog.bind Prog.request Stack.moveStack Stack.setStack Stack.stackBits
+    Registers.gpr Registers.setGpr Sem.usuallyIf Regs-in64BitMode is64Bit
+land sb code env r m post a dest u low done =
+    let addr = Bits.ofNat 64 a in
+    let user = still_user r r.rip (pushed r a).gpr r.flags refl u in
+    let arrived = still_user r dest (pushed r a).gpr r.flags refl u in
+    let z16 : Bits.zext 64 (0 # 16) ≡ 0 # 64 =
+      unfold Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat in refl in
+    let unchanged : set (pushed r a).gpr Gpr.rsp (add_bits addr (0 # 64)) ≡ (pushed r a).gpr =
+      rw (right_zero addr) (Table.ext _ _ λ _. unfold get set in grind_qf) in
+    rw (zext_self dest, check env (pushed r a) dest user low, arrived.long_mode,
+        get_set_same r.gpr Gpr.rsp addr, z16, replace_rsp addr (add_bits addr (0 # 64)), unchanged) done
+
+pub return_to : (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
+    (post : Regs → Contents → List MemoryAccess → Type 0) (a : Nat) (dest : U64) →
+    ValidSandbox sb → IsUserState64 r →
+    get r.gpr Gpr.rsp ≡ Bits.ofNat 64 a → a % 8 ≡ 0 →
+    sb.scratch_base ≤ a → a + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    read_u64_mem m a ≡ dest → toNat dest < 2 ^ 47 →
+    post (record (pushed r (a + 8)) { rip = dest }) m (reads a) →
+    ProgWp sb code (dispatch x86_ret (record { cpu = cpu; start = start }) r) m post
+unfolding ProgWp dispatch exec ExecUnit.Instr-unit ExecUnit.enter BranchSem.run BranchSem.popReturn
+    Sem.◌>>=◌ Sem.regs Sem.pure Prog.bind
+return_to sb code cpu start r m post a dest valid u sp aligned lo hi value low done =
+    let env : Sem.Env = record { cpu = cpu; start = start } in
+    rw u.no_shadow
+      (read_word sb code env r m post a dest (λ x. leave x.0 env x.1)
+        valid u sp aligned lo hi value
+        (land sb code env r m (λ r' m' acc. post r' m' (reads a ++ acc)) (a + 8) dest u low
+          (rw (append-nil (reads a)) done)))

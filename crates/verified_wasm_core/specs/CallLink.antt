@@ -1,0 +1,62 @@
+-- Sequential relocation model, including the complete intermediate image
+-- on failure. Cursor values are offsets of the first free byte.
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.types use reloc-CallPatch as Site
+from RattleGenerated.Prelude use Option as Cursor, None, Some
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.X86JitSpec use SandboxRegions, SimulatesChunkOnModel, X86MachineState, fetch_decode_at_rip
+from X86.Base.Address use Contents-write, Loc-place
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, List, Nat, Option, eqBits, eqNat, false, some, true, ◌#◌, ◌++◌, ◌&&◌, ◌==◌, ◌≡◌
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from native.Bool use leb, ltb
+from native.List use get_elem?
+from std.Bool use cond, not
+from std.List use foldr
+
+abbrev pub LinkedSpan :
+    List Nat → List Nat → List Site → Nat → List Nat → Cursor Nat → Type 0
+LinkedSpan before offsets sites first after result =
+    let step : (Site → (Nat → List Byte → Cursor Nat × List Byte) → Nat → List Byte → Cursor Nat × List Byte) =
+      λ site more low image.
+        let field = site.patch_pos in
+        let target = List.getD offsets site.callee_idx 0 in
+        let chosen = (ltb low field && ltb (field + 4) (2 ^ 31) && leb (field + 4) (List.length image) &&
+            ltb site.callee_idx (List.length offsets) && ltb target (List.length image) && not (target == (field - 1)) &&
+            (List.getD image (field - 1) (0 # 8) == (0xE8 # 8)) && ltb target (2 ^ 31)) in
+        let disp = Bits.toBytes (Bits.ofNat 32 (target + 2 ^ 32 - (field + 4))) in
+        cond chosen
+          (more (field + 4) (List.take field image ++ (disp ++ List.drop (field + 4) image)))
+          (None, image) in
+    let expected = foldr step (λ low image. (Some low, image)) sites first (as_bytes before) in
+    let view : (Cursor Nat × List Byte → Cursor Nat × List Byte × (CpuModel → SandboxRegions → Regs → Option (Instr × Nat))) =
+      λ p. (p.0, p.1, λ cpu sb r. fetch_decode_at_rip cpu sb p.1 r) in
+    view (result, as_bytes after) ≡ view expected
+
+-- Every site is reached in the final linked image. From user mode and a
+-- scratch-backed hardware stack slot, the CALL writes the precise return
+-- address, updates RIP and RSP, and preserves every other register.
+abbrev pub LinkedDirectCallsExecuteCalleeEntryOnX86Model :
+    List Nat → List Nat → List Site → List Nat → Bool → Type 0
+LinkedDirectCallsExecuteCalleeEntryOnX86Model before offsets sites after result =
+    ((cursor : Nat) × LinkedSpan before offsets sites 0 after (cond result (Some cursor) None))
+    × ((i : Nat) (site : Site) (sb : SandboxRegions) (entry : X86MachineState) (slot : Nat) →
+        result ≡ true → get_elem? sites i ≡ some site →
+        SimulatesChunkOnModel sb (as_bytes after)
+          (λ st. (st ≡ entry) × (st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + (site.patch_pos - 1)))
+            × (get st.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (slot + 8)) × (slot % 8 ≡ 0)
+            × (sb.scratch_base ≤ slot) × (slot + 8 ≤ sb.scratch_base + sb.scratch_cap))
+          (Bits.ofNat 64 (sb.code_base + List.getD offsets site.callee_idx 0))
+          (λ final.
+            let dest = List.getD offsets site.callee_idx 0 in
+            let ret = Bits.ofNat 64 (sb.code_base + (site.patch_pos + 4)) in
+            (get_elem? offsets site.callee_idx ≡ some dest)
+              × (final.regs ≡ record entry.regs {
+                  rip = Bits.ofNat 64 (sb.code_base + dest);
+                  gpr = set entry.regs.gpr Gpr.rsp (Bits.ofNat 64 slot) })
+              × (final.mem ≡ Contents-write entry.mem (Loc-place (List.range' slot 8) ret))))

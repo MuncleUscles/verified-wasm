@@ -18,3 +18,366 @@ pub fn read_byte(bytes: &[u8], pos: usize) -> Option<(u8, usize)>
     }
     None
 }
+
+// Syntax-only scalar decoding. Preserve the opcode and its typed
+// immediate until validation assigns stack heights and branch PCs.
+use crate::types::{DecodeErr, WasmOp, IntBinKind, IntUnKind, IntRelKind};
+use crate::block_type::{decode_blocktype, WasmBlockType};
+ghost { from VerifiedWasmLemmas.SignedImmediate use signed_stream };
+use crate::memarg::{WasmMemArg, decode_memarg};
+use crate::prefix::wire_u32;
+
+ghost { from Rattle.verified_wasm_core.specs.CoreSequence use DecodesToSpecInstrSeq, ParsesWire };
+ghost { from Rattle.verified_wasm_core.types use byte_cursor-WasmInstr as Token };
+ghost { from VerifiedWasmLemmas.StructuredCore use Shape, Continues, complete, bare, slot, indexed };
+
+#[derive(Clone, Copy)]
+pub struct WasmInstr {
+    pub opcode: u8,
+    pub next: usize,
+    pub field: CoreField,
+}
+
+#[derive(Clone, Copy)]
+pub enum CoreField {
+    Plain,
+    Header(WasmBlockType),
+    Index(u32),
+    Mem(WasmMemArg),
+    Reserved,
+    Word(i32),
+    Double(i64),
+}
+
+/// Decode a wire token at a known byte. The end of the input slice
+/// bounds every LEB. Alignment restrictions are checked with memory
+/// presence in the ordinary validator, after this syntactic parse.
+#[inline]
+pub fn core_wire(bytes: &[u8], pos: usize) -> Option<WasmInstr>
+    requires { pos < length bytes.now }
+    ensures read { (tok : Token) → result ≡ Some tok → ParsesWire signed_stream bytes.now pos tok tok.next }
+    ensures cursor { (tok : Token) → result ≡ Some tok → (pos < tok.next) × (tok.next ≤ length bytes.now) }
+{
+    let op = bytes[pos];
+    let start = pos + 1;
+    if op == 0x0C || op == 0x0D || op == 0x10 || (op >= 0x20 && op <= 0x24) {
+        let v = match wire_u32(bytes, start, bytes.len()) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        return Some(WasmInstr { opcode: op, next: v.1, field: CoreField::Index(v.0) });
+    }
+    if op <= 1 || op == 5 || op == 11 || op == 15 || op == 26 || op == 27
+        || (op >= 0x45 && op <= 0x5A) || (op >= 0x67 && op <= 0x8A)
+        || op == 0xA7 || op == 0xAC || op == 0xAD {
+        return Some(WasmInstr { opcode: op, next: start, field: CoreField::Plain });
+    }
+    if op == 0x41 {
+        let v = match crate::signed_leb::decode_s32_leb(bytes, start) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        return Some(WasmInstr { opcode: op, next: v.1, field: CoreField::Word(v.0) });
+    }
+    if op == 0x42 {
+        let v = match crate::decoder::decode_s64_leb(bytes, start) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        if v.1 <= pos || v.1 > bytes.len() { return None; }
+        return Some(WasmInstr { opcode: op, next: v.1, field: CoreField::Double(v.0) });
+    }
+    if op >= 2 && op <= 4 {
+        let v = match decode_blocktype(bytes, start) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        return Some(WasmInstr { opcode: op, next: v.1, field: CoreField::Header(v.0) });
+    }
+    if op == 0x28 || op == 0x29 || (op >= 0x2C && op <= 0x37) || (op >= 0x3A && op <= 0x3E) {
+        let v = match decode_memarg(bytes, start, 4294967295) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        return Some(WasmInstr { opcode: op, next: v.1, field: CoreField::Mem(v.0) });
+    }
+    if op == 0x3F || op == 0x40 {
+        if start == bytes.len() || bytes[start] != 0 { return None; }
+        return Some(WasmInstr { opcode: op, next: start + 1, field: CoreField::Reserved });
+    }
+    None
+}
+
+// Exactly the pending then-arm of an if can consume an else. No
+// instruction is allowed to close the implicit outer function label.
+#[inline]
+fn nest_core(op: u8, stack: &mut Vec<bool>) -> bool
+    ensures { result ≡ true → Shape op stack.old stack.new }
+{
+    if op == 2 || op == 3 {
+        stack.push(false);
+        return true;
+    }
+    if op == 4 {
+        stack.push(true);
+        return true;
+    }
+    if op == 5 {
+        match stack.pop() {
+            Some(true) => {
+                stack.push(false);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    if op == 11 {
+        match stack.pop() {
+            Some(_) => return true,
+            None => return false,
+        }
+    }
+    true
+}
+
+// One checked transition, including delimiter handling and the
+// exact immediate field, extends the vector in wire order.
+#[inline]
+fn core_step(bytes: &[u8], pos: usize, out: &mut Vec<WasmInstr>, stack: &mut Vec<bool>) -> Option<usize>
+    requires { pos ≤ length bytes.now }
+    ensures appends { (n : ℕ) → result ≡ Some n → Continues (ParsesWire signed_stream bytes.now) (λ t. t.opcode) pos n out.old stack.old out.new stack.new }
+    ensures limit { (n : ℕ) → result ≡ Some n → n ≤ length bytes.now }
+{
+    if pos == bytes.len() { return Some(pos); }
+    let tok = match core_wire(bytes, pos) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    if !nest_core(tok.opcode, stack) { return None; }
+    out.push(tok);
+    Some(tok.next)
+}
+
+// A short tail-recursive walk inside a leaf. The caller limits this
+// to 32 transitions even on a backend without tail-call elimination.
+fn core_strip(bytes: &[u8], pos: usize, fuel: usize, out: &mut Vec<WasmInstr>, stack: &mut Vec<bool>) -> Option<usize>
+    requires { pos ≤ length bytes.now }
+    ensures appends { (n : ℕ) → result ≡ Some n → Continues (ParsesWire signed_stream bytes.now) (λ t. t.opcode) pos n out.old stack.old out.new stack.new }
+    ensures limit { (n : ℕ) → result ≡ Some n → n ≤ length bytes.now }
+{
+    if pos == bytes.len() || fuel == 0 { return Some(pos); }
+    let mid = match core_step(bytes, pos, out, stack) {
+        Some(n) => n,
+        None => return None,
+    };
+    core_strip(bytes, mid, fuel - 1, out, stack)
+}
+
+// Split the byte budget exactly. One transition consumes at least
+// one byte, so this still covers all possible single-byte streams.
+fn core_run(bytes: &[u8], pos: usize, fuel: usize, out: &mut Vec<WasmInstr>, stack: &mut Vec<bool>) -> Option<usize>
+    requires { pos ≤ length bytes.now }
+    ensures appends { (n : ℕ) → result ≡ Some n → Continues (ParsesWire signed_stream bytes.now) (λ t. t.opcode) pos n out.old stack.old out.new stack.new }
+    ensures limit { (n : ℕ) → result ≡ Some n → n ≤ length bytes.now }
+{
+    if pos == bytes.len() || fuel == 0 { return Some(pos); }
+    if fuel <= 32 { return core_strip(bytes, pos, fuel, out, stack); }
+    let left = fuel / 2;
+    let mid = match core_run(bytes, pos, left, out, stack) {
+        Some(n) => n,
+        None => return None,
+    };
+    core_run(bytes, mid, fuel - left, out, stack)
+}
+
+// Reserve from the actual bounded input, never a guest count. Long
+// or invalid expressions can only request a bounded initial buffer.
+fn token_storage(span: usize) -> Vec<WasmInstr>
+    ensures { result ≡ [] }
+{
+    let hint = if span < 1024 { span } else { 1024 };
+    Vec::with_capacity(hint)
+}
+
+/// One complete function expression, including its final end byte.
+/// The intermediate vector stores explicit nested delimiters. Its outer
+/// function end is implicit at the returned cursor. Splitting the work
+/// budget keeps recursion logarithmic even for deeply nested blocks.
+pub fn decode_instr_seq(bytes: &[u8], pos: usize, end: usize) -> Option<(Vec<WasmInstr>, usize)>
+    requires { (pos ≤ end) × (end ≤ length bytes.now) }
+    ensures { DecodesToSpecInstrSeq signed_stream complete bare indexed slot bytes.now pos end result }
+{
+    if pos == end { return None; }
+    let stop = end - 1;
+    if bytes[stop] != 11 { return None; }
+    let mut out = token_storage(stop - pos);
+    let mut stack = Vec::new();
+    let next = match core_run(&bytes[0..stop], pos, stop - pos, &mut out, &mut stack) {
+        Some(n) => n,
+        None => return None,
+    };
+    if next != stop || !stack.is_empty() { return None; }
+    Some((out, end))
+}
+
+// A successful scan has just the implicit end after its explicit
+// tokens. A failed scan has no tokens and follows the old byte path.
+#[inline]
+pub fn tail_wire(bytes: &[u8], end: usize, pos: usize) -> Result<WasmInstr, DecodeErr> {
+    if end == 0 {
+        let (op, next) = crate::leb128::read_u8(bytes, pos)?;
+        return Ok(WasmInstr { opcode: op, next, field: CoreField::Plain });
+    }
+    Ok(WasmInstr { opcode: 11, next: end, field: CoreField::Plain })
+}
+
+#[inline]
+pub fn core_index(bytes: &[u8], pos: usize, field: CoreField) -> Result<(u32, usize), DecodeErr> {
+    if let CoreField::Index(i) = field { return Ok((i, pos)); }
+    crate::leb128::decode_u32_leb128(bytes, pos)
+}
+
+#[inline]
+pub fn core_constant(bytes: &[u8], pos: usize, op: u8, field: CoreField) -> Result<(WasmOp, usize), DecodeErr> {
+    if op == 0x41 {
+        let (x, next) = match field {
+            CoreField::Word(x) => (x, pos),
+            _ => crate::decoder::decode_i32_immediate(bytes, pos)?,
+        };
+        return Ok((WasmOp::I32Const(x.cast_unsigned()), next));
+    }
+    let (x, next) = match field {
+        CoreField::Double(x) => (x, pos),
+        _ => crate::decoder::decode_s64_leb128(bytes, pos)?,
+    };
+    Ok((WasmOp::I64Const(x.cast_unsigned()), next))
+}
+
+#[inline]
+pub fn core_zero(bytes: &[u8], pos: usize, field: CoreField) -> Result<usize, DecodeErr> {
+    if let CoreField::Reserved = field { return Ok(pos); }
+    let (mem, next) = crate::leb128::read_u8(bytes, pos)?;
+    if mem != 0 { return Err(DecodeErr::UnknownIndex); }
+    Ok(next)
+}
+
+#[inline]
+pub fn core_memarg(bytes: &[u8], pos: usize, limit: u32, has_mem: bool, field: CoreField)
+    -> Result<(u32, u32, usize), DecodeErr> {
+    if let CoreField::Mem(arg) = field {
+        if !has_mem { return Err(DecodeErr::UnknownIndex); }
+        if arg.align > limit { return Err(DecodeErr::AlignmentInvalid); }
+        return Ok((arg.align, arg.offset, pos));
+    }
+    crate::validator::decode_checked_memarg(bytes, pos, limit, has_mem)
+}
+
+// Both the full-core token consumer and the diagnostic reader use
+// exactly this mapping for integer operations without immediates.
+#[inline]
+pub fn plain_alu(op_byte: u8) -> Option<WasmOp> {
+    match op_byte {
+        0x45 => {
+            Some(WasmOp::I32Eqz)
+        }
+        0x46..=0x4F => {
+            let kind = match op_byte {
+                0x46 => IntRelKind::Eq,
+                0x47 => IntRelKind::Ne,
+                0x48 => IntRelKind::LtS,
+                0x49 => IntRelKind::LtU,
+                0x4A => IntRelKind::GtS,
+                0x4B => IntRelKind::GtU,
+                0x4C => IntRelKind::LeS,
+                0x4D => IntRelKind::LeU,
+                0x4E => IntRelKind::GeS,
+                _ => IntRelKind::GeU,
+            };
+            Some(WasmOp::I32Rel(kind))
+        }
+        0x50 => {
+            Some(WasmOp::I64Eqz)
+        }
+        0x51..=0x5A => {
+            let kind = match op_byte {
+                0x51 => IntRelKind::Eq,
+                0x52 => IntRelKind::Ne,
+                0x53 => IntRelKind::LtS,
+                0x54 => IntRelKind::LtU,
+                0x55 => IntRelKind::GtS,
+                0x56 => IntRelKind::GtU,
+                0x57 => IntRelKind::LeS,
+                0x58 => IntRelKind::LeU,
+                0x59 => IntRelKind::GeS,
+                _ => IntRelKind::GeU,
+            };
+            Some(WasmOp::I64Rel(kind))
+        }
+        0x67..=0x69 => {
+            let kind = match op_byte {
+                0x67 => IntUnKind::Clz,
+                0x68 => IntUnKind::Ctz,
+                _ => IntUnKind::Popcnt,
+            };
+            Some(WasmOp::I32Un(kind))
+        }
+        0x6A..=0x78 => {
+            let kind = match op_byte {
+                0x6A => IntBinKind::Add,
+                0x6B => IntBinKind::Sub,
+                0x6C => IntBinKind::Mul,
+                0x6D => IntBinKind::DivS,
+                0x6E => IntBinKind::DivU,
+                0x6F => IntBinKind::RemS,
+                0x70 => IntBinKind::RemU,
+                0x71 => IntBinKind::And,
+                0x72 => IntBinKind::Or,
+                0x73 => IntBinKind::Xor,
+                0x74 => IntBinKind::Shl,
+                0x75 => IntBinKind::ShrS,
+                0x76 => IntBinKind::ShrU,
+                0x77 => IntBinKind::Rotl,
+                _ => IntBinKind::Rotr,
+            };
+            Some(WasmOp::I32Bin(kind))
+        }
+        0x79..=0x7B => {
+            let kind = match op_byte {
+                0x79 => IntUnKind::Clz,
+                0x7A => IntUnKind::Ctz,
+                _ => IntUnKind::Popcnt,
+            };
+            Some(WasmOp::I64Un(kind))
+        }
+        0x7C..=0x8A => {
+            let kind = match op_byte {
+                0x7C => IntBinKind::Add,
+                0x7D => IntBinKind::Sub,
+                0x7E => IntBinKind::Mul,
+                0x7F => IntBinKind::DivS,
+                0x80 => IntBinKind::DivU,
+                0x81 => IntBinKind::RemS,
+                0x82 => IntBinKind::RemU,
+                0x83 => IntBinKind::And,
+                0x84 => IntBinKind::Or,
+                0x85 => IntBinKind::Xor,
+                0x86 => IntBinKind::Shl,
+                0x87 => IntBinKind::ShrS,
+                0x88 => IntBinKind::ShrU,
+                0x89 => IntBinKind::Rotl,
+                _ => IntBinKind::Rotr,
+            };
+            Some(WasmOp::I64Bin(kind))
+        }
+        0xA7 => {
+            Some(WasmOp::I32WrapI64)
+        }
+        0xAC => {
+            Some(WasmOp::I64ExtendI32S)
+        }
+        0xAD => {
+            Some(WasmOp::I64ExtendI32U)
+        }
+        _ => None,
+    }
+}

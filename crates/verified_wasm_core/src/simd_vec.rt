@@ -1,5 +1,6 @@
 //! The values and the decoded instructions of fixed-width SIMD.
 use crate::state::low32;
+use crate::word_convert::{FloatCast, convert};
 
 /// A decoded SIMD instruction. It costs one fuel unit, except for `Half`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,6 +137,10 @@ pub fn to_signed_words(v: Vec128) -> [i32; 4] {
     [x[0].cast_signed(), x[1].cast_signed(), x[2].cast_signed(), x[3].cast_signed()]
 }
 
+pub fn from_signed_words(x: [i32; 4]) -> Vec128 {
+    from_words([x[0].cast_unsigned(), x[1].cast_unsigned(), x[2].cast_unsigned(), x[3].cast_unsigned()])
+}
+
 pub fn from_longs(x: [u64; 2]) -> Vec128 {
     Vec128 { lo: x[0], hi: x[1] }
 }
@@ -215,6 +220,31 @@ fn load(mem: &[u8], kind: u8, base: u32, offset: u32) -> Result<Vec128, TrapCode
     }
 }
 
+// The non-trapping scalar conversions already implement IEEE rounding
+// and the deterministic NaN policy. Use only the low pair when widening.
+fn cast_lanes(op: u16, v: Vec128) -> Result<Vec128, TrapCode> {
+    let [a, b, c, d] = to_words(v);
+    if op == 94 || op == 252 || op == 253 {
+        let kind = if op == 94 { FloatCast::Resize(false) }
+            else { FloatCast::Truncate { from64: true, to64: false, signed: op == 252, sat: true } };
+        return Ok(from_words([low32(convert(kind, v.lo)?), low32(convert(kind, v.hi)?), 0, 0]));
+    }
+    if op == 95 || op == 254 || op == 255 {
+        let kind = if op == 95 { FloatCast::Resize(true) }
+            else { FloatCast::FromInt { from64: false, to64: true, signed: op == 254 } };
+        return Ok(from_longs([convert(kind, a as u64)?, convert(kind, b as u64)?]));
+    }
+    let kind = if op == 249 {
+        FloatCast::Truncate { from64: false, to64: false, signed: false, sat: true }
+    } else {
+        FloatCast::FromInt { from64: false, to64: false, signed: op == 250 }
+    };
+    Ok(from_words([
+        low32(convert(kind, a as u64)?), low32(convert(kind, b as u64)?),
+        low32(convert(kind, c as u64)?), low32(convert(kind, d as u64)?)
+    ]))
+}
+
 /// An instruction with neither a memory access nor a 16-byte immediate.
 fn step_plain(vstack: &mut Vec<u64>, floor: usize, op: u16, index: u8) -> Result<(), TrapCode> {
     let zero = Vec128 { lo: 0, hi: 0 };
@@ -255,8 +285,9 @@ fn step_plain(vstack: &mut Vec<u64>, floor: usize, op: u16, index: u8) -> Result
                 None => shift(op, v, count),
             }
         }
+        94 | 95 | 249..=255 => cast_lanes(op, pop_vec(vstack, floor)?)?,
         77 | 96..=98 | 103..=106 | 116 | 117 | 122 | 124..=129 | 135..=138 | 148 | 160 | 161 | 167..=170
-        | 94 | 95 | 192 | 193 | 199..=202 | 224..=227 | 236..=239 | 248..=255 => {
+        | 192 | 193 | 199..=202 | 224..=227 | 236..=239 | 248 => {
             let v = pop_vec(vstack, floor)?;
             match simd_proved(op, index, v, v, 0) {
                 Some(r) => r,

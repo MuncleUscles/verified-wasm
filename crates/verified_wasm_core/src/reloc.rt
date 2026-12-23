@@ -1,5 +1,8 @@
 //! Write a 32-bit displacement relative to the end of its instruction.
 //! The caller may reserve a nonzero field and patch it repeatedly.
+use crate::jit_divrem::TrapReloc;
+use crate::jit_fuel::emit_fuel_tick;
+
 ghost { from Rattle.verified_wasm_core.specs.Reloc use PatchedBranchExecutesToTargetOnX86Model };
 
 #[total]
@@ -24,4 +27,366 @@ pub fn patch_rel32(code: &mut [u8], patch_pos: usize, target_pos: usize) -> bool
     code[patch_pos + 2] = bytes[2];
     code[patch_pos + 3] = bytes[3];
     true
+}
+
+ghost { from Rattle.verified_wasm_core.specs.CallLink use LinkedSpan, LinkedDirectCallsExecuteCalleeEntryOnX86Model };
+
+/// The first byte of a rel32 field, and a slot in the internal entry table.
+#[derive(Clone, Copy)]
+pub struct CallPatch {
+    pub patch_pos: usize,
+    pub callee_idx: usize,
+}
+
+// Require the whole instruction to follow earlier fields. CALL at its own
+// destination is not an entry transfer in the stop-at-RIP execution model.
+fn patch_call(code: &mut [u8], offsets: &[usize], site: CallPatch, low: usize) -> Option<usize>
+    ensures { LinkedSpan code.old offsets.now [ site ] low code.new result }
+{
+    let field = site.patch_pos;
+    if field <= low {
+        return None;
+    }
+    if field > 2147483643 {
+        return None;
+    }
+    let next = field + 4;
+    if next > code.len() {
+        return None;
+    }
+    let index = site.callee_idx;
+    if index >= offsets.len() {
+        return None;
+    }
+    let target = offsets[index];
+    if target >= code.len() {
+        return None;
+    }
+    let pc = field - 1;
+    if target == pc {
+        return None;
+    }
+    let opcode = code[pc];
+    if opcode != 232 {
+        return None;
+    }
+    if !patch_rel32(code, field, target) {
+        return None;
+    }
+    Some(next)
+}
+
+// One pass in emission order, logarithmic recursion depth. Each half
+// hands the next half its first free byte. A failure stops immediately.
+fn link_span(code: &mut [u8], offsets: &[usize], sites: &[CallPatch], low: usize) -> Option<usize>
+    ensures { LinkedSpan code.old offsets.now sites.now low code.new result }
+{
+    let count = sites.len();
+    if count == 0 {
+        return Some(low);
+    }
+    if count == 1 {
+        return patch_call(code, offsets, sites[0], low);
+    }
+    let cut = count / 2;
+    let Some(mid) = link_span(code, offsets, &sites[0..cut], low) else {
+        return None;
+    };
+    link_span(code, offsets, &sites[cut..], mid)
+}
+
+/// Resolve both internal calls and entry trampolines. On failure the
+/// compiler discards the buffer, including any earlier successful patches.
+pub fn link_direct_calls(code: &mut [u8], func_offsets: &[usize], call_sites: &[CallPatch]) -> bool
+    ensures { LinkedDirectCallsExecuteCalleeEntryOnX86Model code.old func_offsets.now call_sites.now code.new result }
+{
+    let Some(_) = link_span(code, func_offsets, call_sites, 0) else {
+        return false;
+    };
+    true
+}
+
+#[derive(Clone, Copy)]
+pub struct PcReloc {
+    pub patch_pos: usize,
+    pub target_pc: usize,
+}
+
+/// Flat control flow uses op indices until the final per-function link.
+/// All guest operands at these edges are already in the scratch frame.
+pub struct JitFuncState {
+    pub code: Vec<u8>,
+    pub traps: Vec<TrapReloc>,
+    pub pcs: Vec<PcReloc>,
+    pub target_pc: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JitCtrlKind { Block, Loop, If, Else, End }
+
+ghost { from Rattle.verified_wasm_core.specs.CtrlFrame use SimulatesCtrlFrameChunkOnX86Model };
+
+/// Label arity controls the source frame rule. It has no byte cost:
+/// validation already places a fallthrough result on the saved prefix.
+/// Loop labels take zero operands even when the loop returns a value.
+#[total]
+pub fn lower_ctrl_frame(st: &mut JitFuncState, kind: JitCtrlKind, arity: u32)
+    ensures {
+        SimulatesCtrlFrameChunkOnX86Model kind arity (drop (length st.old.code) st.new.code) st.old st.new
+    }
+{
+    match kind {
+        JitCtrlKind::Block => {
+            emit_fuel_tick(&mut st.code, &mut st.traps);
+            return;
+        }
+        JitCtrlKind::Loop => {
+            emit_fuel_tick(&mut st.code, &mut st.traps);
+            return;
+        }
+        JitCtrlKind::If => {
+            emit_fuel_tick(&mut st.code, &mut st.traps);
+            // sub rsi,8 / mov eax,[rsi+0] / test eax,eax / je false_pc
+            st.code.extend_from_bytes(&[0x48, 0x81, 0xEE, 8, 0, 0, 0,
+                0x8B, 0x86, 0, 0, 0, 0, 0x85, 0xC0, 0x0F, 0x84]);
+            st.pcs.push(PcReloc { patch_pos: st.code.len(), target_pc: st.target_pc });
+            st.code.extend_from_bytes(&[0, 0, 0, 0]);
+            return;
+        }
+        JitCtrlKind::Else => {
+            // Transfer from the completed then-arm to its continuation.
+            st.code.extend_from_bytes(&[0xE9]);
+            st.pcs.push(PcReloc { patch_pos: st.code.len(), target_pc: st.target_pc });
+            st.code.extend_from_bytes(&[0, 0, 0, 0]);
+            return;
+        }
+        JitCtrlKind::End => { return; }
+    }
+}
+
+use crate::label_arity::Instruction;
+use crate::types::{DecodeErr, VerifiedFunc, WasmOp};
+use crate::jit::emit_reset_vstack;
+use crate::vstack::emit_vpush_rax;
+use crate::x86_enc::{Reg, emit_sub64_imm32, emit_load32_disp32, emit_jmp_rel32_placeholder};
+use crate::x86_ops::emit_load64_disp32;
+
+#[derive(Clone, Copy)]
+pub struct Destination {
+    pc: usize,
+    base: u32,
+    arity: u8,
+}
+
+// The implicit function label jumps to the existing normal return.
+// Other arms restore the saved physical stack height. Copy the result
+// before rewinding RSI so overlapping source and target slots work.
+fn emit_destination(
+    func: &VerifiedFunc, labels: &[Destination], depth: u32, origin: usize,
+    code: &mut Vec<u8>, pcs: &mut Vec<PcReloc>
+) -> bool {
+    if origin > 0x7FFF_0000 || code.len() > 0x7FFF_0000 - origin { return false; }
+    let i = depth as usize;
+    if i > labels.len() { return false; }
+    let mut target = func.ops.len();
+    if i < labels.len() {
+        let dst = labels[labels.len() - 1 - i];
+        if dst.arity > 1 || dst.base > 0x007F_FFFF { return false; }
+        if dst.arity == 1 { emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8); }
+        emit_reset_vstack(code, func.total_locals, dst.base);
+        if dst.arity == 1 { emit_vpush_rax(code, dst.base); }
+        target = dst.pc;
+    }
+    let field = emit_jmp_rel32_placeholder(code);
+    if field > 0x7FFF_FFFF - origin { return false; }
+    pcs.push(PcReloc { patch_pos: origin + field, target_pc: target });
+    true
+}
+
+// Each distinct depth gets one restoration adapter, shared across all
+// its slots including the default. Adapter relocations are expressed in
+// final code coordinates. An error aborts compilation of the whole image.
+fn emit_switch(
+    func: &VerifiedFunc, labels: &[Destination], arms: &[u32], default_lbl: u32,
+    code: &mut Vec<u8>, pcs: &mut Vec<PcReloc>
+) -> bool {
+    if arms.len() > 268435451 || code.len() > 0x7FFF_0000 { return false; }
+    emit_sub64_imm32(code, Reg::Rsi, 8);
+    emit_load32_disp32(code, Reg::Rcx, Reg::Rsi, 0);
+    let origin = code.len() + 32 + 8 * arms.len();
+    if origin > 0x7FFF_0000 { return false; }
+    let mut offsets: Vec<usize> = Vec::new();
+    let mut stubs: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i <= arms.len() {
+        let d = if i < arms.len() { arms[i] } else { default_lbl };
+        let index = d as usize;
+        if index > labels.len() { return false; }
+        while offsets.len() <= index { offsets.push(0); }
+        if offsets[index] == 0 {
+            offsets[index] = origin + stubs.len();
+            if !emit_destination(func, labels, d, origin, &mut stubs, pcs) { return false; }
+        }
+        i += 1;
+    }
+    let mut st = crate::x86_ops::JitFuncState { code: core::mem::take(code), offsets, sp: 1, window: None };
+    let linked = crate::jit::link_switch(&mut st, arms, default_lbl, origin, stubs.as_slice());
+    *code = st.code;
+    linked
+}
+
+// Record lexical frames at compile time. The validator has already
+// resolved block ends and loop entries, including forward references.
+pub fn resolve_op(
+    func: &VerifiedFunc, pc: usize, labels: &mut Vec<Destination>,
+    code: &mut Vec<u8>, traps: &mut Vec<TrapReloc>, pcs: &mut Vec<PcReloc>,
+    module: &crate::types::VerifiedModule, calls: &mut Vec<CallPatch>, cache: &mut DispatchCache
+) -> Result<Option<WasmOp>, DecodeErr> {
+    let ops = &func.ops;
+    match ops.get(pc)? {
+        Instruction::Direct(op) => {
+            if ops.indexed_ops() {
+                match op {
+                    WasmOp::Block { arity, base_sp, end_pc }
+                    | WasmOp::If { arity, base_sp, end_pc, .. } => {
+                        labels.push(Destination { pc: (end_pc as usize) + 1, base: base_sp, arity });
+                    }
+                    WasmOp::Loop { base_sp, start_pc, .. } => {
+                        labels.push(Destination { pc: start_pc as usize, base: base_sp, arity: 0 });
+                    }
+                    WasmOp::End => {
+                        if !labels.is_empty() { let _ = labels.pop(); }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Some(op))
+        }
+        Instruction::Indirect(ty, table) => {
+            let Some(resume) = pc.checked_add(1) else { return Err(DecodeErr::ControlMismatch); };
+            if !emit_indirect(module, ty, table, resume, code, traps, pcs, calls, cache) {
+                return Err(DecodeErr::ControlMismatch);
+            }
+            Ok(None)
+        }
+        Instruction::Table(first, end, default_lbl) => {
+            if first > end || end > ops.depths.len() { return Err(DecodeErr::ControlMismatch); }
+            emit_fuel_tick(code, traps);
+            if !emit_switch(func, labels.as_slice(), &ops.depths[first..end], default_lbl, code, pcs) {
+                return Err(DecodeErr::ControlMismatch);
+            }
+            Ok(None)
+        }
+    }
+}
+
+// Lazily allocated once per compiled module. Only initialized references,
+// never the declared table minimum, generate rows. Clear touched function
+// slots after every site. Limit cumulative indirect expansion to 64 MiB.
+#[derive(Drop)]
+pub struct DispatchCache {
+    pub offsets: Vec<usize>,
+    pub extra: usize,
+}
+
+fn emit_indirect(
+    module: &crate::types::VerifiedModule, ty: u32, table: u32, resume: usize,
+    code: &mut Vec<u8>, traps: &mut Vec<TrapReloc>, pcs: &mut Vec<PcReloc>,
+    calls: &mut Vec<CallPatch>, cache: &mut DispatchCache
+) -> bool {
+    let n = module.funcs.len();
+    let t = ty as usize;
+    let tab = table as usize;
+    if n >= 4294967295 || t >= module.types.len() || tab >= module.tables.len() { return false; }
+    if module.tables[tab].tag != 0x70 || code.len() > 0x7FFF_0000 { return false; }
+    if cache.offsets.is_empty() {
+        if !crate::element_section::elements_fit(&module.elements, &module.tables) { return false; }
+        while cache.offsets.len() < n + 2 { cache.offsets.push(0); }
+    }
+    let ft = &module.types[t];
+    let expected = crate::callframe::WasmFuncType {
+        params: &ft.params, results: &ft.results, funcs: &module.funcs, types: &module.types,
+    };
+    let mut targets: Vec<u32> = Vec::new();
+    let start = code.len();
+    let mut fault = start + 7;
+    // Plan run headers plus the distinct, signature-compatible callees.
+    let mut i = 0;
+    while i < module.elements.len() {
+        let run = &module.elements[i];
+        i += 1;
+        if !crate::element_fields::active_element(run.info.flag) || run.info.table != table || run.refs.is_empty() {
+            continue;
+        }
+        if fault > 0x7FFF_0000 || run.refs.len() > 8388608 || cache.extra > 67108864 { return false; }
+        fault += 40 + 8 * run.refs.len();
+        if fault > 0x7FFF_0000 || cache.extra + fault > 67108864 + start { return false; }
+        let mut j = 0;
+        while j < run.refs.len() {
+            if let Ok(f) = crate::callframe::resolve_call_indirect(&run.refs, j as u32, &expected) {
+                let idx = f as usize;
+                if idx >= n || idx >= cache.offsets.len() { return false; }
+                if cache.offsets[idx] == 0 {
+                    cache.offsets[idx] = 1;
+                    targets.push(f);
+                }
+            }
+            j += 1;
+        }
+    }
+    // A metered fault costs 18+15 bytes. Each direct call has a five-byte
+    // jump to the next Wasm PC. Check these predictions against actual bytes.
+    if n >= cache.offsets.len() || fault > 0x7FFF_0000 { return false; }
+    cache.offsets[n] = fault;
+    let mut after = fault + 33;
+    let mut k = 0;
+    while k < targets.len() {
+        let idx = targets[k] as usize;
+        if idx >= n || idx >= cache.offsets.len() || after > 0x7FFF_0000 { return false; }
+        let f = &module.funcs[idx];
+        cache.offsets[idx] = after;
+        after += 107;
+        if f.num_params > 512 { after += 7; }
+        if f.num_results == 1 { after += 14; }
+        if after > 0x7FFF_0000 { return false; }
+        k += 1;
+    }
+    if cache.extra > 67108864 || after < start || after > 0x7FFF_0000 { return false; }
+    cache.extra += after - start;
+    if cache.extra > 67108864 { return false; }
+    emit_sub64_imm32(code, Reg::Rsi, 8);
+    while i > 0 {
+        i -= 1;
+        if i >= module.elements.len() { return false; }
+        let run = &module.elements[i];
+        if !crate::element_fields::active_element(run.info.flag) || run.info.table != table || run.refs.is_empty() {
+            continue;
+        }
+        if !crate::jit::emit_call_window(module, run, ty, code, &mut cache.offsets) { return false; }
+    }
+    if code.len() != fault { return false; }
+    emit_fuel_tick(code, traps);
+    // IndirectCallFault is ABI status 7. The caller's propagation exit
+    // handles this return identically to every other callee fault.
+    code.extend_from_bytes(&[0xB8, 7, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3]);
+    k = 0;
+    while k < targets.len() {
+        let idx = targets[k] as usize;
+        if idx >= n || idx >= cache.offsets.len() || code.len() != cache.offsets[idx] { return false; }
+        cache.offsets[idx] = 0;
+        let f = &module.funcs[idx];
+        let mut direct = crate::vmctx::JitFuncState {
+            code: core::mem::take(code), traps: core::mem::take(traps), calls: core::mem::take(calls),
+            params: f.num_params, returns_one: f.num_results == 1,
+        };
+        let ok = crate::vmctx::lower_direct_call(&mut direct, targets[k]);
+        *code = direct.code;
+        *traps = direct.traps;
+        *calls = direct.calls;
+        if !ok { return false; }
+        let patch_pos = emit_jmp_rel32_placeholder(code);
+        pcs.push(PcReloc { patch_pos, target_pc: resume });
+        k += 1;
+    }
+    code.len() == after
 }

@@ -1,0 +1,15 @@
+-- There is no br_table constructor in the pinned Syntax. After the
+-- selector pop the chosen ordinary br runs at exactly the input fuel.
+from Prim.Native.Nat use ℕ
+from VerifiedWasmSpec.Semantics use Frame, StepResult, Store, step
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use List, none, some
+use X86.Std.List
+from std.Path use ◌≡◌
+
+abbrev pub MatchesSpecBrTableSelect : ℕ → List ℕ → ℕ → ℕ → Type 0
+MatchesSpecBrTableSelect idx targets default_lbl result =
+    (m : WasmModule) (s : Store) (f : Frame) (fuel : ℕ) (rest : InstrSeq) →
+    let chosen : ℕ = elim (List.get? targets idx) [ none ↦ default_lbl | some d ↦ d ] in
+    let actual : (ℕ × StepResult) = (result, step m fuel s f (InstrSeq.scons (Instr.br result) rest)) in
+    actual ≡ (chosen, step m fuel s f (InstrSeq.scons (Instr.br chosen) rest))

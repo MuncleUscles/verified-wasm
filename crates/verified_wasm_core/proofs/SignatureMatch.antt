@@ -1,0 +1,108 @@
+-- On concrete non-polymorphic stacks the frozen exact-frame check is
+-- equivalent to structural equality, including length and entry order.
+from RattleGenerated.Prelude use ThisTarget
+mod SignatureMatch {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.TypeViews {𝓁} use vector_view, entry_view
+from Rattle.verified_wasm_core.crate.proofs.StateChecks use plain
+from Rattle.verified_wasm_core.types use types-ValType as Live, types-FuncTypeDef as LiveSig
+from VerifiedWasmSpec.Syntax use Instr, ValType, eqValType
+from VerifiedWasmSpec.Validation use StackState, ValCtx, check_instr, finish_frame, pop_list, pop_one
+from X86.Init use Bool, List, [], false, none, some, true, ◌==◌, ◌∷◌
+use X86.Std.List
+from X86.Proofs.Basics use by_cases, eq_of_beq, beq_self
+from native.List use drop, length, take, take-append-drop
+from std.List use map, reverse, reverse-append, reverse-cons
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev back : ValType → Live
+back ValType.i32 = Live.I32
+back ValType.i64 = Live.I64
+back ValType.f32 = Live.F32
+back ValType.f64 = Live.F64
+back ValType.v128 = Live.V128
+back _ = Live.I32
+
+inverse : (t : Live) → back (vector_view t) ≡ t
+inverse Live.I32 = refl
+inverse Live.I64 = refl
+inverse Live.F32 = refl
+inverse Live.F64 = refl
+inverse Live.V128 = refl
+
+recover : (x y : Live) → vector_view x ≡ vector_view y → x ≡ y
+recover x y e = sym (inverse x) ∙ ap back e ∙ inverse y
+
+twice : (xs : List ValType) → reverse (reverse xs) ≡ xs
+twice [] = refl
+twice (x ∷ xs) = ap reverse (reverse-cons x xs) ∙ reverse-append (reverse xs) [ x ] ∙ ap (λ rest. x ∷ rest) (twice xs)
+
+abbrev match_rows : List Live → List Live → Bool
+match_rows xs ys =
+    elim (pop_list (map vector_view xs) (plain (map vector_view ys))) [
+      | none ↦ false | some rem ↦ List.isEmpty rem.stack
+    ]
+
+self_match : (xs : List Live) → match_rows xs xs ≡ true
+unfolding pop_list pop_one
+self_match [] = refl
+self_match (x ∷ xs) = rw (beq_self (vector_view x)) (self_match xs)
+
+only_match : (xs ys : List Live) → match_rows xs ys ≡ true → xs ≡ ys
+unfolding pop_list pop_one
+only_match [] [] h = refl
+only_match [] (_ ∷ _) h = absurd (cc only h)
+only_match (_ ∷ _) [] h = absurd (cc only h)
+only_match (x ∷ xs) (y ∷ ys) h =
+    by_cases (vector_view y == vector_view x)
+      (λ same. let head = recover y x (eq_of_beq (vector_view y) (vector_view x) same) in
+               let tail = only_match xs ys (rw same at h) in
+               rw (head, tail) refl)
+      (λ diff. let bad : false ≡ true = rw diff at h in absurd (cc only bad))
+
+pub exact : (xs ys : List Live) (b : Bool)
+    → (b ≡ true → xs ≡ ys) → (xs ≡ ys → b ≡ true)
+    → finish_frame (reverse (map vector_view xs)) (plain (map vector_view ys)) ≡ b
+unfolding finish_frame
+exact xs ys true sound complete = rw (twice (map vector_view xs), sound refl) (self_match ys)
+exact xs ys false sound complete =
+    rw (twice (map vector_view xs))
+      (by_cases (match_rows xs ys)
+        (λ ok. let bad : false ≡ true = complete (only_match xs ys ok) in absurd (cc only bad))
+        (λ different. different))
+
+pub merge : (xs ys : List Live) (k : ℕ)
+    → take k xs ≡ take k ys → drop k xs ≡ drop k ys → xs ≡ ys
+merge xs ys k front back_eq =
+    sym (take-append-drop k xs) ∙ rw (front, back_eq) (take-append-drop k ys)
+
+pub callframe-same_vector-returns-clause-sound : needs.callframe-same_vector-returns-clause-sound-goal
+callframe-same_vector-returns-clause-sound it pass =
+    let left = it.same_vector.ensures.sound it.if-not-same_vector.is in
+    let right = it.same_vector-2.ensures.sound pass in
+    merge it.args.required.now it.args.actual.now it.cut.result
+      (rw (it.index.ensures.value, it.index-2.ensures.value) at left)
+      (rw (it.index-3.ensures.value, it.index-4.ensures.value) at right)
+
+
+-- The resolver's two successful frame checks justify the change of
+-- instruction at the type level, even when the indices are different.
+matched : (xs ys : List Live)
+    → finish_frame (reverse (map vector_view xs)) (plain (map vector_view ys)) ≡ true → xs ≡ ys
+unfolding finish_frame
+matched xs ys proof = only_match xs ys (rw (twice (map vector_view xs)) at proof)
+
+pub call_typing : (C : ValCtx) (ty fn_index : ℕ) (before after : StackState)
+    (params results : List Live) (target : LiveSig)
+    → List.isEmpty C.tables ≡ false → pop_one ValType.i32 before ≡ some after
+    → List.get? C.types ty ≡ some (record { params = map vector_view params; results = map vector_view results })
+    → List.get? C.funcs fn_index ≡ some (entry_view target)
+    → finish_frame (reverse (map vector_view params)) (plain (map vector_view target.params)) ≡ true
+    → finish_frame (reverse (map vector_view results)) (plain (map vector_view target.results)) ≡ true
+    → check_instr C (Instr.call_indirect ty) before ≡ check_instr C (Instr.call fn_index) after
+unfolding check_instr
+call_typing C ty fn_index before after params results target tables selector requested selected ins outs =
+    rw (tables, selector, requested, selected,
+        matched params target.params ins, matched results target.results outs) refl

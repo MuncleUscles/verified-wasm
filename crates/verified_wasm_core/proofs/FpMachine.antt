@@ -1,0 +1,169 @@
+-- State transformers for scalar arithmetic, self-compare, MOVD/Q,
+-- a literal and CMOVP. The latter accounts for either load choice.
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.FpDecode use
+    calc_ins, load_ins, move_ins, pick_ins, quiet, test_ins, x86
+from Rattle.verified_wasm_core.crate.proofs.FpEnvironment use
+    committed, compare32, compare64, low, normal, operation32, operation64,
+    ready, scalar32, scalar64, tested32, tested64
+from Rattle.verified_wasm_core.crate.proofs.FpValue use parity32, parity64
+from Rattle.verified_wasm_core.types use jit-FloatBinOp as Kind
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use IsUserState64, MemoryAccess, ProgWp, SandboxRegions
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use Table, get, set
+from X86.Init use Bool, List, Nat, [], false, refl, true, if◌then◌else◌, ◌≡◌
+from X86.Insn.Instr use dispatch
+from X86.Machine.Prog use Prog
+from X86.Proofs.Basics use by_cases
+use X86.Proofs.Unfold
+use X86.Sem.Sem
+from X86.State.Control use Flags
+use X86.State.Mode
+use X86.State.Mxcsr
+from X86.State.Mxcsr use FloatExceptions
+from X86.State.Regs use Gpr, Regs, VReg, eqGpr
+from X86.Syntax.Instr use Instr
+from std.Bool use cond
+from std.Path use subst, sym, ◌∙◌
+
+abbrev pub placed : Regs → U64 → Regs
+placed r ip = record r { rip = ip }
+
+abbrev pub Action : Instr → (Regs → Regs) → Type 1
+Action ins f =
+    (env : Sem.Env) (r : Regs) (next : U64)
+    (sb : SandboxRegions) (code : List Byte) (m : Contents)
+    (Q : Regs → Contents → List MemoryAccess → Type 0) →
+    IsUserState64 r →
+    (IsUserState64 (f r) → Q (placed (f r) next) m []) →
+    ProgWp sb code (dispatch ins env (placed r next)) m Q
+
+-- Extend DivRemArrive.still_user to sticky flags and vector writes.
+volatile : (r : Regs) (f : Flags) (v : Table VReg (Bits.Bits 512)) (raised : FloatExceptions) →
+    f.df ≡ r.flags.df → IsUserState64 r →
+    IsUserState64 (record r { flags = f; vec = v; mxcsr = record r.mxcsr { raised = raised } })
+unfolding Mode.Regs-mode Mode.Regs-inUserMode Mode.Regs-trapPending Mode.Regs-shadowActive
+    Mode.Regs-shadowEnabled Mode.Regs-in8086Mode Mode.Regs-cetControl Mode.Regs-inRealMode
+    Mode.Regs-inV86Mode Mode.Regs-tracking Mode.Regs-ignoresTags
+volatile r f v raised df usr = record {
+  long_mode = usr.long_mode;
+  user_mode = usr.user_mode;
+  df_clear = df ∙ usr.df_clear;
+  no_tf = usr.no_tf;
+  no_ac = usr.no_ac;
+  no_breakpoints = usr.no_breakpoints;
+  no_trap_pending = usr.no_trap_pending;
+  no_shadow = usr.no_shadow;
+  no_tracking = usr.no_tracking;
+  no_uaie = usr.no_uaie;
+  no_ignores_tags = usr.no_ignores_tags;
+  no_pvi = usr.no_pvi;
+  has_sse = usr.has_sse;
+  no_em = usr.no_em;
+  no_ts = usr.no_ts;
+  default_mxcsr = usr.default_mxcsr;
+}
+
+abbrev pub first : Bool → Kind → Regs → Regs
+first false k r = committed r (operation32 (x86 k) r)
+first true k r = committed r (operation64 (x86 k) r)
+
+abbrev pub second : Bool → Regs → Regs
+second false = tested32
+second true = tested64
+
+abbrev pub third : Bool → Regs → Regs
+third false r = record r { gpr = set r.gpr Gpr.rax (Bits.zext 64 (low 32 0 r)) }
+third true r = record r { gpr = set r.gpr Gpr.rax (Bits.zext 64 (low 64 0 r)) }
+
+abbrev pub fourth : Bool → Regs → Regs
+fourth w r = record r { gpr = set r.gpr Gpr.rcx (quiet w) }
+
+abbrev pub pick_word : Bool → Regs → U64
+pick_word w r =
+    let n : Nat = cond w 64 32 in
+    Bits.zext 64 (if r.flags.pf then Bits.zext n (get r.gpr Gpr.rcx) else Bits.zext n (get r.gpr Gpr.rax))
+
+abbrev pub fifth : Bool → Regs → Regs
+fifth w r = record r { gpr = set r.gpr Gpr.rax (pick_word w r) }
+
+pub first_user : (w : Bool) (k : Kind) (r : Regs) → IsUserState64 r → IsUserState64 (first w k r)
+unfolding Mxcsr.flagging
+first_user false k r = volatile r r.flags (first false k r).vec (first false k r).mxcsr.raised refl
+first_user true k r = volatile r r.flags (first true k r).vec (first true k r).mxcsr.raised refl
+
+second_user : (w : Bool) (r : Regs) → IsUserState64 r → IsUserState64 (second w r)
+unfolding Mxcsr.flagging
+second_user false r u = volatile r (tested32 r).flags r.vec (tested32 r).mxcsr.raised (parity32 r u).1 u
+second_user true r u = volatile r (tested64 r).flags r.vec (tested64 r).mxcsr.raised (parity64 r u).1 u
+
+abbrev Prepared : Instr → (Regs → Regs) → Type 0
+Prepared ins f =
+    (env : Sem.Env) (r : Regs) (next : U64) →
+    dispatch ins env (placed (ready r) next) ≡ Prog.ret (tt, placed (f (ready r)) next)
+
+act : (ins : Instr) (f : Regs → Regs) →
+    Prepared ins f → ((r : Regs) → IsUserState64 r → IsUserState64 (f r)) → Action ins f
+unfolding ProgWp
+act ins f result stable env r next sb code m Q u done =
+    let eq = subst (λ q. dispatch ins env (placed q next) ≡ Prog.ret (tt, placed (f q) next))
+               (sym (normal r u)) (result env r next) in
+    rw eq (done (stable r u))
+
+performed : (w : Bool) (k : Kind) → Prepared (calc_ins w k) (first w k)
+performed false k env r next = scalar32 (x86 k) env (placed r next)
+performed true k env r next = scalar64 (x86 k) env (placed r next)
+
+compared : (w : Bool) → Prepared (test_ins w) (second w)
+compared false env r next = compare32 env (placed r next)
+compared true env r next = compare64 env (placed r next)
+
+copied : (w : Bool) → Prepared (move_ins w) (third w)
+unfolding Unfold.all
+copied false env r next = refl
+copied true env r next = refl
+
+pub calc_action : (w : Bool) (k : Kind) → Action (calc_ins w k) (first w k)
+calc_action w k = act _ _ (performed w k) (first_user w k)
+
+pub test_action : (w : Bool) → Action (test_ins w) (second w)
+test_action w = act _ _ (compared w) (second_user w)
+
+third_user : (w : Bool) (r : Regs) → IsUserState64 r → IsUserState64 (third w r)
+third_user false r = still_user r r.rip (third false r).gpr r.flags refl
+third_user true r = still_user r r.rip (third true r).gpr r.flags refl
+
+pub move_action : (w : Bool) → Action (move_ins w) (third w)
+move_action w = act _ _ (copied w) (third_user w)
+
+pub load_action : (w : Bool) → Action (load_ins w) (fourth w)
+unfolding ProgWp Unfold.all
+load_action false env r next sb code m Q u done =
+    done (still_user r r.rip (fourth false r).gpr r.flags refl u)
+load_action true env r next sb code m Q u done =
+    done (still_user r r.rip (fourth true r).gpr r.flags refl u)
+
+abbrev marked : Regs → Bool → Regs
+marked r b = record r { flags = record r.flags { pf = b } }
+
+select_step : (w taken : Bool) (env : Sem.Env) (r : Regs) (next : U64)
+    (sb : SandboxRegions) (code : List Byte) (m : Contents)
+    (Q : Regs → Contents → List MemoryAccess → Type 0) →
+    let q = marked r taken in
+    Q (placed (fifth w q) next) m [] →
+    ProgWp sb code (dispatch (pick_ins w) env (placed q next)) m Q
+unfolding ProgWp Unfold.all
+select_step false true env r next sb code m Q done = done
+select_step true true env r next sb code m Q done = done
+select_step false false env r next sb code m Q done =
+    λ skip. by_cases skip (λ h. rw h done) (λ h. rw h done)
+select_step true false env r next sb code m Q done =
+    λ skip. by_cases skip (λ h. rw h done) (λ h. rw h done)
+
+pub pick_action : (w : Bool) → Action (pick_ins w) (fifth w)
+pick_action w env r next sb code m Q u done =
+    select_step w r.flags.pf env r next sb code m Q
+      (done (still_user r r.rip (fifth w r).gpr r.flags refl u))

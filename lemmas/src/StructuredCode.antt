@@ -1,0 +1,195 @@
+-- Typing a flat stream without trusting span hints. A separator starts
+-- a fresh sequence in the right fold. Each opener consumes exactly the
+-- sequences it encloses. A fragment must work in every continuation,
+-- including when it sits between the two arms of a surrounding if.
+from VerifiedWasmLemmas.InstrSeqAppend use append_seq, append_seq_assoc, append_seq_snil
+from VerifiedWasmLemmas.SeqCheckCompose use check_seq_append_some, check_seq_singleton
+from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, TypedInstrs, ValCtx, check_instr, check_seq, empty_stack, finish_frame,
+    pop_list, pop_one, push_list, resolve_block_type
+from X86.Init use List, Option, [], none, refl, some, true, if◌then◌else◌, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
+from std.List use foldr
+from std.Path use ap, sym, ◌∙◌
+
+abbrev pub Mark : Type 0
+Mark = List InstrSeq → List InstrSeq
+
+abbrev pub boundary : Mark
+boundary levels = InstrSeq.snil ∷ levels
+
+abbrev pub emit_atom : Instr → Mark
+emit_atom op = elim [ [] ↦ [] | s ∷ levels ↦ InstrSeq.scons op s ∷ levels ]
+
+abbrev pub open_block : BlockType → Mark
+open_block bt = elim [
+  | [] ↦ []
+  | b ∷ rest ↦ elim rest [ [] ↦ [] | s ∷ levels ↦ InstrSeq.scons (Instr.block bt b) s ∷ levels ]
+]
+
+abbrev pub open_loop : BlockType → Mark
+open_loop bt = elim [
+  | [] ↦ []
+  | b ∷ rest ↦ elim rest [ [] ↦ [] | s ∷ levels ↦ InstrSeq.scons (Instr.loop bt b) s ∷ levels ]
+]
+
+abbrev pub open_if : BlockType → Mark
+open_if bt = elim [
+  | [] ↦ []
+  | t ∷ rest ↦ elim rest [
+      | [] ↦ []
+      | e ∷ after ↦ elim after [ [] ↦ [] | s ∷ levels ↦ InstrSeq.scons (Instr.if_else bt t e) s ∷ levels ]
+    ]
+]
+
+abbrev pub assemble : List Mark → List InstrSeq → List InstrSeq
+assemble seq levels = foldr (λ f x. f x) levels seq
+
+abbrev pub Renders : List Mark → InstrSeq → Type 0
+Renders words code = (suffix : InstrSeq) (outer : List InstrSeq) →
+    assemble words (suffix ∷ outer) ≡ append_seq code suffix ∷ outer
+
+-- Only a singleton component is a complete tree. Accepted streams prove
+-- this exact shape. The default allows a total projection for other inputs.
+abbrev pub as_sequence : List Mark → InstrSeq
+as_sequence words = elim (assemble words [ InstrSeq.snil ]) [
+    | [] ↦ InstrSeq.snil
+    | code ∷ rest ↦ code
+  ]
+
+pub complete_tree : (words : List Mark) (code : InstrSeq) → Renders words code →
+    assemble words [ InstrSeq.snil ] ≡ [ code ]
+complete_tree words code shape = shape InstrSeq.snil [] ∙ ap (λ s. [ s ]) (append_seq_snil code)
+
+pub sequence_eq : (words : List Mark) (code : InstrSeq) → Renders words code →
+    as_sequence words ≡ code
+sequence_eq words code shape = rw (complete_tree words code shape) refl
+
+pub assemble_append : (xs ys : List Mark) (outer : List InstrSeq) →
+    assemble (xs ++ ys) outer ≡ assemble xs (assemble ys outer)
+assemble_append [] ys outer = refl
+assemble_append (x ∷ xs) ys outer = ap (x) (assemble_append xs ys outer)
+
+pub render_join : (xs ys : List Mark) (left right : InstrSeq) →
+    Renders xs left → Renders ys right → Renders (xs ++ ys) (append_seq left right)
+render_join xs ys left right a b suffix outer =
+    assemble_append xs ys (suffix ∷ outer) ∙
+      ap (assemble xs) (b suffix outer) ∙ a (append_seq right suffix) outer ∙
+      ap (λ s. s ∷ outer) (sym (append_seq_assoc left right suffix))
+
+pub render_atom : (i : Instr) → Renders [ emit_atom i ] (InstrSeq.scons i InstrSeq.snil)
+unfolding append_seq
+render_atom i suffix outer = refl
+
+pub render_block : (bt : BlockType) (xs : List Mark) (b : InstrSeq) → Renders xs b →
+    Renders (open_block bt ∷ (xs ++ [ boundary ])) (InstrSeq.scons (Instr.block bt b) InstrSeq.snil)
+unfolding append_seq
+render_block bt xs b shape suffix outer =
+    let close = shape InstrSeq.snil (suffix ∷ outer) ∙ ap (λ s. s ∷ suffix ∷ outer) (append_seq_snil b) in
+    ap (open_block bt) (assemble_append xs [ boundary ] (suffix ∷ outer) ∙ close)
+
+pub render_loop : (bt : BlockType) (xs : List Mark) (b : InstrSeq) → Renders xs b →
+    Renders (open_loop bt ∷ (xs ++ [ boundary ])) (InstrSeq.scons (Instr.loop bt b) InstrSeq.snil)
+unfolding append_seq
+render_loop bt xs b shape suffix outer =
+    let close = shape InstrSeq.snil (suffix ∷ outer) ∙ ap (λ s. s ∷ suffix ∷ outer) (append_seq_snil b) in
+    ap (open_loop bt) (assemble_append xs [ boundary ] (suffix ∷ outer) ∙ close)
+
+pub render_if : (bt : BlockType) (xs ys : List Mark) (t e : InstrSeq) →
+    Renders xs t → Renders ys e →
+    Renders (open_if bt ∷ (xs ++ boundary ∷ (ys ++ [ boundary ])))
+      (InstrSeq.scons (Instr.if_else bt t e) InstrSeq.snil)
+unfolding append_seq
+render_if bt xs ys t e yes_arm no_arm suffix outer =
+    let right = assemble_append ys [ boundary ] (suffix ∷ outer) ∙
+        no_arm InstrSeq.snil (suffix ∷ outer) ∙ ap (λ s. s ∷ suffix ∷ outer) (append_seq_snil e) in
+    let left = assemble_append xs (boundary ∷ (ys ++ [ boundary ])) (suffix ∷ outer) ∙
+        ap (λ levels. assemble xs (InstrSeq.snil ∷ levels)) right ∙ yes_arm InstrSeq.snil (e ∷ suffix ∷ outer) ∙
+        ap (λ s. s ∷ e ∷ suffix ∷ outer) (append_seq_snil t) in
+    ap (open_if bt) left
+
+abbrev pub Span : ValCtx → List Mark → StackState → StackState → Type 0
+Span ctx words before after =
+    (code : InstrSeq) × Renders words code × (check_seq ctx code before ≡ some after)
+
+abbrev pub Closed : ValCtx → List Mark → List ValType → Type 0
+Closed ctx words row = (code : InstrSeq) × Renders words code × TypedInstrs ctx code [] row
+
+pub empty_span : (ctx : ValCtx) (s : StackState) → Span ctx [] s s
+unfolding check_seq append_seq
+empty_span ctx s = (InstrSeq.snil, (λ _ _. refl), refl)
+
+pub one_span : (ctx : ValCtx) (op : Instr) (s t : StackState) →
+    check_instr ctx op s ≡ some t → Span ctx [ emit_atom op ] s t
+one_span ctx op s t ok = (InstrSeq.scons op InstrSeq.snil, render_atom op, check_seq_singleton ctx op s ∙ ok)
+
+pub join_span : (ctx : ValCtx) (xs ys : List Mark) (s mid t : StackState) →
+    Span ctx xs s mid → Span ctx ys mid t → Span ctx (xs ++ ys) s t
+join_span ctx xs ys s mid t (a, ar, ac) (b, br, bc) =
+    (append_seq a b, render_join xs ys a b ar br, check_seq_append_some ctx a b s mid ac ∙ bc)
+
+pub close_span : (ctx : ValCtx) (xs : List Mark) (s : StackState) (ret : List ValType) →
+    Span ctx xs empty_stack s → finish_frame ret s ≡ true → Closed ctx xs ret
+unfolding push_list
+close_span ctx xs s ret (code, enc, ok) fin = (code, enc, rw ok fin)
+
+pub typed_projection : (ctx : ValCtx) (xs : List Mark) (ret : List ValType) →
+    Closed ctx xs ret → TypedInstrs ctx (as_sequence xs) [] ret
+typed_projection ctx xs ret (code, enc, typed) = rw (sequence_eq xs code enc) typed
+
+abbrev pub child : ValCtx → List ValType → ValCtx
+child ctx row = record ctx { labels = row ∷ ctx.labels }
+
+-- These insertion rules require checking each body on a fresh stack,
+-- not merely checking its effect on the surrounding stack. They permit
+-- any block type resolving to the indicated nullary signature.
+pub block_span : (ctx : ValCtx) (bt : BlockType) (xs : List Mark) (ret : List ValType) (s : StackState) →
+    resolve_block_type ctx.types bt ≡ some (record { params = []; results = ret }) →
+    Closed (child ctx ret) xs ret →
+    Span ctx (open_block bt ∷ (xs ++ [ boundary ])) s (push_list ret s)
+unfolding check_instr pop_list push_list
+block_span ctx bt xs ret s resolves (code, shape, typed) =
+    (InstrSeq.scons (Instr.block bt code) InstrSeq.snil, render_block bt xs code shape,
+      check_seq_singleton ctx (Instr.block bt code) s ∙ rw resolves (finish (check_seq (child ctx ret) code empty_stack) typed))
+  where
+    finish : (o : Option StackState) → (elim o [ none ↦ ⊥ | some out ↦ finish_frame ret out ≡ true ]) →
+      elim o [ none ↦ none | some out ↦ if finish_frame ret out then some (push_list ret s) else none ]
+        ≡ some (push_list ret s)
+    finish none bad = absurd bad
+    finish (some out) ok = rw ok refl
+
+pub loop_span : (ctx : ValCtx) (bt : BlockType) (xs : List Mark) (ret : List ValType) (s : StackState) →
+    resolve_block_type ctx.types bt ≡ some (record { params = []; results = ret }) →
+    Closed (child ctx []) xs ret →
+    Span ctx (open_loop bt ∷ (xs ++ [ boundary ])) s (push_list ret s)
+unfolding check_instr pop_list push_list
+loop_span ctx bt xs ret s resolves (code, shape, typed) =
+    (InstrSeq.scons (Instr.loop bt code) InstrSeq.snil, render_loop bt xs code shape,
+      check_seq_singleton ctx (Instr.loop bt code) s ∙ rw resolves (finish (check_seq (child ctx []) code empty_stack) typed))
+  where
+    finish : (o : Option StackState) → (elim o [ none ↦ ⊥ | some out ↦ finish_frame ret out ≡ true ]) →
+      elim o [ none ↦ none | some out ↦ if finish_frame ret out then some (push_list ret s) else none ]
+        ≡ some (push_list ret s)
+    finish none bad = absurd bad
+    finish (some out) ok = rw ok refl
+
+pub if_span : (ctx : ValCtx) (bt : BlockType) (xs ys : List Mark) (ret : List ValType) (s mid : StackState) →
+    resolve_block_type ctx.types bt ≡ some (record { params = []; results = ret }) →
+    pop_one ValType.i32 s ≡ some mid →
+    Closed (child ctx ret) xs ret → Closed (child ctx ret) ys ret →
+    Span ctx (open_if bt ∷ (xs ++ boundary ∷ (ys ++ [ boundary ]))) s (push_list ret mid)
+unfolding check_instr pop_list push_list
+if_span ctx bt xs ys ret s mid resolves popped (t, a, typed) (e, b, other) =
+    (InstrSeq.scons (Instr.if_else bt t e) InstrSeq.snil, render_if bt xs ys t e a b,
+      check_seq_singleton ctx (Instr.if_else bt t e) s ∙ rw (popped, resolves)
+        (finish (check_seq (child ctx ret) t empty_stack) (check_seq (child ctx ret) e empty_stack) typed other))
+  where
+    finish : (x y : Option StackState) →
+      (elim x [ none ↦ ⊥ | some out ↦ finish_frame ret out ≡ true ]) →
+      (elim y [ none ↦ ⊥ | some out ↦ finish_frame ret out ≡ true ]) →
+      elim x [ none ↦ none | some a ↦ elim y [
+        none ↦ none | some b ↦ if finish_frame ret a && finish_frame ret b then some (push_list ret mid) else none
+      ] ] ≡ some (push_list ret mid)
+    finish none _ bad _ = absurd bad
+    finish (some _) none _ bad = absurd bad
+    finish (some a) (some b) ok good = rw (ok, good) refl

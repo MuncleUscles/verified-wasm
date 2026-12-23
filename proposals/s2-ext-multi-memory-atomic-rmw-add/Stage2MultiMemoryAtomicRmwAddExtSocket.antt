@@ -1,0 +1,281 @@
+-- Multi-memory atomic read-modify-write add: i32.atomic.rmw.add
+-- naming memory index idx among several declared memories. The
+-- carried multi-memory atomic socket states indexed atomic load
+-- and store; this socket states the indexed rmw judgment. The
+-- operation succeeds exactly when idx names a declared slot,
+-- that slot is shared, its limits are valid at the 65536-page
+-- bound, the effective address addr + offset is naturally
+-- aligned for the 4-byte cell, the whole cell lies inside
+-- pages * 65536, and the old cell and the delta are i32
+-- magnitudes: it then returns the old cell value and leaves
+-- the cell holding (old + delta) modulo 2^32, wrapping past
+-- the largest i32 magnitude. An unaligned, out-of-bounds,
+-- undeclared or unshared access traps and returns none for
+-- both the returned value and the resulting cell. A different
+-- memory slot is never touched: its cell at the same address
+-- reads exactly as before, whether the rmw on idx succeeded
+-- or trapped; naming idx itself reads the new cell value.
+from X86.Init use Bool, Nat, Option, addNat, eqNat, false,
+    modNat, mulNat, none, subNat, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌+◌, ◌*◌, ◌%◌, ◌-◌, ◌≤◌, ◌≡◌, ◌==◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Path use ◌∙◌
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+
+pub mmra_cond : MemType → Nat → Nat → Bool → Nat → Nat → Nat → Bool
+mmra_cond mt count idx shared pages addr offset =
+    limits_valid 65536 mt.limits
+    && ((idx + 1) ≤ᵇ count) && shared
+    && (((addr + offset) % 4) == 0)
+    && ((addr + offset + 4) ≤ᵇ (pages * 65536))
+
+pub mmra_rmw_of : MemType → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+mmra_rmw_of mt count idx shared pages addr offset old_cell delta =
+    if mmra_cond mt count idx shared pages addr offset
+        && (old_cell ≤ᵇ 4294967295) && (delta ≤ᵇ 4294967295)
+    then some old_cell else none
+
+pub mmra_new_of : MemType → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+mmra_new_of mt count idx shared pages addr offset old_cell delta =
+    if mmra_cond mt count idx shared pages addr offset
+        && (old_cell ≤ᵇ 4294967295) && (delta ≤ᵇ 4294967295)
+    then some ((old_cell + delta) % 4294967296) else none
+
+pub mmra_other_of : MemType → Nat → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Option Nat
+mmra_other_of mt count idx other shared pages other_pages addr
+    offset old_cell delta other_val =
+    if idx == other
+    then mmra_new_of mt count idx shared pages addr offset
+           old_cell delta
+    else if limits_valid 65536 mt.limits
+            && ((other + 1) ≤ᵇ count) && shared
+            && (((addr + offset) % 4) == 0)
+            && ((addr + offset + 4) ≤ᵇ (other_pages * 65536))
+         then some other_val else none
+
+pub record Stage2MultiMemoryAtomicRmwAddExtSocket : Type 0 where
+  pub atomic_rmw_add : MemType → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+  pub atomic_rmw_new : MemType → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+  pub atomic_other : MemType → Nat → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Option Nat
+  pub exact_rmw : (mt : MemType) → (count idx : Nat) → (shared : Bool) → (pages addr offset old_cell delta : Nat) →
+    atomic_rmw_add mt count idx shared pages addr offset old_cell
+        delta ≡
+      (if (limits_valid 65536 mt.limits
+           && ((idx + 1) ≤ᵇ count) && shared
+           && (((addr + offset) % 4) == 0)
+           && ((addr + offset + 4) ≤ᵇ (pages * 65536)))
+          && (old_cell ≤ᵇ 4294967295)
+          && (delta ≤ᵇ 4294967295)
+       then some old_cell else none)
+  pub exact_new : (mt : MemType) → (count idx : Nat) → (shared : Bool) → (pages addr offset old_cell delta : Nat) →
+    atomic_rmw_new mt count idx shared pages addr offset old_cell
+        delta ≡
+      (if (limits_valid 65536 mt.limits
+           && ((idx + 1) ≤ᵇ count) && shared
+           && (((addr + offset) % 4) == 0)
+           && ((addr + offset + 4) ≤ᵇ (pages * 65536)))
+          && (old_cell ≤ᵇ 4294967295)
+          && (delta ≤ᵇ 4294967295)
+       then some ((old_cell + delta) % 4294967296) else none)
+  pub exact_other : (mt : MemType) → (count idx other : Nat) → (shared : Bool) → (pages other_pages addr offset old_cell delta other_val : Nat) →
+    atomic_other mt count idx other shared pages other_pages
+        addr offset old_cell delta other_val ≡
+      (if idx == other
+       then (if (limits_valid 65536 mt.limits
+           && ((idx + 1) ≤ᵇ count) && shared
+           && (((addr + offset) % 4) == 0)
+           && ((addr + offset + 4) ≤ᵇ (pages * 65536)))
+          && (old_cell ≤ᵇ 4294967295)
+          && (delta ≤ᵇ 4294967295)
+       then some ((old_cell + delta) % 4294967296) else none)
+       else if limits_valid 65536 mt.limits
+               && ((other + 1) ≤ᵇ count) && shared
+               && (((addr + offset) % 4) == 0)
+               && ((addr + offset + 4)
+                   ≤ᵇ (other_pages * 65536))
+            then some other_val else none)
+
+pub socket_witness : Stage2MultiMemoryAtomicRmwAddExtSocket
+unfolding mmra_rmw_of mmra_new_of mmra_other_of mmra_cond
+socket_witness = record {
+  atomic_rmw_add = mmra_rmw_of;
+  atomic_rmw_new = mmra_new_of;
+  atomic_other = mmra_other_of;
+  exact_rmw = λ mt count idx shared pages addr offset
+    old_cell delta. refl;
+  exact_new = λ mt count idx shared pages addr offset
+    old_cell delta. refl;
+  exact_other = λ mt count idx other shared pages other_pages
+    addr offset old_cell delta other_val. refl
+}
+
+pub mmra_mt : MemType
+mmra_mt = record { limits = record { min = 1; max = some 2 } }
+
+-- The rmw returns the old cell at every i32 old value and
+-- every i32 delta, in the second of two shared slots.
+pub mmra_returns_old :
+    (s : Stage2MultiMemoryAtomicRmwAddExtSocket)
+    (old_cell delta : Nat)
+    → old_cell ≤ 4294967295 → delta ≤ 4294967295
+    → s.atomic_rmw_add mmra_mt 2 1 true 1 0 0 old_cell delta
+        ≡ some old_cell
+unfolding mmra_mt limits_valid
+mmra_returns_old s old_cell delta ho hd =
+    s.exact_rmw mmra_mt 2 1 true 1 0 0 old_cell delta
+      ∙ grind
+
+-- Without wraparound the new cell is the plain sum.
+pub mmra_new_no_wrap :
+    (s : Stage2MultiMemoryAtomicRmwAddExtSocket)
+    (old_cell delta : Nat)
+    → old_cell ≤ 4294967295 → delta ≤ 4294967295
+    → old_cell + delta ≤ 4294967295
+    → s.atomic_rmw_new mmra_mt 2 1 true 1 0 0 old_cell delta
+        ≡ some (old_cell + delta)
+unfolding mmra_mt limits_valid
+mmra_new_no_wrap s old_cell delta ho hd hsum =
+    s.exact_new mmra_mt 2 1 true 1 0 0 old_cell delta
+      ∙ grind
+
+-- Past the largest i32 magnitude the new cell wraps modulo
+-- 2^32, subtracting the modulus exactly once.
+pub mmra_new_wraps :
+    (s : Stage2MultiMemoryAtomicRmwAddExtSocket)
+    (old_cell delta : Nat)
+    → old_cell ≤ 4294967295 → delta ≤ 4294967295
+    → 4294967296 ≤ old_cell + delta
+    → s.atomic_rmw_new mmra_mt 2 1 true 1 0 0 old_cell delta
+        ≡ some (old_cell + delta - 4294967296)
+unfolding mmra_mt limits_valid
+mmra_new_wraps s old_cell delta ho hd hsum =
+    s.exact_new mmra_mt 2 1 true 1 0 0 old_cell delta
+      ∙ grind
+
+-- Adding zero returns and leaves the old cell, at every
+-- i32 value.
+pub mmra_zero_delta :
+    (s : Stage2MultiMemoryAtomicRmwAddExtSocket)
+    (old_cell : Nat) → old_cell ≤ 4294967295
+    → (s.atomic_rmw_add mmra_mt 2 1 true 1 0 0 old_cell 0
+        ≡ some old_cell)
+    × (s.atomic_rmw_new mmra_mt 2 1 true 1 0 0 old_cell 0
+        ≡ some old_cell)
+unfolding mmra_mt limits_valid
+mmra_zero_delta s old_cell ho =
+    (s.exact_rmw mmra_mt 2 1 true 1 0 0 old_cell 0
+       ∙ grind,
+     s.exact_new mmra_mt 2 1 true 1 0 0 old_cell 0
+       ∙ grind)
+
+-- The other slot's cell reads exactly as before the rmw, at
+-- every value it might hold, and even when the rmw traps
+-- out of bounds on the selected slot.
+pub mmra_other_slot_unchanged :
+    (s : Stage2MultiMemoryAtomicRmwAddExtSocket)
+    (other_val : Nat) →
+    (s.atomic_other mmra_mt 2 1 0 true 1 1 0 0 7 41 other_val
+      ≡ some other_val)
+    × (s.atomic_other mmra_mt 2 1 0 true 1 2 65536 0 7 41
+        other_val
+      ≡ some other_val)
+unfolding mmra_mt limits_valid
+mmra_other_slot_unchanged s other_val =
+    (s.exact_other mmra_mt 2 1 0 true 1 1 0 0 7 41 other_val
+      ∙ refl,
+     s.exact_other mmra_mt 2 1 0 true 1 2 65536 0 7 41
+        other_val
+      ∙ refl)
+
+-- An unshared or undeclared slot traps the rmw at every
+-- cell value and delta.
+pub mmra_unshared_undeclared_trap :
+    (s : Stage2MultiMemoryAtomicRmwAddExtSocket)
+    (old_cell delta : Nat) →
+    (s.atomic_rmw_add mmra_mt 2 1 false 1 0 0 old_cell delta
+        ≡ none)
+    × (s.atomic_rmw_new mmra_mt 2 2 true 1 0 0 old_cell delta
+        ≡ none)
+    × (s.atomic_rmw_add mmra_mt 0 0 true 1 0 0 old_cell delta
+        ≡ none)
+unfolding mmra_mt limits_valid
+mmra_unshared_undeclared_trap s old_cell delta =
+    (s.exact_rmw mmra_mt 2 1 false 1 0 0 old_cell delta ∙ refl,
+     s.exact_new mmra_mt 2 2 true 1 0 0 old_cell delta ∙ refl,
+     s.exact_rmw mmra_mt 0 0 true 1 0 0 old_cell delta ∙ refl)
+
+-- A cell flush with the end of the selected slot is rmw'd;
+-- the static offset can carry the address to that cell.
+pub mmra_flush_cell_accepted :
+    (s : Stage2MultiMemoryAtomicRmwAddExtSocket) →
+    (s.atomic_rmw_add mmra_mt 2 1 true 1 65532 0 41 1
+        ≡ some 41)
+    × (s.atomic_rmw_new mmra_mt 2 1 true 1 65532 0 41 1
+        ≡ some 42)
+    × (s.atomic_rmw_new mmra_mt 2 1 true 1 65528 4 41 1
+        ≡ some 42)
+unfolding mmra_mt limits_valid
+mmra_flush_cell_accepted s =
+    (s.exact_rmw mmra_mt 2 1 true 1 65532 0 41 1 ∙ refl,
+     s.exact_new mmra_mt 2 1 true 1 65532 0 41 1 ∙ refl,
+     s.exact_new mmra_mt 2 1 true 1 65528 4 41 1 ∙ refl)
+
+-- One cell past the end, an offset pushing past the end,
+-- and an unaligned effective address all trap.
+pub mmra_bounds_and_alignment_trap :
+    (s : Stage2MultiMemoryAtomicRmwAddExtSocket) →
+    (s.atomic_rmw_add mmra_mt 2 1 true 1 65536 0 41 1 ≡ none)
+    × (s.atomic_rmw_new mmra_mt 2 1 true 1 65532 4 41 1
+        ≡ none)
+    × (s.atomic_rmw_add mmra_mt 2 1 true 1 2 0 41 1 ≡ none)
+    × (s.atomic_rmw_new mmra_mt 2 1 true 1 0 2 41 1 ≡ none)
+unfolding mmra_mt limits_valid
+mmra_bounds_and_alignment_trap s =
+    (s.exact_rmw mmra_mt 2 1 true 1 65536 0 41 1 ∙ refl,
+     s.exact_new mmra_mt 2 1 true 1 65532 4 41 1 ∙ refl,
+     s.exact_rmw mmra_mt 2 1 true 1 2 0 41 1 ∙ refl,
+     s.exact_new mmra_mt 2 1 true 1 0 2 41 1 ∙ refl)
+
+-- Naming the selected slot itself reads the new wrapped
+-- value; the largest i32 magnitude is legal for both the
+-- cell and the delta, and one past it is not.
+pub mmra_same_slot_and_bounds :
+    (s : Stage2MultiMemoryAtomicRmwAddExtSocket) →
+    (s.atomic_other mmra_mt 2 1 1 true 1 1 0 0 4294967295 1 99
+        ≡ some 0)
+    × (s.atomic_rmw_new mmra_mt 2 1 true 1 0 0 4294967295
+        4294967295
+        ≡ some 4294967294)
+    × (s.atomic_rmw_add mmra_mt 2 1 true 1 0 0 4294967296 1
+        ≡ none)
+    × (s.atomic_rmw_new mmra_mt 2 1 true 1 0 0 7 4294967296
+        ≡ none)
+unfolding mmra_mt limits_valid
+mmra_same_slot_and_bounds s =
+    (s.exact_other mmra_mt 2 1 1 true 1 1 0 0 4294967295 1 99
+      ∙ refl,
+     s.exact_new mmra_mt 2 1 true 1 0 0 4294967295 4294967295
+      ∙ refl,
+     s.exact_rmw mmra_mt 2 1 true 1 0 0 4294967296 1 ∙ refl,
+     s.exact_new mmra_mt 2 1 true 1 0 0 7 4294967296 ∙ refl)
+
+-- Invalid limits trap even an otherwise well-formed rmw on
+-- a declared shared slot.
+pub mmra_invalid_limits_trap :
+    (s : Stage2MultiMemoryAtomicRmwAddExtSocket)
+    (old_cell delta : Nat) →
+    (s.atomic_rmw_add
+        (record { limits = record { min = 5; max = some 4 } })
+        2 1 true 5 0 0 old_cell delta ≡ none)
+    × (s.atomic_rmw_new
+        (record { limits = record { min = 5; max = some 4 } })
+        2 1 true 5 0 0 old_cell delta ≡ none)
+unfolding limits_valid
+mmra_invalid_limits_trap s old_cell delta =
+    (s.exact_rmw
+        (record { limits = record { min = 5; max = some 4 } })
+        2 1 true 5 0 0 old_cell delta ∙ refl,
+     s.exact_new
+        (record { limits = record { min = 5; max = some 4 } })
+        2 1 true 5 0 0 old_cell delta ∙ refl)

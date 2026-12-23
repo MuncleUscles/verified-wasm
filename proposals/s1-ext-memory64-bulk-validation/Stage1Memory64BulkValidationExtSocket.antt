@@ -3,8 +3,8 @@
 -- memory. The named memory index must resolve in ctx.mems and
 -- the operand stack must then supply exactly the frozen
 -- step_sig transition with i64 memory addresses: copy pops
--- [i64, i64, i64] (destination, source, byte count), fill pops
--- [i64, i32, i64] (destination, byte value, byte count) and
+-- [i64, i64, i32] (destination, source, byte count), fill pops
+-- [i64, i32, i32] (destination, byte value, byte count) and
 -- init pops [i64, i32, i32] (destination, segment offset, byte
 -- count). Values below the operands
 -- are preserved untouched and any missing or mistyped operand
@@ -30,7 +30,7 @@ check_memory64_copy_at ctx dst_idx src_idx st =
       | some _ ↦ elim (List.get? ctx.mems src_idx) [
           | none ↦ false
           | some _ ↦ elim (step_sig
-              [ ValType.i64, ValType.i64, ValType.i64 ] [] st) [
+              [ ValType.i64, ValType.i64, ValType.i32 ] [] st) [
               | none ↦ false
               | some _ ↦ true
             ]
@@ -42,7 +42,7 @@ check_memory64_fill_at ctx idx st =
     elim (List.get? ctx.mems idx) [
       | none ↦ false
       | some _ ↦ elim (step_sig
-          [ ValType.i64, ValType.i32, ValType.i64 ] [] st) [
+          [ ValType.i64, ValType.i32, ValType.i32 ] [] st) [
           | none ↦ false
           | some _ ↦ true
         ]
@@ -71,7 +71,7 @@ pub record Stage1Memory64BulkValidationExtSocket : Type 0 where
           | some _ ↦ elim (List.get? ctx.mems src_idx) [
               | none ↦ false
               | some _ ↦ elim (step_sig
-                  [ ValType.i64, ValType.i64, ValType.i64 ] [] st) [
+                  [ ValType.i64, ValType.i64, ValType.i32 ] [] st) [
                   | none ↦ false
                   | some _ ↦ true
                 ]
@@ -83,7 +83,7 @@ pub record Stage1Memory64BulkValidationExtSocket : Type 0 where
         (elim (List.get? ctx.mems idx) [
           | none ↦ false
           | some _ ↦ elim (step_sig
-              [ ValType.i64, ValType.i32, ValType.i64 ] [] st) [
+              [ ValType.i64, ValType.i32, ValType.i32 ] [] st) [
               | none ↦ false
               | some _ ↦ true
             ]
@@ -120,11 +120,11 @@ memory64_ctx = record {
   return_ty = none
 }
 
--- Copy with i64 destination, source and byte count
+-- Copy with i64 destination and source and an i32 byte count
 -- is accepted on the declared memory.
 pub copy_i64_accepted :
     check_memory64_copy_at memory64_ctx 0 0
-      (push_list [ ValType.i64, ValType.i64, ValType.i64 ]
+      (push_list [ ValType.i64, ValType.i64, ValType.i32 ]
         empty_stack) ≡ true
 unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
   pop_one push_list
@@ -135,7 +135,7 @@ copy_i64_accepted = refl
 pub copy_extra_stack_preserved :
     check_memory64_copy_at memory64_ctx 0 0
       (push_list [ ValType.f64, ValType.i64, ValType.i64,
-                   ValType.i64 ] empty_stack) ≡ true
+                   ValType.i32 ] empty_stack) ≡ true
 unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
   pop_one push_list
 copy_extra_stack_preserved = refl
@@ -144,7 +144,7 @@ copy_extra_stack_preserved = refl
 -- take i64 addresses, unlike their memory32 counterparts.
 pub copy_i32_dst_rejected :
     check_memory64_copy_at memory64_ctx 0 0
-      (push_list [ ValType.i32, ValType.i64, ValType.i64 ]
+      (push_list [ ValType.i32, ValType.i64, ValType.i32 ]
         empty_stack) ≡ false
 unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
   pop_one push_list
@@ -152,21 +152,20 @@ copy_i32_dst_rejected = refl
 
 pub copy_i32_src_rejected :
     check_memory64_copy_at memory64_ctx 0 0
-      (push_list [ ValType.i64, ValType.i32, ValType.i64 ]
+      (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
         empty_stack) ≡ false
 unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
   pop_one push_list
 copy_i32_src_rejected = refl
 
--- An i32 byte count rejects: copy's count is i64 like its
--- addresses.
-pub copy_i32_count_rejected :
+-- An i64 byte count rejects: the count stays i32.
+pub copy_i64_count_rejected :
     check_memory64_copy_at memory64_ctx 0 0
-      (push_list [ ValType.i64, ValType.i64, ValType.i32 ]
+      (push_list [ ValType.i64, ValType.i64, ValType.i64 ]
         empty_stack) ≡ false
 unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
   pop_one push_list
-copy_i32_count_rejected = refl
+copy_i64_count_rejected = refl
 
 -- Missing operands and unknown memory indices reject.
 pub copy_missing_rejected :
@@ -179,7 +178,7 @@ copy_missing_rejected = refl
 
 pub copy_unknown_memory_rejected :
     check_memory64_copy_at memory64_ctx 1 0
-      (push_list [ ValType.i64, ValType.i64, ValType.i64 ]
+      (push_list [ ValType.i64, ValType.i64, ValType.i32 ]
         empty_stack) ≡ false
 unfolding check_memory64_copy_at memory64_ctx
 copy_unknown_memory_rejected = refl
@@ -195,20 +194,20 @@ unfolding check_memory64_copy_at check_memory64_fill_at
   check_memory64_init_at
 bulk_no_memories_rejected ctx st = (refl, refl, refl)
 
--- Fill with an i64 destination, i32 value and i64 count is
--- accepted; an i32 destination or i32 count rejects.
+-- Fill with an i64 destination, i32 value and i32 count is
+-- accepted; an i32 destination or i64 count rejects.
 pub fill_faces :
     (check_memory64_fill_at memory64_ctx 0
-      (push_list [ ValType.i64, ValType.i32, ValType.i64 ]
+      (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
         empty_stack) ≡ true)
     × (check_memory64_fill_at memory64_ctx 0
-      (push_list [ ValType.i32, ValType.i32, ValType.i64 ]
+      (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
         empty_stack) ≡ false)
     × (check_memory64_fill_at memory64_ctx 0
-      (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
+      (push_list [ ValType.i64, ValType.i32, ValType.i64 ]
         empty_stack) ≡ false)
     × (check_memory64_fill_at memory64_ctx 1
-      (push_list [ ValType.i64, ValType.i32, ValType.i64 ]
+      (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
         empty_stack) ≡ false)
 unfolding check_memory64_fill_at memory64_ctx step_sig pop_list
   pop_one push_list

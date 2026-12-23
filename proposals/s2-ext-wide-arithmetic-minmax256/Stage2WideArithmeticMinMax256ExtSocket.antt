@@ -1,0 +1,162 @@
+from X86.Init use Bool, Nat, false, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌||◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Stage-2 wide-arithmetic 256-bit minimum and maximum:
+-- whole-operand selection under the unsigned four-limb
+-- ordering, which decides on the top limb, then limb 2 on
+-- top equality, then limb 1, then limb 0. The minimum is
+-- every limb of the smaller operand and the maximum every
+-- limb of the larger; no limb is ever taken from the other
+-- operand, so maximal lower limbs cannot leak into a
+-- minimum decided by the top limb. Equal operands give
+-- that value for both selections. Nat inputs are the
+-- unsigned magnitudes of the limbs; the width_valid_for
+-- conjunct in the ordering pins the i64 limb width.
+-- Carried wide-arithmetic sockets select whole 192-bit
+-- operands and add four limbs; none selects a whole
+-- 256-bit operand.
+
+pub minmax256_lt_u_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Bool
+minmax256_lt_u_of a0 a1 a2 a3 b0 b1 b2 b3 =
+    width_valid_for ValType.i64 MemWidth.w64
+    && ((a3 <ᵇ b3)
+        || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+            && ((a2 <ᵇ b2)
+                || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                    && ((a1 <ᵇ b1)
+                        || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                            && (a0 <ᵇ b0)))))))
+
+pub min256_0_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+min256_0_of a0 a1 a2 a3 b0 b1 b2 b3 =
+    if minmax256_lt_u_of a0 a1 a2 a3 b0 b1 b2 b3
+    then a0 else b0
+
+pub min256_3_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+min256_3_of a0 a1 a2 a3 b0 b1 b2 b3 =
+    if minmax256_lt_u_of a0 a1 a2 a3 b0 b1 b2 b3
+    then a3 else b3
+
+pub max256_0_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+max256_0_of a0 a1 a2 a3 b0 b1 b2 b3 =
+    if minmax256_lt_u_of a0 a1 a2 a3 b0 b1 b2 b3
+    then b0 else a0
+
+pub max256_3_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+max256_3_of a0 a1 a2 a3 b0 b1 b2 b3 =
+    if minmax256_lt_u_of a0 a1 a2 a3 b0 b1 b2 b3
+    then b3 else a3
+
+pub record Stage2WideArithmeticMinMax256ExtSocket : Type 0 where
+  pub min_0 : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub min_3 : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub max_0 : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub max_3 : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub exact_min_0 :
+    (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) →
+    min_0 a0 a1 a2 a3 b0 b1 b2 b3 ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((a3 <ᵇ b3)
+            || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+                && ((a2 <ᵇ b2)
+                    || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                        && ((a1 <ᵇ b1)
+                            || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                                && (a0 <ᵇ b0))))))))
+       then a0 else b0)
+  pub exact_min_3 :
+    (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) →
+    min_3 a0 a1 a2 a3 b0 b1 b2 b3 ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((a3 <ᵇ b3)
+            || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+                && ((a2 <ᵇ b2)
+                    || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                        && ((a1 <ᵇ b1)
+                            || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                                && (a0 <ᵇ b0))))))))
+       then a3 else b3)
+  pub exact_max_0 :
+    (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) →
+    max_0 a0 a1 a2 a3 b0 b1 b2 b3 ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((a3 <ᵇ b3)
+            || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+                && ((a2 <ᵇ b2)
+                    || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                        && ((a1 <ᵇ b1)
+                            || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                                && (a0 <ᵇ b0))))))))
+       then b0 else a0)
+  pub exact_max_3 :
+    (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) →
+    max_3 a0 a1 a2 a3 b0 b1 b2 b3 ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((a3 <ᵇ b3)
+            || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+                && ((a2 <ᵇ b2)
+                    || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                        && ((a1 <ᵇ b1)
+                            || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                                && (a0 <ᵇ b0))))))))
+       then b3 else a3)
+
+pub socket_witness : Stage2WideArithmeticMinMax256ExtSocket
+unfolding min256_0_of min256_3_of max256_0_of max256_3_of
+  minmax256_lt_u_of
+socket_witness = record {
+  min_0 = min256_0_of;
+  min_3 = min256_3_of;
+  max_0 = max256_0_of;
+  max_3 = max256_3_of;
+  exact_min_0 = λ a0 a1 a2 a3 b0 b1 b2 b3. refl;
+  exact_min_3 = λ a0 a1 a2 a3 b0 b1 b2 b3. refl;
+  exact_max_0 = λ a0 a1 a2 a3 b0 b1 b2 b3. refl;
+  exact_max_3 = λ a0 a1 a2 a3 b0 b1 b2 b3. refl
+}
+
+-- The top limb decides: maximal lower limbs stay with the
+-- minimum and never leak into the maximum.
+pub minmax256_top_decides :
+    (min256_0_of 18446744073709551615 18446744073709551615 18446744073709551615 0 0 0 0 1 ≡ 18446744073709551615)
+    × (min256_3_of 18446744073709551615 18446744073709551615 18446744073709551615 0 0 0 0 1 ≡ 0)
+    × (max256_0_of 18446744073709551615 18446744073709551615 18446744073709551615 0 0 0 0 1 ≡ 0)
+    × (max256_3_of 18446744073709551615 18446744073709551615 18446744073709551615 0 0 0 0 1 ≡ 1)
+unfolding min256_0_of min256_3_of max256_0_of max256_3_of
+  minmax256_lt_u_of width_valid_for
+minmax256_top_decides = (refl, refl, refl, refl)
+
+-- On top equality limb 2 decides the selection.
+pub minmax256_limb2_decides :
+    (min256_0_of 18446744073709551615 18446744073709551615 3 7 0 0 4 7 ≡ 18446744073709551615)
+    × (max256_0_of 18446744073709551615 18446744073709551615 3 7 0 0 4 7 ≡ 0)
+unfolding min256_0_of max256_0_of
+  minmax256_lt_u_of width_valid_for
+minmax256_limb2_decides = (refl, refl)
+
+-- On top, limb-2 and limb-1 equality the low limb decides.
+pub minmax256_low_decides :
+    (min256_0_of 5 7 9 11 6 7 9 11 ≡ 5)
+    × (max256_0_of 5 7 9 11 6 7 9 11 ≡ 6)
+unfolding min256_0_of max256_0_of
+  minmax256_lt_u_of width_valid_for
+minmax256_low_decides = (refl, refl)
+
+-- Equal operands select that value for both minimum and
+-- maximum, in the outer limbs.
+pub minmax256_equal :
+    (min256_0_of 5 7 9 11 5 7 9 11 ≡ 5)
+    × (min256_3_of 5 7 9 11 5 7 9 11 ≡ 11)
+    × (max256_0_of 5 7 9 11 5 7 9 11 ≡ 5)
+    × (max256_3_of 5 7 9 11 5 7 9 11 ≡ 11)
+unfolding min256_0_of min256_3_of max256_0_of max256_3_of
+  minmax256_lt_u_of width_valid_for
+minmax256_equal = (refl, refl, refl, refl)

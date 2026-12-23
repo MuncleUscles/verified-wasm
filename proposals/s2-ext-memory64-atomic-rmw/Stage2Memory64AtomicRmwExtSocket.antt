@@ -1,0 +1,158 @@
+-- Memory64 atomic read-modify-write run-time effect: an
+-- i64.atomic.rmw.add, i64.atomic.rmw.xchg or
+-- i64.atomic.rmw.cmpxchg on a 64-bit memory returns the old
+-- 8-byte value and stores the new one (the wrapping sum,
+-- the replacement, or the replacement exactly when the old
+-- value equals the expected operand), but only when the
+-- i64 effective address is naturally aligned to 8 bytes and
+-- the whole access fits pages * 65536 bytes; a misaligned
+-- or out-of-bounds address traps with no result. Nat inputs
+-- are the unsigned magnitudes of the i64 address and values.
+-- The width_valid_for conjunct pins the i64 address width
+-- and max_align_log2 pins the natural alignment against the
+-- frozen spec. Carried sockets fix memory64 atomic typing
+-- (stack shapes at exact alignment) and atomic bounds (the
+-- trap condition); none states the value transition of the
+-- read-modify-write itself.
+from X86.Init use Bool, Nat, Option, addNat,
+    modNat, mulNat, none, refl, some,
+    if◌then◌else◌, ◌&&◌, ◌%◌, ◌*◌, ◌+◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use max_align_log2, width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+pub m64_rmw_gate : Nat → Nat → Bool
+m64_rmw_gate pages addr =
+    width_valid_for ValType.i64 MemWidth.w64
+    && (addr % mem_byte_width MemWidth.w64 ≤ᵇ 0)
+    && (addr + mem_byte_width MemWidth.w64 ≤ᵇ pages * 65536)
+    && (max_align_log2 MemWidth.w64 ≤ᵇ 3)
+
+pub m64_rmw_add_of :
+    Nat → Nat → Nat → Nat → Option (Nat × Nat)
+m64_rmw_add_of pages addr old operand =
+    if m64_rmw_gate pages addr
+    then some (old, (old + operand) % 18446744073709551616)
+    else none
+
+pub m64_rmw_xchg_of :
+    Nat → Nat → Nat → Nat → Option (Nat × Nat)
+m64_rmw_xchg_of pages addr old operand =
+    if m64_rmw_gate pages addr
+    then some (old, operand)
+    else none
+
+pub m64_rmw_cmpxchg_of :
+    Nat → Nat → Nat → Nat → Nat → Option (Nat × Nat)
+m64_rmw_cmpxchg_of pages addr old expected replacement =
+    if m64_rmw_gate pages addr
+    then some (old,
+      if (old ≤ᵇ expected) && (expected ≤ᵇ old)
+      then replacement else old)
+    else none
+
+pub record Stage2Memory64AtomicRmwExtSocket : Type 0 where
+  pub rmw_add : Nat → Nat → Nat → Nat → Option (Nat × Nat)
+  pub rmw_xchg : Nat → Nat → Nat → Nat → Option (Nat × Nat)
+  pub rmw_cmpxchg :
+    Nat → Nat → Nat → Nat → Nat → Option (Nat × Nat)
+  pub exact_rmw_add : (pages addr old operand : Nat) →
+    rmw_add pages addr old operand ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && (addr % mem_byte_width MemWidth.w64 ≤ᵇ 0)
+          && (addr + mem_byte_width MemWidth.w64
+              ≤ᵇ pages * 65536)
+          && (max_align_log2 MemWidth.w64 ≤ᵇ 3)
+       then some (old, (old + operand) % 18446744073709551616)
+       else none)
+  pub exact_rmw_xchg : (pages addr old operand : Nat) →
+    rmw_xchg pages addr old operand ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && (addr % mem_byte_width MemWidth.w64 ≤ᵇ 0)
+          && (addr + mem_byte_width MemWidth.w64
+              ≤ᵇ pages * 65536)
+          && (max_align_log2 MemWidth.w64 ≤ᵇ 3)
+       then some (old, operand)
+       else none)
+  pub exact_rmw_cmpxchg :
+    (pages addr old expected replacement : Nat) →
+    rmw_cmpxchg pages addr old expected replacement ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && (addr % mem_byte_width MemWidth.w64 ≤ᵇ 0)
+          && (addr + mem_byte_width MemWidth.w64
+              ≤ᵇ pages * 65536)
+          && (max_align_log2 MemWidth.w64 ≤ᵇ 3)
+       then some (old,
+         if (old ≤ᵇ expected) && (expected ≤ᵇ old)
+         then replacement else old)
+       else none)
+
+pub socket_witness : Stage2Memory64AtomicRmwExtSocket
+unfolding m64_rmw_add_of m64_rmw_xchg_of m64_rmw_cmpxchg_of
+  m64_rmw_gate
+socket_witness = record {
+  rmw_add = m64_rmw_add_of;
+  rmw_xchg = m64_rmw_xchg_of;
+  rmw_cmpxchg = m64_rmw_cmpxchg_of;
+  exact_rmw_add = λ pages addr old operand. refl;
+  exact_rmw_xchg = λ pages addr old operand. refl;
+  exact_rmw_cmpxchg =
+    λ pages addr old expected replacement. refl
+}
+
+-- rmw.add returns the old value and stores the sum.
+pub m64_rmw_add_basic :
+    m64_rmw_add_of 1 16 40 2 ≡ some (40, 42)
+unfolding m64_rmw_add_of m64_rmw_gate mem_byte_width
+  width_valid_for max_align_log2
+m64_rmw_add_basic = refl
+
+-- The stored sum wraps modulo 2^64.
+pub m64_rmw_add_wraps :
+    m64_rmw_add_of 1 16 18446744073709551615 1
+      ≡ some (18446744073709551615, 0)
+unfolding m64_rmw_add_of m64_rmw_gate mem_byte_width
+  width_valid_for max_align_log2
+m64_rmw_add_wraps = refl
+
+-- rmw.xchg returns the old value and stores the operand,
+-- flush at the end of the single page.
+pub m64_rmw_xchg_flush :
+    m64_rmw_xchg_of 1 65528 7 9 ≡ some (7, 9)
+unfolding m64_rmw_xchg_of m64_rmw_gate mem_byte_width
+  width_valid_for max_align_log2
+m64_rmw_xchg_flush = refl
+
+-- cmpxchg stores the replacement exactly on a match and
+-- leaves the old value stored on a mismatch; either way
+-- the old value is returned.
+pub m64_rmw_cmpxchg_match :
+    m64_rmw_cmpxchg_of 1 16 7 7 9 ≡ some (7, 9)
+unfolding m64_rmw_cmpxchg_of m64_rmw_gate mem_byte_width
+  width_valid_for max_align_log2
+m64_rmw_cmpxchg_match = refl
+
+pub m64_rmw_cmpxchg_mismatch :
+    m64_rmw_cmpxchg_of 1 16 7 8 9 ≡ some (7, 7)
+unfolding m64_rmw_cmpxchg_of m64_rmw_gate mem_byte_width
+  width_valid_for max_align_log2
+m64_rmw_cmpxchg_mismatch = refl
+
+-- A misaligned address traps with no result, for every form.
+pub m64_rmw_misaligned_traps :
+    (m64_rmw_add_of 1 17 40 2 ≡ none)
+    × (m64_rmw_xchg_of 1 17 7 9 ≡ none)
+    × (m64_rmw_cmpxchg_of 1 17 7 7 9 ≡ none)
+unfolding m64_rmw_add_of m64_rmw_xchg_of m64_rmw_cmpxchg_of
+  m64_rmw_gate mem_byte_width width_valid_for max_align_log2
+m64_rmw_misaligned_traps = (refl, refl, refl)
+
+-- An aligned address whose 8-byte access runs past the end
+-- of the memory traps with no result.
+pub m64_rmw_past_end_traps :
+    (m64_rmw_add_of 1 65536 40 2 ≡ none)
+    × (m64_rmw_cmpxchg_of 1 65536 7 7 9 ≡ none)
+unfolding m64_rmw_add_of m64_rmw_cmpxchg_of m64_rmw_gate
+  mem_byte_width width_valid_for max_align_log2
+m64_rmw_past_end_traps = (refl, refl)

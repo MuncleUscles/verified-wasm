@@ -1,0 +1,209 @@
+-- PUSH RBP / PUSH RSI / MOV RBP,RSI / CALL rel32.
+-- Use the same hardware-stack and fetch rules as the System V helper.
+-- Both backward (including recursive) and forward calls are admitted.
+from RattleGenerated.Prelude use ThisTarget
+mod DirectEnter {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.CallMachine use accesses, call, pushed
+from Rattle.verified_wasm_core.crate.proofs.CallRun use body, decodes, sized
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use reaches, still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemChunks use small
+from Rattle.verified_wasm_core.crate.proofs.DivRemLink use patch, patch_in
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.DivRemMachine use move
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use elsewhere, readback, store_contained, written
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use drop_prefix
+from Rattle.verified_wasm_core.crate.proofs.LocalFrames {𝓁} use below
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use wrap_same
+from Rattle.verified_wasm_core.crate.proofs.SysVStack use save
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use Apart, Post, advance, at_offset, one, pc, traced
+from Rattle.verified_wasm_core.specs.DirectUse use AtCallee, DirectTransfer
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches
+from Rattle.verified_wasm_core.types use reloc-CallPatch as Site
+from VerifiedWasmJitProofs.LoweringProofs use accesses_contained_append, prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use
+    LowGpr, as_bytes, decode_mov64, decode_push64, x86_call_rel32, x86_mov64, x86_push64
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, IsUserState64, ModelWp, SandboxRegions, X86MachineState, read_u64_mem
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get, set
+from X86.Init use List, Nat, [], addBits, false, inl, inr, refl, true, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌+◌ as add_bits
+from X86.Proofs.Bytes use Contents-read_congr
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.List
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub stem : List Nat
+stem = [ 0x55, 0x56, 0x48, 0x89, 0xF5, 0xE8 ]
+
+abbrev raw : List Nat
+raw = stem ++ [ 0, 0, 0, 0 ]
+
+abbrev front : List Byte
+front = as_bytes [ 0x55, 0x56, 0x48, 0x89, 0xF5 ]
+
+abbrev part : U32 → List Byte
+part d = front ++ body d
+
+linked : (before after : List Byte) (d : U32) →
+    patch (List.length before + 6) d (before ++ (as_bytes raw ++ after))
+    ≡ before ++ (part d ++ after)
+unfolding Bits.toBytes
+linked before after d = patch_in before (as_bytes raw ++ after) 6 d
+
+width : (d : U32) → List.length (part d) ≡ 10
+unfolding Bits.toBytes
+width _ = refl
+
+later : (m : Contents) (a : Nat) (x : U64) (b : Nat) → a + 8 ≤ b →
+    read_u64_mem (written m a x) b ≡ read_u64_mem m b
+unfolding read_u64_mem
+later m a x b apart =
+    Contents-read_congr _ _ (List.range' b 8) 64
+      (λ p hit. elsewhere m a x p (inr (grind_qf only (apart, hit))))
+
+abbrev prepared : X86MachineState → Nat → U64 → U64 → X86MachineState
+prepared st a ret stop =
+    let bp = get st.regs.gpr Gpr.rbp in
+    let ptr = get st.regs.gpr Gpr.rsi in
+    let first = written st.mem (a + 8 + 8) bp in
+    let second = written first (a + 8) ptr in
+    let frame = set (pushed (pushed st.regs (a + 8 + 8)) (a + 8)).gpr Gpr.rbp ptr in
+    record { regs = record st.regs { rip = stop; gpr = set frame Gpr.rsp (Bits.ofNat 64 a) };
+      mem = written second a ret }
+
+establish : (st : X86MachineState) (a : Nat) (ret stop : U64) →
+    IsUserState64 st.regs → AtCallee st a ret (prepared st a ret stop)
+establish st a ret stop user =
+    let bp = get st.regs.gpr Gpr.rbp in
+    let ptr = get st.regs.gpr Gpr.rsi in
+    let upper = a + 8 + 8 in
+    let first = written st.mem upper bp in
+    let second = written first (a + 8) ptr in
+    let final = prepared st a ret stop in
+    let saved_bp = later second a ret upper omega ∙ later first (a + 8) ptr upper omega
+        ∙ readback st.mem upper bp in
+    let saved_ptr = later second a ret (a + 8) omega ∙ readback first (a + 8) ptr in
+    (still_user st.regs stop final.regs.gpr st.regs.flags refl user,
+      (unfold get set in λ i. (Bits.ofNat 64 a, ptr, ptr, get st.regs.gpr Gpr.rbx,
+        saved_bp i, saved_ptr i, readback second a ret i, final.mem)),
+      λ base args room held.
+        below second final.mem base a args room (elsewhere second a ret)
+          (below first second base (a + 8) args (omega only room) (elsewhere first (a + 8) ptr)
+            (below st.mem first base upper args (omega only room) (elsewhere st.mem upper bp) held)))
+
+run : (sb : SandboxRegions) (before after : List Byte) (dest : Nat) (st0 : X86MachineState) (a : Nat) →
+    let n = List.length before in
+    let d = rel32 (n + 6) dest in
+    let image = before ++ (part d ++ after) in
+    (dest < n) ⊎ (n + 10 ≤ dest) → dest < List.length image → dest < 2 ^ 31 → n + 10 < 2 ^ 31 →
+    get st0.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8 + 8) → a % 8 ≡ 0 →
+    sb.scratch_base ≤ a → a + 24 ≤ sb.scratch_base + sb.scratch_cap →
+    Reaches sb image n dest st0 (AtCallee st0 a (pc sb (n + 10)))
+unfolding ModelWp
+run sb before after dest st0 a outside inside near short pointer aligned lo hi =
+    let n = List.length before in
+    let d = rel32 (n + 6) dest in
+    let buf = part d ++ after in
+    let image = before ++ buf in
+    let stop = pc sb dest in
+    let ret = pc sb (n + 10) in
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip).
+      let low : sb.code_base + List.length image < 2 ^ 47 = omega only (valid.code_canonical, fits) in
+      let room : n + 10 ≤ List.length image =
+        omega only (length_append before buf, length_append (part d) after, width d) in
+      let target : sb.code_base + dest < 2 ^ 47 = omega only (low, inside) in
+      let end : Bits.toNat stop ≡ sb.code_base + dest = small target in
+      let apart : (ip : Nat) → n ≤ ip → ip < n + 10 → Apart sb ip stop =
+        λ ip left right. elim outside [
+          | inl early ↦ inl (omega only (end, left, early))
+          | inr late ↦ inr (omega only (end, right, late))
+        ] in
+      let ptr = get st.regs.gpr Gpr.rsi in
+      let bp = get st.regs.gpr Gpr.rbp in
+      let sp = ap (λ s. get s.regs.gpr Gpr.rsp) same ∙ pointer in
+      let next1 = advance sb (n + 1) st.regs in
+      let r1 = pushed next1 (a + 8 + 8) in
+      let t1 = accesses (a + 8 + 8) bp in
+      let m1 = written st.mem (a + 8 + 8) bp in
+      let next2 = advance sb (n + 1 + 1) r1 in
+      let r2 = pushed next2 (a + 8) in
+      let t2 = accesses (a + 8) ptr in
+      let m2 = written m1 (a + 8) ptr in
+      let next3 = advance sb (n + 1 + 1 + 3) r2 in
+      let r3 = record next3 { gpr = set r2.gpr Gpr.rbp ptr } in
+      let next4 = advance sb (n + 1 + 1 + 3 + List.length (body d)) r3 in
+      let t3 = accesses a ret in
+      let ready = prepared st a ret stop in
+      let cert = subst (λ e. AtCallee e a ret ready) same (establish st a ret stop usr) in
+      let post : Post = λ final trace. AllAccessesContained sb trace × AtCallee st0 a ret final in
+      let contains : AllAccessesContained sb (t1 ++ (t2 ++ t3)) =
+        accesses_contained_append sb t1 (t2 ++ t3)
+          (store_contained sb (a + 8 + 8) bp (omega only lo) (omega only hi))
+          (accesses_contained_append sb t2 t3
+            (store_contained sb (a + 8) ptr (omega only lo) (omega only hi))
+            (store_contained sb a ret lo (omega only hi))) in
+      let keep1 : get r1.gpr Gpr.rsi ≡ ptr = unfold get set in refl in
+      let keep2 : get r2.gpr Gpr.rsi ≡ ptr = unfold get set in refl in
+      let arrived : next4.rip ≡ ret = ap (pc sb) (omega only (sized d)) in
+      let field_end : next4.rip ≡ pc sb (n + 6 + 4) = ap (pc sb) (omega only (sized d)) in
+      let lands : add_bits next4.rip (Bits.sext 64 d) ≡ stop =
+        ap (λ ip. add_bits ip (Bits.sext 64 d)) field_end ∙
+          reaches sb.code_base (n + 6) dest (omega only short) near target in
+      (4, one cpu sb image st.regs st.mem 3 n stop (as_bytes [ 0x55 ])
+        (as_bytes [ 0x56, 0x48, 0x89, 0xF5 ] ++ (body d ++ after)) (x86_push64 Gpr.rbp) post r1 m1 t1
+        low (decode_push64 LowGpr.rbp) omega (at_offset before buf n 0 omega)
+        (apart n omega omega) (omega only room) rip
+        (λ P. save sb image cpu st.regs next1 st.mem P (a + 8 + 8) Gpr.rbp valid
+          (still_user st.regs next1.rip st.regs.gpr st.regs.flags refl usr) sp
+          (omega only aligned) (omega only lo) (omega only hi))
+        (one cpu sb image r1 m1 2 (n + 1) stop (as_bytes [ 0x56 ])
+          (as_bytes [ 0x48, 0x89, 0xF5 ] ++ (body d ++ after)) (x86_push64 Gpr.rsi) (traced t1 post) r2 m2 t2
+          low (decode_push64 LowGpr.rsi) omega (at_offset before buf (n + 1) 1 omega)
+          (apart (n + 1) omega omega) (omega only room) refl
+          (λ P done. save sb image cpu r1 next2 m1 P (a + 8) Gpr.rsi valid
+            (still_user st.regs next2.rip r1.gpr st.regs.flags refl usr)
+            (unfold get set in refl) (omega only aligned) (omega only lo) (omega only hi) (rw keep1 done))
+          (one cpu sb image r2 m2 1 (n + 1 + 1) stop (as_bytes [ 0x48, 0x89, 0xF5 ])
+            (body d ++ after) (x86_mov64 Gpr.rbp Gpr.rsi) (traced t2 (traced t1 post)) r3 m2 []
+            low (decode_mov64 LowGpr.rbp LowGpr.rsi) omega (at_offset before buf (n + 1 + 1) 2 omega)
+            (apart (n + 1 + 1) omega omega) (omega only room) refl
+            (λ P done. move sb image cpu r2 next3 m2 P true Gpr.rbp Gpr.rsi
+              (rw (wrap_same (get r2.gpr Gpr.rsi), keep2) done))
+            (one cpu sb image r3 m2 0 (n + 1 + 1 + 3) stop (body d) after
+              (x86_call_rel32 (Bits.sext 64 d)) (traced [] (traced t2 (traced t1 post))) ready.regs ready.mem t3
+              low (decodes d) (omega only (sized d)) (at_offset before buf (n + 1 + 1 + 3) 5 omega)
+              (apart (n + 1 + 1 + 3) omega omega) (omega only (room, sized d)) refl
+              (λ P done. call sb image cpu r3 next4 m2 P a (Bits.sext 64 d) stop valid
+                (still_user st.regs next4.rip r3.gpr st.regs.flags refl usr)
+                (unfold get set in refl) aligned lo (omega only hi) lands (rw end target)
+                (rw arrived done))
+              (refl, rw (append-nil t3) (contains, cert))))))
+
+pub assembled : (index : Nat) (old new : List Nat) (calls next : List Site) →
+    new ≡ old ++ raw → next ≡ calls ++ [ record { patch_pos = List.length old + 6; callee_idx = index } ] →
+    DirectTransfer index old new calls next
+assembled index old new calls next out sites =
+    let suffix = ap (List.drop (List.length old)) out ∙ drop_prefix old raw in
+    (rw (out, sites) refl, λ sb before after entries dest entry a matched lookup outside inside near short.
+      let d = rel32 (List.length before + 6) dest in
+      let size : List.length (before ++ (as_bytes raw ++ after)) ≡ List.length (before ++ (part d ++ after)) =
+        rw (length_append before (as_bytes raw ++ after), length_append (as_bytes raw) after,
+          length_append before (part d ++ after), length_append (part d) after, width d) refl in
+      let within = rw (suffix, size) at inside in
+      let left = rw (sym matched) at outside in
+      let bound = rw (sym matched) at short in
+      let pos = List.length before in
+      let buf = before ++ (as_bytes raw ++ after) in
+      let cut : pos + 10 ≡ pos + 6 + 4 = omega in
+      let relocate = λ (next : Nat). List.take (pos + 6) buf ++
+        (Bits.toBytes (Bits.ofNat 32 (dest + 2 ^ 32 - next)) ++ List.drop next buf) in
+      let placed : relocate (pos + 10) ≡ before ++ (part d ++ after) =
+        ap relocate cut ∙ linked before after d in
+      rw (suffix, sym matched, placed) (run sb before after dest entry a left within near bound))

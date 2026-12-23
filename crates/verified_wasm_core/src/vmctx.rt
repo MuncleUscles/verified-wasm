@@ -41,3 +41,90 @@ pub fn vmctx_offset(field: VmCtxField) -> i32
         VmCtxField::MemCapPages => CTX_OFF_MEM_CAP_PAGES,
     }
 }
+
+// The internal call ABI checks and updates this same VM context.
+use crate::reloc::CallPatch;
+use crate::jit_divrem::{TrapPadKind, TrapReloc};
+use crate::jit_fuel::emit_fuel_tick;
+use crate::jit::direct_adjust;
+use crate::vstack::append_scratch_push;
+ghost { from Rattle.verified_wasm_core.specs.DirectUse use DirectTransfer, DirectRestore, DirectTrap };
+ghost { from Rattle.verified_wasm_core.specs.DirectUse use DirectRelease, DirectResult, SimulatesDirectCallChunkOnX86Model };
+
+// A resolved function descriptor from the same internal function table
+// as CallPatch.callee_idx. The caller checks the index before lookup.
+pub struct JitFuncState {
+    pub code: Vec<u8>,
+    pub traps: Vec<TrapReloc>,
+    pub calls: Vec<CallPatch>,
+    pub params: u32,
+    pub returns_one: bool,
+}
+
+// Save caller locals and the new result location. The E8 field
+// joins the same ascending list as the System V trampoline sites.
+#[total]
+fn direct_transfer(code: &mut Vec<u8>, calls: &mut Vec<CallPatch>, idx: u32)
+    ensures { DirectTransfer idx code.old code.new calls.old calls.new }
+{
+    code.extend_from_bytes(&[0x55, 0x56, 0x48, 0x89, 0xF5, 0xE8]);
+    calls.push(CallPatch { patch_pos: code.len(), callee_idx: idx as usize });
+    code.extend_from_bytes(&[0, 0, 0, 0]);
+}
+
+#[total]
+fn direct_restore(code: &mut Vec<u8>)
+    ensures { DirectRestore code.old code.new }
+{
+    code.extend_from_bytes(&[0x5E, 0x5D]);
+}
+
+#[total]
+fn direct_trap(code: &mut Vec<u8>, traps: &mut Vec<TrapReloc>)
+    ensures { DirectTrap code.old code.new traps.old traps.new }
+{
+    // cmp via TEST RCX,RCX after the full 64-bit trap load.
+    code.extend_from_bytes(&[0x48, 0x8B, 0x8B, 48, 0, 0, 0, 0x48, 0x85, 0xC9, 0x0F, 0x85]);
+    traps.push(TrapReloc { patch_pos: code.len(), kind: TrapPadKind::AbortPropagate });
+    code.extend_from_bytes(&[0, 0, 0, 0]);
+}
+
+#[total]
+fn direct_release(code: &mut Vec<u8>)
+    ensures { DirectRelease code.old code.new }
+{
+    code.extend_from_bytes(&[0x48, 0x8B, 0x8B, 32, 0, 0, 0,
+        0x48, 0x81, 0xE9, 1, 0, 0, 0, 0x48, 0x89, 0x8B, 32, 0, 0, 0]);
+}
+
+#[total]
+fn direct_result(code: &mut Vec<u8>, one: bool)
+    ensures { DirectResult one code.old code.new }
+{
+    if one {
+        append_scratch_push(code);
+        return;
+    }
+}
+
+#[total]
+pub fn lower_direct_call(st: &mut JitFuncState, callee_idx: u32) -> bool
+    ensures {
+        SimulatesDirectCallChunkOnX86Model callee_idx
+            (drop (length st.old.code) st.new.code) st.old st.new result
+    }
+{
+    let params = st.params;
+    if params > 4096 {
+        return false;
+    }
+    let width = params * 8;
+    emit_fuel_tick(&mut st.code, &mut st.traps);
+    direct_adjust(&mut st.code, &mut st.traps, width);
+    direct_transfer(&mut st.code, &mut st.calls, callee_idx);
+    direct_restore(&mut st.code);
+    direct_trap(&mut st.code, &mut st.traps);
+    direct_release(&mut st.code);
+    direct_result(&mut st.code, st.returns_one);
+    true
+}

@@ -1,0 +1,88 @@
+-- Internal calls return with RSP at the saved argument base. The native
+-- return value stays in RAX while the caller's two pointers are restored.
+from RattleGenerated.Prelude use ThisTarget
+mod DirectRestore {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemChunks use small
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use drop_prefix
+from Rattle.verified_wasm_core.crate.proofs.SysVStack use contained, reads, restore, restored
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use Post, advance, at_offset, one, pc, traced
+from Rattle.verified_wasm_core.specs.DirectUse use DirectRestore
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches
+from VerifiedWasmJitProofs.LoweringProofs use accesses_contained_append, prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use LowGpr, as_bytes, decode_pop64, x86_pop64
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, IsUserState64, ModelWp, SandboxRegions, X86MachineState, read_u64_mem
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get, set
+from X86.Init use List, Nat, [], inr, refl, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.List
+from std.List use append-nil
+from std.Path use ap, subst, ◌∙◌
+
+abbrev bytes : List Nat
+bytes = [ 0x5E, 0x5D ]
+
+abbrev Good : X86MachineState → Nat → X86MachineState → Type 0
+Good entry a final =
+    IsUserState64 final.regs × (final.mem ≡ entry.mem)
+    × (get final.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8))
+    × (get final.regs.gpr Gpr.rbp ≡ read_u64_mem entry.mem (a + 8))
+    × (get final.regs.gpr Gpr.rsi ≡ read_u64_mem entry.mem a)
+    × (get final.regs.gpr Gpr.rbx ≡ get entry.regs.gpr Gpr.rbx)
+    × (get final.regs.gpr Gpr.rax ≡ get entry.regs.gpr Gpr.rax)
+
+run : (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (a : Nat) →
+    get entry.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 a → a % 8 ≡ 0 →
+    sb.scratch_base ≤ a → a + 16 ≤ sb.scratch_base + sb.scratch_cap →
+    Reaches sb (before ++ (as_bytes bytes ++ after)) (List.length before) (List.length before + 2)
+      entry (Good entry a)
+unfolding ModelWp
+run sb before after entry a ptr aligned lo hi =
+    let n = List.length before in
+    let buf = as_bytes bytes ++ after in
+    let image = before ++ buf in
+    let stop = pc sb (n + 2) in
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip).
+      let low : sb.code_base + List.length image < 2 ^ 47 = omega only (valid.code_canonical, fits) in
+      let room : n + 2 ≤ List.length image =
+        omega only (length_append before buf, length_append (as_bytes bytes) after) in
+      let end : Bits.toNat stop ≡ sb.code_base + (n + 2) = small (omega only (low, room)) in
+      let sp = ap (λ s. get s.regs.gpr Gpr.rsp) same ∙ ptr in
+      let base = read_u64_mem st.mem a in
+      let bp = read_u64_mem st.mem (a + 8) in
+      let next1 = advance sb (n + 1) st.regs in
+      let r1 = restored next1 a Gpr.rsi base in
+      let next2 = advance sb (n + 1 + 1) r1 in
+      let r2 = restored next2 (a + 8) Gpr.rbp bp in
+      let post : Post = λ final trace. AllAccessesContained sb trace × Good entry a final in
+      let finish : Good st a (record { regs = r2; mem = st.mem }) =
+        (still_user st.regs next2.rip r2.gpr st.regs.flags refl usr,
+          refl, unfold get set in refl, unfold get set in refl, unfold get set in refl,
+          unfold get set in refl, unfold get set in refl) in
+      let cert = subst (λ e. Good e a (record { regs = r2; mem = st.mem })) same finish in
+      let safe = accesses_contained_append sb (reads a) (reads (a + 8))
+        (contained sb a 8 lo (omega only hi)) (contained sb (a + 8) 8 (omega only lo) (omega only hi)) in
+      let at_end : next2.rip ≡ stop = ap (pc sb) omega in
+      (2, one cpu sb image st.regs st.mem 1 n stop (as_bytes [ 0x5E ]) (as_bytes [ 0x5D ] ++ after)
+        (x86_pop64 Gpr.rsi) post r1 st.mem (reads a)
+        low (decode_pop64 LowGpr.rsi) omega (at_offset before buf n 0 omega)
+        (inr (omega only end)) (omega only room) rip
+        (λ P. restore sb image cpu st.regs next1 st.mem P a Gpr.rsi base valid
+          (still_user st.regs next1.rip st.regs.gpr st.regs.flags refl usr) sp aligned lo (omega only hi) refl)
+        (one cpu sb image r1 st.mem 0 (n + 1) stop (as_bytes [ 0x5D ]) after
+          (x86_pop64 Gpr.rbp) (traced (reads a) post) r2 st.mem (reads (a + 8))
+          low (decode_pop64 LowGpr.rbp) omega (at_offset before buf (n + 1) 1 omega)
+          (inr (omega only end)) (omega only room) refl
+          (λ P. restore sb image cpu r1 next2 st.mem P (a + 8) Gpr.rbp bp valid
+            (still_user st.regs next2.rip r1.gpr st.regs.flags refl usr)
+            (unfold get set in refl) (omega only aligned) (omega only lo) (omega only hi) refl)
+          (at_end, rw (append-nil (reads (a + 8))) (safe, cert))))
+
+pub assembled : (old new : List Nat) → new ≡ old ++ bytes → DirectRestore old new
+assembled old new out = rw (out, drop_prefix old bytes) (refl, run)

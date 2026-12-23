@@ -1,0 +1,344 @@
+-- Wide-arithmetic subtraction past 192 bits with an explicit
+-- incoming borrow: `i64.sub128` consumes two limbs per operand
+-- and exposes no borrow-out limb, so a 256-bit subtraction is a
+-- borrow chain through four i64 limbs. This socket states that
+-- chain as one exact judgment: the four limbs of the minuend
+-- minus the four limbs of the subtrahend minus an incoming
+-- borrow bit, reduced modulo 2^256 and returned through the
+-- frozen `Result` vocabulary, together with the outgoing
+-- borrow bit of the whole chain (1 exactly when subtrahend
+-- plus incoming borrow exceeds the minuend). The witness
+-- computes limb by limb, splitting each limb difference into
+-- its digit and its outgoing borrow bit, so the borrow really
+-- is chained through the second and third limbs into the top
+-- limb; the carried sub192 socket stops at three limbs.
+from X86.Init use
+    Bool, Nat, addNat, false, mulNat, refl, subNat, true,
+    zero, suc,
+    if◌then◌else◌, ◌#◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Path use ap, ◌∙◌
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.Semantics use Result
+
+abbrev pub s256_limb_base : Nat
+s256_limb_base = 18446744073709551616
+
+abbrev pub s256_modulus128 : Nat
+s256_modulus128 = 340282366920938463463374607431768211456
+
+abbrev pub s256_modulus192 : Nat
+s256_modulus192 =
+    6277101735386680763835789423207666416102355444464034512896
+
+abbrev pub s256_modulus256 : Nat
+s256_modulus256 =
+    115792089237316195423570985008687907853269984665640564039457584007913129639936
+
+abbrev pub s256_pack : Nat → Nat → Nat → Nat → Nat
+s256_pack l m h t =
+    l + s256_limb_base * m + s256_modulus128 * h
+      + s256_modulus192 * t
+
+abbrev pub s256_unsigned : U64 → U64 → U64 → U64 → Nat
+s256_unsigned a b c d =
+    s256_pack (Bits.toNat a) (Bits.toNat b) (Bits.toNat c)
+      (Bits.toNat d)
+
+abbrev pub s256_threshold : Nat → Nat → Nat
+s256_threshold m n = (n - (m - 1)) - (n - m)
+
+abbrev pub s256_reduce : Nat → Nat
+s256_reduce n =
+    n - s256_modulus256 * s256_threshold s256_modulus256 n
+
+abbrev pub s256_bit : Bool → Nat
+s256_bit borrow = if borrow then 1 else 0
+
+abbrev pub S256LimbSplit : Nat → Type 0
+S256LimbSplit n =
+    (d : Nat) × (k : Nat) × (d < s256_limb_base) × (k ≤ 1)
+      × (d + s256_limb_base * k ≡ n)
+
+pub s256_limb_split :
+    (n : Nat) → n < 2 * s256_limb_base → S256LimbSplit n
+s256_limb_split n bound =
+    let k = s256_threshold s256_limb_base n in
+    (n - s256_limb_base * k, k, omega, omega, omega)
+
+pub s256_limb_carry :
+    (a b c : Nat) → a < s256_limb_base → b < s256_limb_base
+    → c ≤ 1 → S256LimbSplit (a + b + c)
+s256_limb_carry a b c ha hb hc =
+    s256_limb_split (a + b + c) (omega only (ha, hb, hc))
+
+-- Borrow is carry on the complemented subtrahend with the
+-- incoming borrow inverted, stated without signed subtraction
+-- so it chains the same way through every limb.
+pub s256_limb_borrow :
+    (a b c : Nat) → a < s256_limb_base → b < s256_limb_base
+    → c ≤ 1
+    → (d : Nat) × (k : Nat) × (d < s256_limb_base) × (k ≤ 1)
+        × (d + b + c ≡ a + s256_limb_base * k)
+unfolding s256_limb_carry s256_limb_split
+s256_limb_borrow a b c ha hb hc =
+    let p = s256_limb_carry a (s256_limb_base - 1 - b) (1 - c)
+        ha (omega) (omega) in
+    (p.0, 1 - p.1, p.2, omega, omega only (p.4, hb, hc))
+
+pub s256_sub_chain :
+    (a b c d x y z w : U64) → (borrow : Bool)
+    → (l : Nat) × (m : Nat) × (h : Nat) × (t : Nat) × (k : Nat)
+        × (l < s256_limb_base) × (m < s256_limb_base)
+        × (h < s256_limb_base) × (t < s256_limb_base)
+        × (k ≤ 1)
+        × (s256_pack l m h t + s256_unsigned x y z w
+            + s256_bit borrow
+            ≡ s256_unsigned a b c d + s256_modulus256 * k)
+s256_sub_chain a b c d x y z w borrow =
+    let lo = s256_limb_borrow (Bits.toNat a) (Bits.toNat x)
+        (s256_bit borrow)
+        (BitVec.toNat_lt a) (BitVec.toNat_lt x)
+        (grind) in
+    let m2 = s256_limb_borrow (Bits.toNat b) (Bits.toNat y)
+        lo.1 (BitVec.toNat_lt b) (BitVec.toNat_lt y) lo.3 in
+    let m3 = s256_limb_borrow (Bits.toNat c) (Bits.toNat z)
+        m2.1 (BitVec.toNat_lt c) (BitVec.toNat_lt z) m2.3 in
+    let hi = s256_limb_borrow (Bits.toNat d) (Bits.toNat w)
+        m3.1 (BitVec.toNat_lt d) (BitVec.toNat_lt w) m3.3 in
+    (lo.0, m2.0, m3.0, hi.0, hi.1, lo.2, m2.2, m3.2, hi.2,
+     hi.3, omega only (lo.4, m2.4, m3.4, hi.4))
+
+pub s256_canonical :
+    (l m h t k n : Nat)
+    → l < s256_limb_base → m < s256_limb_base
+    → h < s256_limb_base → t < s256_limb_base → k ≤ 1
+    → s256_pack l m h t + s256_modulus256 * k ≡ n
+    → s256_pack l m h t ≡ s256_reduce n
+s256_canonical l m h t zero n hl hm hh ht hk e =
+    omega only (hl, hm, hh, ht, e)
+s256_canonical l m h t (suc k) n hl hm hh ht hk e =
+    omega only (hl, hm, hh, ht, hk, e)
+
+pub s256_unsigned_lt :
+    (a b c d : U64) → s256_unsigned a b c d < s256_modulus256
+s256_unsigned_lt a b c d =
+    omega only
+        (BitVec.toNat_lt a, BitVec.toNat_lt b,
+         BitVec.toNat_lt c, BitVec.toNat_lt d)
+
+pub s256_difference_exact :
+    (a b c d x y z w : U64) → (borrow : Bool)
+    → s256_pack (s256_sub_chain a b c d x y z w borrow).0
+          (s256_sub_chain a b c d x y z w borrow).1
+          (s256_sub_chain a b c d x y z w borrow).2
+          (s256_sub_chain a b c d x y z w borrow).3
+        ≡ s256_reduce
+            (s256_unsigned a b c d + s256_modulus256
+              - s256_unsigned x y z w - s256_bit borrow)
+s256_difference_exact a b c d x y z w borrow =
+    let p = s256_sub_chain a b c d x y z w borrow in
+    s256_canonical p.0 p.1 p.2 p.3 (1 - p.4)
+        (s256_unsigned a b c d + s256_modulus256
+          - s256_unsigned x y z w - s256_bit borrow)
+        p.5 p.6 p.7 p.8 (omega)
+        (omega only (p.9, p.10, s256_unsigned_lt x y z w))
+
+pub s256_borrow_out_of :
+    U64 → U64 → U64 → U64 → U64 → U64 → U64 → U64 → Bool
+    → Result Nat
+s256_borrow_out_of a b c d x y z w borrow =
+    Result.ok
+      (if (s256_unsigned x y z w + s256_bit borrow)
+            ≤ᵇ s256_unsigned a b c d
+       then 0 else 1)
+
+pub record Stage2WideArithmeticSub256ChainExtSocket
+    : Type 0 where
+  pub sub256_borrow :
+    U64 → U64 → U64 → U64 → U64 → U64 → U64 → U64 → Bool
+    → Result Nat
+  pub borrow_out256 :
+    U64 → U64 → U64 → U64 → U64 → U64 → U64 → U64 → Bool
+    → Result Nat
+  pub exact_sub256_borrow :
+    (a b c d x y z w : U64) → (borrow : Bool)
+    → sub256_borrow a b c d x y z w borrow
+        ≡ Result.ok
+            (s256_reduce
+              (s256_unsigned a b c d + s256_modulus256
+                - s256_unsigned x y z w - s256_bit borrow))
+  pub exact_borrow_out256 :
+    (a b c d x y z w : U64) → (borrow : Bool)
+    → borrow_out256 a b c d x y z w borrow
+        ≡ Result.ok
+            (if (s256_unsigned x y z w + s256_bit borrow)
+                  ≤ᵇ s256_unsigned a b c d
+             then 0 else 1)
+
+pub socket_witness :
+    Stage2WideArithmeticSub256ChainExtSocket
+unfolding s256_borrow_out_of
+socket_witness = record {
+    sub256_borrow = λ a b c d x y z w borrow.
+        let p = s256_sub_chain a b c d x y z w borrow in
+        Result.ok (s256_pack p.0 p.1 p.2 p.3);
+    borrow_out256 = s256_borrow_out_of;
+    exact_sub256_borrow = λ a b c d x y z w borrow.
+        ap Result.ok
+          (s256_difference_exact a b c d x y z w borrow);
+    exact_borrow_out256 = λ a b c d x y z w borrow. refl
+}
+
+pub s256_reduce_small :
+    (n : Nat) → n < s256_modulus256 → s256_reduce n ≡ n
+s256_reduce_small n h = omega only h
+
+pub s256_reduce_mod_add :
+    (k : Nat) → k < s256_modulus256
+    → s256_reduce (s256_modulus256 + k) ≡ k
+s256_reduce_mod_add k h = omega only h
+
+pub s256_zero_identity :
+    (s : Stage2WideArithmeticSub256ChainExtSocket)
+    (a b c d : U64)
+    → s.sub256_borrow a b c d (0 # 64) (0 # 64) (0 # 64)
+          (0 # 64) false
+        ≡ Result.ok (s256_unsigned a b c d)
+unfolding BitVec.toNat BitVec.ofNat
+s256_zero_identity s a b c d =
+    s.exact_sub256_borrow a b c d (0 # 64) (0 # 64) (0 # 64)
+        (0 # 64) false
+      ∙ ap Result.ok
+          (omega only
+              (s256_reduce_small
+                  (s256_unsigned a b c d + s256_modulus256
+                    - s256_unsigned (0 # 64) (0 # 64) (0 # 64)
+                        (0 # 64)
+                    - s256_modulus256)
+                  (omega only (s256_unsigned_lt a b c d)),
+               s256_unsigned_lt a b c d))
+
+-- Subtracting itself with an incoming borrow wraps the whole
+-- chain to 2^256 - 1: every limb borrows.
+pub s256_self_minus_borrow :
+    (s : Stage2WideArithmeticSub256ChainExtSocket)
+    (a b c d : U64)
+    → s.sub256_borrow a b c d a b c d true
+        ≡ Result.ok
+            115792089237316195423570985008687907853269984665640564039457584007913129639935
+s256_self_minus_borrow s a b c d =
+    s.exact_sub256_borrow a b c d a b c d true
+      ∙ ap Result.ok
+          (omega only
+              (s256_reduce_small
+                  (s256_modulus256 - 1) (omega),
+               s256_unsigned_lt a b c d))
+
+pub s256_zero_minus_one :
+    (s : Stage2WideArithmeticSub256ChainExtSocket)
+    → s.sub256_borrow (0 # 64) (0 # 64) (0 # 64) (0 # 64)
+          (1 # 64) (0 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok
+            115792089237316195423570985008687907853269984665640564039457584007913129639935
+unfolding BitVec.toNat BitVec.ofNat
+s256_zero_minus_one s =
+    s.exact_sub256_borrow (0 # 64) (0 # 64) (0 # 64) (0 # 64)
+        (1 # 64) (0 # 64) (0 # 64) (0 # 64) false
+      ∙ ap Result.ok
+          (s256_reduce_small
+              (s256_unsigned (0 # 64) (0 # 64) (0 # 64) (0 # 64)
+                + s256_modulus256
+                - s256_unsigned (1 # 64) (0 # 64) (0 # 64)
+                    (0 # 64) - 0)
+              (omega)
+            ∙ omega)
+
+-- Concrete low borrow: (0, 1, 0, 0) - (1, 0, 0, 0) borrows
+-- out of the low limb into the second limb, giving 2^64 - 1.
+pub s256_low_borrow_concrete :
+    (s : Stage2WideArithmeticSub256ChainExtSocket)
+    → s.sub256_borrow (0 # 64) (1 # 64) (0 # 64) (0 # 64)
+          (1 # 64) (0 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok 18446744073709551615
+unfolding BitVec.toNat BitVec.ofNat
+s256_low_borrow_concrete s =
+    s.exact_sub256_borrow (0 # 64) (1 # 64) (0 # 64) (0 # 64)
+        (1 # 64) (0 # 64) (0 # 64) (0 # 64) false
+      ∙ ap Result.ok
+          (omega only
+              (s256_reduce_mod_add 18446744073709551615
+                  (omega)))
+
+-- Concrete second-limb borrow: (0, 0, 1, 0) - (0, 1, 0, 0)
+-- borrows out of the second limb into the third, giving
+-- 2^128 - 2^64.
+pub s256_second_borrow_concrete :
+    (s : Stage2WideArithmeticSub256ChainExtSocket)
+    → s.sub256_borrow (0 # 64) (0 # 64) (1 # 64) (0 # 64)
+          (0 # 64) (1 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok
+            340282366920938463444927863358058659840
+unfolding BitVec.toNat BitVec.ofNat
+s256_second_borrow_concrete s =
+    s.exact_sub256_borrow (0 # 64) (0 # 64) (1 # 64) (0 # 64)
+        (0 # 64) (1 # 64) (0 # 64) (0 # 64) false
+      ∙ ap Result.ok
+          (omega only
+              (s256_reduce_mod_add
+                  340282366920938463444927863358058659840
+                  (omega)))
+
+-- Concrete third-limb borrow: (0, 0, 0, 1) - (0, 0, 1, 0)
+-- borrows out of the third limb into the top limb, giving
+-- 2^192 - 2^128.
+pub s256_third_borrow_concrete :
+    (s : Stage2WideArithmeticSub256ChainExtSocket)
+    → s.sub256_borrow (0 # 64) (0 # 64) (0 # 64) (1 # 64)
+          (0 # 64) (0 # 64) (1 # 64) (0 # 64) false
+        ≡ Result.ok
+            6277101735386680763495507056286727952638980837032266301440
+unfolding BitVec.toNat BitVec.ofNat
+s256_third_borrow_concrete s =
+    s.exact_sub256_borrow (0 # 64) (0 # 64) (0 # 64) (1 # 64)
+        (0 # 64) (0 # 64) (1 # 64) (0 # 64) false
+      ∙ ap Result.ok
+          (omega only
+              (s256_reduce_mod_add
+                  6277101735386680763495507056286727952638980837032266301440
+                  (omega)))
+
+pub s256_borrow_out_zero_minus_one :
+    (s : Stage2WideArithmeticSub256ChainExtSocket)
+    → s.borrow_out256 (0 # 64) (0 # 64) (0 # 64) (0 # 64)
+          (1 # 64) (0 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok 1
+unfolding BitVec.toNat BitVec.ofNat
+s256_borrow_out_zero_minus_one s =
+    s.exact_borrow_out256 (0 # 64) (0 # 64) (0 # 64) (0 # 64)
+      (1 # 64) (0 # 64) (0 # 64) (0 # 64) false
+
+pub s256_borrow_out_none_concrete :
+    (s : Stage2WideArithmeticSub256ChainExtSocket)
+    → s.borrow_out256 (5 # 64) (0 # 64) (0 # 64) (1 # 64)
+          (3 # 64) (0 # 64) (0 # 64) (1 # 64) false
+        ≡ Result.ok 0
+unfolding BitVec.toNat BitVec.ofNat
+s256_borrow_out_none_concrete s =
+    s.exact_borrow_out256 (5 # 64) (0 # 64) (0 # 64) (1 # 64)
+      (3 # 64) (0 # 64) (0 # 64) (1 # 64) false
+
+-- Equal operands with an incoming borrow still borrow out;
+-- without it they do not, at every operand value.
+pub s256_borrow_out_equal :
+    (s : Stage2WideArithmeticSub256ChainExtSocket)
+    (a b c d : U64)
+    → (s.borrow_out256 a b c d a b c d true ≡ Result.ok 1)
+    × (s.borrow_out256 a b c d a b c d false ≡ Result.ok 0)
+s256_borrow_out_equal s a b c d =
+    (s.exact_borrow_out256 a b c d a b c d true
+       ∙ grind,
+     s.exact_borrow_out256 a b c d a b c d false
+       ∙ grind)

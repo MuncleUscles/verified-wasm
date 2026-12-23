@@ -27,3 +27,18 @@ pub fn uleb_prefix(bytes: &[u8], start: usize, end: usize, fuel: u32, rem: u32) 
         None => None,
     }
 }
+
+// The immediate often ends at its first byte. A code index and
+// both parts of a memarg use the same exact 32-bit prefix rule.
+#[inline]
+pub fn wire_u32(bytes: &[u8], start: usize, end: usize) -> Option<(u32, usize)>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures exact { UlebPrefix 5 32 bytes.now start end result }
+    ensures cursor { (n next : ℕ) → result ≡ Some (n, next) → (start < next) × (next ≤ end) }
+{
+    if start < end {
+        let b = bytes[start];
+        if b < 128 { return Some((b as u32, start + 1)); }
+    }
+    uleb_prefix(bytes, start, end, 5, 32)
+}

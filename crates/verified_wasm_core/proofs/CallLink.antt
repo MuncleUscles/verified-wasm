@@ -1,0 +1,164 @@
+-- Bind the live subscript reads, guard paths, rel32 patch and balanced
+-- traversal to the order-sensitive list theorem in LinkSpan.
+from RattleGenerated.Prelude use ThisTarget
+mod CallLink {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.DivRemLink use patch
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use empty, singleton
+from Rattle.verified_wasm_core.crate.proofs.LinkSpan use accepts, failed_left, failure, joined, one_failed, one_ok, success
+from Rattle.verified_wasm_core.crate.proofs.StateModel use length_is, mem_length
+from Rattle.verified_wasm_core.specs.CallLink use LinkedSpan
+from Rattle.verified_wasm_core.specs.Reloc use PatchedBranchExecutesToTargetOnX86Model
+from Rattle.verified_wasm_core.types use reloc-CallPatch as Site
+from RattleGenerated.Prelude use None, Some
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+use X86.Base.Bits
+from X86.Init use List, Nat, [], eqBits, false, refl, some, true, ◌#◌, ◌==◌, ◌≡◌, ◌∷◌
+use X86.Std.List
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.Path use ap, sym, ◌∙◌
+
+target_read : (offsets : List Nat) (k target : Nat) → get_elem? offsets k ≡ some target →
+    List.getD offsets k 0 ≡ target
+target_read [] k target found = absurd (cc only found)
+target_read (x ∷ xs) zero target found = cc only found
+target_read (x ∷ xs) (suc k) target found = target_read xs k target found
+
+opcode_read : (raw : List Nat) (pc b : Nat) → get_elem? raw pc ≡ some b →
+    List.getD (as_bytes raw) pc (0 # 8) ≡ b # 8
+opcode_read [] pc b found = absurd (cc only found)
+opcode_read (x ∷ xs) zero b found =
+    let same : x ≡ b = cc only found in rw same refl
+opcode_read (x ∷ xs) (suc pc) b found = opcode_read xs pc b found
+
+-- The only remaining rejection after the opcode check is an excessive
+-- target. Read both the returned flag and bytes out of the rel32 contract.
+rejected : (before offsets after : List Nat) (p : Site) (low target : Nat) →
+    p.patch_pos + 4 < 2 ^ 31 → get_elem? offsets p.callee_idx ≡ some target →
+    PatchedBranchExecutesToTargetOnX86Model before p.patch_pos target after false →
+    LinkedSpan before offsets [ p ] low after None
+rejected before offsets after p low target bound read linked =
+    let flag : false ≡ cond (ltb (p.patch_pos + 4) (2 ^ 31)) (ltb target (2 ^ 31)) false =
+      λ i. (linked.0 i).0 in
+    let same : after ≡ before = λ i. (linked.0 i).2 in
+    rw same (one_failed before offsets p low
+      (rw (target_read offsets p.callee_idx target read) (grind_qf only (flag, bound))))
+
+accepted : (before offsets after : List Nat) (p : Site) (low target : Nat) →
+    low < p.patch_pos → p.patch_pos + 4 ≤ length before → p.callee_idx < length offsets →
+    get_elem? offsets p.callee_idx ≡ some target → target < length before →
+    (target ≡ p.patch_pos - 1 → ⊥) → get_elem? before (p.patch_pos - 1) ≡ some 232 →
+    PatchedBranchExecutesToTargetOnX86Model before p.patch_pos target after true →
+    LinkedSpan before offsets [ p ] low after (Some (p.patch_pos + 4))
+accepted before offsets after p low target above room idx read inside distinct opcode linked =
+    let field = p.patch_pos in
+    let flag : true ≡ cond (ltb (field + 4) (2 ^ 31)) (ltb target (2 ^ 31)) false =
+      λ i. (linked.0 i).0 in
+    let bytes : as_bytes after ≡ cond (cond (ltb (field + 4) (2 ^ 31)) (ltb target (2 ^ 31)) false)
+        (patch field (rel32 field target) (as_bytes before)) (as_bytes before) = λ i. (linked.0 i).3 in
+    let dest = target_read offsets p.callee_idx target read in
+    let tag = opcode_read before (field - 1) 232 opcode in
+    let valid : accepts offsets p low (as_bytes before) ≡ true =
+      rw (dest, tag, mem_length before, length_is offsets)
+         (grind_qf only (above, room, idx, inside, distinct, flag)) in
+    one_ok before offsets after p low valid (rw dest (rw (← flag) at bytes))
+
+pub reloc-patch_call-returns-then-field-low : needs.reloc-patch_call-returns-then-field-low-goal
+reloc-patch_call-returns-then-field-low it =
+    rw it.end-code (one_failed it.args.code.old it.args.offsets.now it.args.site it.args.low
+      (grind_qf only it.if-field-low.is))
+
+pub reloc-patch_call-returns-then-field-gt2147483643 : needs.reloc-patch_call-returns-then-field-gt2147483643-goal
+reloc-patch_call-returns-then-field-gt2147483643 it =
+    rw it.end-code (one_failed it.args.code.old it.args.offsets.now it.args.site it.args.low
+      (grind_qf only it.if-field-gt2147483643.is))
+
+pub reloc-patch_call-returns-then-next-len : needs.reloc-patch_call-returns-then-next-len-goal
+reloc-patch_call-returns-then-next-len it =
+    rw it.end-code (one_failed it.args.code.old it.args.offsets.now it.args.site it.args.low
+      (rw (mem_length it.args.code.old)
+        (grind_qf only (it.next.is, it.if-next-len.is, it.len.ensures.value))))
+
+pub reloc-patch_call-returns-then-index-len : needs.reloc-patch_call-returns-then-index-len-goal
+reloc-patch_call-returns-then-index-len it =
+    rw it.end-code (one_failed it.args.code.old it.args.offsets.now it.args.site it.args.low
+      (rw (length_is it.args.offsets.now) (grind_qf only (it.if-index-len.is, it.len-2.ensures.value))))
+
+pub reloc-patch_call-returns-then-target-len : needs.reloc-patch_call-returns-then-target-len-goal
+reloc-patch_call-returns-then-target-len it =
+    let dest = target_read it.args.offsets.now it.args.site.callee_idx it.element-offsets.value it.element-offsets.is in
+    rw it.end-code (one_failed it.args.code.old it.args.offsets.now it.args.site it.args.low
+      (rw (dest, mem_length it.args.code.old) (grind_qf only (it.if-target-len.is, it.len-3.ensures.value))))
+
+pub reloc-patch_call-returns-then-target-pc : needs.reloc-patch_call-returns-then-target-pc-goal
+reloc-patch_call-returns-then-target-pc it =
+    let dest = target_read it.args.offsets.now it.args.site.callee_idx it.element-offsets.value it.element-offsets.is in
+    rw it.end-code (one_failed it.args.code.old it.args.offsets.now it.args.site it.args.low
+      (rw dest (grind_qf only (it.pc.is, it.if-target-pc.is))))
+
+pub reloc-patch_call-returns-then-opcode-ne232 : needs.reloc-patch_call-returns-then-opcode-ne232-goal
+reloc-patch_call-returns-then-opcode-ne232 it =
+    let b = it.element-code.value in
+    let tag = opcode_read it.args.code.old (it.args.site.patch_pos - 1) b (rw it.pc.is at it.element-code.is) in
+    let wrong : ((b # 8) == (232 # 8)) ≡ false =
+      grind_qf only (toNat-ofNat_of_lt 8 b it.ranges-opcode.opcode, toNat-ofNat_of_lt 8 232 omega,
+        it.if-opcode-ne232.is) in
+    rw it.end-code (one_failed it.args.code.old it.args.offsets.now it.args.site it.args.low
+      (rw (tag, wrong) (grind_qf only)))
+
+pub reloc-patch_call-returns-then-not-patch_rel32 : needs.reloc-patch_call-returns-then-not-patch_rel32-goal
+reloc-patch_call-returns-then-not-patch_rel32 it =
+    rw it.end-code (rejected it.args.code.old it.args.offsets.now it.borrow-patch_rel32.new it.args.site
+      it.args.low it.element-offsets.value (omega only it.if-field-gt2147483643.is) it.element-offsets.is
+      (rw it.if-not-patch_rel32.is at it.patch_rel32.ensures.value))
+
+pub reloc-patch_call-returns : needs.reloc-patch_call-returns-goal
+reloc-patch_call-returns it =
+    let opcode = rw it.pc.is at it.element-code.is in
+    rw (it.end-code, it.next.is)
+      (accepted it.args.code.old it.args.offsets.now it.borrow-patch_rel32.new it.args.site it.args.low
+        it.element-offsets.value (omega only it.if-field-low.is)
+        (omega only (it.next.is, it.if-next-len.is, it.len.ensures.value))
+        (omega only (it.if-index-len.is, it.len-2.ensures.value)) it.element-offsets.is
+        (omega only (it.if-target-len.is, it.len-3.ensures.value))
+        (λ eq. absurd (grind_qf only (it.pc.is, it.if-target-pc.is, eq)))
+        (opcode ∙ ap some it.if-opcode-ne232.is)
+        (rw it.if-not-patch_rel32.is at it.patch_rel32.ensures.value))
+
+pub reloc-link_span-returns-then-count-eq0 : needs.reloc-link_span-returns-then-count-eq0-goal
+reloc-link_span-returns-then-count-eq0 it =
+    rw (it.end-code, empty it.args.sites.now (sym it.len-count.ensures.value ∙ it.if-count-eq0.is)) refl
+
+pub reloc-link_span-returns-then-count-eq1 : needs.reloc-link_span-returns-then-count-eq1-goal
+reloc-link_span-returns-then-count-eq1 it =
+    rw (it.end-code, singleton it.args.sites.now it.element-sites.value
+      (sym it.len-count.ensures.value ∙ it.if-count-eq1.is) it.element-sites.is)
+        it.patch_call.ensures.value
+
+pub reloc-link_span-returns-else-link_span : needs.reloc-link_span-returns-else-link_span-goal
+reloc-link_span-returns-else-link_span it =
+    rw it.end-code (failed_left it.args.code.old it.borrow-link_span.new it.args.offsets.now it.args.sites.now
+       it.cut.result it.args.low (rw (it.index.ensures.value, it.in-None.is) at it.link_span-mid.ensures.value))
+
+pub reloc-link_span-returns : needs.reloc-link_span-returns-goal
+reloc-link_span-returns it =
+    rw it.end-code (joined it.args.code.old it.borrow-link_span.new it.borrow-link_span-2.new it.args.offsets.now
+      it.args.sites.now it.cut.result it.args.low it.in-Some.field-0 it.link_span.result
+      (rw (it.index.ensures.value, it.in-Some.is) at it.link_span-mid.ensures.value)
+      (rw it.index-2.ensures.value at it.link_span.ensures.value))
+
+pub reloc-link_direct_calls-returns-else-link_span : needs.reloc-link_direct_calls-returns-else-link_span-goal
+reloc-link_direct_calls-returns-else-link_span it =
+    rw it.end-code (failure it.args.code.old it.args.func_offsets.now it.args.call_sites.now it.borrow-link_span.new
+      (rw it.in-None.is at it.link_span.ensures.value))
+
+pub reloc-link_direct_calls-returns : needs.reloc-link_direct_calls-returns-goal
+reloc-link_direct_calls-returns it =
+    rw it.end-code (success it.args.code.old it.args.func_offsets.now it.args.call_sites.now it.borrow-link_span.new
+      it.in-Some.field-0 (rw it.in-Some.is at it.link_span.ensures.value))

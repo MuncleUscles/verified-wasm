@@ -1,0 +1,213 @@
+-- The paid IF (EAX) and BR_IF (ECX) selectors share the same control rule.
+-- SUB consumes the condition slot. MOV reads four bytes, not its high word.
+-- Both conditional outcomes execute TEST and JE and land at the selected PC.
+from RattleGenerated.Prelude use ThisTarget
+mod CtrlPayload {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use decode_je, reaches, still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemChunks use small
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.DivRemMachine use low, test_ax, test_self, Compares as FlagsFor, Runs as Does
+from Rattle.verified_wasm_core.crate.proofs.DivRemProgram use
+    Compares, Frame, Here, Runs, falls_through, jumps, one, pos, regs_at
+from Rattle.verified_wasm_core.crate.proofs.DropStep {𝓁} use decode_sub, discard, shrink, sub
+from Rattle.verified_wasm_core.crate.proofs.CtrlLoad use load_low_slot
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use frame, other, same, settle
+from VerifiedWasmJitProofs.X86EncoderProofs use
+    DecodesBoth, LowGpr, as_bytes, decode_test32, disp32_addr, vendor_pair_decode, x86_jcc_rel32, x86_test32
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, IsUserState64, MemoryAccess, ModelWp, RegTable, SandboxRegions, ValidSandbox, X86MachineState
+from X86.Arith.Scalar use Cond-holds, resultFlags, subFlags
+from X86.Base.Address use Contents, Contents-read
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Size use Size
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use
+    Bool, List, Nat, [], addBits, eqBits, false, refl, true, ◌#◌, ◌!=◌, ◌++◌, ◌∷◌, ◌==◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Proofs.Basics use by_cases
+from X86.Proofs.Encode.Feed use Parser-feed, bits
+use X86.Proofs.Unfold
+from X86.State.Control use Flags
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.General use Move
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Cond, Reg, RegMemImm, TwoOperands
+from std.Bool use cond
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev dst : Bool → Gpr
+dst cx = cond cx Gpr.rcx Gpr.rax
+
+apart : (cx : Bool) → Gpr.rsi ≢ dst cx
+apart true e = absurd cc
+apart false e = absurd cc
+
+abbrev read_bytes : Bool → List Nat
+read_bytes cx = [ 0x8B, cond cx 0x8E 0x86, 0, 0, 0, 0 ]
+
+abbrev read_reg : Bool → Instr
+read_reg cx = Instr.move (Move.mov Size.b32 (TwoOperands.reg (Reg.low (dst cx))
+    (RegMemImm.mem (disp32_addr Gpr.rsi Seg.ds (0 # 64)))))
+
+read_both : (cx : Bool) → DecodesBoth (as_bytes (read_bytes cx)) (read_reg cx)
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+read_both true = refl
+read_both false = refl
+
+abbrev test_bytes : Bool → List Byte
+test_bytes cx = [ 0x85 # 8, cond cx (0xC9 # 8) (0xC0 # 8) ]
+
+test_both : (cx : Bool) → DecodesBoth (test_bytes cx) (x86_test32 (dst cx) (dst cx))
+test_both true = decode_test32 LowGpr.rcx LowGpr.rcx
+test_both false = decode_test32 LowGpr.rax LowGpr.rax
+
+test_reg : (cx : Bool) (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (s r : Regs) (m : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0) →
+    FlagsFor sb code cpu s r m Post (low false r.gpr (dst cx) == 0 # 32) →
+    Does sb code cpu s r m Post (x86_test32 (dst cx) (dst cx))
+test_reg true sb code cpu s r m post = test_self sb code cpu s r m post false
+test_reg false sb code cpu s r m post = test_ax sb code cpu s r m post
+
+abbrev jumping : U32 → List Byte
+jumping d = 0x0F # 8 ∷ 0x84 # 8 ∷ Bits.toBytes d
+
+abbrev pub payload : Bool → U32 → List Byte
+payload cx d = as_bytes discard ++ (as_bytes (read_bytes cx) ++ (test_bytes cx ++ jumping d))
+
+pub width : (cx : Bool) (d : U32) → List.length (payload cx d) ≡ 21
+unfolding Bits.toBytes
+width _ _ = refl
+
+jump_width : (d : U32) → List.length (jumping d) ≡ 6
+unfolding Bits.toBytes
+jump_width _ = refl
+
+narrow : (c : U32) → Bits.zext 32 (Bits.zext 64 c) ≡ c
+unfolding bits
+narrow c = BitVec.ext _ _ (omega (BitVec.toNat_lt c))
+
+abbrev pub Taken : Bool → X86MachineState → Nat → U32 → X86MachineState → Type 0
+Taken cx st addr c final =
+    IsUserState64 final.regs × (get final.regs.gpr Gpr.rsi ≡ Bits.ofNat 64 addr)
+    × (get final.regs.gpr (dst cx) ≡ Bits.zext 64 c)
+    × ((r : Gpr) → r ≢ (dst cx) → r ≢ Gpr.rsi → get final.regs.gpr r ≡ get st.regs.gpr r)
+    × (final.mem ≡ st.mem)
+
+module _ (cx : Bool) (sb : SandboxRegions) (before after : List Byte) (cpu : CpuModel) (st : X86MachineState)
+    (addr : Nat) (c : U32) (dest stop : Nat) (d : U32)
+    (valid : ValidSandbox sb) (user : IsUserState64 st.regs)
+    (lo : sb.scratch_base ≤ addr) (aligned : addr % 8 ≡ 0) (hi : addr + 8 ≤ sb.scratch_base + sb.scratch_cap)
+    (link : d ≡ rel32 (List.length before + 17) dest)
+    (ahead : List.length before + 21 ≤ dest) (short : dest < 2 ^ 31)
+    (room : List.length before + 21 ≤ stop)
+    (yes_path : (c != 0 # 32) ≡ true → stop ≡ List.length before + 21)
+    (no_path : (c != 0 # 32) ≡ false → stop ≡ dest) where
+  abbrev image : List Byte
+  image = before ++ (payload cx d ++ after)
+
+  abbrev limit : U64
+  limit = Bits.ofNat 64 (sb.code_base + stop)
+
+  module _ (inside : stop ≤ List.length image) (fits : List.length image ≤ sb.code_len) where
+    enough : List.length before + List.length (payload cx d) ≤ stop
+    enough = rw (width cx d) room
+
+    abbrev C : Frame
+    C = frame sb valid cpu before (payload cx d) after stop st.regs user
+        (Taken cx st addr c) fits enough inside st.mem
+
+    test : Here C 13 2 (x86_test32 (dst cx) (dst cx))
+    test = record {
+      bytes = test_bytes cx; rest = jumping d ++ after;
+      sized = refl; filled = omega; fits = omega only (width cx d);
+      found = refl; both = test_both cx;
+    }
+
+    branch : Here C 15 6 (x86_jcc_rel32 Cond.equal (Bits.sext 64 d))
+    branch = record {
+      bytes = jumping d; rest = after; sized = jump_width d; filled = omega; fits = omega only (width cx d);
+      found = refl; both = decode_je d;
+    }
+
+    decide : (g : RegTable) (f : Flags) → f.df ≡ st.regs.flags.df →
+        get g Gpr.rsi ≡ Bits.ofNat 64 addr → get g (dst cx) ≡ Bits.zext 64 c →
+        ((r : Gpr) → r ≢ (dst cx) → r ≢ Gpr.rsi → get g r ≡ get st.regs.gpr r) →
+        Runs C 2 (regs_at C 13 g f)
+    unfolding ModelWp Cond-holds
+    decide g f stable at_addr ax kept =
+        let value : low false g (dst cx) ≡ c = ap (Bits.zext 32) ax ∙ narrow c in
+        let compare : Compares C 13 2 g f (x86_test32 (dst cx) (dst cx)) (c == 0 # 32) =
+          λ post done. test_reg cx sb image cpu _ _ st.mem post (rw value done) in
+        let off = Bits.sext 64 d in
+        by_cases (c == 0 # 32)
+          (λ z.
+            let zero : (c != 0 # 32) ≡ false = grind_qf only z in
+            let hit = no_path zero in
+            let bound : sb.code_base + dest < 2 ^ 47 = omega only (valid.code_canonical, inside, fits, hit) in
+            let target = Bits.ofNat 64 (sb.code_base + dest) in
+            let origin : pos C 21 ≡ Bits.ofNat 64 (sb.code_base + (List.length before + 17 + 4)) =
+              ap (λ k. Bits.ofNat 64 (sb.code_base + k)) omega in
+            let reached : add_bits (pos C 21) off ≡ target =
+              ap (λ p. add_bits p off) origin ∙ rw link (reaches sb.code_base (List.length before + 17) dest
+                (omega only (ahead, short)) short bound) in
+            jumps C 0 13 2 g f _ Cond.equal off (c == 0 # 32) test branch compare target
+              (λ _ e. rw (e, z) refl) reached (rw (small bound) bound)
+              (λ flags df. (ap (λ k. Bits.ofNat 64 (sb.code_base + k)) (sym hit),
+                (tt, (still_user st.regs target g flags (df ∙ stable) user, at_addr, ax, kept, refl)))))
+          (λ nz.
+            let nonzero : (c != 0 # 32) ≡ true = grind_qf only nz in
+            let hit = yes_path nonzero in
+            falls_through C 0 13 2 g f _ Cond.equal off (c == 0 # 32) test branch compare
+              (λ _ e. rw (e, nz) refl)
+              (λ flags df. (ap (λ k. Bits.ofNat 64 (sb.code_base + k)) (sym hit),
+                (tt, (still_user st.regs (pos C 21) g flags (df ∙ stable) user, at_addr, ax, kept, refl)))))
+
+    first : toNat (get st.regs.gpr Gpr.rsi) ≡ addr + 8 →
+        Contents-read st.mem 32 (List.range' addr 4) ≡ c →
+        Runs C 4 (regs_at C 0 st.regs.gpr st.regs.flags)
+    unfolding subFlags resultFlags
+    first ptr value =
+        let g = st.regs.gpr in
+        let next = Bits.ofNat 64 addr in
+        let g' = set g Gpr.rsi next in
+        let flags = subFlags (get g Gpr.rsi) (8 # 64) next st.regs.flags in
+        let df : flags.df ≡ st.regs.flags.df = refl in
+        let new_ptr : toNat (get g' Gpr.rsi) ≡ addr =
+          ap toNat (same g Gpr.rsi next) ∙ small (omega only (valid.scratch_canonical, hi)) in
+        let where_read : toNat (add_bits (get g' Gpr.rsi) (0 # 64)) ≡ addr =
+          unfold BitVec.add BitVec.ofNat BitVec.toNat in omega only (new_ptr, valid.scratch_canonical, hi) in
+        let word = Bits.zext 64 c in
+        let choice = decide (set g' (dst cx) word) flags df
+          (other g' (dst cx) Gpr.rsi word (apart cx) ∙ same g Gpr.rsi next)
+          (same g' (dst cx) word)
+          (λ r ra rs. other g' (dst cx) r word ra ∙ other g Gpr.rsi r next rs) in
+        one C 3 0 7 g st.regs.flags sub
+          (record { bytes = as_bytes discard; rest = as_bytes (read_bytes cx) ++ (test_bytes cx ++ (jumping d ++ after));
+             sized = refl; filled = omega; fits = omega only (width cx d); found = refl; both = decode_sub })
+          (shrink sb _ cpu _ _ st.mem _ addr ptr
+            (one C 2 7 6 g' flags (read_reg cx)
+              (record { bytes = as_bytes (read_bytes cx); rest = test_bytes cx ++ (jumping d ++ after);
+                 sized = refl; filled = omega; fits = omega only (width cx d); found = refl; both = read_both cx })
+              (load_low_slot sb _ cpu _ _ st.mem _ valid (still_user st.regs _ g' flags df user)
+                Gpr.rsi (0 # 64) addr where_read aligned lo hi (dst cx) λ acc safe.
+                settle sb valid cpu before (payload cx d) after stop st.regs user (Taken cx st addr c)
+                  fits enough inside st.mem st.mem 2 _ acc safe (rw value choice))))
+
+    pub transfer : st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + List.length before) →
+        toNat (get st.regs.gpr Gpr.rsi) ≡ addr + 8 →
+        Contents-read st.mem 32 (List.range' addr 4) ≡ c →
+        ModelWp 4 cpu sb image limit st (λ final acc. AllAccessesContained sb acc × Taken cx st addr c final)
+    transfer rip ptr value =
+        let at_start : Bits.ofNat 64 (sb.code_base + (List.length before + 0)) ≡ st.regs.rip =
+          ap (λ k. Bits.ofNat 64 (sb.code_base + k)) omega ∙ sym rip in
+        subst (λ ip. ModelWp 4 cpu sb image limit
+          (record { regs = record st.regs { rip = ip }; mem = st.mem })
+          (λ final acc. AllAccessesContained sb acc × Taken cx st addr c final))
+          at_start (first ptr value)

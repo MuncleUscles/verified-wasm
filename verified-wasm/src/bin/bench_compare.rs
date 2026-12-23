@@ -1,8 +1,8 @@
 //! Head-to-Head Hardware PMU + Deterministic Cachegrind Stage-2 Universal Benchmark Suite (`bench_compare`).
 //!
 //! Empirically measures all 5 WebAssembly engines:
-//!   1. `VerifiedWasm Stage 2 (Rattle Seed Interpreter, 4/180 proved)`
-//!   2. `VerifiedWasm Stage 3 (Rattle Seed x86-64-v3 JIT, 4/180 proved)`
+//!   1. `VerifiedWasm Stage 2 (Rattle Core-2.0 Interpreter, 154/270 proved)`
+//!   2. `VerifiedWasm Stage 3 (Rattle Core-2.0 x86-64-v3 JIT, 154/270 proved)`
 //!   3. `wasmi 0.45 (Unverified Rust Interpreter)`
 //!   4. `Wasmtime 29 Winch (Unverified Baseline JIT)`
 //!   5. `Wasmtime 29 Cranelift (Unverified Opt JIT)`
@@ -1420,7 +1420,7 @@ fn main() {
         universal_ratchet_stage2,
         engines: vec![
             EngineSummary {
-                engine: "VerifiedWasm Stage 2 (Rattle Seed Interpreter, 4/180 proved)".into(),
+                engine: "VerifiedWasm Stage 2 (Rattle Core-2.0 Interpreter, 154/270 proved)".into(),
                 engine_id: "verified_interp".into(),
                 universal_score: interp_cg.universal_score,
                 mean_9: interp_cg.mean_9,
@@ -1432,7 +1432,7 @@ fn main() {
                 verified_tcb_loc: Some(tcb_loc),
             },
             EngineSummary {
-                engine: "VerifiedWasm Stage 3 (Rattle Seed x86-64-v3 JIT, 4/180 proved)".into(),
+                engine: "VerifiedWasm Stage 3 (Rattle Core-2.0 x86-64-v3 JIT, 154/270 proved)".into(),
                 engine_id: "verified_jit".into(),
                 universal_score: jit_cg.universal_score,
                 mean_9: jit_cg.mean_9,

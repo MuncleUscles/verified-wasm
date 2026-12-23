@@ -1,0 +1,132 @@
+-- Assemble the proved encoder packets and final literal tail at the
+-- actual Rattle return. Reuse the installed-image argument of LowerBitcount.
+from RattleGenerated.Prelude use ThisTarget
+mod FpGoals {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.FpDecode use
+    body, calc, legacy, load, move, pick, quiet, test, wasm
+from Rattle.verified_wasm_core.crate.proofs.FpRun {𝓁} use simulate
+from Rattle.verified_wasm_core.crate.proofs.FpValue use output
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use drop_prefix
+from Rattle.verified_wasm_core.crate.proofs.ScalarTables use packet, select_sse
+from Rattle.verified_wasm_core.specs.FpCanon use FpExecution, SimulatesFpCanonBinopChunkOnX86Model
+from Rattle.verified_wasm_core.types use jit_divrem-JitFuncState as State, jit-FloatBinOp as Kind
+from RattleGenerated.Prelude use Ok
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use Frame, InstrOutcome, Store, WasmVal, eval_f32_binop, eval_f64_binop, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from VerifiedWasmSpec.X86JitSpec use IsUserState64, SandboxRegions, ValidSandbox, X86MachineState
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get
+from X86.Config.Config use CpuModel, CpuModel-has
+from X86.Config.Feature use cmov, sse, sse2
+from X86.Init use Bool, List, Nat, [], true, false, refl, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use length_append
+use X86.Std.List
+from std.Bool use cond
+from std.List use append_assoc, map-append
+from std.Path use ap, sym, ◌∙◌
+
+abbrev guest : Bool → Kind → Instr
+guest w k = cond w (Instr.f64_binop (wasm k)) (Instr.f32_binop (wasm k))
+
+abbrev source : Bool → Bits.Bits 512 → WasmVal
+source w x = cond w (WasmVal.vf64 (Bits.zext 64 x)) (WasmVal.vf32 (Bits.zext 32 x))
+
+abbrev answer : Bool → Kind → Bits.Bits 512 → Bits.Bits 512 → WasmVal
+answer w k a b =
+    cond w (WasmVal.vf64 (eval_f64_binop (wasm k) (Bits.zext 64 a) (Bits.zext 64 b)))
+      (WasmVal.vf32 (eval_f32_binop (wasm k) (Bits.zext 32 a) (Bits.zext 32 b)))
+
+wasm_step : (w : Bool) (k : Kind) (m : WasmModule) (s : Store) (fr : Frame)
+    (rest : InstrSeq) (tl : List WasmVal) (a b : Bits.Bits 512) →
+    exec_instr m (guest w k) rest s (record fr { stack = source w b ∷ source w a ∷ tl })
+    ≡ InstrOutcome.Next s (record fr { stack = answer w k a b ∷ tl }) rest
+unfolding exec_instr
+wasm_step false _ _ _ _ _ _ _ _ = refl
+wasm_step true _ _ _ _ _ _ _ _ = refl
+
+abbrev built : State → Bool → Kind → State
+built old w k = record { code = old.code ++ body w k; traps = old.traps; sp = old.sp - 1 }
+
+installed : (w : Bool) (k : Kind) (old new : State) → new ≡ built old w k →
+    (a b : Bits.Bits 512) (cpu : CpuModel) (sb : SandboxRegions) (tail : List Byte) (entry : X86MachineState) →
+    let image = as_bytes new.code ++ tail in
+    let stop = Bits.ofNat 64 (sb.code_base + List.length (as_bytes new.code)) in
+    CpuModel-has cpu sse ≡ true → CpuModel-has cpu sse2 ≡ true → CpuModel-has cpu cmov ≡ true →
+    ValidSandbox sb → List.length image ≤ sb.code_len → IsUserState64 entry.regs →
+    entry.regs.rip ≡ Bits.ofNat 64 (sb.code_base + List.length (as_bytes old.code)) →
+    get entry.regs.vec (0 # 5) ≡ a → get entry.regs.vec (1 # 5) ≡ b →
+    FpExecution cpu sb image stop entry (output w k a b) (quiet w)
+installed w k old new whole a b cpu sb tail entry =
+    let prefix = as_bytes old.code in
+    let bytes = as_bytes (body w k) in
+    let exact : as_bytes new.code ≡ prefix ++ bytes =
+      ap (λ st. as_bytes st.code) whole ∙ map-append (Bits.ofNat 8) old.code (body w k) in
+    rw (exact, length_append prefix bytes, append_assoc prefix bytes tail)
+      (simulate w k a b cpu sb prefix tail entry)
+
+abbrev opcode : Kind → Nat
+opcode k = elim k [ Kind.Add ↦ 0x58 | Kind.Sub ↦ 0x5C | Kind.Mul ↦ 0x59 | Kind.Div ↦ 0x5E ]
+
+abbrev literal : Bool → Kind → List Nat
+literal w k = cond w
+    [ 0xF2, 0x0F, opcode k, 0xC1, 0x66, 0x0F, 0x2E, 0xC0,
+      0x66, 0x48, 0x0F, 0x7E, 0xC0, 0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0xF8, 0x7F, 0x48, 0x0F, 0x4A, 0xC1 ]
+    [ 0xF3, 0x0F, opcode k, 0xC1, 0x0F, 0x2E, 0xC0,
+      0x66, 0x0F, 0x7E, 0xC0, 0xB9, 0, 0, 0xC0, 0x7F, 0x0F, 0x4A, 0xC1 ]
+
+exact_bytes : (w : Bool) (k : Kind) → body w k ≡ literal w k
+exact_bytes false Kind.Add = refl
+exact_bytes false Kind.Sub = refl
+exact_bytes false Kind.Mul = refl
+exact_bytes false Kind.Div = refl
+exact_bytes true Kind.Add = refl
+exact_bytes true Kind.Sub = refl
+exact_bytes true Kind.Mul = refl
+exact_bytes true Kind.Div = refl
+
+verified : (w : Bool) (k : Kind) (old new : State) → new ≡ built old w k →
+    SimulatesFpCanonBinopChunkOnX86Model w k (List.drop (List.length old.code) new.code) old new (Ok tt)
+verified w k old new whole m s fr rest tl a b =
+    let suffix = ap (λ st. List.drop (List.length old.code) st.code) whole
+      ∙ drop_prefix old.code (body w k) in
+    let next = wasm_step w k m s fr rest tl a b in
+    rw suffix ((λ i. (next i, exact_bytes w k i, whole i, Ok tt)),
+      simulate w k a b, installed w k old new whole a b)
+
+selected : (k : Kind) → select_sse (opcode k) ≡ legacy k
+selected Kind.Add = refl
+selected Kind.Sub = refl
+selected Kind.Mul = refl
+selected Kind.Div = refl
+
+abbrev trailer : Bool → List Nat
+trailer w = cond w
+    [ 0x66, 0x48, 0x0F, 0x7E, 0xC0, 0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0xF8, 0x7F, 0x48, 0x0F, 0x4A, 0xC1 ]
+    [ 0x66, 0x0F, 0x7E, 0xC0, 0xB9, 0, 0, 0xC0, 0x7F, 0x0F, 0x4A, 0xC1 ]
+
+split_tail : (w : Bool) → trailer w ≡ move w ++ (load w ++ pick w)
+split_tail false = refl
+split_tail true = refl
+
+pub jit-lower_fp_canon_binop-returns : needs.jit-lower_fp_canon_binop-returns-goal
+jit-lower_fp_canon_binop-returns it =
+    let w = it.args.is_f64 in
+    let k = it.args.op in
+    let old = it.args.st.old in
+    let code = old.code in
+    let op = ap select_sse it.fp_byte-b.ensures.value ∙ selected k in
+    let a : it.borrow-emit_sse_float_op.new ≡ code ++ calc w k =
+      (λ i. (it.emit_sse_float_op.ensures.value.0 i).0) ∙ ap (λ kind. code ++ packet w kind 0 1) op in
+    let b : it.borrow-emit_sse_float_op-2.new ≡ (code ++ calc w k) ++ test w =
+      (λ i. (it.emit_sse_float_op-2.ensures.value.0 i).0) ∙ ap (λ bs. bs ++ test w) a in
+    let tail = move w ++ (load w ++ pick w) in
+    let out : it.borrow-emit_from_xmm0.new ≡ code ++ body w k =
+      it.emit_from_xmm0.ensures.value ∙ (λ i. b i ++ split_tail w i)
+        ∙ append_assoc (code ++ calc w k) (test w) tail
+        ∙ append_assoc code (calc w k) (test w ++ tail) in
+    verified w k old it.args.st.new (it.end-st ∙ λ i. record { code = out i; traps = old.traps; sp = old.sp - 1 })

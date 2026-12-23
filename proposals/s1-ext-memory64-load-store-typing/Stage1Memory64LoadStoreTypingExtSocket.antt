@@ -1,0 +1,297 @@
+-- Stage-1 memory64 load/store round-trip typing: a load
+-- immediately followed by a store of the same type and width,
+-- and a store immediately followed by a load, on a 64-bit
+-- memory. The carried memory64 typing socket types single
+-- load, store, size and grow instructions; this socket types
+-- the two-instruction round trips as one stack judgment.
+-- Both accesses share the value type, width and memarg, every
+-- address operand is ValType.i64 (an i32 address, which a
+-- memory32 round trip would take, rejects in either slot),
+-- a declared memory must exist in ctx.mems, and the frozen
+-- width_valid_for / max_align_log2 discipline governs both
+-- accesses. Load-then-store consumes the store address below
+-- the load address and leaves the stack below untouched, the
+-- loaded value passing straight into the store;
+-- store-then-load consumes a store address, the stored value
+-- and then a load address, and leaves exactly the loaded
+-- value of the same type on top.
+from X86.Init use Nat, Option, [], none, refl, some,
+    if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Path use ◌∙◌
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, empty_stack, max_align_log2, pop_list,
+    pop_one, push_list, step_sig, width_valid_for
+
+pub m64lst_load_store_step : ValCtx → ValType → MemWidth → MemArg → StackState → Option StackState
+m64lst_load_store_step ctx ty w arg st =
+    if List.isEmpty ctx.mems then none
+    else if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+    then step_sig [ ValType.i64, ValType.i64 ] [] st
+    else none
+
+pub m64lst_store_load_step : ValCtx → ValType → MemWidth → MemArg → StackState → Option StackState
+m64lst_store_load_step ctx ty w arg st =
+    if List.isEmpty ctx.mems then none
+    else if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+    then step_sig [ ValType.i64, ty, ValType.i64 ] [ ty ] st
+    else none
+
+pub record Stage1Memory64LoadStoreTypingExtSocket : Type 0 where
+  pub load_store_step : ValCtx → ValType → MemWidth → MemArg → StackState → Option StackState
+  pub store_load_step : ValCtx → ValType → MemWidth → MemArg → StackState → Option StackState
+  pub exact_load_store : (ctx : ValCtx) → (ty : ValType) → (w : MemWidth) → (arg : MemArg) → (st : StackState) →
+    load_store_step ctx ty w arg st ≡
+      (if List.isEmpty ctx.mems then none
+       else if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i64, ValType.i64 ] [] st
+       else none)
+  pub exact_store_load : (ctx : ValCtx) → (ty : ValType) → (w : MemWidth) → (arg : MemArg) → (st : StackState) →
+    store_load_step ctx ty w arg st ≡
+      (if List.isEmpty ctx.mems then none
+       else if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i64, ty, ValType.i64 ] [ ty ] st
+       else none)
+
+pub socket_witness : Stage1Memory64LoadStoreTypingExtSocket
+unfolding m64lst_load_store_step m64lst_store_load_step
+socket_witness = record {
+  load_store_step = m64lst_load_store_step;
+  store_load_step = m64lst_store_load_step;
+  exact_load_store = λ ctx ty w arg st. refl;
+  exact_store_load = λ ctx ty w arg st. refl
+}
+
+pub m64lst_ctx : ValCtx
+m64lst_ctx = record {
+  types = []; funcs = []; tables = [];
+  mems = [ record { limits = record { min = 1; max = some 4 } } ];
+  globals = []; locals = []; labels = []; return_ty = none
+}
+
+pub m64lst_no_mem_ctx : ValCtx
+m64lst_no_mem_ctx = record {
+  types = []; funcs = []; tables = []; mems = [];
+  globals = []; locals = []; labels = []; return_ty = none
+}
+
+-- Load-then-store consumes both i64 addresses and preserves
+-- whatever value type sits below them, for every below type.
+pub m64lst_load_store_preserves_below :
+    (s : Stage1Memory64LoadStoreTypingExtSocket)
+    (below : ValType) →
+    s.load_store_step m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ below, ValType.i64, ValType.i64 ]
+          empty_stack)
+      ≡ some (push_list [ below ] empty_stack)
+unfolding m64lst_ctx step_sig pop_list pop_one push_list
+  width_valid_for max_align_log2
+m64lst_load_store_preserves_below s below =
+    s.exact_load_store m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ below, ValType.i64, ValType.i64 ]
+          empty_stack)
+      ∙ refl
+
+-- Store-then-load leaves the loaded type above the preserved
+-- below value, again for every below type.
+pub m64lst_store_load_preserves_below :
+    (s : Stage1Memory64LoadStoreTypingExtSocket)
+    (below : ValType) →
+    s.store_load_step m64lst_ctx ValType.i32 MemWidth.w16_u
+        (record { align = 1; offset = 4 })
+        (push_list
+          [ below, ValType.i64, ValType.i32, ValType.i64 ]
+          empty_stack)
+      ≡ some (push_list [ below, ValType.i32 ] empty_stack)
+unfolding m64lst_ctx step_sig pop_list pop_one push_list
+  width_valid_for max_align_log2
+m64lst_store_load_preserves_below s below =
+    s.exact_store_load m64lst_ctx ValType.i32 MemWidth.w16_u
+        (record { align = 1; offset = 4 })
+        (push_list
+          [ below, ValType.i64, ValType.i32, ValType.i64 ]
+          empty_stack)
+      ∙ refl
+
+-- The static offset never affects typing: an i64 round trip
+-- type-checks at every offset under the natural alignment.
+pub m64lst_store_load_any_offset :
+    (s : Stage1Memory64LoadStoreTypingExtSocket)
+    (offset : Nat) →
+    s.store_load_step m64lst_ctx ValType.i64 MemWidth.w64
+        (record { align = 3; offset = offset })
+        (push_list [ ValType.i64, ValType.i64, ValType.i64 ]
+          empty_stack)
+      ≡ some (push_list [ ValType.i64 ] empty_stack)
+unfolding m64lst_ctx step_sig pop_list pop_one push_list
+  width_valid_for max_align_log2
+m64lst_store_load_any_offset s offset =
+    s.exact_store_load m64lst_ctx ValType.i64 MemWidth.w64
+        (record { align = 3; offset = offset })
+        (push_list [ ValType.i64, ValType.i64, ValType.i64 ]
+          empty_stack)
+      ∙ refl
+
+-- A width invalid for the value type rejects both round
+-- trips on every stack and at every memarg.
+pub m64lst_bad_width_rejected :
+    (s : Stage1Memory64LoadStoreTypingExtSocket)
+    (arg : MemArg) (st : StackState) →
+    (s.load_store_step m64lst_ctx ValType.f32 MemWidth.w8_u
+        arg st ≡ none)
+    × (s.store_load_step m64lst_ctx ValType.f32 MemWidth.w8_u
+        arg st ≡ none)
+unfolding m64lst_ctx width_valid_for max_align_log2
+m64lst_bad_width_rejected s arg st =
+    (s.exact_load_store m64lst_ctx ValType.f32 MemWidth.w8_u
+        arg st ∙ refl,
+     s.exact_store_load m64lst_ctx ValType.f32 MemWidth.w8_u
+        arg st ∙ refl)
+
+-- An align hint past the frozen maximum for the width
+-- rejects both round trips on every stack.
+pub m64lst_overaligned_rejected :
+    (s : Stage1Memory64LoadStoreTypingExtSocket)
+    (st : StackState) →
+    (s.load_store_step m64lst_ctx ValType.i32 MemWidth.w8_u
+        (record { align = 1; offset = 0 }) st ≡ none)
+    × (s.store_load_step m64lst_ctx ValType.i64
+        MemWidth.w16_u (record { align = 2; offset = 0 }) st
+        ≡ none)
+unfolding m64lst_ctx width_valid_for max_align_log2
+m64lst_overaligned_rejected s st =
+    (s.exact_load_store m64lst_ctx ValType.i32 MemWidth.w8_u
+        (record { align = 1; offset = 0 }) st ∙ refl,
+     s.exact_store_load m64lst_ctx ValType.i64 MemWidth.w16_u
+        (record { align = 2; offset = 0 }) st ∙ refl)
+
+-- With no declared memory both round trips reject at every
+-- type, width, memarg and stack shape.
+pub m64lst_no_memory_rejected :
+    (s : Stage1Memory64LoadStoreTypingExtSocket)
+    (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (st : StackState) →
+    (s.load_store_step m64lst_no_mem_ctx ty w arg st ≡ none)
+    × (s.store_load_step m64lst_no_mem_ctx ty w arg st
+        ≡ none)
+unfolding m64lst_no_mem_ctx
+m64lst_no_memory_rejected s ty w arg st =
+    (s.exact_load_store m64lst_no_mem_ctx ty w arg st ∙ refl,
+     s.exact_store_load m64lst_no_mem_ctx ty w arg st ∙ refl)
+
+-- An i32 address rejects in every address slot: memory64
+-- round trips take i64 addresses throughout, unlike their
+-- memory32 counterparts.
+pub m64lst_i32_address_rejected :
+    (s : Stage1Memory64LoadStoreTypingExtSocket) →
+    (s.load_store_step m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i32, ValType.i64 ] empty_stack)
+        ≡ none)
+    × (s.load_store_step m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i64, ValType.i32 ] empty_stack)
+        ≡ none)
+    × (s.store_load_step m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i32, ValType.i32, ValType.i64 ]
+          empty_stack)
+        ≡ none)
+    × (s.store_load_step m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
+          empty_stack)
+        ≡ none)
+unfolding m64lst_ctx step_sig pop_list pop_one push_list
+  width_valid_for max_align_log2
+m64lst_i32_address_rejected s =
+    (s.exact_load_store m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i32, ValType.i64 ] empty_stack)
+        ∙ refl,
+     s.exact_load_store m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i64, ValType.i32 ] empty_stack)
+        ∙ refl,
+     s.exact_store_load m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i32, ValType.i32, ValType.i64 ]
+          empty_stack)
+        ∙ refl,
+     s.exact_store_load m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
+          empty_stack)
+        ∙ refl)
+
+-- A stored value of the wrong type, and a missing operand in
+-- either round trip, reject.
+pub m64lst_operand_shape_rejected :
+    (s : Stage1Memory64LoadStoreTypingExtSocket) →
+    (s.store_load_step m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i64, ValType.f64, ValType.i64 ]
+          empty_stack)
+        ≡ none)
+    × (s.load_store_step m64lst_ctx ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (push_list [ ValType.i64 ] empty_stack) ≡ none)
+    × (s.store_load_step m64lst_ctx ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+        ≡ none)
+unfolding m64lst_ctx step_sig pop_list pop_one push_list
+  width_valid_for max_align_log2
+m64lst_operand_shape_rejected s =
+    (s.exact_store_load m64lst_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i64, ValType.f64, ValType.i64 ]
+          empty_stack)
+        ∙ refl,
+     s.exact_load_store m64lst_ctx ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (push_list [ ValType.i64 ] empty_stack) ∙ refl,
+     s.exact_store_load m64lst_ctx ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+        ∙ refl)
+
+-- Sub-word and float round trips at their natural alignments
+-- accept: the loaded type is the stored type in each case.
+pub m64lst_natural_widths_accepted :
+    (s : Stage1Memory64LoadStoreTypingExtSocket) →
+    (s.load_store_step m64lst_ctx ValType.i32 MemWidth.w8_u
+        (record { align = 0; offset = 0 })
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+        ≡ some empty_stack)
+    × (s.store_load_step m64lst_ctx ValType.f32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i64, ValType.f32, ValType.i64 ]
+          empty_stack)
+        ≡ some (push_list [ ValType.f32 ] empty_stack))
+    × (s.store_load_step m64lst_ctx ValType.f64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (push_list [ ValType.i64, ValType.f64, ValType.i64 ]
+          empty_stack)
+        ≡ some (push_list [ ValType.f64 ] empty_stack))
+unfolding m64lst_ctx step_sig pop_list pop_one push_list
+  width_valid_for max_align_log2
+m64lst_natural_widths_accepted s =
+    (s.exact_load_store m64lst_ctx ValType.i32 MemWidth.w8_u
+        (record { align = 0; offset = 0 })
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+        ∙ refl,
+     s.exact_store_load m64lst_ctx ValType.f32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i64, ValType.f32, ValType.i64 ]
+          empty_stack)
+        ∙ refl,
+     s.exact_store_load m64lst_ctx ValType.f64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (push_list [ ValType.i64, ValType.f64, ValType.i64 ]
+          empty_stack)
+        ∙ refl)

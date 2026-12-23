@@ -1,0 +1,184 @@
+-- Link the forward label first, and then the fuel edge. A paid selector
+-- step preserves every saved slot and the enclosing activation.
+from RattleGenerated.Prelude use ThisTarget
+mod CtrlRun {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.ConstPayload {𝓁} use preserved
+from Rattle.verified_wasm_core.crate.proofs.CtrlPayload {𝓁} use Taken, payload, transfer, width
+from Rattle.verified_wasm_core.crate.proofs.DivRemLink use patch, patch_in
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.FuelDecode use body, size
+from Rattle.verified_wasm_core.crate.proofs.FuelRun {𝓁} use Paid, both, continue_paid
+from Rattle.verified_wasm_core.crate.proofs.ParametricTick {𝓁} use fuel
+from Rattle.verified_wasm_core.specs.CtrlFrame use IfExecution
+from Rattle.verified_wasm_core.specs.FuelStep use Metered, Reaches
+from Rattle.verified_wasm_core.types use reloc-JitFuncState as State
+from VerifiedWasmJitProofs.LoweringProofs use model_wp_mono
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use
+    CtrlKind, Frame, InstrOutcome, StepResult, Store, WasmVal, apply_fuel, exec_instr, step
+from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, U32, ValType, WasmModule
+from VerifiedWasmSpec.Validation use resolve_block_type
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, HasSlotVals, IsUserState64, MemoryAccess, ModelWp, SandboxRegions,
+    X86MachineState, read_u64_mem
+from X86.Base.Address use Contents-read
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get
+from X86.Init use
+    List, Nat, [], eqBits, false, inr, refl, some, true, if◌then◌else◌, ◌#◌, ◌!=◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.Proofs.Basics use by_cases
+from X86.Proofs.Bytes use Contents-read_congr
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Regs use Gpr
+use X86.Std.List
+from std.List use append_assoc, reverse
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub stem : List Nat
+stem = [ 0x48, 0x81, 0xEE, 8, 0, 0, 0, 0x8B, 0x86, 0, 0, 0, 0, 0x85, 0xC0, 0x0F, 0x84 ]
+
+abbrev pub chunk : List Nat
+chunk = fuel ++ (stem ++ [ 0, 0, 0, 0 ])
+
+module _ (before after : List Byte) (d e : U32) where
+  linked : patch (List.length before + 10) d
+        (patch (List.length before + 35) e (before ++ (as_bytes chunk ++ after)))
+      ≡ before ++ (body d ++ (payload false e ++ after))
+  unfolding Bits.toBytes
+  linked =
+      rw (patch_in before (as_bytes chunk ++ after) 35 e)
+        (patch_in before (as_bytes fuel ++ (payload false e ++ after)) 10 d)
+
+  same_size :
+      List.length (before ++ (as_bytes chunk ++ after))
+        ≡ List.length (before ++ (body d ++ (payload false e ++ after)))
+  same_size = omega only (length_append before (as_bytes chunk ++ after),
+      length_append (as_bytes chunk) after, length_append before (body d ++ (payload false e ++ after)),
+      length_append (body d) (payload false e ++ after), length_append (payload false e) after, width false e, size d)
+
+module _ (arity : Nat) (m : WasmModule) (s : Store) (f : Frame) (bt : BlockType)
+    (results : List ValType) (yes_arm no_arm rest : InstrSeq) (c : U32)
+    (entry : X86MachineState) (base n : Nat)
+    (typed : resolve_block_type m.types bt ≡ some (record { params = []; results = results }))
+    (arity_ok : List.length results ≡ arity) where
+  abbrev incoming : Frame
+  incoming = record f { stack = WasmVal.v32 c ∷ f.stack }
+
+  abbrev opened : Frame
+  opened = record f { stack = []; ctrls = record {
+      kind = CtrlKind.block_k arity; saved_stack = f.stack; rest_code = rest } ∷ f.ctrls }
+
+  abbrev selected : InstrSeq
+  selected = if c != 0 # 32 then yes_arm else no_arm
+
+  abbrev ins : Instr
+  ins = Instr.if_else bt yes_arm no_arm
+
+  abbrev addr : Nat
+  addr = base + 8 * List.length (reverse f.stack)
+
+  abbrev ctx : Nat
+  ctx = toNat (get entry.regs.gpr Gpr.rbx)
+
+  abbrev slot : Nat
+  slot = ctx + 24
+
+  abbrev Good : X86MachineState → Type 0
+  Good final =
+      let actual = toNat (read_u64_mem final.mem slot) in
+      (step m (suc n) s incoming (InstrSeq.scons ins rest) ≡ StepResult.Running actual s opened selected)
+      × (actual ≡ n) × IsUserState64 final.regs
+      × (get final.regs.gpr Gpr.rsi ≡ Bits.ofNat 64 addr)
+      × (get final.regs.gpr Gpr.rax ≡ Bits.zext 64 c)
+      × ((r : Gpr) → r ≢ Gpr.rax → r ≢ Gpr.rsi → get final.regs.gpr r ≡ get entry.regs.gpr r)
+      × HasSlotVals final.mem base (reverse f.stack)
+      × ((p : Nat) → (p < slot) ⊎ (slot + 8 ≤ p) → get final.mem p ≡ get entry.mem p)
+
+  source : exec_instr m ins rest s incoming ≡ InstrOutcome.Next s opened selected
+  unfolding exec_instr
+  source = rw (typed, arity_ok) refl
+
+  finish : (sb : SandboxRegions) (paid : X86MachineState) → Paid slot n entry paid →
+      HasSlotVals paid.mem base (reverse f.stack) →
+      (final : X86MachineState) (acc : List MemoryAccess) →
+      AllAccessesContained sb acc × Taken false paid addr c final →
+      AllAccessesContained sb acc × Good final
+  unfolding apply_fuel
+  finish sb paid ((_, kept), remaining, outside, metered) saved final acc (safe, (user, ptr, ax, regs, mem)) =
+      let actual = toNat (read_u64_mem paid.mem slot) in
+      let action : step m (suc n) s incoming (InstrSeq.scons ins rest) ≡ StepResult.Running actual s opened selected =
+        metered m s incoming ins rest ∙ ap (apply_fuel actual) source in
+      (safe, (rw mem action, rw mem remaining, user, ptr, ax,
+        (λ r ra rs. regs r ra rs ∙ kept r ra), rw mem saved, λ p side. rw mem (outside p side)))
+
+  module _ (sb : SandboxRegions) (before after : List Byte) (d : U32) (dest : Nat) where
+    abbrev start : Nat
+    start = List.length before
+
+    abbrev e : U32
+    e = rel32 (start + 35) dest
+
+    abbrev stop : Nat
+    stop = if c != 0 # 32 then start + 39 else dest
+
+    abbrev tail : List Byte
+    tail = payload false e ++ after
+
+    abbrev image : List Byte
+    image = before ++ (body d ++ tail)
+
+    run : start + 39 ≤ dest → dest ≤ List.length image → dest < 2 ^ 31 →
+        ctx % 8 ≡ 0 → sb.scratch_base ≤ ctx → ctx + 80 ≤ base →
+        base % 8 ≡ 0 → addr + 8 ≤ sb.scratch_base + sb.scratch_cap →
+        toNat (get entry.regs.gpr Gpr.rsi) ≡ addr + 8 →
+        HasSlotVals entry.mem base (reverse f.stack) →
+        Contents-read entry.mem 32 (List.range' addr 4) ≡ c →
+        toNat (read_u64_mem entry.mem slot) ≡ suc n →
+        Reaches sb image start stop entry Good
+    run ahead within short aligned lo apart exact hi ptr stack read positive =
+        let prefix = before ++ body d in
+        let join = append_assoc before (body d) tail in
+        let len : List.length prefix ≡ start + 18 = rw (length_append before (body d), size d) refl in
+        let begin : List.length prefix + 17 ≡ start + 35 = omega only len in
+        let link : e ≡ rel32 (List.length prefix + 17) dest = rw begin refl in
+        let yes_path : (c != 0 # 32) ≡ true → stop ≡ List.length prefix + 21 =
+          λ nz. rw nz (omega only len) in
+        let no_path : (c != 0 # 32) ≡ false → stop ≡ dest = λ z. rw z refl in
+        let bounds : (List.length prefix + 21 ≤ stop) × (stop ≤ List.length image) =
+          by_cases (c != 0 # 32)
+            (λ nz. (omega only (yes_path nz), omega only (yes_path nz, len, ahead, within)))
+            (λ z. (omega only (no_path z, len, ahead), omega only (no_path z, within))) in
+        continue_paid sb before tail d entry stop Good (omega only (len, bounds.0, size d)) bounds.1
+          aligned lo (omega only (apart, hi)) 4 n positive λ cpu valid fits paid charged rip.
+          let ((user, kept), _, uncharged, _) = charged in
+          let saved = preserved entry.mem paid.mem slot base (reverse f.stack) (omega only apart) uncharged stack in
+          let never : Contents-read paid.mem 32 (List.range' addr 4) ≡ c =
+            Contents-read_congr _ _ (List.range' addr 4) 32
+              (λ p hit. uncharged p (inr (grind_qf only (hit, apart)))) ∙ read in
+          let used = transfer false sb prefix after cpu paid addr c dest stop e valid user
+            (omega only (lo, apart)) (omega only exact) hi link (omega only (len, ahead)) short
+            bounds.0 yes_path no_path (rw join bounds.1) (rw join fits) (rw len rip)
+            (ap toNat (kept Gpr.rsi (λ eq. absurd cc)) ∙ ptr) never in
+          let complete : ModelWp 4 cpu sb (prefix ++ tail) (Bits.ofNat 64 (sb.code_base + stop)) paid
+              (λ final acc. AllAccessesContained sb acc × Good final) =
+            model_wp_mono 4 paid (finish sb paid charged saved) used in
+          rw join at complete
+
+pub execute : (arity : Nat) (old : State) → IfExecution arity old chunk
+execute arity old m s f sb before after offsets trap same ahead within short room inside near =
+    let start = List.length before in
+    let dest = offsets old.target_pc in
+    let d = rel32 (start + 10) trap in
+    let e = rel32 (start + 35) dest in
+    let tail = payload false e ++ after in
+    let inside_new = rw (same_size before after d e) at inside in
+    let within_new = rw (same_size before after d e) at within in
+    let tick : Metered sb (before ++ (body d ++ tail)) start (start + 18) trap =
+      λ entry. both sb before tail d entry trap (omega only room) inside_new near refl in
+    rw (linked before after d e) (tick, λ bt results left right rest c entry base n typed arity_ok.
+      run arity m s f bt results left right rest c entry base n typed arity_ok
+        sb before after d dest ahead within_new short)

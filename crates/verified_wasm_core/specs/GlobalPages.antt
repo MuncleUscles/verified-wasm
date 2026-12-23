@@ -1,0 +1,136 @@
+-- These chunks start after the common linked fuel check. RSI addresses
+-- the slot following the live stack. The backing store for growth is
+-- reserved in advance, with a zeroed suffix past the logical memory.
+from Prim.Native.Nat use ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches, SimulatesSpecFuelTickOnX86Model
+from Rattle.verified_wasm_core.types use
+    jit_divrem-JitFuncState as State, jit_sfi-GlobalOrMemOp as Op, jit-JitCompileErr as Error
+from RattleGenerated.Prelude use Ok, Err, Result as Actual
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use Frame, InstrOutcome, Store, WasmVal, exec_instr, zero_bytes
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, U64, WasmModule
+from VerifiedWasmSpec.X86JitSpec use
+    fetch_decode_at_rip, HasSlotVals, IsUserState64, SandboxRegions, X86MachineState, encode_wasm_val64, read_bytes_mem, read_u64_mem
+from X86.Base.Address use Contents, Contents-write, Loc-place
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Base.Table use get
+from X86.Init use Bool, List, Nat, Option, [], some, true, false, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.State.Regs use Gpr, Regs
+from X86.Config.Config use CpuModel
+from X86.Syntax.Instr use Instr as MachineOp
+use X86.Std.List
+from std.Bool use cond
+from std.Logic use ◌≢◌
+
+-- One designated word is written after the selected intermediate image.
+-- Preserve the hardware stack, the frame pointer, the VM context pointer
+-- and all registers outside the exact scratch register set.
+abbrev pub Arrived : X86MachineState → Nat → Nat → U64 → Contents → X86MachineState → Type 0
+Arrived entry next slot result m final =
+    IsUserState64 final.regs
+    × (let observed : (Nat × U64 × Contents) =
+         (toNat (get final.regs.gpr Gpr.rsi), read_u64_mem final.mem slot, final.mem) in
+       observed ≡ (next, result, Contents-write m (Loc-place (List.range' slot 8) result)))
+    × ((r : Gpr) → r ≢ Gpr.rax → r ≢ Gpr.rcx → r ≢ Gpr.rdx → r ≢ Gpr.rsi → r ≢ Gpr.rdi →
+        let pair : (U64 × U64) = (get final.regs.gpr r, read_u64_mem final.mem slot) in
+        pair ≡ (get entry.regs.gpr r, result))
+
+abbrev pub Globals : Bool → Nat → List Byte → Type 0
+Globals get_op i body =
+    (m : WasmModule) (s : Store) (f : Frame) (rest : InstrSeq) (value : WasmVal)
+    (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (top : Nat) →
+    let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+    let base = toNat (read_u64_mem entry.mem (ctx + 56)) in
+    let addr = base + 8 * i in
+    let out = cond get_op top addr in
+    let next = cond get_op (top + 8) top in
+    let globals = cond get_op s.globals (List.set s.globals i value) in
+    let opcode = cond get_op (Instr.global_get i) (Instr.global_set i) in
+    let input = cond get_op f (record f { stack = value ∷ f.stack }) in
+    let output = cond get_op (record f { stack = value ∷ f.stack }) f in
+    i < List.length s.globals → (get_op ≡ true → List.get? s.globals i ≡ some value) →
+    (get_op ≡ false → read_u64_mem entry.mem top ≡ encode_wasm_val64 value) →
+    (ctx % 8 ≡ 0 × sb.scratch_base ≤ ctx × ctx + 80 ≤ base × base % 8 ≡ 0 × base + 8 * List.length s.globals ≤ top) →
+    top % 8 ≡ 0 → top + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    toNat (get entry.regs.gpr Gpr.rsi) ≡ cond get_op top (top + 8) →
+    HasSlotVals entry.mem base s.globals →
+      (exec_instr m opcode rest s input ≡ InstrOutcome.Next (record s { globals = globals }) output rest)
+      × Reaches sb (before ++ (body ++ after)) (List.length before) (List.length before + List.length body)
+          entry (λ final. Arrived entry next out (encode_wasm_val64 value) entry.mem final
+             × HasSlotVals final.mem base globals)
+
+abbrev pub PageCount : List Byte → Type 0
+PageCount body =
+    (m : WasmModule) (s : Store) (f : Frame) (rest : InstrSeq)
+    (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (top : Nat) →
+    let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+    let n = List.length s.mem in
+    let pages = n / 65536 in
+    (ctx % 8 ≡ 0 × sb.scratch_base ≤ ctx × ctx + 80 ≤ top) →
+    top % 8 ≡ 0 → top + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    toNat (get entry.regs.gpr Gpr.rsi) ≡ top →
+    toNat (read_u64_mem entry.mem (ctx + 8)) ≡ n → List.length s.mem ≤ 4294967296 →
+      (exec_instr m Instr.memory_size rest s f ≡ InstrOutcome.Next s
+        (record f { stack = WasmVal.v32 (Bits.ofNat 32 pages) ∷ f.stack }) rest)
+      × Reaches sb (before ++ (body ++ after)) (List.length before) (List.length before + List.length body)
+          entry (Arrived entry (top + 8) top (encode_wasm_val64 (WasmVal.v32 (Bits.ofNat 32 pages))) entry.mem)
+
+-- Even when the high half of the source slot is unspecified, a 32-bit
+-- move clears it. The addition and unsigned comparison use all 64 bits.
+abbrev pub PageGrow : List Byte → Type 0
+PageGrow body =
+    (m : WasmModule) (s : Store) (f : Frame) (rest : InstrSeq) (delta : U32)
+    (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (top : Nat) →
+    let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+    let len = List.length s.mem in
+    let pages = len / 65536 in
+    let count = pages + toNat delta in
+    let fits = count ≤ᵇ s.max_pages in
+    let bytes = cond fits (s.mem ++ zero_bytes (toNat delta * 65536)) s.mem in
+    let result = WasmVal.v32 (cond fits (Bits.ofNat 32 pages) (0xFFFFFFFF # 32)) in
+    let committed = Contents-write entry.mem (Loc-place (List.range' (ctx + 8) 8) (Bits.ofNat 64 (count * 65536))) in
+    (ctx % 8 ≡ 0 × sb.scratch_base ≤ ctx × ctx + 80 ≤ top) →
+    top % 8 ≡ 0 → top + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    toNat (get entry.regs.gpr Gpr.rsi) ≡ top + 8 →
+    Bits.zext 32 (read_u64_mem entry.mem top) ≡ delta →
+    toNat (read_u64_mem entry.mem (ctx + 8)) ≡ len →
+    toNat (read_u64_mem entry.mem (ctx + 72)) ≡ s.max_pages →
+    List.length s.mem ≡ pages * 65536 → pages ≤ s.max_pages → s.max_pages ≤ 65536 →
+    s.max_pages * 65536 ≤ sb.mem_cap →
+    read_bytes_mem entry.mem sb.mem_base len ≡ s.mem →
+    ((a : Nat) → sb.mem_base + len ≤ a → a < sb.mem_base + s.max_pages * 65536 → get entry.mem a ≡ (0 # 8)) →
+      (exec_instr m Instr.memory_grow rest s (record f { stack = WasmVal.v32 delta ∷ f.stack }) ≡
+          InstrOutcome.Next (record s { mem = bytes }) (record f { stack = result ∷ f.stack }) rest)
+      × Reaches sb (before ++ (body ++ after)) (List.length before) (List.length before + List.length body)
+          entry (λ final. Arrived entry (top + 8) top (encode_wasm_val64 result) (cond fits committed entry.mem) final
+             × (toNat (read_u64_mem final.mem (ctx + 8)) ≡ List.length bytes)
+             × (read_bytes_mem final.mem sb.mem_base (List.length bytes) ≡ bytes))
+
+abbrev pub Effect : Op → List Byte → Type 0
+Effect (Op.Get i) body = Globals true i body
+Effect (Op.Set i) body = Globals false i body
+Effect Op.Size body = PageCount body
+Effect Op.Grow body = PageGrow body
+
+abbrev pub SimulatesGlobalOrMemChunkOnX86Model :
+    Op → List Nat → State → State → Actual (Unit {0}) Error → Type 0
+SimulatesGlobalOrMemChunkOnX86Model op chunk old new result =
+    (let fits : Bool = elim op [
+      | Op.Get i ↦ i <ᵇ 268435456 | Op.Set i ↦ i <ᵇ 268435456
+      | Op.Size ↦ true | Op.Grow ↦ true
+    ] in
+    let expected : Actual (Unit {0}) Error = cond fits (Ok tt) (Err Error.GlobalIndexOutOfRange) in
+    let view : (Actual (Unit {0}) Error → List Nat → State → Actual (Unit {0}) Error × List Nat × State ×
+       (CpuModel → SandboxRegions → Regs → Option (MachineOp × Nat))) =
+       λ ok bytes s. (ok, bytes, s, λ cpu sb r. fetch_decode_at_rip cpu sb (as_bytes bytes) r) in
+     view result chunk new ≡ view expected (cond fits (List.drop (List.length old.code) new.code) [])
+       (cond fits (record new { sp = old.sp }) old))
+    × (result ≡ Ok tt →
+        (paid : List Nat) × (body : List Byte)
+        × SimulatesSpecFuelTickOnX86Model (List.drop (List.length old.code) paid) old.traps new.traps old.code paid
+        × (let view : (List Byte → List Byte × (CpuModel → SandboxRegions → Regs → Option (MachineOp × Nat))) =
+             λ image. (image, λ cpu sb r. fetch_decode_at_rip cpu sb image r) in
+           view (as_bytes new.code) ≡ view (as_bytes paid ++ body))
+        × Effect op body)

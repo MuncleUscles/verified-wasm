@@ -1,0 +1,148 @@
+-- The frozen typechecker works on a tree. The validator constructs a
+-- flat stream. Spans and arm offsets are not inputs to the projection.
+-- On success the auxiliary contracts prove exact reassembly inside
+-- arbitrary outer sequences as well as typing on a fresh operand stack.
+from Prim.Native.Nat use ℕ
+from Rattle.verified_wasm_core.types use
+    block_type-ValContext as Context, block_type-Leaf as Leaf, block_type-WasmInstr as Token,
+    typecheck-PolyStack as Stack, typecheck-WasmInstr as Plain, types-ValType as LiveType,
+    types-FuncTypeDef as Signature
+from Rattle.verified_wasm_core.specs.Typecheck use
+    Represents, SameTypes, IsAluLocalInstr, IsMemInstr
+from VerifiedWasmSpec.Syntax use BlockType, FuncType, Instr, InstrSeq, ValType
+from VerifiedWasmSpec.Validation use StackState, TypedInstrs, ValCtx, check_instr, check_seq, finish_frame
+from X86.Init use Bool, List, Option, false, none, some, true, [], ◌++◌, ◌∷◌
+use X86.Std.List
+from native.List use get_elem?
+from std.Bool use cond
+from std.List use foldr, map, reverse
+from std.Path use ◌≡◌
+
+-- The context is borrowed from the very same type, function and
+-- local tables used by the decoder. A bad type index is refused in
+-- direct before any entry with the totalisation signature is used.
+abbrev pub BodyContext : Context → List (List LiveType) → ValCtx → Type 0
+BodyContext env rows C =
+    let view : (LiveType → ValType) = elim [
+      | LiveType.I32 ↦ ValType.i32 | LiveType.I64 ↦ ValType.i64
+      | LiveType.F32 ↦ ValType.f32 | LiveType.F64 ↦ ValType.f64 | LiveType.V128 ↦ ValType.v128
+    ] in
+    let sig : (Signature → FuncType) = λ s.
+        record { params = map view s.params; results = map view s.results } in
+    let entry : (ℕ → FuncType) = λ i. elim (get_elem? env.types.now i) [
+      | none ↦ record { params = []; results = [] }
+      | some t ↦ sig t
+    ] in
+    -- Table and global types are opaque to this grammar. All memory
+    -- declarations of the indicated presence are admitted.
+    ◌≡◌ {A = ValCtx × Bool} (C, List.isEmpty C.mems) (record C {
+      types = map sig env.types.now; funcs = map entry env.indices.now;
+      locals = map view env.plain.now.locals;
+      labels = reverse (map (map view) rows); return_ty = some (map view env.returns.now);
+    }, cond env.plain.now.has_mem false true)
+
+-- The two partial maps are fixed by the exact opcode projections of
+-- the upstream ALU/local and memory sockets. Missing entries cannot type.
+abbrev pub LeafView : (Plain → Option Instr) → (Plain → Option Instr) → (Leaf → Option Instr) → Type 0
+LeafView alu mem emit =
+    ((p : Plain) → IsAluLocalInstr p.op (alu p)) ×
+    ((p : Plain) → IsMemInstr p.op p.align p.float (mem p)) ×
+    (emit ≡ elim [
+      | Leaf.Alu i ↦ alu i | Leaf.Memory i ↦ mem i
+      | Leaf.Nop ↦ some Instr.nop | Leaf.Unreachable ↦ some Instr.unreachable
+      | Leaf.Drop ↦ some Instr.drop | Leaf.Return ↦ some Instr.return_instr
+      | Leaf.Branch d ↦ some (Instr.br d) | Leaf.Conditional d ↦ some (Instr.br_if d)
+      | Leaf.Call i ↦ some (Instr.call i)
+    ])
+
+abbrev pub TokenView : (Leaf → Option Instr) → (Token → List InstrSeq → List InstrSeq) → Type 0
+TokenView emit project =
+    let view : (LiveType → ValType) = elim [
+      | LiveType.I32 ↦ ValType.i32 | LiveType.I64 ↦ ValType.i64
+      | LiveType.F32 ↦ ValType.f32 | LiveType.F64 ↦ ValType.f64 | LiveType.V128 ↦ ValType.v128
+    ] in
+    let bt : (Option LiveType → BlockType) = elim [
+      | none ↦ BlockType.empty | some t ↦ BlockType.val (view t)
+    ] in
+    project ≡ elim [
+      | Token.Op op ↦ elim (emit op) [
+          | none ↦ λ _. []
+          | some i ↦ elim [ [] ↦ [] | s ∷ levels ↦ InstrSeq.scons i s ∷ levels ]
+        ]
+      | Token.Block t _ ↦ elim [
+          | [] ↦ []
+          | b ∷ rest ↦ elim rest [ [] ↦ [] | s ∷ levels ↦ InstrSeq.scons (Instr.block (bt t) b) s ∷ levels ]
+        ]
+      | Token.Loop t _ ↦ elim [
+          | [] ↦ []
+          | b ∷ rest ↦ elim rest [ [] ↦ [] | s ∷ levels ↦ InstrSeq.scons (Instr.loop (bt t) b) s ∷ levels ]
+        ]
+      | Token.If ty _ _ ↦ elim [
+          | [] ↦ []
+          | t ∷ rest ↦ elim rest [
+              | [] ↦ []
+              | e ∷ after ↦ elim after [ [] ↦ [] | s ∷ levels ↦ InstrSeq.scons (Instr.if_else (bt ty) t e) s ∷ levels ]
+            ]
+        ]
+      | Token.Stop ↦ λ levels. InstrSeq.snil ∷ levels
+    ]
+
+abbrev pub DiscardRule : Stack → Stack → Bool → Type 0
+DiscardRule old new result =
+    (C : ValCtx) (s t : StackState) → Represents old s → Represents new t →
+    result ≡ true → check_instr C Instr.drop s ≡ some t
+
+abbrev pub DirectRule : Context → ℕ → Stack → Stack → Bool → Type 0
+DirectRule env i old new result =
+    (rows : List (List LiveType)) (C : ValCtx) (s t : StackState) →
+    BodyContext env rows C → Represents old s → Represents new t →
+    result ≡ true → check_instr C (Instr.call i) s ≡ some t
+
+abbrev pub AtomRule : Context → List (List LiveType) → Leaf → Stack → Stack → Bool → Type 0
+AtomRule env rows op old new result =
+    (C : ValCtx) (s t : StackState) (alu mem : Plain → Option Instr) (emit : Leaf → Option Instr) →
+    BodyContext env rows C → Represents old s → Represents new t → LeafView alu mem emit →
+    result ≡ true → elim (emit op) [ none ↦ none | some i ↦ check_instr C i s ] ≡ some t
+
+abbrev pub CloseRule : Stack → List LiveType → Bool → Type 0
+CloseRule old out result =
+    (s : StackState) (ret : List ValType) → Represents old s → SameTypes out ret →
+    result ≡ true → finish_frame ret s ≡ true
+
+abbrev pub Recovered : (InstrSeq → InstrSeq → InstrSeq) → List (List InstrSeq → List InstrSeq) → InstrSeq → Type 0
+Recovered append_seq words code =
+    (suffix : InstrSeq) (outer : List InstrSeq) →
+    foldr (λ f x. f x) (suffix ∷ outer) words ≡ (elim code [
+      | InstrSeq.snil ↦ suffix
+      | InstrSeq.scons op rest ↦ InstrSeq.scons op (append_seq rest suffix)
+    ]) ∷ outer
+
+abbrev pub SpanRule : (InstrSeq → InstrSeq → InstrSeq) → Context → List (List LiveType) → List Token → Stack → Stack → Bool → Type 0
+SpanRule append_seq env rows body old new result =
+    (C : ValCtx) (s t : StackState) (alu mem : Plain → Option Instr) (emit : Leaf → Option Instr)
+    (project : Token → List InstrSeq → List InstrSeq) →
+    BodyContext env rows C → Represents old s → Represents new t →
+    LeafView alu mem emit → TokenView emit project → result ≡ true →
+    (code : InstrSeq) × Recovered append_seq (map project body) code × (check_seq C code s ≡ some t)
+
+abbrev pub FrameRule : (InstrSeq → InstrSeq → InstrSeq) → Context → List (List LiveType) → List Token → List LiveType → List LiveType → Bool → Type 0
+FrameRule append_seq env rows body row out result =
+    (C : ValCtx) (ret : List ValType) (alu mem : Plain → Option Instr) (emit : Leaf → Option Instr)
+    (project : Token → List InstrSeq → List InstrSeq) →
+    BodyContext env (rows ++ [ row ]) C → SameTypes out ret →
+    LeafView alu mem emit → TokenView emit project → result ≡ true →
+    (code : InstrSeq) × Recovered append_seq (map project body) code × TypedInstrs C code [] ret
+
+-- The socket's success implication for every projection. All projection
+-- arguments are total and have witnesses in FunctionView. No typing or
+-- decoding assumption on body occurs in any of the premises.
+abbrev pub SoundFunction : Context → List Token → List LiveType → Bool → Type 0
+SoundFunction env body out result =
+    (C : ValCtx) (ret : List ValType) (alu mem : Plain → Option Instr) (emit : Leaf → Option Instr)
+    (project : Token → List InstrSeq → List InstrSeq) →
+    BodyContext env [ env.returns.now ] C → SameTypes out ret →
+    LeafView alu mem emit → TokenView emit project → result ≡ true →
+    TypedInstrs C (elim (foldr (λ f x. f x) [ InstrSeq.snil ] (map project body)) [
+      | [] ↦ InstrSeq.snil
+      | code ∷ rest ↦ code
+    ]) [] ret

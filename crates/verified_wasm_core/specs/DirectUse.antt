@@ -1,0 +1,189 @@
+-- Direct calls split at executable ABI boundaries. Every segment is
+-- quantified over arbitrary surrounding bytes, including already linked
+-- fields in the other segments. The callee itself is a separate function.
+from Prim.Native.Nat use suc, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.specs.CallDepth use SimulatesCallDepthGuardOnX86Model
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches, SimulatesSpecFuelTickOnX86Model
+from Rattle.verified_wasm_core.specs.VStack use SimulatesScratchVstackPushOnX86Model
+from Rattle.verified_wasm_core.types use
+    vmctx-JitFuncState as State, reloc-CallPatch as Site, jit_divrem-TrapPadKind as Pad, jit_divrem-TrapReloc as Patch
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, StepResult, Store, WasmVal, default_val, exec_instr, step
+from VerifiedWasmSpec.Syntax use FuncBody, FuncType, Instr, InstrSeq, U64, WasmModule
+from VerifiedWasmSpec.X86JitSpec use HasSlotVals, IsUserState64, SandboxRegions, X86MachineState, read_u64_mem
+from X86.Base.Address use Contents, Contents-write, Loc-place
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get, set
+from X86.Init use List, Bool, Option, Nat, [], some, false, true, if◌then◌else◌, ◌++◌, ◌∷◌, ◌#◌, ◌≡◌, ◌⊎◌
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.List
+from X86.Config.Config use CpuModel
+from X86.Syntax.Instr use Instr as MachineOp
+from VerifiedWasmSpec.X86JitSpec use fetch_decode_at_rip
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Bool use cond
+from std.Logic use ◌≢◌
+
+-- Exact bytes and positions, with fetch at any offset of the emitted image.
+abbrev pub DirectImage : List Nat → List Nat → List Site → List Site → List Patch → List Patch → Type 0
+DirectImage actual expected calls wanted traps exits =
+    let observe : (List Nat → List Site → List Patch → List Nat × List Site × List Patch ×
+           (CpuModel → SandboxRegions → Regs → Option (MachineOp × Nat))) =
+      λ code sites pads. (code, sites, pads, λ cpu sb r. fetch_decode_at_rip cpu sb (as_bytes code) r) in
+    observe actual calls traps ≡ observe expected wanted exits
+
+-- Reuse, in declaration order, the top parameters as the new locals.
+-- A normal return prepends exactly the declared results and restores
+-- the caller's locals, continuation, enclosing labels and depth.
+abbrev pub DirectSource : Nat → Nat → Bool → Type 0
+DirectSource index params one =
+    (m : WasmModule) (s : Store) (f : Frame) (rest : InstrSeq) (callee : FuncBody) (ft : FuncType)
+    (n : Nat) (out : Store) (locals values : List WasmVal) →
+    List.get? m.funcs index ≡ some callee → List.get? m.types callee.type_idx ≡ some ft →
+    List.length ft.params ≡ params → List.length ft.results ≡ (if one then 1 else 0) →
+    f.call_depth < MAX_CALL_DEPTH →
+    let args = List.reverse (List.take params f.stack) in
+    let stack = List.drop params f.stack in
+    let arity = if one then 1 else 0 in
+    let caller : CtrlFrame = record {
+        kind = CtrlKind.func_k arity f.locals; saved_stack = stack; rest_code = rest } in
+    let opened : Frame = record { locals = args ++ List.map default_val callee.locals; stack = [];
+        ctrls = caller ∷ f.ctrls; call_depth = suc f.call_depth } in
+    let observed : (InstrOutcome × StepResult) =
+      (exec_instr m (Instr.call index) rest s f,
+       step m n out (record opened { locals = locals; stack = values }) InstrSeq.snil) in
+    observed ≡ (InstrOutcome.Next s opened callee.body,
+      StepResult.Running n out (record f { stack = List.take arity values ++ stack }) rest)
+
+abbrev pub ArgumentWindow : Nat → List Nat → List Nat → List Patch → List Patch → Type 0
+ArgumentWindow width old new traps next =
+    (width ≤ 4096 → SimulatesCallDepthGuardOnX86Model width (List.drop (List.length old) new) traps next old new)
+    × (4096 < width → (mid : List Nat) ×
+      SimulatesCallDepthGuardOnX86Model 4096 (List.drop (List.length old) mid) traps next old mid
+      × ((DirectImage new (mid ++ [ 0x48, 0x81, 0xEE, (width - 4096) % 256, (width - 4096) / 256 % 256,
+                  (width - 4096) / 256 / 256 % 256, (width - 4096) / 256 / 256 / 256 % 256 ]) [] [] [] [])
+         × ((sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (base : Nat) →
+             toNat (get entry.regs.gpr Gpr.rsi) ≡ base + (width - 4096) →
+             Reaches sb (before ++ (as_bytes (List.drop (List.length mid) new) ++ after))
+               (List.length before) (List.length before + 7) entry (λ final.
+                 IsUserState64 final.regs × (final.mem ≡ entry.mem)
+                   × (final.regs.gpr ≡ set entry.regs.gpr Gpr.rsi (Bits.ofNat 64 base))))))
+
+-- a is the slot of the hardware return address. The two higher slots
+-- are caller saves. The argument interval and lower slots lie below a.
+abbrev pub AtCallee : X86MachineState → Nat → U64 → X86MachineState → Type 0
+AtCallee entry a ret final =
+    IsUserState64 final.regs
+    × (let bp = get entry.regs.gpr Gpr.rbp in
+       let ptr = get entry.regs.gpr Gpr.rsi in
+       let upper = a + 8 + 8 in
+       let first = Contents-write entry.mem (Loc-place (List.range' upper 8) bp) in
+       let second = Contents-write first (Loc-place (List.range' (a + 8) 8) ptr) in
+       let observed : (U64 × U64 × U64 × U64 × U64 × U64 × U64 × Contents) =
+         (get final.regs.gpr Gpr.rsp, get final.regs.gpr Gpr.rbp, get final.regs.gpr Gpr.rsi,
+          get final.regs.gpr Gpr.rbx, read_u64_mem final.mem upper,
+          read_u64_mem final.mem (a + 8), read_u64_mem final.mem a, final.mem) in
+       observed ≡ (Bits.ofNat 64 a, ptr, ptr, get entry.regs.gpr Gpr.rbx, bp, ptr, ret,
+          Contents-write second (Loc-place (List.range' a 8) ret)))
+    × ((base : Nat) (args : List WasmVal) → base + 8 * List.length args ≤ a →
+       HasSlotVals entry.mem base args → HasSlotVals final.mem base args)
+
+abbrev pub DirectTransfer : Nat → List Nat → List Nat → List Site → List Site → Type 0
+DirectTransfer index old new calls next =
+    DirectImage new (old ++ [ 0x55, 0x56, 0x48, 0x89, 0xF5, 0xE8, 0, 0, 0, 0 ])
+      next (calls ++ [ record { patch_pos = List.length old + 6; callee_idx = index } ]) [] []
+    × ((sb : SandboxRegions) (before after : List Byte) (entries : List Nat) (dest : Nat)
+        (entry : X86MachineState) (a : Nat) →
+        let first = List.length old in
+        let raw = before ++ (as_bytes (List.drop first new) ++ after) in
+        let image = List.take (first + 6) raw ++ (Bits.toBytes (Bits.ofNat 32 (dest + 2 ^ 32 - (first + 10)))
+              ++ List.drop (first + 10) raw) in
+        List.length before ≡ first → List.get? entries index ≡ some dest →
+        (dest < first) ⊎ (first + 10 ≤ dest) → dest < List.length raw → dest < 2 ^ 31 → List.length old + 10 < 2 ^ 31 →
+        get entry.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8 + 8) → a % 8 ≡ 0 →
+        sb.scratch_base ≤ a → a + 24 ≤ sb.scratch_base + sb.scratch_cap →
+        Reaches sb image first dest entry (AtCallee entry a (Bits.ofNat 64 (sb.code_base + (first + 10)))))
+
+abbrev pub DirectRestore : List Nat → List Nat → Type 0
+DirectRestore old new =
+    DirectImage new (old ++ [ 0x5E, 0x5D ]) [] [] [] []
+    × ((sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (a : Nat) →
+        let ptr = read_u64_mem entry.mem a in
+        let bp = read_u64_mem entry.mem (a + 8) in
+        get entry.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 a → a % 8 ≡ 0 →
+        sb.scratch_base ≤ a → a + 16 ≤ sb.scratch_base + sb.scratch_cap →
+        Reaches sb (before ++ (as_bytes (List.drop (List.length old) new) ++ after))
+          (List.length before) (List.length before + 2) entry (λ final.
+          IsUserState64 final.regs × (final.mem ≡ entry.mem)
+          × (get final.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8))
+          × (get final.regs.gpr Gpr.rbp ≡ bp) × (get final.regs.gpr Gpr.rsi ≡ ptr)
+          × (get final.regs.gpr Gpr.rbx ≡ get entry.regs.gpr Gpr.rbx)
+          × (get final.regs.gpr Gpr.rax ≡ get entry.regs.gpr Gpr.rax)))
+
+abbrev pub DirectTrap : List Nat → List Nat → List Patch → List Patch → Type 0
+DirectTrap old new traps next =
+    DirectImage new (old ++ [ 0x48, 0x8B, 0x8B, 48, 0, 0, 0, 0x48, 0x85, 0xC9, 0x0F, 0x85, 0, 0, 0, 0 ])
+      [] [] next (traps ++ [ record { patch_pos = List.length old + 12; kind = Pad.AbortPropagate } ])
+    × ((sb : SandboxRegions) (before after : List Byte) (abort : Nat) (entry : X86MachineState) →
+        let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+        let trap = read_u64_mem entry.mem (ctx + 48) in
+        let first = List.length old in
+        let raw = before ++ (as_bytes (List.drop first new) ++ after) in
+        let image = List.take (first + 12) raw ++ (Bits.toBytes (Bits.ofNat 32 (abort + 2 ^ 32 - (first + 16)))
+              ++ List.drop (first + 16) raw) in
+        let post = λ (final : X86MachineState). IsUserState64 final.regs × (final.mem ≡ entry.mem)
+          × (get final.regs.gpr Gpr.rcx ≡ trap)
+          × ((r : Gpr) → r ≢ Gpr.rcx → get final.regs.gpr r ≡ get entry.regs.gpr r) in
+        List.length before ≡ first → first + 16 < abort → abort < List.length raw → abort < 2 ^ 31 →
+        toNat (get entry.regs.gpr Gpr.rbx) % 8 ≡ 0 → sb.scratch_base ≤ ctx → ctx + 80 ≤ sb.scratch_base + sb.scratch_cap →
+        (read_u64_mem entry.mem (ctx + 48) ≡ 0 # 64 → Reaches sb image first (first + 16) entry post)
+        × (read_u64_mem entry.mem (ctx + 48) ≢ 0 # 64 → Reaches sb image first abort entry post))
+
+abbrev pub DirectRelease : List Nat → List Nat → Type 0
+DirectRelease old new =
+    DirectImage new (old ++ [ 0x48, 0x8B, 0x8B, 32, 0, 0, 0, 0x48, 0x81, 0xE9, 1, 0, 0, 0, 0x48, 0x89, 0x8B, 32, 0, 0, 0 ]) [] [] [] []
+    × ((sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (n : Nat) →
+        let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+        let slot = ctx + 32 in
+        toNat (get entry.regs.gpr Gpr.rbx) % 8 ≡ 0 → sb.scratch_base ≤ ctx → ctx + 80 ≤ sb.scratch_base + sb.scratch_cap →
+        toNat (read_u64_mem entry.mem slot) ≡ suc n →
+        Reaches sb (before ++ (as_bytes (List.drop (List.length old) new) ++ after))
+          (List.length before) (List.length before + 21) entry (λ final.
+            IsUserState64 final.regs × (toNat (read_u64_mem final.mem slot) ≡ n)
+            × ((r : Gpr) → r ≢ Gpr.rcx → get final.regs.gpr r ≡ get entry.regs.gpr r)
+            × ((p : Nat) → (p < slot) ⊎ (slot + 8 ≤ p) → get final.mem p ≡ get entry.mem p)
+            × ((base : Nat) (args : List WasmVal) → slot + 8 ≤ base →
+                HasSlotVals entry.mem base args → HasSlotVals final.mem base args)))
+
+abbrev pub DirectResult : Bool → List Nat → List Nat → Type 0
+DirectResult one old new =
+    DirectImage new (cond one (old ++ [ 0x48, 0x89, 0x86, 0, 0, 0, 0, 0x48, 0x81, 0xC6, 8, 0, 0, 0 ]) old) [] [] [] []
+    × (one ≡ true → SimulatesScratchVstackPushOnX86Model 0 (List.drop (List.length old) new))
+    × ((sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) → one ≡ false →
+      Reaches sb (before ++ (as_bytes (List.drop (List.length old) new) ++ after))
+        (List.length before) (List.length before) entry (λ final. final ≡ entry))
+
+-- Adjacent code and relocation buffers are shared by construction.
+-- Unsupported argument counts leave every buffer untouched.
+abbrev pub SimulatesDirectCallChunkOnX86Model : Nat → List Nat → State → State → Bool → Type 0
+SimulatesDirectCallChunkOnX86Model index chunk old new result =
+    (let fits = (old.params ≤ᵇ 4096) in
+     let observe : (Bool → List Nat → State → Bool × List Nat × State ×
+            (CpuModel → SandboxRegions → Regs → Option (MachineOp × Nat))) =
+       λ ok bytes st. (ok, bytes, st, λ cpu sb r. fetch_decode_at_rip cpu sb (as_bytes bytes) r) in
+     observe result chunk new ≡ observe fits (cond fits (List.drop (List.length old.code) new.code) [])
+       (cond fits (record new { params = old.params; returns_one = old.returns_one }) old))
+    × DirectSource index old.params old.returns_one
+    × (result ≡ true →
+        (paid : List Nat) × (arg : List Nat) × (transfer : List Nat) × (restored : List Nat) ×
+        (tested : List Nat) × (released : List Nat) × (charged : List Patch) × (guarded : List Patch) ×
+        SimulatesSpecFuelTickOnX86Model (List.drop (List.length old.code) paid) old.traps charged old.code paid
+        × ArgumentWindow (old.params * 8) paid arg charged guarded
+        × DirectTransfer index arg transfer old.calls new.calls
+        × DirectRestore transfer restored × DirectTrap restored tested guarded new.traps
+        × DirectRelease tested released × DirectResult old.returns_one released new.code)
+    × ((sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) → result ≡ false →
+       Reaches sb (before ++ (as_bytes chunk ++ after)) (List.length before) (List.length before) entry
+         (λ final. final ≡ entry))

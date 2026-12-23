@@ -43,8 +43,8 @@ immediate v =
 appended : (old : List Nat) (v : Nat) (new : List Nat) → AppendsGuardEa old v new → new ≡ old ++ emitted v
 appended old v new exact = rw (immediate v) at exact
 
-pub jit_guard_ea-emit_guard_page_ea-returns : needs.jit_guard_ea-emit_guard_page_ea-returns-goal
-jit_guard_ea-emit_guard_page_ea-returns it =
+pub jit_sfi-emit_guard_page_ea-returns : needs.jit_sfi-emit_guard_page_ea-returns-goal
+jit_sfi-emit_guard_page_ea-returns it =
     let old = it.args.buf.old in
     let field = le32_bytes it.args.offset in
     rw (immediate it.args.offset, it.extend_from_bytes-3.ensures.value, it.extend_from_bytes-2.ensures.value,
@@ -80,12 +80,12 @@ simulates offset sb before after base entry =
             trace.mov, trace.mov_ins, trace.mov_size, trace.add, trace.add_ins, trace.add_size,
             trace.execution, trace.post.address)) wp)
 
-pub jit_guard_ea-emit_guard_page_ea-returns-clause-unnamed-2 :
-    needs.jit_guard_ea-emit_guard_page_ea-returns-clause-unnamed-2-goal
-jit_guard_ea-emit_guard_page_ea-returns-clause-unnamed-2 it =
+pub jit_sfi-emit_guard_page_ea-returns-clause-unnamed-2 :
+    needs.jit_sfi-emit_guard_page_ea-returns-clause-unnamed-2-goal
+jit_sfi-emit_guard_page_ea-returns-clause-unnamed-2 it =
     let v = it.args.offset in
     let old = it.args.buf.old in
-    let exact = appended old v it.args.buf.new (jit_guard_ea-emit_guard_page_ea-returns it) in
+    let exact = appended old v it.args.buf.new (jit_sfi-emit_guard_page_ea-returns it) in
     rw (exact, drop_prefix old (emitted v)) (subst (GuardEaChunk (v # 32)) (sym (machine v)) (simulates (v # 32)))
 
 -- The checked backend specializes an offset of zero to the identity.

@@ -1,0 +1,137 @@
+-- Field-for-field postconditions of the five live structured markers.
+from RattleGenerated.Prelude use ThisTarget
+mod CtrlGoals {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Prim.Native.Nat use ◌+◌
+from Rattle.verified_wasm_core.crate.proofs.CtrlRun {𝓁} use chunk, execute, stem
+from Rattle.verified_wasm_core.crate.proofs.CtrlSkip {𝓁} use skip, stay
+from Rattle.verified_wasm_core.crate.proofs.FuelGoals {𝓁} use exact_outputs
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use drop_prefix
+from Rattle.verified_wasm_core.crate.proofs.ParametricTick {𝓁} use debit, fuel, jump
+from Rattle.verified_wasm_core.specs.CtrlFrame use Closing, SimulatesCtrlFrameChunkOnX86Model
+from Rattle.verified_wasm_core.specs.FuelStep use SimulatesSpecFuelTickOnX86Model
+from Rattle.verified_wasm_core.types use
+    reloc-JitFuncState as State, reloc-JitCtrlKind as Kind, jit_divrem-TrapReloc as Patch
+from VerifiedWasmSpec.Semantics use Frame, StepResult, Store, WasmVal, exec_instr, step
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use List, Nat, [], refl, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use length_append
+use X86.Std.List
+from std.List use append-nil, append_assoc, reverse, reverse-append
+from std.Path use ap, sym, ◌∙◌
+
+take_all : (xs : List WasmVal) → List.take (List.length xs) xs ≡ xs
+take_all [] = refl
+take_all (x ∷ xs) = ap (λ ys. x ∷ ys) (take_all xs)
+
+closing : (arity : Nat) (bytes : List Nat) (new : State) (payload : List Nat) (expected : State) →
+    ((m : WasmModule) (s : Store) (f : Frame) → (bytes ≡ payload) × (new ≡ expected)) →
+    Closing arity bytes new payload expected
+unfolding step
+closing arity bytes new payload expected build m s f body rest saved n =
+    let (b, e) = build m s f in
+    let resumed = StepResult.Running n s (record f { stack = List.take arity f.stack ++ saved }) rest in
+    ((λ i. (resumed, resumed, b i, e i)),
+      λ entry base count held.
+        let all : List.take arity f.stack ≡ f.stack = rw (sym count) (take_all f.stack) in
+        rw (all, reverse-append f.stack saved) held)
+
+module _ (old : State) (out : List Nat) (traps : List Patch)
+    (tick : SimulatesSpecFuelTickOnX86Model (List.drop (List.length old.code) out)
+        old.traps traps old.code out) where
+  abbrev bytes : List Nat
+  bytes = List.drop (List.length old.code) out
+
+  abbrev new : State
+  new = record old { code = out; traps = traps }
+
+  closed : (arity : Nat) → Closing arity bytes new fuel
+      (record old { code = old.code ++ bytes; traps = old.traps ++ [ debit (List.length old.code) ] })
+  closed arity = closing arity bytes new fuel _ λ m s f.
+      let (c, t) = exact_outputs old.code out bytes old.traps traps tick m s f Instr.nop InstrSeq.snil in
+      let suffix = ap (List.drop (List.length old.code)) c ∙ drop_prefix old.code fuel in
+      let put = c ∙ ap (λ xs. old.code ++ xs) (sym suffix) in
+      (suffix, λ i. record old { code = put i; traps = t i })
+
+  block : (arity : Nat) → SimulatesCtrlFrameChunkOnX86Model Kind.Block arity bytes old new
+  unfolding exec_instr
+  block arity =
+      ((λ m s f bt results body rest typed count. rw (typed, count) refl), tick, closed arity)
+
+  loop : (arity : Nat) → SimulatesCtrlFrameChunkOnX86Model Kind.Loop arity bytes old new
+  unfolding exec_instr
+  loop arity =
+      ((λ m s f bt results body rest typed count. rw (typed, count) refl), tick, closed)
+
+pub reloc-lower_ctrl_frame-returns-in-Block : needs.reloc-lower_ctrl_frame-returns-in-Block-goal
+reloc-lower_ctrl_frame-returns-in-Block it =
+    rw (it.in-Block.is, it.end-st)
+      (block it.args.st.old _ _ it.emit_fuel_tick.ensures.value it.args.arity)
+
+pub reloc-lower_ctrl_frame-returns-in-Loop : needs.reloc-lower_ctrl_frame-returns-in-Loop-goal
+reloc-lower_ctrl_frame-returns-in-Loop it =
+    rw (it.in-Loop.is, it.end-st)
+      (loop it.args.st.old _ _ it.emit_fuel_tick-in-Loop.ensures.value it.args.arity)
+
+abbrev placed : State → List Nat → State
+placed old code = record old { code = old.code ++ code;
+    traps = old.traps ++ [ debit (List.length old.code) ];
+    pcs = old.pcs ++ [ record { patch_pos = List.length old.code + 35; target_pc = old.target_pc } ] }
+
+if_ready : (old new : State) (arity : Nat) →
+    ((m : WasmModule) (s : Store) (f : Frame) → new ≡ placed old chunk) →
+    SimulatesCtrlFrameChunkOnX86Model Kind.If arity (List.drop (List.length old.code) new.code) old new
+if_ready old new arity build =
+    let bytes = List.drop (List.length old.code) new.code in
+    let suffix : (m : WasmModule) (s : Store) (f : Frame) → bytes ≡ chunk =
+      λ m s f. ap (λ st. List.drop (List.length old.code) st.code) (build m s f)
+        ∙ drop_prefix old.code chunk in
+    (closing arity bytes new chunk (placed old bytes) (λ m s f.
+        (suffix m s f, build m s f ∙ ap (placed old) (sym (suffix m s f)))),
+      λ m s f. rw (suffix m s f) (execute arity old m s f))
+
+if_bytes : (before : List Nat) → ((before ++ fuel) ++ stem) ++ [ 0, 0, 0, 0 ] ≡ before ++ chunk
+if_bytes before =
+    rw (append_assoc (before ++ fuel) stem [ 0, 0, 0, 0 ])
+      (append_assoc before fuel (stem ++ [ 0, 0, 0, 0 ]))
+
+pub reloc-lower_ctrl_frame-returns-in-If : needs.reloc-lower_ctrl_frame-returns-in-If-goal
+reloc-lower_ctrl_frame-returns-in-If it =
+    let old = it.args.st.old in
+    rw it.in-If.is (if_ready old it.args.st.new it.args.arity λ m s f.
+      let tick = exact_outputs old.code _ _ old.traps _
+        it.emit_fuel_tick-in-If.ensures.value m s f Instr.nop InstrSeq.snil in
+      let pos : List.length ((old.code ++ fuel) ++ stem) ≡ List.length old.code + 35 =
+        omega only (length_append (old.code ++ fuel) stem, length_append old.code fuel) in
+      rw (it.end-st, it.extend_from_bytes-in-If.ensures.value, it.push.ensures.value,
+          it.len.ensures.value, it.extend_from_bytes.ensures.value, tick.0, tick.1, pos,
+          if_bytes old.code) refl)
+
+abbrev skipped : State → State
+skipped old = record old { code = old.code ++ jump;
+    pcs = old.pcs ++ [ record { patch_pos = List.length old.code + 1; target_pc = old.target_pc } ] }
+
+else_ready : (old new : State) (arity : Nat) → new ≡ skipped old →
+    SimulatesCtrlFrameChunkOnX86Model Kind.Else arity (List.drop (List.length old.code) new.code) old new
+else_ready old new arity built =
+    let suffix = ap (λ st. List.drop (List.length old.code) st.code) built ∙ drop_prefix old.code jump in
+    rw suffix ((λ count. closing count jump new jump (skipped old) (λ m s f. (refl, built))), skip old)
+
+pub reloc-lower_ctrl_frame-returns-in-Else : needs.reloc-lower_ctrl_frame-returns-in-Else-goal
+reloc-lower_ctrl_frame-returns-in-Else it =
+    let old = it.args.st.old in
+    rw it.in-Else.is (else_ready old it.args.st.new it.args.arity
+      (rw (it.end-st, it.extend_from_bytes-in-Else-2.ensures.value, it.push-in-Else.ensures.value,
+          it.len-in-Else.ensures.value, it.extend_from_bytes-in-Else.ensures.value,
+          length_append old.code [ 0xE9 ], append_assoc old.code [ 0xE9 ] [ 0, 0, 0, 0 ]) refl))
+
+end_ready : (old : State) (arity : Nat) →
+    SimulatesCtrlFrameChunkOnX86Model Kind.End arity (List.drop (List.length old.code) old.code) old old
+end_ready old arity =
+    let empty = ap (List.drop (List.length old.code)) (sym (append-nil old.code)) ∙ drop_prefix old.code [] in
+    rw empty ((λ count. closing count [] old [] old (λ m s f. (refl, refl))), stay)
+
+pub reloc-lower_ctrl_frame-returns-in-End : needs.reloc-lower_ctrl_frame-returns-in-End-goal
+reloc-lower_ctrl_frame-returns-in-End it =
+    rw (it.in-End.is, it.end-st) (end_ready it.args.st.old it.args.arity)

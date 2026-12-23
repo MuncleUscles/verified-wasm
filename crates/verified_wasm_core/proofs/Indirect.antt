@@ -1,0 +1,74 @@
+-- Every failure reports exactly the indirect-call trap. A successful
+-- lookup preserves the original function number, including when its
+-- type index differs from the structurally equal requested signature.
+from RattleGenerated.Prelude use ThisTarget
+mod Indirect {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.SignatureMatch {𝓁} use exact
+from Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} use past
+from RattleGenerated.Prelude use Option, Some, None
+from native.List use get_elem?
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub callframe-resolve_call_indirect-returns-then-slot-len :
+    needs.callframe-resolve_call_indirect-returns-then-slot-len-goal
+callframe-resolve_call_indirect-returns-then-slot-len it m s f fuel type_idx rest =
+    rw (past it.args.table.now it.args.elem_idx (omega only (it.slot.is, it.len.ensures.value, it.if-slot-len.is))) refl
+
+pub callframe-resolve_call_indirect-returns-then-i-len :
+    needs.callframe-resolve_call_indirect-returns-then-i-len-goal
+callframe-resolve_call_indirect-returns-then-i-len it m s f fuel type_idx rest =
+    let slot = rw it.slot.is at it.element-table.is in
+    let bad = past it.args.expected_sig.now.funcs.now it.in-Some.field-0
+      (omega only (it.i.is, it.if-i-len.is, it.len-2.ensures.value)) in
+    rw (slot, it.in-Some.is, bad) refl
+
+pub callframe-resolve_call_indirect-returns-then-j-len :
+    needs.callframe-resolve_call_indirect-returns-then-j-len-goal
+callframe-resolve_call_indirect-returns-then-j-len it m s f fuel type_idx rest =
+    let slot = rw it.slot.is at it.element-table.is in
+    let func = rw it.i.is at it.element-expected_sig-funcs.is in
+    let bad = past it.args.expected_sig.now.types.now it.element-expected_sig-funcs.value.type_idx
+      (omega only (it.j.is, it.if-j-len.is, it.len-3.ensures.value)) in
+    rw (slot, it.in-Some.is, func, bad) refl
+
+pub callframe-resolve_call_indirect-returns-then-not-same_vector :
+    needs.callframe-resolve_call_indirect-returns-then-not-same_vector-goal
+callframe-resolve_call_indirect-returns-then-not-same_vector it m s f fuel type_idx rest =
+    let slot = rw it.slot.is at it.element-table.is in
+    let func = rw it.i.is at it.element-expected_sig-funcs.is in
+    let signature = rw it.j.is at it.element-expected_sig-types.is in
+    let params = exact it.args.expected_sig.now.params.now it.element-expected_sig-types.value.params it.same_vector.result
+      (rw it.deref.ensures.value at it.same_vector.ensures.sound)
+      (rw it.deref.ensures.value at it.same_vector.ensures.complete) in
+    rw (slot, it.in-Some.is, func, signature, params, it.if-not-same_vector.is) refl
+
+pub callframe-resolve_call_indirect-returns-then-not-same_vector-2 :
+    needs.callframe-resolve_call_indirect-returns-then-not-same_vector-2-goal
+callframe-resolve_call_indirect-returns-then-not-same_vector-2 it m s f fuel type_idx rest =
+    let slot = rw it.slot.is at it.element-table.is in
+    let func = rw it.i.is at it.element-expected_sig-funcs.is in
+    let signature = rw it.j.is at it.element-expected_sig-types.is in
+    let params = exact it.args.expected_sig.now.params.now it.element-expected_sig-types.value.params it.same_vector.result
+      (rw it.deref.ensures.value at it.same_vector.ensures.sound)
+      (rw it.deref.ensures.value at it.same_vector.ensures.complete) in
+    let results = exact it.args.expected_sig.now.results.now it.element-expected_sig-types.value.results it.same_vector-2.result
+      (rw it.deref-2.ensures.value at it.same_vector-2.ensures.sound)
+      (rw it.deref-2.ensures.value at it.same_vector-2.ensures.complete) in
+    rw (slot, it.in-Some.is, func, signature, params, it.if-not-same_vector.is, results, it.if-not-same_vector-2.is) refl
+
+pub callframe-resolve_call_indirect-returns :
+    needs.callframe-resolve_call_indirect-returns-goal
+callframe-resolve_call_indirect-returns it m s f fuel type_idx rest =
+    let slot = rw it.slot.is at it.element-table.is in
+    let func = rw it.i.is at it.element-expected_sig-funcs.is in
+    let signature = rw it.j.is at it.element-expected_sig-types.is in
+    let params = exact it.args.expected_sig.now.params.now it.element-expected_sig-types.value.params it.same_vector.result
+      (rw it.deref.ensures.value at it.same_vector.ensures.sound)
+      (rw it.deref.ensures.value at it.same_vector.ensures.complete) in
+    let results = exact it.args.expected_sig.now.results.now it.element-expected_sig-types.value.results it.same_vector-2.result
+      (rw it.deref-2.ensures.value at it.same_vector-2.ensures.sound)
+      (rw it.deref-2.ensures.value at it.same_vector-2.ensures.complete) in
+    rw (slot, it.in-Some.is, func, signature, params, it.if-not-same_vector.is, results, it.if-not-same_vector-2.is) refl

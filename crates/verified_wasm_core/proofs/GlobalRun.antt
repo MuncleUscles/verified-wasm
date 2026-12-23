@@ -1,0 +1,114 @@
+-- The VM context contains a pointer to a separate table of full words.
+-- Both paths re-read that pointer and preserve every other global.
+from RattleGenerated.Prelude use ThisTarget
+mod GlobalRun {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.verified_wasm_core.crate.proofs.ContextSteps {𝓁} use
+    C, Keep, arrive, bump, env, fetch, launch, read, slot, word, write
+from Rattle.verified_wasm_core.crate.proofs.DivRemProgram use one
+from Rattle.verified_wasm_core.crate.proofs.DropStep {𝓁} use decode_sub, discard, shrink
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use elsewhere, readback, written
+from Rattle.verified_wasm_core.crate.proofs.LocalAccess {𝓁} use at_local, offset
+from Rattle.verified_wasm_core.crate.proofs.LocalFrames {𝓁} use below, local_value, replace
+from Rattle.verified_wasm_core.crate.proofs.PageCode {𝓁} use
+    get_code, global_in, global_in_ok, global_out, global_out_ok, inc, inc_ok, ptr, ptr_ok,
+    put, put_ok, set_code, stack, stack_ok
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use right_zero
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use other, same
+from Rattle.verified_wasm_core.specs.GlobalPages use Arrived, Globals
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use exec_instr
+from VerifiedWasmSpec.X86JitSpec use HasSlotVals, ModelWp, X86MachineState, encode_wasm_val64, read_u64_mem
+from X86.Arith.Scalar use subFlags, resultFlags
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+from X86.Base.Table use get, set
+from X86.Init use Nat, addBits, false, refl, true, ◌#◌, ◌≡◌, ◌+◌ as add_bits
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.List
+from std.Path use ap, ◌∙◌
+
+pub global_get : (i : Nat) → i < 2 ^ 28 → Globals true i (as_bytes (get_code i))
+unfolding exec_instr ModelWp
+global_get i short m s f rest value sb before after entry top inside lookup _ (al, lo, gap, aligned, fit) exact hi sp slots =
+    let mem = entry.mem in
+    let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+    let p = read_u64_mem mem (ctx + 56) in
+    let base = toNat p in
+    let addr = base + 8 * i in
+    let v = encode_wasm_val64 value in
+    let hit = lookup refl in
+    let found = local_value mem base s.globals i value hit slots in
+    let now = written mem top v in
+    let retained = below mem now base top s.globals fit (elsewhere mem top v) slots in
+    let good : X86MachineState → Type 0 = λ final. Arrived entry (top + 8) top v mem final × HasSlotVals final.mem base s.globals in
+    (rw hit refl, launch sb before (as_bytes (get_code i)) after entry good 4 λ cpu valid fits usr.
+      let w = env sb before (as_bytes (get_code i)) after entry good cpu valid fits usr in
+      let g = entry.regs.gpr in
+      let fl = entry.regs.flags in
+      let g1 = set g Gpr.rdx p in
+      let g2 = set g1 Gpr.rax v in
+      let t = get g2 Gpr.rsi in
+      let last = add_bits t (8 # 64) in
+      let g3 = set g2 Gpr.rsi last in
+      let bound : top + 8 < 2 ^ 47 = omega only (hi, valid.scratch_canonical) in
+      let rsp : toNat t ≡ top = unfold get set in sp in
+      let finish : toNat (get g3 Gpr.rsi) ≡ top + 8 =
+        ap toNat (same g2 Gpr.rsi last) ∙ slot t top 8 rsp bound in
+      let keep : Keep g g3 = λ r a _ d h _.
+        other g2 Gpr.rsi r last h ∙ other g1 Gpr.rax r v a ∙ other g Gpr.rdx r p d in
+      read w mem 3 0 g fl Gpr.rdx Gpr.rbx (56 # 64) (ctx + 56) p
+        (fetch w mem 0 7 ptr ptr_ok refl omega omega refl) refl
+        (slot _ ctx 56 refl (omega only (bound, fit, gap))) (omega only al) (omega only lo)
+        (omega only (gap, fit, hi)) refl
+        (read w mem 2 7 g1 fl Gpr.rax Gpr.rdx (offset i) addr v
+          (fetch w mem 7 7 (global_in i) (global_in_ok i short) refl omega omega refl) refl
+          (at_local _ base i (unfold get set in refl) (omega only (inside, fit, bound)))
+          (omega only aligned) (omega only (lo, gap)) (omega only (fit, inside, hi)) found
+          (write w mem 1 14 g2 fl Gpr.rax Gpr.rsi (0 # 64) top v
+            (fetch w mem 14 7 put put_ok refl omega omega refl) refl
+            (ap toNat (right_zero t) ∙ rsp) exact (omega only (lo, gap, fit)) hi (same g1 Gpr.rax v)
+            (bump w now 21 g2 fl (fetch w now 21 7 inc inc_ok refl omega omega refl) refl
+              λ flags df. (refl, (tt, (arrive w (top + 8) top v mem g3 flags df finish keep, retained)))))))
+
+pub global_set : (i : Nat) → i < 2 ^ 28 → Globals false i (as_bytes (set_code i))
+unfolding exec_instr ModelWp subFlags resultFlags
+global_set i short m s f rest value sb before after entry top inside _ stack_word (al, lo, gap, aligned, fit) exact hi sp slots =
+    let mem = entry.mem in
+    let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+    let p = read_u64_mem mem (ctx + 56) in
+    let base = toNat p in
+    let addr = base + 8 * i in
+    let v = encode_wasm_val64 value in
+    let now = written mem addr v in
+    let placed = replace mem now base addr s.globals i value refl (elsewhere mem addr v) slots (readback mem addr v) in
+    let good : X86MachineState → Type 0 = λ final. Arrived entry top addr v mem final × HasSlotVals final.mem base (List.set s.globals i value) in
+    (refl, launch sb before (as_bytes (set_code i)) after entry good 4 λ cpu valid fits usr.
+      let w = env sb before (as_bytes (set_code i)) after entry good cpu valid fits usr in
+      let g = entry.regs.gpr in
+      let old = entry.regs.flags in
+      let t = Bits.ofNat 64 top in
+      let fl = subFlags (get g Gpr.rsi) (8 # 64) t old in
+      let g1 = set g Gpr.rsi t in
+      let g2 = set g1 Gpr.rax v in
+      let g3 = set g2 Gpr.rdx p in
+      let bound : top + 8 < 2 ^ 47 = omega only (hi, valid.scratch_canonical) in
+      let rsp = word top (omega only bound) in
+      let keep : Keep g g3 = λ r a _ d h _.
+        other g2 Gpr.rdx r p d ∙ other g1 Gpr.rax r v a ∙ other g Gpr.rsi r t h in
+      one (C w mem) 3 0 7 g old _ (fetch w mem 0 7 discard decode_sub refl omega omega refl)
+        (shrink sb _ cpu _ _ mem _ top sp
+          (read w mem 2 7 g1 fl Gpr.rax Gpr.rsi (0 # 64) top v
+            (fetch w mem 7 7 stack stack_ok refl omega omega refl) refl
+            (ap toNat (right_zero (get g1 Gpr.rsi)) ∙ (unfold get set in rsp))
+            exact (omega only (lo, gap, fit)) hi (stack_word refl)
+            (read w mem 1 14 g2 fl Gpr.rdx Gpr.rbx (56 # 64) (ctx + 56) p
+              (fetch w mem 14 7 ptr ptr_ok refl omega omega refl) refl
+              (slot _ ctx 56 (unfold get set in refl) (omega only (bound, fit, gap))) (omega only al)
+              (omega only lo) (omega only (gap, fit, hi)) refl
+              (write w mem 0 21 g3 fl Gpr.rax Gpr.rdx (offset i) addr v
+                (fetch w mem 21 7 (global_out i) (global_out_ok i short) refl omega omega refl) refl
+                (at_local _ base i (unfold get set in refl) (omega only (inside, fit, bound)))
+                (omega only aligned) (omega only (lo, gap)) (omega only (fit, inside, hi)) (unfold get set in refl)
+                (refl, (tt, (arrive w top addr v mem g3 fl refl (unfold get set in rsp) keep, placed))))))))

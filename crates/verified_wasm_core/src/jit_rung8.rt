@@ -182,7 +182,9 @@ fn compile_internal_func(
     });
 
     // Keep arguments in the frame when a long local sequence can repin them.
-    let plan = if func.ops.len() >= 16 && func.num_extra_locals != 0 { 0 } else { param_plan(func) };
+    if func.ops.direct.len() != func.ops.direct.len() { return false; }
+    if func.ops.direct.len() != func.ops.len() { return false; }
+    let plan = if func.ops.direct.len() >= 16 && func.num_extra_locals != 0 { 0 } else { param_plan(func) };
     bind_args(code, func.num_params, plan);
     // 2. Zero-initialize non-parameter locals `num_params .. total_locals`.
     if func.num_extra_locals > 0 {
@@ -197,10 +199,10 @@ fn compile_internal_func(
     // 3. Initialize virtual operand stack pointer `RSI = RBP + 8 * total_locals`.
     if !register_leaf(func) { emit_reset_vstack(code, func.total_locals, 0); }
 
-    // 4. Single-pass instruction lowering across `func.ops`.
+    // 4. Single-pass instruction lowering across `func.ops.direct`.
     // Leave room for lookahead and the full u8 fuel span on x86-64.
-    if func.ops.len() > 0x7fff_ffff_ffff_ffff { return false; }
-    let mut op_offsets: Vec<usize> = Vec::with_capacity(func.ops.len() + 1);
+    if func.ops.direct.len() > 0x7fff_ffff_ffff_ffff { return false; }
+    let mut op_offsets: Vec<usize> = Vec::with_capacity(func.ops.direct.len() + 1);
     let mut pc: usize = 0;
     let mut paid_end: usize = 0;
     // RSI excludes up to four cached operands.
@@ -208,31 +210,31 @@ fn compile_internal_func(
     let mut tos_depth: u8 = 0;
     let mut height: i32 = 0;
     let mut rhs_ready = false;
-    while pc < func.ops.len() {
+    while pc < func.ops.direct.len() {
         let start = pc;
-        let mut op = func.ops[pc];
+        let mut op = func.ops.direct[pc];
         let count = if pc >= paid_end { fuel_span(func, pc) } else { 0 };
         if count != 0 { paid_end = pc + (count as usize); }
         if count >= 16 && tos_depth == 0 && plan == 0 && func.total_locals <= 0x007f_ffff {
             let entry = code.len();
-            let run = crate::jit_opt::update_end(&func.ops, pc);
-            let stop = if run >= pc && run - pc >= 16 && run - pc <= 0x7fff_ffff && run <= func.ops.len() {
+            let run = crate::jit_opt::update_end(&func.ops.direct, pc);
+            let stop = if run >= pc && run - pc >= 16 && run - pc <= 0x7fff_ffff && run <= func.ops.direct.len() {
                 // Charge only complete assignments, before borrowing any trap registers.
                 emit(code, &[0x49, 0x81, 0xea]);
                 emit(code, &(((run - pc) & 0x7fff_ffff) as u32).to_le_bytes());
                 let patch_pos = emit_jcc_rel32_placeholder(code, CondCode::Below);
                 trap_relocs.push(TrapReloc { patch_pos, kind: TrapPadKind::OutOfFuel });
-                if !crate::jit_loops::updates(code, &func.ops, pc, run) { return false; }
+                if !crate::jit_loops::updates(code, &func.ops.direct, pc, run) { return false; }
                 paid_end = run;
                 run
             } else {
                 emit_fuel_span(code, &mut trap_relocs, count);
-                crate::jit_pins::straight(code, &func.ops, pc, paid_end)
+                crate::jit_pins::straight(code, &func.ops.direct, pc, paid_end)
             };
-            if stop > pc && stop <= func.ops.len() {
+            if stop > pc && stop <= func.ops.direct.len() {
                 op_offsets.push(entry);
                 pc += 1;
-                while pc < stop && pc < func.ops.len() {
+                while pc < stop && pc < func.ops.direct.len() {
                     op_offsets.push(code.len());
                     pc += 1;
                 }
@@ -247,7 +249,7 @@ fn compile_internal_func(
             if count != 0 { emit_fuel_span(code, &mut trap_relocs, count); }
             tos_depth = (((pc & 3) + 1) & 0xFF) as u8;
             height = (tos_depth as u32).cast_signed();
-            if pc < func.ops.len() { pc += 1; }
+            if pc < func.ops.direct.len() { pc += 1; }
             continue;
         }
         // A join still has its own materialized path after the fast return.
@@ -260,16 +262,16 @@ fn compile_internal_func(
             if terminal { emit_ret(code); tos_depth = 0; }
         }
         let mut mode: u8 = 0;
-        if paid_end > pc && paid_end <= func.ops.len() && plan == 0 && paid_end - pc > 1 {
-            if let WasmOp::Call { func_idx } = func.ops[paid_end - 1] {
+        if paid_end > pc && paid_end <= func.ops.direct.len() && plan == 0 && paid_end - pc > 1 {
+            if let WasmOp::Call { func_idx } = func.ops.direct[paid_end - 1] {
                 if (func_idx as usize) < all_funcs.len() {
-                    mode = call_plan(&func.ops, pc, paid_end - 1, &all_funcs[func_idx as usize]);
+                    mode = call_plan(&func.ops.direct, pc, paid_end - 1, &all_funcs[func_idx as usize]);
                     if mode != 0 {
                         spill_lower(code, tos_depth, true);
                         if tos_depth != 0 { emit_vpush_rax(code); }
                         tos_depth = 0;
                         pc = paid_end - 1;
-                        op = func.ops[pc];
+                        op = func.ops.direct[pc];
                     }
                 }
             }
@@ -288,13 +290,13 @@ fn compile_internal_func(
         let mut immediate: u8 = 0;
         // Before the first operation the original argument registers are still live.
         let compare = if pc == 0 && count >= 3 && plan == 0 { entry_compare(func) } else { false };
-        if compare && func.ops.len() >= 3 { op = WasmOp::Nop; pc = 2; }
+        if compare && func.ops.direct.len() >= 3 { op = WasmOp::Nop; pc = 2; }
         // All lookahead stays within a single-entry, prepaid span.
-        if pc < func.ops.len() && pc + 3 < func.ops.len() && pc + 3 < paid_end {
+        if pc < func.ops.direct.len() && pc + 3 < func.ops.direct.len() && pc + 3 < paid_end {
             if let WasmOp::LocalGet(x) = op {
-                if let WasmOp::I32Const(v) = func.ops[pc + 1] {
-                    let alu = func.ops[pc + 2];
-                    let end = func.ops[pc + 3];
+                if let WasmOp::I32Const(v) = func.ops.direct[pc + 1] {
+                    let alu = func.ops.direct[pc + 2];
+                    let end = func.ops.direct[pc + 3];
                     let form = immediate_form(alu, v as u64);
                     if let WasmOp::I32Bin(_) = alu {
                         let same = match end {
@@ -316,19 +318,19 @@ fn compile_internal_func(
                 }
             }
         }
-        while pc < func.ops.len() && pc + 2 < func.ops.len() && pc + 2 < paid_end {
-            if let Some(result) = fold(op, func.ops[pc + 1], func.ops[pc + 2]) {
+        while pc < func.ops.direct.len() && pc + 2 < func.ops.direct.len() && pc + 2 < paid_end {
+            if let Some(result) = fold(op, func.ops.direct[pc + 1], func.ops.direct[pc + 2]) {
                 op = result;
                 pc += 2;
             } else { break; }
         }
-        if pc >= func.ops.len() { return false; }
-        if pc < func.ops.len() && count == 0 && tos && !update && pc + 1 < paid_end && pc + 1 < func.ops.len() {
+        if pc >= func.ops.direct.len() { return false; }
+        if pc < func.ops.direct.len() && count == 0 && tos && !update && pc + 1 < paid_end && pc + 1 < func.ops.direct.len() {
             if let WasmOp::LocalGet(idx) = op {
                 // Cached operands imply fallthrough, so this PC cannot be a join.
-                let next = func.ops[pc + 1];
+                let next = func.ops.direct[pc + 1];
                 if !pinned(plan, idx) && local_rhs(code, next, slot_disp32(idx)) {
-                    if pc < func.ops.len() { pc += 1; }
+                    if pc < func.ops.direct.len() { pc += 1; }
                     op = WasmOp::Nop;
                     match next {
                         WasmOp::I32Rel(k) | WasmOp::I64Rel(k) => condition = Some(rel_cond(k)),
@@ -340,8 +342,8 @@ fn compile_internal_func(
         match op {
             WasmOp::LocalGet(_) | WasmOp::GlobalGet(_) | WasmOp::MemorySize
             | WasmOp::I32Const(_) | WasmOp::I64Const(_) | WasmOp::F32Const(_) | WasmOp::F64Const(_) => {
-                if pc < func.ops.len() && pc + 1 < func.ops.len() {
-                    let next = func.ops[pc + 1];
+                if pc < func.ops.direct.len() && pc + 1 < func.ops.direct.len() {
+                    let next = func.ops.direct[pc + 1];
                     if pc + 1 < paid_end {
                         match op {
                             WasmOp::I32Const(v) => {
@@ -393,10 +395,10 @@ fn compile_internal_func(
             cached = 1;
         } else if update {
             immediate_alu(code, immediate, (value & 0xffff_ffff) as u32, false, true, disp);
-        } else if pc < func.ops.len() && immediate != 0 && pc + 1 < func.ops.len() {
+        } else if pc < func.ops.direct.len() && immediate != 0 && pc + 1 < func.ops.direct.len() {
             if !tos { emit_vpop_reg(code, Reg::Rax); }
-            let next = func.ops[pc + 1];
-            if pc < func.ops.len() { pc += 1; }
+            let next = func.ops.direct[pc + 1];
+            if pc < func.ops.direct.len() { pc += 1; }
             immediate_alu(code, immediate, (value & 0xffff_ffff) as u32, wide, false, 0);
             match next {
                 WasmOp::I32Rel(k) | WasmOp::I64Rel(k) => condition = Some(rel_cond(k)),
@@ -786,10 +788,10 @@ fn compile_internal_func(
                     trap_relocs.push(TrapReloc { patch_pos: check, kind: TrapPadKind::CallDepth });
                     let ticks = fuel_span(callee, 0);
                     if ticks != 0 { emit_fuel_span(code, &mut trap_relocs, ticks); }
-                    inline_expr(code, &func.ops, start, pc, callee, 0);
+                    inline_expr(code, &func.ops.direct, start, pc, callee, 0);
                     emit(code, &[0x49, 0xff, 0xc3]);
                 } else {
-                    if mode == 2 { direct_args(code, &func.ops, start, pc, callee_params); }
+                    if mode == 2 { direct_args(code, &func.ops.direct, start, pc, callee_params); }
                     else { call_args(code, callee_params, tos_depth); }
                     if tail == 0 { emit_push(code, Reg::Rbp); }
                     let pending = if mode == 2 { callee_params } else { tos_depth as u32 };
@@ -813,22 +815,22 @@ fn compile_internal_func(
         }
         if binary { cached = finish_binary(code, tos_depth, op); }
         let mut j = start;
-        while j <= pc && j < func.ops.len() {
-            height = height_after(height, func.ops[j]);
+        while j <= pc && j < func.ops.direct.len() {
+            height = height_after(height, func.ops.direct[j]);
             if j != start { op_offsets.push(code.len()); }
             j += 1;
         }
         if let Some(cc) = condition {
             let mut fused = false;
-            if pc < func.ops.len() && pc + 1 < paid_end && pc + 1 < func.ops.len() {
-                let next = func.ops[pc + 1];
+            if pc < func.ops.direct.len() && pc + 1 < paid_end && pc + 1 < func.ops.direct.len() {
+                let next = func.ops.direct[pc + 1];
                 if let WasmOp::If { false_pc, .. } = next {
                     spill_lower(code, cached, true);
                     let p = inverse_jump(code, cc);
                     pc_relocs.push(PcReloc { patch_pos: p, target_pc: false_pc as usize });
                     height = height_after(height, next);
                     op_offsets.push(code.len());
-                    if pc < func.ops.len() { pc += 1; } else { break; }
+                    if pc < func.ops.direct.len() { pc += 1; } else { break; }
                     cached = 0;
                     fused = true;
                 } else if let WasmOp::BrIf { target_pc, target_base_sp, arity, .. } = next {
@@ -837,7 +839,7 @@ fn compile_internal_func(
                     if !branch_if(code, &mut pc_relocs, cc, height, func.total_locals, target_pc, target_base_sp, arity) { return false; }
                     height = height_after(height, next);
                     op_offsets.push(code.len());
-                    if pc < func.ops.len() { pc += 1; } else { break; }
+                    if pc < func.ops.direct.len() { pc += 1; } else { break; }
                     cached = 0;
                     fused = true;
                 }
@@ -857,7 +859,7 @@ fn compile_internal_func(
         }
         tos_depth = cached;
         rhs_ready = direct;
-        if pc < func.ops.len() { pc += 1; } else { break; }
+        if pc < func.ops.direct.len() { pc += 1; } else { break; }
     }
 
     spill_lower(code, tos_depth, true);
@@ -926,13 +928,13 @@ fn compile_internal_func(
 
 pub fn compile_module_x86_64(module: &VerifiedModule) -> Option<CompiledJitImage> {
     let mut code: Vec<u8> = Vec::with_capacity(1024);
-    let mut internal_offsets: Vec<u32> = Vec::with_capacity(module.funcs.len());
+    let mut internal_offsets: Vec<usize> = Vec::with_capacity(module.funcs.len());
     let mut call_relocs: Vec<CallReloc> = Vec::new();
 
     let mut fi: usize = 0;
     while fi < module.funcs.len() {
         if code.len() >= 0x7FFF_0000 { return None; }
-        internal_offsets.push(code.len() as u32);
+        internal_offsets.push(code.len());
         if !compile_internal_func(&mut code, &module.funcs[fi], &module.funcs, &mut call_relocs) {
             return None;
         }

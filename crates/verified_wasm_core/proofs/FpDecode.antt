@@ -1,0 +1,110 @@
+-- The arithmetic and quiet comparisons reuse the low-XMM encoder.
+-- MOVD/Q and CMOVP use separate sse2 and cmov predicates. No CPU
+-- feature implication is assumed by the independent-bit model.
+from Rattle.verified_wasm_core.crate.proofs.BitcountDecode use Both, at_feature, pair
+from Rattle.verified_wasm_core.crate.proofs.FpEnvironment use arithmetic, self_compare
+from Rattle.verified_wasm_core.crate.proofs.ScalarDecode use scalar_decode
+from Rattle.verified_wasm_core.crate.proofs.ScalarTables use feature, packet, wanted
+from Rattle.verified_wasm_core.types use jit-FloatBinOp as Kind, jit_float-SseOp as Sse
+from VerifiedWasmJitProofs.X86EncoderProofs use
+    DecodesBoth, LowGpr, as_bytes, vendor_pair_decode, universal_decode, x86_mov_imm32, x86_mov_imm64
+from VerifiedWasmSpec.Semantics use CANON_F32_NAN, CANON_F64_NAN
+from VerifiedWasmSpec.Syntax use FloatBinOp, U64
+from VerifiedWasmSpec.X86JitSpec use DecodesX86
+use X86.Base.Bits
+from X86.Base.Size use Size16Up
+from X86.Config.Config use CpuModel, CpuModel-has
+from X86.Config.Feature use cmov, sse, sse2
+from X86.Init use Bool, List, Nat, [], false, refl, true, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use Parser-feed
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr
+from X86.Syntax.General use Move
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Cond, Encoding, GprMem, Ndd, Reg, RegMem
+from X86.Syntax.Simd use FloatOp, IeeePrecision, Precision, SimdMove
+from std.Bool use cond
+
+abbrev pub x86 : Kind → FloatOp
+x86 k = elim k [ Kind.Add ↦ FloatOp.add | Kind.Sub ↦ FloatOp.sub | Kind.Mul ↦ FloatOp.mul | Kind.Div ↦ FloatOp.div ]
+
+abbrev pub wasm : Kind → FloatBinOp
+wasm k = elim k [ Kind.Add ↦ FloatBinOp.add | Kind.Sub ↦ FloatBinOp.sub | Kind.Mul ↦ FloatBinOp.mul | Kind.Div ↦ FloatBinOp.div ]
+
+abbrev pub legacy : Kind → Sse
+legacy k = elim k [ Kind.Add ↦ Sse.Add | Kind.Sub ↦ Sse.Sub | Kind.Mul ↦ Sse.Mul | Kind.Div ↦ Sse.Div ]
+
+abbrev pub calc : Bool → Kind → List Nat
+calc wide k = packet wide (legacy k) 0 1
+
+abbrev pub test : Bool → List Nat
+test wide = packet wide Sse.Compare 0 0
+
+abbrev pub move : Bool → List Nat
+move wide = cond wide [ 0x66, 0x48, 0x0F, 0x7E, 0xC0 ] [ 0x66, 0x0F, 0x7E, 0xC0 ]
+
+abbrev pub load : Bool → List Nat
+load wide = cond wide [ 0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0xF8, 0x7F ] [ 0xB9, 0, 0, 0xC0, 0x7F ]
+
+abbrev pub pick : Bool → List Nat
+pick wide = cond wide [ 0x48, 0x0F, 0x4A, 0xC1 ] [ 0x0F, 0x4A, 0xC1 ]
+
+abbrev pub body : Bool → Kind → List Nat
+body w k = calc w k ++ (test w ++ (move w ++ (load w ++ pick w)))
+
+abbrev pub calc_ins : Bool → Kind → Instr
+calc_ins w k = arithmetic (cond w IeeePrecision.double IeeePrecision.single) (x86 k)
+
+abbrev pub test_ins : Bool → Instr
+test_ins w = self_compare (cond w Precision.double Precision.single)
+
+abbrev pub move_ins : Bool → Instr
+move_ins w = Instr.simdMove (SimdMove.movToInt Encoding.legacy
+    (cond w Size16Up.b64 Size16Up.b32) (GprMem.reg Gpr.rax) (0 # 5))
+
+abbrev pub load_ins : Bool → Instr
+load_ins w = cond w (x86_mov_imm64 Gpr.rcx CANON_F64_NAN) (x86_mov_imm32 Gpr.rcx CANON_F32_NAN)
+
+abbrev pub pick_ins : Bool → Instr
+pick_ins false = Instr.move (Move.cmovcc Cond.parityEven Size16Up.b32 (Ndd.inPlace Gpr.rax) (RegMem.reg (Reg.low Gpr.rcx)))
+pick_ins true = Instr.move (Move.cmovcc Cond.parityEven Size16Up.b64 (Ndd.inPlace Gpr.rax) (RegMem.reg (Reg.low Gpr.rcx)))
+
+abbrev pub quiet : Bool → U64
+quiet w = cond w CANON_F64_NAN (Bits.zext 64 CANON_F32_NAN)
+
+pub decode_calc : (w : Bool) (k : Kind) (cpu : CpuModel) → CpuModel-has cpu (feature w) ≡ true →
+    DecodesX86 cpu (as_bytes (calc w k)) (calc_ins w k)
+decode_calc w Kind.Add = scalar_decode w Sse.Add LowGpr.rax LowGpr.rcx
+decode_calc w Kind.Sub = scalar_decode w Sse.Sub LowGpr.rax LowGpr.rcx
+decode_calc w Kind.Mul = scalar_decode w Sse.Mul LowGpr.rax LowGpr.rcx
+decode_calc w Kind.Div = scalar_decode w Sse.Div LowGpr.rax LowGpr.rcx
+
+pub decode_test : (w : Bool) (cpu : CpuModel) → CpuModel-has cpu (feature w) ≡ true →
+    DecodesX86 cpu (as_bytes (test w)) (test_ins w)
+decode_test w = scalar_decode w Sse.Compare LowGpr.rax LowGpr.rax
+
+move_both : (w : Bool) → Both sse2 (as_bytes (move w)) (move_ins w)
+unfolding Unfold.all vendor_pair_decode pair Parser-feed
+move_both false = refl
+move_both true = refl
+
+pick_both : (w : Bool) → Both cmov (as_bytes (pick w)) (pick_ins w)
+unfolding Unfold.all vendor_pair_decode pair Parser-feed
+pick_both false = refl
+pick_both true = refl
+
+load_both : (w : Bool) → DecodesBoth (as_bytes (load w)) (load_ins w)
+unfolding Unfold.all vendor_pair_decode Parser-feed
+load_both false = refl
+load_both true = refl
+
+pub decode_move : (w : Bool) (cpu : CpuModel) → CpuModel-has cpu sse2 ≡ true →
+    DecodesX86 cpu (as_bytes (move w)) (move_ins w)
+decode_move w = at_feature sse2 (as_bytes (move w)) (move_ins w) (move_both w)
+
+pub decode_pick : (w : Bool) (cpu : CpuModel) → CpuModel-has cpu cmov ≡ true →
+    DecodesX86 cpu (as_bytes (pick w)) (pick_ins w)
+decode_pick w = at_feature cmov (as_bytes (pick w)) (pick_ins w) (pick_both w)
+
+pub decode_load : (w : Bool) (cpu : CpuModel) → DecodesX86 cpu (as_bytes (load w)) (load_ins w)
+decode_load w = universal_decode (as_bytes (load w)) (load_both w)

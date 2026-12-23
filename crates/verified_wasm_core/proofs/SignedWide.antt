@@ -16,7 +16,7 @@ from X86.Init use Bool, List, false, some, true
 from std.Bool use cond
 from native.Bool use leb
 from native.List use get_elem?, length
-from native.Nat use pow-add, pow-le-pow_right
+from native.Nat use pow-le-pow_right
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- A high field of g groups encodes a residue modulo 2^(7g).
@@ -46,11 +46,6 @@ lt a b bound = grind_qf only bound
 
 word64 : (n : ℕ) → n < 2 ^ 64 → to_ℤ w64 n ≡ signed 64 n
 word64 n small = rw (lt (2 ^ 64) n small) refl
-
-radix : (g : ℕ) → 0 < g → span g ≡ 128 * span (g - 1)
-radix g more =
-    let cut : 7 * g ≡ 7 + 7 * (g - 1) = omega only more in
-    ap (λ e. 2 ^ e) cut ∙ pow-add 2 7 (7 * (g - 1))
 
 -- The two inequalities discard unused bits of the signed high part.
 -- Exactly nine high groups are possible. Their ninth digit is the
@@ -102,17 +97,12 @@ no_tail : (raw : List ℕ) (pos b : ℕ)
     → MatchesUleb64 raw (pos + 1) None → MatchesSleb64 raw pos None
 no_tail raw pos b head more rejected = rw (head, le 128 b more, sym rejected) refl
 
-pub signed_wide-group_span-overflow_mul-result :
-    needs.signed_wide-group_span-overflow_mul-result-goal
-signed_wide-group_span-overflow_mul-result it =
-    let g = it.args.groups in
-    let bound : span g ≤ 2 ^ 63 = pow-le-pow_right {n = 2} (omega) {i = 7 * g} {j = 63} (omega only it.requires) in
-    omega only (it.group_span.ensures.value, radix g (omega only it.if-groups-eq0.is), bound)
-
 pub signed_wide-group_span-returns :
     needs.signed_wide-group_span-returns-goal
 signed_wide-group_span-returns it =
-    rw it.group_span.ensures.value (sym (radix it.args.groups (omega only it.if-groups-eq0.is)))
+    let g = it.args.groups in
+    let bound : span g ≤ 2 ^ 63 = pow-le-pow_right {n = 2} (omega) {i = 7 * g} {j = 63} (omega only it.requires) in
+    omega only bound
 
 pub signed_wide-join_tail-returns-then-groups-gt9 :
     needs.signed_wide-join_tail-returns-then-groups-gt9-goal

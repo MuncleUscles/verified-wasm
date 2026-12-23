@@ -1,0 +1,277 @@
+-- Stage-1 wide-multiplication stack typing: the operand-stack
+-- shape of `i64.mul_wide_u` and `i64.mul_wide_s`. The frozen
+-- spec has no mul_wide instruction constructor, so the typing
+-- is stated directly through the frozen validation vocabulary
+-- the way check_instr states every other instruction: the
+-- frozen step_sig judgment consuming two i64 operands and
+-- producing the two i64 result limbs (low limb below, high
+-- limb on top), with every extra caller value below the
+-- operands preserved, and a frame form that additionally
+-- requires the resulting stack to finish the caller frame at
+-- the caller return type through the frozen finish_frame.
+-- The unsigned and signed forms have identical typing; they
+-- differ only in how the high limb is computed, which is a
+-- stage-2 value judgment, not a typing one. A missing or
+-- mistyped operand, or a frame the two result limbs do not
+-- exactly finish, has no typing.
+from X86.Init use
+    Bool, List, Option, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌∷◌, ◌≡◌
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, finish_frame, pop_list, pop_one,
+    poly_stack, push_list, step_sig
+
+pub wamt_mul_wide_u_step :
+    StackState → Option StackState
+wamt_mul_wide_u_step st =
+    step_sig [ ValType.i64, ValType.i64 ]
+      [ ValType.i64, ValType.i64 ] st
+
+pub wamt_mul_wide_s_step :
+    StackState → Option StackState
+wamt_mul_wide_s_step st =
+    step_sig [ ValType.i64, ValType.i64 ]
+      [ ValType.i64, ValType.i64 ] st
+
+pub wamt_mul_wide_u_frame :
+    List ValType → StackState → Option StackState
+wamt_mul_wide_u_frame rtys st =
+    elim (step_sig [ ValType.i64, ValType.i64 ]
+            [ ValType.i64, ValType.i64 ] st) [
+      | none ↦ none
+      | some out ↦
+          if finish_frame rtys out then some out else none
+    ]
+
+pub wamt_mul_wide_s_frame :
+    List ValType → StackState → Option StackState
+wamt_mul_wide_s_frame rtys st =
+    elim (step_sig [ ValType.i64, ValType.i64 ]
+            [ ValType.i64, ValType.i64 ] st) [
+      | none ↦ none
+      | some out ↦
+          if finish_frame rtys out then some out else none
+    ]
+
+pub record Stage1WideArithmeticMulWideTypingExtSocket
+    : Type 0 where
+  pub mul_wide_u_step :
+    StackState → Option StackState
+  pub mul_wide_s_step :
+    StackState → Option StackState
+  pub mul_wide_u_frame :
+    List ValType → StackState → Option StackState
+  pub mul_wide_s_frame :
+    List ValType → StackState → Option StackState
+  pub exact_mul_wide_u_step :
+    (st : StackState)
+    → mul_wide_u_step st ≡
+        step_sig [ ValType.i64, ValType.i64 ]
+          [ ValType.i64, ValType.i64 ] st
+  pub exact_mul_wide_s_step :
+    (st : StackState)
+    → mul_wide_s_step st ≡
+        step_sig [ ValType.i64, ValType.i64 ]
+          [ ValType.i64, ValType.i64 ] st
+  pub exact_mul_wide_u_frame :
+    (rtys : List ValType) → (st : StackState)
+    → mul_wide_u_frame rtys st ≡
+        (elim (step_sig [ ValType.i64, ValType.i64 ]
+                 [ ValType.i64, ValType.i64 ] st) [
+          | none ↦ none
+          | some out ↦
+              if finish_frame rtys out
+              then some out else none
+        ])
+  pub exact_mul_wide_s_frame :
+    (rtys : List ValType) → (st : StackState)
+    → mul_wide_s_frame rtys st ≡
+        (elim (step_sig [ ValType.i64, ValType.i64 ]
+                 [ ValType.i64, ValType.i64 ] st) [
+          | none ↦ none
+          | some out ↦
+              if finish_frame rtys out
+              then some out else none
+        ])
+
+pub socket_witness :
+    Stage1WideArithmeticMulWideTypingExtSocket
+unfolding wamt_mul_wide_u_step wamt_mul_wide_s_step
+  wamt_mul_wide_u_frame wamt_mul_wide_s_frame
+socket_witness = record {
+  mul_wide_u_step = wamt_mul_wide_u_step;
+  mul_wide_s_step = wamt_mul_wide_s_step;
+  mul_wide_u_frame = wamt_mul_wide_u_frame;
+  mul_wide_s_frame = wamt_mul_wide_s_frame;
+  exact_mul_wide_u_step = λ st. refl;
+  exact_mul_wide_s_step = λ st. refl;
+  exact_mul_wide_u_frame = λ rtys st. refl;
+  exact_mul_wide_s_frame = λ rtys st. refl
+}
+
+-- The unsigned and signed forms type identically on every
+-- operand stack; signedness is a value distinction only.
+pub wamt_u_s_step_agree :
+    (st : StackState)
+    → wamt_mul_wide_u_step st ≡ wamt_mul_wide_s_step st
+unfolding wamt_mul_wide_u_step wamt_mul_wide_s_step
+wamt_u_s_step_agree st = refl
+
+pub wamt_u_s_frame_agree :
+    (rtys : List ValType) → (st : StackState)
+    → wamt_mul_wide_u_frame rtys st
+        ≡ wamt_mul_wide_s_frame rtys st
+unfolding wamt_mul_wide_u_frame wamt_mul_wide_s_frame
+wamt_u_s_frame_agree rtys st = refl
+
+-- Any extra caller value below the two operands is preserved
+-- under the two result limbs, whatever its type.
+pub wamt_u_extra_preserved :
+    (t : ValType)
+    → wamt_mul_wide_u_step
+          (push_list [ t, ValType.i64, ValType.i64 ]
+            empty_stack)
+        ≡ some (push_list [ t, ValType.i64, ValType.i64 ]
+                  empty_stack)
+unfolding wamt_mul_wide_u_step step_sig pop_list pop_one
+  push_list
+wamt_u_extra_preserved t = refl
+
+pub wamt_s_extra_preserved :
+    (t : ValType)
+    → wamt_mul_wide_s_step
+          (push_list [ t, ValType.i64, ValType.i64 ]
+            empty_stack)
+        ≡ some (push_list [ t, ValType.i64, ValType.i64 ]
+                  empty_stack)
+unfolding wamt_mul_wide_s_step step_sig pop_list pop_one
+  push_list
+wamt_s_extra_preserved t = refl
+
+-- An extra value below the operands means the two result
+-- limbs alone do not finish a two-i64 frame, whatever the
+-- extra value's type.
+pub wamt_u_frame_extra_rejected :
+    (t : ValType)
+    → wamt_mul_wide_u_frame [ ValType.i64, ValType.i64 ]
+          (push_list [ t, ValType.i64, ValType.i64 ]
+            empty_stack)
+        ≡ none
+unfolding wamt_mul_wide_u_frame step_sig pop_list pop_one
+  push_list finish_frame
+wamt_u_frame_extra_rejected t = refl
+
+pub wamt_u_matching :
+    wamt_mul_wide_u_step
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+      ≡ some (push_list [ ValType.i64, ValType.i64 ]
+                empty_stack)
+unfolding wamt_mul_wide_u_step step_sig pop_list pop_one
+  push_list
+wamt_u_matching = refl
+
+pub wamt_s_matching :
+    wamt_mul_wide_s_step
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+      ≡ some (push_list [ ValType.i64, ValType.i64 ]
+                empty_stack)
+unfolding wamt_mul_wide_s_step step_sig pop_list pop_one
+  push_list
+wamt_s_matching = refl
+
+pub wamt_u_missing_both :
+    wamt_mul_wide_u_step empty_stack ≡ none
+unfolding wamt_mul_wide_u_step step_sig pop_list pop_one
+  push_list
+wamt_u_missing_both = refl
+
+-- One i64 alone is not enough: mul_wide consumes two.
+pub wamt_u_missing_one :
+    wamt_mul_wide_u_step
+        (push_list [ ValType.i64 ] empty_stack)
+      ≡ none
+unfolding wamt_mul_wide_u_step step_sig pop_list pop_one
+  push_list
+wamt_u_missing_one = refl
+
+pub wamt_s_missing_one :
+    wamt_mul_wide_s_step
+        (push_list [ ValType.i64 ] empty_stack)
+      ≡ none
+unfolding wamt_mul_wide_s_step step_sig pop_list pop_one
+  push_list
+wamt_s_missing_one = refl
+
+-- The top operand must be i64, not i32.
+pub wamt_u_wrong_top_operand :
+    wamt_mul_wide_u_step
+        (push_list [ ValType.i64, ValType.i32 ] empty_stack)
+      ≡ none
+unfolding wamt_mul_wide_u_step step_sig pop_list pop_one
+  push_list
+wamt_u_wrong_top_operand = refl
+
+-- The lower operand must be i64 too.
+pub wamt_s_wrong_lower_operand :
+    wamt_mul_wide_s_step
+        (push_list [ ValType.i32, ValType.i64 ] empty_stack)
+      ≡ none
+unfolding wamt_mul_wide_s_step step_sig pop_list pop_one
+  push_list
+wamt_s_wrong_lower_operand = refl
+
+pub wamt_u_poly_stack :
+    wamt_mul_wide_u_step poly_stack
+      ≡ some (push_list [ ValType.i64, ValType.i64 ]
+                poly_stack)
+unfolding wamt_mul_wide_u_step step_sig pop_list pop_one
+  push_list
+wamt_u_poly_stack = refl
+
+-- The two result limbs exactly finish a two-i64 frame.
+pub wamt_u_frame_matching :
+    wamt_mul_wide_u_frame [ ValType.i64, ValType.i64 ]
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+      ≡ some (push_list [ ValType.i64, ValType.i64 ]
+                empty_stack)
+unfolding wamt_mul_wide_u_frame step_sig pop_list pop_one
+  push_list finish_frame
+wamt_u_frame_matching = refl
+
+pub wamt_s_frame_matching :
+    wamt_mul_wide_s_frame [ ValType.i64, ValType.i64 ]
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+      ≡ some (push_list [ ValType.i64, ValType.i64 ]
+                empty_stack)
+unfolding wamt_mul_wide_s_frame step_sig pop_list pop_one
+  push_list finish_frame
+wamt_s_frame_matching = refl
+
+-- A one-i64 frame cannot absorb both result limbs.
+pub wamt_u_frame_one_result_rejected :
+    wamt_mul_wide_u_frame [ ValType.i64 ]
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+      ≡ none
+unfolding wamt_mul_wide_u_frame step_sig pop_list pop_one
+  push_list finish_frame
+wamt_u_frame_one_result_rejected = refl
+
+-- An empty frame cannot absorb the result limbs either.
+pub wamt_s_frame_empty_rejected :
+    wamt_mul_wide_s_frame []
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+      ≡ none
+unfolding wamt_mul_wide_s_frame step_sig pop_list pop_one
+  push_list finish_frame
+wamt_s_frame_empty_rejected = refl
+
+-- Mistyped operands have no frame typing at any return type
+-- the limbs would otherwise finish.
+pub wamt_u_frame_wrong_operand :
+    wamt_mul_wide_u_frame [ ValType.i64, ValType.i64 ]
+        (push_list [ ValType.i64, ValType.f64 ] empty_stack)
+      ≡ none
+unfolding wamt_mul_wide_u_frame step_sig pop_list pop_one
+  push_list finish_frame
+wamt_u_frame_wrong_operand = refl

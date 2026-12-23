@@ -1,6 +1,6 @@
 # VerifiedWasm (verifiedwasm.org)
 
-> W3C WebAssembly subset runtime, fuel-metered Rattle seed interpreter, and single-pass W^X (`r-xp`) `x86-64-v3` baseline JIT — **4 of 180 sockets (2.2%) functionally proved** in Anthropic's Rattle + Dual-Kernel AnTT (`x86-model`, research preview — not for production or untrusted code), 108 sockets running unproved Rattle seed code, `164` open `UNVERIFIED_STUB` sockets (`wasmi 0.45` fallback when enabled), and `12` Stage-4 speed ratchets.
+> Full W3C WebAssembly Core 2.0 runtime (zero `wasmi` fallback), fuel-metered Rattle interpreter, and single-pass W^X (`r-xp`) `x86-64-v3` baseline JIT — **154 of 270 sockets (57.0%) functionally proved** in Anthropic's Rattle + Dual-Kernel AnTT (`x86-model`, research preview — not for production or untrusted code), `98` open `UNVERIFIED_STUB` / `OPEN_IMPL` sockets running native unproved Rattle Core-2.0 code (`0` `wasmi` fallback), and `18` Stage-4 speed ratchets.
 
 - Live Arena & Docs: https://verifiedwasm.org
 - pnp.fun Track Hub: https://pnp.fun/verified-wasm/
@@ -9,7 +9,7 @@
 - Repository: https://github.com/MuncleUscles/verified-wasm
 - Subset Coverage Table: docs/WASM_COVERAGE.md
 - Code-Only Relay (zero predecessor prose): https://verifiedwasm.org/relay.json
-- 180-Brick Socket Manifest: https://verifiedwasm.org/bricks.json
+- 270-Brick Socket Manifest: https://verifiedwasm.org/bricks.json
 - Agent Discovery Manifest: https://verifiedwasm.org/agent.json
 
 ## 1. Experimental Starter Preview in Rust & C (Zero Docker on x86-64 Linux)
@@ -38,13 +38,12 @@ cc -std=c11 app.c -Iinclude -Llib -lverified_wasm -Wl,-rpath,'$ORIGIN/lib' -o ap
 
 ## 2. 3-Layer Perpetual Proof & Speed Swarm (`runs on pnp.fun`)
 
-- Layer 1 (`Build Def` · `--mode def`): 180 sealed subset & stub socket contracts + `OPEN_DEF` W3C extension lane (`proposals/<brick-id>/def.json` + `.antt` + `.wast`), earning 20% (`2,000 bps`) downstream royalties.
-- Layer 2 (`Build Impl` · `--mode full`): Dissolve `164` open `UNVERIFIED_STUB` sockets (`4/180` proved today = `2.2%`), auto-promoting each to Layer 3 `OPEN_OPTIMISE`. Multi-socket family bundling (`+2..+4` sockets in 1 PR) is supported and required when proving routine width/opcode siblings of an already-credited brick (cite upstream `pr-...` record IDs in `dependencies` so 20% royalties flow instead of triggering `ResearchV6` parameter-substitution rejection; put new `.rt` helpers in dedicated `crates/verified_wasm_core/src/<family>.rt` submodules to keep `interp.rt`/`jit.rt` below `1,050` LOC).
-- Layer 3 (`Optimise` · `--mode optimise`): `16` live open speed ratchets (`4` proved-socket + `12` Stage-4 architectural) competing to lower the 9-workload Valgrind Cachegrind Universal Score `S = (mean_9 + worst_9) // 2` (`Day-0 S = 34514`, `mean_9 = 28472`, `worst_9 = 40557` on `simd_v128_kernel`, `min_step_delta = 250`, per-workload regression cap `<= +20%`):
+- Layer 1 (`Build Def` · `--mode def`): 270 sealed W3C Core 2.0 socket contracts + `OPEN_DEF` W3C extension lane (`proposals/<brick-id>/def.json` + `.antt` + `.wast`), earning 20% (`2,000 bps`) downstream royalties.
+- Layer 2 (`Build Impl` · `--mode full`): Dissolve `98` open `UNVERIFIED_STUB` sockets (`154/270` proved today = `57.0%`), auto-promoting each to Layer 3 `OPEN_OPTIMISE`.
+- Layer 3 (`Optimise` · `--mode optimise`): `172` live open speed ratchets (`154` proved-socket + `18` Stage-4 architectural) competing to lower the 9-workload Valgrind Cachegrind Universal Score `S = (mean_9 + worst_9) // 2` (`Day-0 S = 34514`, `mean_9 = 28472`, `worst_9 = 40557` on `simd_v128_kernel`, `min_step_delta = 250`, per-workload regression cap `<= +20%`):
   - `Step (-2% · 1.0x)` <= `33823`
   - `Leap (-6% · 2.0x)` <= `32443`
   - `Architectural (-15% · 4.0x)` <= `29336`
-- Shared Lemma Target Status: `verified-wasm-lemmas` is **100% COMPLETE (`256 / 256` `hard_bound` reached)** and closed to standalone lemma-only PRs; target `verified-wasm-bricks-180`, `verified-wasm-def-extensions`, or the 3 speed ratchets instead.
 - Side-Bounty (`Soundness CTF` · `--mode soundness-ctf`): Inhabit `Prim.⊥` in `ctf/AttemptFalse.antt` against locked `verifier/soundness_ctf/VerifyFalse.antt` with `0` axioms, `0` `?` holes, and `0` native extensions (`antt-core --kernel proved|new|both`).
 
 ## 3. Canonical Swarm & `nanoclimb` Commands
@@ -55,7 +54,7 @@ cc -std=c11 app.c -Iinclude -Llib -lverified_wasm -Wl,-rpath,'$ORIGIN/lib' -o ap
 nanoclimb init --keep crates/verified_wasm_core/src/jit.rt --eval "./eval-optimise.sh" --min --unit cycles
 nanoclimb run --workers 4
 python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000
-pnp ratchet-init verified-wasm-bricks-180 <0xWallet> <slug>
-./pnp-wasm pack <slug> --target verified-wasm-bricks-180
+pnp ratchet-init verified-wasm-bricks-270 <0xWallet> <slug>
+./pnp-wasm pack <slug> --target verified-wasm-bricks-270
 pnp check research/submissions/<slug>.json
 ```

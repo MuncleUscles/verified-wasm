@@ -299,7 +299,7 @@ def compute_live_state(
             "verified-wasm-stage3-core-jit-x86": standing_s3,
             "verified-wasm-lemmas": standing_lemmas,
             "verified-wasm-def-extensions": standing_defs,
-            "verified-wasm-bricks-180": proved + len(refuted_ids),
+            "verified-wasm-bricks-270": proved + len(refuted_ids),
         },
         "swarm_activity": {
             "accepted_count": len(accepted_entries),
@@ -335,7 +335,7 @@ def render_wafer_svg(state: dict[str, Any], bricks: list[dict[str, Any]]) -> str
 
     band_svgs: list[str] = []
     y_cursor = 148
-    cell_w, cell_h, gap = 11, 13, 3
+    cell_w, cell_h, gap = 8, 13, 2
     for s_num, s_label in stage_meta:
         sb = [b for b in bricks if b.get("stage") == s_num]
         s_tot = max(1, len(sb))
@@ -387,10 +387,10 @@ def render_wafer_svg(state: dict[str, Any], bricks: list[dict[str, Any]]) -> str
     else:
         footer_right = f"Source of truth: bricks/manifest.json ({l3_open_total} live L3 ratchets · 9-WL {standing_u:,} cyc)"
 
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="960" height="364" viewBox="0 0 960 364" role="img" aria-label="VerifiedWasm 180-Socket Ship-of-Theseus Progress Wafer: {proved} of {total} proved ({pct_proved}%), {stubs} open unverified stubs, {ratchets} Stage-4 speed ratchets">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="960" height="364" viewBox="0 0 960 364" role="img" aria-label="VerifiedWasm 270-Socket W3C Core 2.0 Progress Wafer: {proved} of {total} proved ({pct_proved}%), {stubs} open unverified stubs, {ratchets} Stage-4 speed ratchets">
   <rect width="960" height="364" rx="10" fill="#12110e"/>
   <rect x="1" y="1" width="958" height="362" rx="9" fill="none" stroke="#343027" stroke-width="2"/>
-  <text x="36" y="34" fill="#b3a892" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1.6">VERIFIEDWASM.ORG · SHIP-OF-THESEUS 180-SOCKET PROGRESS WAFER</text>
+  <text x="36" y="34" fill="#b3a892" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1.6">VERIFIEDWASM.ORG · SHIP-OF-THESEUS 270-SOCKET CORE 2.0 PROGRESS WAFER</text>
   <text x="924" y="34" text-anchor="end" fill="#e8aa42" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">RESEARCH PREVIEW · RATTLE + DUAL-KERNEL ANTT</text>
   <text x="36" y="70" fill="#4ec982" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="26" font-weight="700">{proved} / {total} PROVED · {pct_proved}%</text>
   <rect x="378" y="48" width="252" height="26" rx="4" fill="#231c11" stroke="#b5832e" stroke-width="1"/>

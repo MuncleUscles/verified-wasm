@@ -1,0 +1,133 @@
+-- The live branches use every row element. In the conditional case
+-- the successful step also restores the row for fall-through.
+from RattleGenerated.Prelude use ThisTarget
+mod FunctionLeaves {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.verified_wasm_core.types use
+    block_type-Leaf as Leaf, typecheck-PolyStack as Stack, types-ValType as LiveType
+from Rattle.verified_wasm_core.crate.proofs.FunctionView {𝓁} use
+    conditional_jump, direct_call, exiting, exposed, finish, jump, memory, tyrow
+from Rattle.verified_wasm_core.crate.proofs.TypecheckModel use
+    popped, represents, spec_state, state_is
+from Rattle.verified_wasm_core.crate.proofs.Typecheck {𝓁} use
+    accepted, nothing_above, top_of
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use empty
+from Rattle.verified_wasm_core.specs.Typecheck use
+    MatchesSpecStepSig, Represents, SameTypes, Steps
+from VerifiedWasmSpec.Syntax use Instr, ValType
+from VerifiedWasmSpec.Validation use StackState, check_instr, poly_stack, pop_any, pop_one, step_sig
+from X86.Init use Bool, List, Option, false, none, some, true, [], ◌∷◌
+from native.List use drop, length, length-take_of_le, take
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub block_type-discard-returns-then-n-base : needs.block_type-discard-returns-then-n-base-goal
+unfolding check_instr pop_any
+block_type-discard-returns-then-n-base it C s t b a ok =
+    let old = it.args.st.old in
+    let gone = nothing_above old.stack old.base (omega only (it.if-n-base.is, it.len-n.ensures.value)) in
+    rw (state_is _ _ b, state_is _ _ a, it.end-st, gone, ok) refl
+
+pub block_type-discard-returns : needs.block_type-discard-returns-goal
+unfolding check_instr pop_any
+block_type-discard-returns it C s t b a _ =
+    let old = it.args.st.old in
+    let top = top_of old.stack old.base it.len-n.result it.element-value.value it.len-n.ensures.value
+        it.if-n-base.is (cc only (it.element-value.is, it.deref.ensures.value)) in
+    let small = length-take_of_le old.base old.stack (omega only (it.if-n-base.is, it.len-n.ensures.value)) in
+    let gone = nothing_above (take old.base old.stack) old.base (omega only small) in
+    rw (state_is _ _ b, state_is _ _ a, it.end-st, top) (
+      elim it.match-deref.branch [
+        | inl way ↦ rw (way.st-stack-is, way.truncate.ensures.keeps, way.in-Some.is) refl
+        | inr way ↦ rw (way.st-stack-is, way.truncate-in-None.ensures.keeps, way.in-None.is, way.if-not-poly.is, gone) refl
+      ])
+
+pub block_type-direct-returns : needs.block_type-direct-returns-goal
+block_type-direct-returns it rows C s t ctx b a ok =
+    let index = rw it.i.is at it.element-ctx-indices.is in
+    let lookup = rw it.ty.is at it.element-ctx-types.is in
+    let checked = rw (it.deref.ensures.value, it.deref-2.ensures.value) at it.stack_step_sig.ensures.value in
+    direct_call it.args.ctx.now rows C it.args.idx it.element-ctx-indices.value it.element-ctx-types.value s t
+      it.args.st.old it.args.st.new it.stack_step_sig.result ctx b a index lookup checked ok
+
+pub block_type-atom-returns-in-Nop : needs.block_type-atom-returns-in-Nop-goal
+unfolding check_instr
+block_type-atom-returns-in-Nop it C s t alu mem emit ctx b a view ok =
+    rw (view.2, it.in-Nop.is, state_is _ _ b, state_is _ _ a, it.end-st) refl
+
+pub block_type-atom-returns-in-Alu : needs.block_type-atom-returns-in-Alu-goal
+unfolding SameTypes
+block_type-atom-returns-in-Alu it C s t alu mem emit ctx b a view ok =
+    let ins = it.in-Alu.field-0 in
+    let locals : SameTypes it.args.ctx.now.plain.now.locals C.locals = rw (exposed it.args.ctx.now it.args.rows.now C ctx) refl in
+    let checked = it.check_alu_or_local.ensures.value C s t (alu ins) locals b a (view.0 ins) in
+    rw (view.2, it.in-Alu.is) (rw ok at checked)
+
+pub block_type-atom-returns-in-Memory : needs.block_type-atom-returns-in-Memory-goal
+block_type-atom-returns-in-Memory it C s t alu mem emit ctx b a view ok =
+    let ins = it.in-Memory.field-0 in
+    let exists = memory it.args.ctx.now it.args.rows.now C ctx in
+    let checked = it.check_mem_instr.ensures.value C s t (mem ins) exists b a (view.1 ins) in
+    rw (view.2, it.in-Memory.is) (rw ok at checked)
+
+pub stepped : (ins outs : List LiveType) (s t : StackState) (old new : Stack) (result : Bool) →
+    MatchesSpecStepSig old ins outs new result → Represents old s → Represents new t → result ≡ true →
+    step_sig (tyrow ins) (tyrow outs) s ≡ some t
+unfolding MatchesSpecStepSig Steps SameTypes
+stepped ins outs s t old new result checked b a ok =
+    accepted _ _ result (checked s t (tyrow ins) (tyrow outs) b a refl refl) ok
+
+pub selector : (s : StackState) (old new : Stack) (result : Bool) →
+    Steps [ LiveType.I32 ] [] old new result → Represents old s → result ≡ true →
+    pop_one ValType.i32 s ≡ some (spec_state new)
+selector s old new result checked b ok =
+    rw (state_is _ _ b) (accepted _ _ _ (popped LiveType.I32 old new result checked) ok)
+
+pub block_type-atom-returns-in-Conditional : needs.block_type-atom-returns-in-Conditional-goal
+block_type-atom-returns-in-Conditional it C s t alu mem emit ctx b a view ok =
+    let mid = it.borrow-pop_type.new in
+    let row = it.in-Some.field-0.now in
+    let cond_ok = selector s _ mid _ it.pop_type.ensures.popped b it.if-not-pop_type.is in
+    let lookup = rw it.in-Some.is at it.resolve_label_arity-row.ensures.value in
+    let step = stepped row row (spec_state mid) t mid _ _ it.stack_step_sig.ensures.value (represents mid) a ok in
+    rw (view.2, it.in-Conditional.is)
+      (conditional_jump it.args.ctx.now it.args.rows.now C it.in-Conditional.field-0 row s
+        (spec_state mid) t ctx cond_ok lookup step)
+
+pub block_type-atom-returns : needs.block_type-atom-returns-goal
+unfolding check_instr
+block_type-atom-returns it C s t alu mem emit ctx b a view ok =
+    let base = it.match-op.st.base in
+    let gone = nothing_above (take 0 it.match-op.st.stack) base (omega only) in
+    let cleared : t ≡ poly_stack =
+        rw (state_is _ _ a, it.end-st, it.truncate.ensures.keeps, gone) refl in
+    rw (view.2, cleared) (
+      elim it.match-op.branch [
+        | inl way ↦
+            let row = way.in-Some-resolve_label_arity.field-0.now in
+            let end = way.borrow-stack_step_sig-in-Branch.new in
+            let lookup = rw way.in-Some-resolve_label_arity.is at way.resolve_label_arity-row-in-Branch.ensures.value in
+            let check = rw way.index.ensures.value at way.stack_step_sig-in-Branch.ensures.value in
+            let step = stepped row [] s (spec_state end) it.args.st.old end _ check b (represents end)
+                  way.if-not-stack_step_sig.is in
+            rw way.in-Branch.is
+              (jump it.args.ctx.now it.args.rows.now C way.in-Branch.field-0 row s (spec_state end) ctx lookup step)
+        | inr (inl way) ↦
+            let end = way.borrow-stack_step_sig-in-Return.new in
+            let check = rw way.index-in-Return.ensures.value at way.stack_step_sig-in-Return.ensures.value in
+            let step = stepped it.args.ctx.now.returns.now [] s (spec_state end) it.args.st.old end _ check b
+                  (represents end) way.if-not-stack_step_sig-in-Return.is in
+            rw way.in-Return.is (exiting it.args.ctx.now it.args.rows.now C s (spec_state end) ctx step)
+        | inr (inr way) ↦ rw way.in-Unreachable.is refl
+      ])
+
+pub block_type-close-returns : needs.block_type-close-returns-goal
+unfolding MatchesSpecStepSig Steps SameTypes
+block_type-close-returns it s ret b output ok =
+    let end = it.borrow-stack_step_sig.new in
+    let checked = rw it.index.ensures.value at it.stack_step_sig.ensures.value in
+    let step = accepted _ _ _ (checked s (spec_state end) ret [] b (represents end) output refl) it.if-not-stack_step_sig.is in
+    let clear = empty end.stack (grind_qf only (ok, it.is_empty.ensures.value)) in
+    finish ret s (spec_state end) step (rw (clear, nothing_above [] end.base omega) refl)

@@ -1,0 +1,120 @@
+-- The compiler owns the opcode before each displacement. A trap patch
+-- designates just the four rel32 bytes, counted from the module origin.
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.types use jit_divrem-TrapPadKind as Pad, jit_divrem-TrapReloc as Site
+from RattleGenerated.Prelude use Option as Cursor, None, Some
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use Trap
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use IsUserState64, SandboxRegions, SimulatesChunkOnModel, X86MachineState, decode_trap_code, fetch_decode_at_rip, read_u64_mem
+from X86.Base.Address use Contents, Contents-write, Loc-place
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, List, Nat, Option, [], ◌∷◌, addBits, some, true, ◌#◌, ◌++◌, ◌&&◌, ◌≡◌, ◌⊎◌, ◌+◌ as add_bits
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.List use foldr
+
+-- Preserve the exact intermediate bytes on failure, including earlier
+-- successful patches. The cursor forbids overlap and protects the suffix.
+abbrev pub TrapSpan : List Nat → List Site → Nat → Nat → List Nat → Cursor Nat → Type 0
+TrapSpan before sites base first after result =
+    let offset : (Pad → Nat) = elim [
+      | Pad.Unreachable ↦ 0 | Pad.OutOfFuel ↦ 15 | Pad.OutOfBounds ↦ 30
+      | Pad.DivByZero ↦ 45 | Pad.IntOverflow ↦ 60 | Pad.CallDepth ↦ 75 | Pad.AbortPropagate ↦ 90
+    ] in
+    let step : (Site → (Nat → List Byte → Cursor Nat × List Byte) → Nat → List Byte → Cursor Nat × List Byte) =
+      λ site more low image.
+        let field = site.patch_pos in
+        let target = base + offset site.kind in
+        let ok = (leb low field && ltb (field + 4) (2 ^ 31) && leb (field + 4) base && ltb target (2 ^ 31)) in
+        let disp = Bits.toBytes (Bits.ofNat 32 (target + 2 ^ 32 - (field + 4))) in
+        cond ok (more (field + 4) (List.take field image ++ (disp ++ List.drop (field + 4) image))) (None, image) in
+    let expected = foldr step (λ low image. (Some low, image)) sites first (as_bytes before) in
+    let view : (Cursor Nat × List Byte → Cursor Nat × List Byte × (CpuModel → SandboxRegions → Regs → Option (Instr × Nat))) =
+      λ p. (p.0, p.1, λ cpu sb r. fetch_decode_at_rip cpu sb p.1 r) in
+    view (result, as_bytes after) ≡ view expected
+
+-- The return word sits above the VM context in scratch. Return targets
+-- can belong to the same module, including a direct caller's continuation.
+abbrev pub TrapReturn : List Byte → Nat → Nat → SandboxRegions → X86MachineState →
+    Nat → U64 → Pad → Type 0
+TrapReturn image start width sb entry a target kind =
+    SimulatesChunkOnModel sb image
+      (λ st. let ctx = Bits.toNat (get entry.regs.gpr Gpr.rbx) in
+        (st ≡ entry) × (st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + start))
+        × (ctx % 8 ≡ 0) × (sb.scratch_base ≤ ctx) × (ctx + 80 ≤ a)
+        × (a % 8 ≡ 0) × (a + 8 ≤ sb.scratch_base + sb.scratch_cap)
+        × (get st.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 a) × (read_u64_mem st.mem a ≡ target)
+        × (Bits.toNat target < 2 ^ 47)
+        × ((Bits.toNat target < sb.code_base + start) ⊎ (sb.code_base + start + width ≤ Bits.toNat target)))
+      target
+      (λ final.
+          let ctx = Bits.toNat (get entry.regs.gpr Gpr.rbx) in
+          let slot = Bits.toNat (get entry.regs.gpr Gpr.rbx) + 48 in
+          let previous = read_u64_mem entry.mem slot in
+          let word : U64 = elim kind [
+            | Pad.Unreachable ↦ 1 # 64 | Pad.OutOfFuel ↦ 2 # 64 | Pad.OutOfBounds ↦ 3 # 64
+            | Pad.DivByZero ↦ 4 # 64 | Pad.IntOverflow ↦ 5 # 64 | Pad.CallDepth ↦ 6 # 64
+            | Pad.AbortPropagate ↦ previous
+          ] in
+          let reason : Option Trap = elim kind [
+            | Pad.Unreachable ↦ some Trap.Unreachable | Pad.OutOfFuel ↦ some Trap.OutOfFuel
+            | Pad.OutOfBounds ↦ some Trap.OutOfBoundsMemory | Pad.DivByZero ↦ some Trap.DivByZero
+            | Pad.IntOverflow ↦ some Trap.IntegerOverflow | Pad.CallDepth ↦ some Trap.CallStackExhausted
+            | Pad.AbortPropagate ↦ decode_trap_code (Bits.toNat previous)
+          ] in
+          let memory : Contents = elim kind [
+            | Pad.AbortPropagate ↦ entry.mem
+            | _ ↦ Contents-write entry.mem (Loc-place (List.range' slot 8) word)
+          ] in
+          (final.regs.rip ≡ target) × IsUserState64 final.regs
+        × (final.regs.gpr ≡ set (set entry.regs.gpr Gpr.rax (0 # 64)) Gpr.rsp (Bits.ofNat 64 (a + 8)))
+        × (final.mem ≡ memory) × (read_u64_mem final.mem (ctx + 48) ≡ word)
+        × (decode_trap_code (Bits.toNat (read_u64_mem final.mem (ctx + 48))) ≡ reason))
+
+-- A displacement names the actual fetched entry in the final image.
+abbrev pub TrapField : List Byte → Nat → Site → SandboxRegions → Type 0
+TrapField image base site sb =
+    let field = site.patch_pos in
+    let offset : (Pad → Nat) = elim [
+      | Pad.Unreachable ↦ 0 | Pad.OutOfFuel ↦ 15 | Pad.OutOfBounds ↦ 30
+      | Pad.DivByZero ↦ 45 | Pad.IntOverflow ↦ 60 | Pad.CallDepth ↦ 75 | Pad.AbortPropagate ↦ 90
+    ] in
+    let dest = base + offset site.kind in
+    let disp = Bits.ofNat 32 (dest + 2 ^ 32 - (field + 4)) in
+    let view : (U64 → U64 × (CpuModel → Regs → Option (Instr × Nat))) =
+      λ ip. (ip, λ cpu r. fetch_decode_at_rip cpu sb image (record r { rip = ip })) in
+    let actual : (Bool × Bool × List Byte × (U64 × (CpuModel → Regs → Option (Instr × Nat)))) =
+      (leb (field + 4) base, ltb dest (List.length image), List.drop field (List.take (field + 4) image),
+          view (add_bits (Bits.ofNat 64 (sb.code_base + (field + 4))) (Bits.sext 64 disp))) in
+    actual ≡ (true, true, Bits.toBytes disp, view (Bits.ofNat 64 (sb.code_base + dest)))
+
+-- Every field in the final linked image denotes its designated pad.
+-- Every pad executes, including unused pads, under any subsequent suffix.
+abbrev pub SimulatesTrapLandingPadsOnX86Model : List Nat → List Site → List Nat → Bool → Type 0
+SimulatesTrapLandingPadsOnX86Model before sites after result =
+    ((cursor : Nat) × TrapSpan (before ++ [
+        0xB8, 1, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 2, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 3, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 4, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 5, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 6, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0x31, 0xC0, 0xC3
+      ]) sites (length before) 0 after (cond result (Some cursor) None))
+    × ((i : Nat) (site : Site) (sb : SandboxRegions) → result ≡ true → get_elem? sites i ≡ some site →
+         sb.code_base + length before + 90 < 2 ^ 47 → TrapField (as_bytes after) (length before) site sb)
+    × ((kind : Pad) (tail : List Byte) (sb : SandboxRegions) (entry : X86MachineState) (a : Nat) (target : U64) →
+        result ≡ true →
+        TrapReturn (as_bytes after ++ tail)
+          (length before + elim kind [
+            | Pad.Unreachable ↦ 0 | Pad.OutOfFuel ↦ 15 | Pad.OutOfBounds ↦ 30
+            | Pad.DivByZero ↦ 45 | Pad.IntOverflow ↦ 60 | Pad.CallDepth ↦ 75 | Pad.AbortPropagate ↦ 90
+          ]) (elim kind [ Pad.AbortPropagate ↦ 3 | _ ↦ 15 ]) sb entry a target kind)

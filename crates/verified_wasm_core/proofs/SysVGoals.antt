@@ -1,0 +1,28 @@
+-- The live emitter calls are checked independently. The suffix of the
+-- previous buffer is exactly the image used by each simulation.
+from RattleGenerated.Prelude use ThisTarget
+mod SysVGoals {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.SysVEnter use enter
+from Rattle.verified_wasm_core.crate.proofs.SysVExit use exit_proof
+from Rattle.verified_wasm_core.specs.SysV use
+    RestoresSysVOnX86Model, SimulatesSysVPrologueEpilogueOnX86Model
+from VerifiedWasmJitProofs.LoweringProofs use prologue_decodes_on_x86_model
+from X86.Init use List, Nat, [], refl, ◌++◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+suffix : (xs ys : List Nat) → List.drop (List.length xs) (xs ++ ys) ≡ ys
+suffix [] ys = refl
+suffix (x ∷ xs) ys = suffix xs ys
+
+pub x86_enc-emit_entry_prologue-returns : needs.x86_enc-emit_entry_prologue-returns-goal
+x86_enc-emit_entry_prologue-returns it =
+    rw (it.extend_from_bytes.ensures.value, suffix it.args.buf.old [ 0x53, 0x55, 0x48, 0x89, 0xFB ])
+      (prologue_decodes_on_x86_model, λ sb before after caller a target.
+        ((λ prefix tail body. exit_proof.1 sb prefix tail caller body a target),
+          enter sb before after caller a target))
+
+pub x86_enc-emit_sysv_epilogue-returns : needs.x86_enc-emit_sysv_epilogue-returns-goal
+x86_enc-emit_sysv_epilogue-returns it =
+    rw (it.extend_from_bytes.ensures.value, suffix it.args.buf.old [ 0x5D, 0x5B, 0xC3 ]) exit_proof

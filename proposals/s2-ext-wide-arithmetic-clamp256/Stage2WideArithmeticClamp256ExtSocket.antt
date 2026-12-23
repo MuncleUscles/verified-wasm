@@ -1,0 +1,243 @@
+from X86.Init use Bool, Nat, false, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌||◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Stage-2 wide-arithmetic 256-bit clamp: clamp a four-limb
+-- unsigned value between low and high bounds, selecting
+-- whole operands under unsigned ordering (top limb decides,
+-- then each lower limb on equality above it). Below low the
+-- result is every limb of low, above high every limb of
+-- high, inside every limb of the value; no limb mixing.
+-- width_valid_for inlined in exact fields pins i64 width.
+-- Carried wide sockets clamp three limbs and take min/max,
+-- abs and compare of four limbs; none clamps four limbs
+-- between two bounds.
+
+pub clamp256_0_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat → Nat
+clamp256_0_of x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 =
+    if (width_valid_for ValType.i64 MemWidth.w64
+        && ((x3 <ᵇ l3)
+            || ((x3 ≤ᵇ l3) && (l3 ≤ᵇ x3)
+                && ((x2 <ᵇ l2)
+                    || ((x2 ≤ᵇ l2) && (l2 ≤ᵇ x2)
+                        && ((x1 <ᵇ l1)
+                            || ((x1 ≤ᵇ l1) && (l1 ≤ᵇ x1)
+                                && (x0 <ᵇ l0))))))))
+    then l0
+    else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((h3 <ᵇ x3)
+            || ((h3 ≤ᵇ x3) && (x3 ≤ᵇ h3)
+                && ((h2 <ᵇ x2)
+                    || ((h2 ≤ᵇ x2) && (x2 ≤ᵇ h2)
+                        && ((h1 <ᵇ x1)
+                            || ((h1 ≤ᵇ x1) && (x1 ≤ᵇ h1)
+                                && (h0 <ᵇ x0))))))))
+         then h0 else x0
+
+pub clamp256_1_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat → Nat
+clamp256_1_of x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 =
+    if (width_valid_for ValType.i64 MemWidth.w64
+        && ((x3 <ᵇ l3)
+            || ((x3 ≤ᵇ l3) && (l3 ≤ᵇ x3)
+                && ((x2 <ᵇ l2)
+                    || ((x2 ≤ᵇ l2) && (l2 ≤ᵇ x2)
+                        && ((x1 <ᵇ l1)
+                            || ((x1 ≤ᵇ l1) && (l1 ≤ᵇ x1)
+                                && (x0 <ᵇ l0))))))))
+    then l1
+    else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((h3 <ᵇ x3)
+            || ((h3 ≤ᵇ x3) && (x3 ≤ᵇ h3)
+                && ((h2 <ᵇ x2)
+                    || ((h2 ≤ᵇ x2) && (x2 ≤ᵇ h2)
+                        && ((h1 <ᵇ x1)
+                            || ((h1 ≤ᵇ x1) && (x1 ≤ᵇ h1)
+                                && (h0 <ᵇ x0))))))))
+         then h1 else x1
+
+pub clamp256_2_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat → Nat
+clamp256_2_of x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 =
+    if (width_valid_for ValType.i64 MemWidth.w64
+        && ((x3 <ᵇ l3)
+            || ((x3 ≤ᵇ l3) && (l3 ≤ᵇ x3)
+                && ((x2 <ᵇ l2)
+                    || ((x2 ≤ᵇ l2) && (l2 ≤ᵇ x2)
+                        && ((x1 <ᵇ l1)
+                            || ((x1 ≤ᵇ l1) && (l1 ≤ᵇ x1)
+                                && (x0 <ᵇ l0))))))))
+    then l2
+    else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((h3 <ᵇ x3)
+            || ((h3 ≤ᵇ x3) && (x3 ≤ᵇ h3)
+                && ((h2 <ᵇ x2)
+                    || ((h2 ≤ᵇ x2) && (x2 ≤ᵇ h2)
+                        && ((h1 <ᵇ x1)
+                            || ((h1 ≤ᵇ x1) && (x1 ≤ᵇ h1)
+                                && (h0 <ᵇ x0))))))))
+         then h2 else x2
+
+pub clamp256_3_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat → Nat
+clamp256_3_of x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 =
+    if (width_valid_for ValType.i64 MemWidth.w64
+        && ((x3 <ᵇ l3)
+            || ((x3 ≤ᵇ l3) && (l3 ≤ᵇ x3)
+                && ((x2 <ᵇ l2)
+                    || ((x2 ≤ᵇ l2) && (l2 ≤ᵇ x2)
+                        && ((x1 <ᵇ l1)
+                            || ((x1 ≤ᵇ l1) && (l1 ≤ᵇ x1)
+                                && (x0 <ᵇ l0))))))))
+    then l3
+    else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((h3 <ᵇ x3)
+            || ((h3 ≤ᵇ x3) && (x3 ≤ᵇ h3)
+                && ((h2 <ᵇ x2)
+                    || ((h2 ≤ᵇ x2) && (x2 ≤ᵇ h2)
+                        && ((h1 <ᵇ x1)
+                            || ((h1 ≤ᵇ x1) && (x1 ≤ᵇ h1)
+                                && (h0 <ᵇ x0))))))))
+         then h3 else x3
+
+pub record Stage2WideArithmeticClamp256ExtSocket
+    : Type 0 where
+  pub clamp_0 : Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub exact_clamp_0 :
+    (x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 : Nat) →
+    clamp_0 x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((x3 <ᵇ l3)
+            || ((x3 ≤ᵇ l3) && (l3 ≤ᵇ x3)
+                && ((x2 <ᵇ l2)
+                    || ((x2 ≤ᵇ l2) && (l2 ≤ᵇ x2)
+                        && ((x1 <ᵇ l1)
+                            || ((x1 ≤ᵇ l1) && (l1 ≤ᵇ x1)
+                                && (x0 <ᵇ l0))))))))
+       then l0
+       else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((h3 <ᵇ x3)
+            || ((h3 ≤ᵇ x3) && (x3 ≤ᵇ h3)
+                && ((h2 <ᵇ x2)
+                    || ((h2 ≤ᵇ x2) && (x2 ≤ᵇ h2)
+                        && ((h1 <ᵇ x1)
+                            || ((h1 ≤ᵇ x1) && (x1 ≤ᵇ h1)
+                                && (h0 <ᵇ x0))))))))
+            then h0 else x0)
+  pub clamp_1 : Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub exact_clamp_1 :
+    (x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 : Nat) →
+    clamp_1 x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((x3 <ᵇ l3)
+            || ((x3 ≤ᵇ l3) && (l3 ≤ᵇ x3)
+                && ((x2 <ᵇ l2)
+                    || ((x2 ≤ᵇ l2) && (l2 ≤ᵇ x2)
+                        && ((x1 <ᵇ l1)
+                            || ((x1 ≤ᵇ l1) && (l1 ≤ᵇ x1)
+                                && (x0 <ᵇ l0))))))))
+       then l1
+       else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((h3 <ᵇ x3)
+            || ((h3 ≤ᵇ x3) && (x3 ≤ᵇ h3)
+                && ((h2 <ᵇ x2)
+                    || ((h2 ≤ᵇ x2) && (x2 ≤ᵇ h2)
+                        && ((h1 <ᵇ x1)
+                            || ((h1 ≤ᵇ x1) && (x1 ≤ᵇ h1)
+                                && (h0 <ᵇ x0))))))))
+            then h1 else x1)
+  pub clamp_2 : Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub exact_clamp_2 :
+    (x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 : Nat) →
+    clamp_2 x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((x3 <ᵇ l3)
+            || ((x3 ≤ᵇ l3) && (l3 ≤ᵇ x3)
+                && ((x2 <ᵇ l2)
+                    || ((x2 ≤ᵇ l2) && (l2 ≤ᵇ x2)
+                        && ((x1 <ᵇ l1)
+                            || ((x1 ≤ᵇ l1) && (l1 ≤ᵇ x1)
+                                && (x0 <ᵇ l0))))))))
+       then l2
+       else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((h3 <ᵇ x3)
+            || ((h3 ≤ᵇ x3) && (x3 ≤ᵇ h3)
+                && ((h2 <ᵇ x2)
+                    || ((h2 ≤ᵇ x2) && (x2 ≤ᵇ h2)
+                        && ((h1 <ᵇ x1)
+                            || ((h1 ≤ᵇ x1) && (x1 ≤ᵇ h1)
+                                && (h0 <ᵇ x0))))))))
+            then h2 else x2)
+  pub clamp_3 : Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub exact_clamp_3 :
+    (x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 : Nat) →
+    clamp_3 x0 x1 x2 x3 l0 l1 l2 l3 h0 h1 h2 h3 ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((x3 <ᵇ l3)
+            || ((x3 ≤ᵇ l3) && (l3 ≤ᵇ x3)
+                && ((x2 <ᵇ l2)
+                    || ((x2 ≤ᵇ l2) && (l2 ≤ᵇ x2)
+                        && ((x1 <ᵇ l1)
+                            || ((x1 ≤ᵇ l1) && (l1 ≤ᵇ x1)
+                                && (x0 <ᵇ l0))))))))
+       then l3
+       else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((h3 <ᵇ x3)
+            || ((h3 ≤ᵇ x3) && (x3 ≤ᵇ h3)
+                && ((h2 <ᵇ x2)
+                    || ((h2 ≤ᵇ x2) && (x2 ≤ᵇ h2)
+                        && ((h1 <ᵇ x1)
+                            || ((h1 ≤ᵇ x1) && (x1 ≤ᵇ h1)
+                                && (h0 <ᵇ x0))))))))
+            then h3 else x3)
+
+pub socket_witness : Stage2WideArithmeticClamp256ExtSocket
+unfolding clamp256_0_of clamp256_1_of clamp256_2_of
+  clamp256_3_of
+socket_witness = record {
+  clamp_0 = clamp256_0_of;
+  exact_clamp_0 = λ a b c d e f g h i j k l. refl;
+  clamp_1 = clamp256_1_of;
+  exact_clamp_1 = λ a b c d e f g h i j k l. refl;
+  clamp_2 = clamp256_2_of;
+  exact_clamp_2 = λ a b c d e f g h i j k l. refl;
+  clamp_3 = clamp256_3_of;
+  exact_clamp_3 = λ a b c d e f g h i j k l. refl
+}
+
+pub clamp256_below_low :
+    (clamp256_0_of 9 9 9 0 5 6 7 1 7 8 9 2 ≡ 5)
+    × (clamp256_3_of 9 9 9 0 5 6 7 1 7 8 9 2 ≡ 1)
+unfolding clamp256_0_of clamp256_3_of width_valid_for
+clamp256_below_low = (refl, refl)
+
+pub clamp256_above_high :
+    (clamp256_0_of 9 9 9 3 5 6 7 1 7 8 9 2 ≡ 7)
+    × (clamp256_3_of 9 9 9 3 5 6 7 1 7 8 9 2 ≡ 2)
+unfolding clamp256_0_of clamp256_3_of width_valid_for
+clamp256_above_high = (refl, refl)
+
+pub clamp256_inside :
+    (clamp256_0_of 6 7 8 1 5 6 7 1 7 8 9 2 ≡ 6)
+    × (clamp256_1_of 6 7 8 1 5 6 7 1 7 8 9 2 ≡ 7)
+    × (clamp256_3_of 6 7 8 1 5 6 7 1 7 8 9 2 ≡ 1)
+unfolding clamp256_0_of clamp256_1_of clamp256_3_of
+  width_valid_for
+clamp256_inside = (refl, refl, refl)
+
+pub clamp256_at_bounds :
+    (clamp256_0_of 5 6 7 1 5 6 7 1 7 8 9 2 ≡ 5)
+    × (clamp256_0_of 7 8 9 2 5 6 7 1 7 8 9 2 ≡ 7)
+unfolding clamp256_0_of width_valid_for
+clamp256_at_bounds = (refl, refl)

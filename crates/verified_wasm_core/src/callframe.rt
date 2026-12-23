@@ -1,8 +1,11 @@
 //! s2-call-frame-stack. The root frame has depth zero.
 use crate::interp::MAX_CALL_DEPTH;
-use crate::types::TrapCode;
-use crate::state::WasmRuntimeVal;
+use crate::types::{FuncTypeDef, TrapCode, ValType, VerifiedFunc};
+use crate::state::{ActiveFrame, WasmRuntimeVal, low32};
 
+ghost { from Rattle.verified_wasm_core.specs.Indirect use MatchesSpecCallIndirect };
+
+ghost { from Rattle.verified_wasm_core.specs.TableSelect use MatchesSpecBrTableSelect };
 ghost { from Rattle.verified_wasm_core.specs.BranchRoute use MatchesSpecUnwindBranch };
 ghost { from Rattle.verified_wasm_core.types use callframe-RuntimeCtrl as Ctrl };
 ghost { from native.Bool use leb };
@@ -154,4 +157,192 @@ pub fn unwind_br(depth: u32, stack: &mut Vec<WasmRuntimeVal>, ctrls: &mut Vec<Ru
         RuntimeCtrl::Function(nr, base, pc) => transfer(stack, ctrls, slot, nr, base, pc),
         RuntimeCtrl::Loop(base, pc) => transfer(stack, ctrls, cut, 0, base, pc),
     }
+}
+
+// Unsigned selection is independent of branch distance and target count.
+#[total]
+pub fn dispatch_br_table(idx: u32, targets: &[u32], default_lbl: u32) -> u32
+    ensures { MatchesSpecBrTableSelect idx targets.now default_lbl result }
+{
+    let i = idx as usize;
+    if i >= targets.len() { return default_lbl; }
+    targets[i]
+}
+
+// Keep the validator's patched addresses, heights and arities as a
+// separate consistency check. They remain the JIT's direct inputs.
+pub fn branch_to(
+    depth: u32, ctrls: &mut Vec<RuntimeCtrl>, stack: &mut Vec<u64>, frame: &ActiveFrame,
+    target_pc: u32, target_base_sp: u32, arity: u8,
+) -> Result<usize, TrapCode> {
+    let bad = TrapCode::InvalidModule;
+    if depth as usize >= ctrls.len() { return Err(bad); }
+    let slot = ctrls.len() - 1 - depth as usize;
+    let (results, floor) = match ctrls[slot] {
+        RuntimeCtrl::Block(nr, base, _) => (nr, base),
+        RuntimeCtrl::Function(nr, base, _) => (nr, base),
+        RuntimeCtrl::Loop(base, _) => (0, base),
+    };
+    if results != arity as usize || floor != frame.stack_base.saturating_add(target_base_sp as usize) {
+        return Err(bad);
+    }
+    match unwind_br(depth, stack, ctrls) {
+        Some(pc) if pc == target_pc as usize => Ok(pc),
+        _ => Err(bad),
+    }
+}
+
+// A signature for indirect dispatch is bound in the calling module. Keep
+// its exact parameter and result slices, and borrow the immutable function
+// index and type environments needed to interpret funcref numbers.
+#[derive(Drop)]
+pub struct WasmFuncType<'a> {
+    pub params: &'a [ValType],
+    pub results: &'a [ValType],
+    pub funcs: &'a [VerifiedFunc],
+    pub types: &'a [FuncTypeDef],
+}
+
+pub type WasmTrap = TrapCode;
+
+// Compare types, not type indices. Binary splitting avoids linear stack
+// usage on long signatures. No temporary signature vector is allocated.
+fn same_vector(required: &[ValType], actual: &[ValType]) -> bool
+    ensures sound { result ≡ true → required.now ≡ actual.now }
+    ensures complete { required.now ≡ actual.now → result ≡ true }
+{
+    let n = required.len();
+    if n != actual.len() { return false; }
+    if n == 0 { return true; }
+    if n == 1 { return required[0] == actual[0]; }
+    let cut = n / 2;
+    if !same_vector(&required[0..cut], &actual[0..cut]) { return false; }
+    same_vector(&required[cut..], &actual[cut..])
+}
+
+// The borrowed slice is the installed run covering the selected slot.
+// A null entry, missing index, or mismatch all map to the same Wasm trap.
+pub fn resolve_call_indirect(table: &[Option<u32>], elem_idx: u32, expected_sig: &WasmFuncType) -> Result<u32, WasmTrap>
+    ensures { MatchesSpecCallIndirect table.now elem_idx expected_sig.now result }
+{
+    let slot = elem_idx as usize;
+    if slot >= table.len() { return Err(TrapCode::IndirectCallFault); }
+    let Some(f) = table[slot] else { return Err(TrapCode::IndirectCallFault); };
+    let i = f as usize;
+    if i >= expected_sig.funcs.len() { return Err(TrapCode::IndirectCallFault); }
+    let j = expected_sig.funcs[i].type_idx as usize;
+    if j >= expected_sig.types.len() { return Err(TrapCode::IndirectCallFault); }
+    let ft = &expected_sig.types[j];
+    if !same_vector(expected_sig.params, &ft.params) { return Err(TrapCode::IndirectCallFault); }
+    if !same_vector(expected_sig.results, &ft.results) { return Err(TrapCode::IndirectCallFault); }
+    Ok(f)
+}
+
+// Host entry accepts scalar signatures. Only 32-bit arguments lose their
+// high bits. A vector on a suspended caller's stack never enters this path.
+pub fn append_host_args(types: &[FuncTypeDef], type_idx: usize, args: &[u64], locals_arena: &mut Vec<u64>) {
+    let mut ai: usize = 0;
+    while ai < args.len() {
+        let raw_arg = args[ai];
+        let norm_arg = if type_idx < types.len() && ai < types[type_idx].params.len() {
+            match types[type_idx].params[ai] {
+                ValType::I32 | ValType::F32 => low32(raw_arg) as u64,
+                _ => raw_arg,
+            }
+        } else {
+            raw_arg
+        };
+        locals_arena.push(norm_arg);
+        ai += 1;
+    }
+}
+
+// The deterministic function registry is installed explicitly by
+// import_context::instantiate_with_bindings. No raw address escapes.
+use crate::import_context::HostCallback;
+ghost { from native.List use get_elem? };
+ghost { from X86.Init use none, some };
+ghost { from Rattle.verified_wasm_core.types use import_context-HostCallback as Callback, types-TrapCode as Fault };
+ghost { from Rattle.verified_wasm_core.specs.HostCall use FuelMonotonicHostCall, HostEffects };
+
+#[total]
+fn callback_for(id: u32, n: usize) -> Option<HostCallback>
+    ensures {
+        result ≡ cond (eqb id 1) (cond (eqb n 1) (Some Callback.ReadWord) None)
+          (cond (eqb id 2) (cond (eqb n 2) (Some Callback.WriteWord) None)
+            (cond (eqb id 3) (cond (eqb n 0) (Some Callback.ByteLength) None) None))
+    }
+{
+    if id == 1 {
+        if n == 1 { return Some(HostCallback::ReadWord); }
+        return None;
+    }
+    if id == 2 {
+        if n == 2 { return Some(HostCallback::WriteWord); }
+        return None;
+    }
+    if id == 3 {
+        if n == 0 { return Some(HostCallback::ByteLength); }
+    }
+    None
+}
+
+#[total]
+fn host_word(args: &[WasmRuntimeVal], index: usize) -> u32
+    ensures { result ≡ elim (get_elem? args.now index) [ none ↦ 0 | some v ↦ v % 2 ^ 32 ] }
+{
+    if index >= args.len() { return 0; }
+    low32(args[index])
+}
+
+#[total]
+fn run_callback(slot: Option<HostCallback>, address: u32, value: u32, mem: &mut [u8])
+    -> Result<Option<WasmRuntimeVal>, WasmTrap>
+    ensures access { HostEffects 1 slot address value mem.old mem.new result }
+    ensures paid {
+        (elim result [
+          | Err t ↦ elim t [ Fault.OutOfFuel ↦ false | _ ↦ true ]
+          | Ok _ ↦ true
+        ]) ≡ true
+    }
+{
+    let Some(op) = slot else { return Err(TrapCode::InvalidModule); };
+    match op {
+        HostCallback::ReadWord => {
+            match crate::loads::exec_i32_load(mem, address, 0) {
+                Ok(v) => return Ok(Some(v as u64)),
+                Err(_) => return Err(TrapCode::OutOfBoundsMemory),
+            }
+        }
+        HostCallback::WriteWord => {
+            match crate::stores::exec_i32_store(mem, address, 0, value) {
+                Ok(_) => return Ok(None),
+                Err(_) => return Err(TrapCode::OutOfBoundsMemory),
+            }
+        }
+        HostCallback::ByteLength => return Ok(Some(mem.len() as u64)),
+    }
+}
+
+// One tick per callback, independent of the caller's own call instruction.
+// Exhaustion wins over memory faults or an invalid ID and touches no memory.
+#[total]
+pub fn invoke_host_import(host_id: u32, args: &[WasmRuntimeVal], mem: &mut [u8], fuel: &mut u64)
+    -> Result<Option<WasmRuntimeVal>, WasmTrap>
+    ensures { FuelMonotonicHostCall fuel.old fuel.new result }
+    ensures access {
+        let n = length args.now in
+        let slot : Option Callback = cond (eqb host_id 1) (cond (eqb n 1) (Some Callback.ReadWord) None)
+          (cond (eqb host_id 2) (cond (eqb n 2) (Some Callback.WriteWord) None)
+            (cond (eqb host_id 3) (cond (eqb n 0) (Some Callback.ByteLength) None) None)) in
+        let arg : ℕ → ℕ = λ i. elim (get_elem? args.now i) [ none ↦ 0 | some v ↦ v % 2 ^ 32 ] in
+        HostEffects fuel.old slot (arg 0) (arg 1) mem.old mem.new result
+    }
+{
+    if *fuel == 0 { return Err(TrapCode::OutOfFuel); }
+    *fuel = *fuel - 1;
+    let slot = callback_for(host_id, args.len());
+    let address = host_word(args, 0);
+    let value = host_word(args, 1);
+    run_callback(slot, address, value, mem)
 }

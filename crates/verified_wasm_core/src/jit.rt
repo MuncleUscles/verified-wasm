@@ -15,22 +15,21 @@ use crate::lower_shift32::lower_i32_shift_rot;
 use crate::jit_divrem::{
     JitFuncState, TrapPadKind, TrapReloc, lower_i32_div_s, lower_i32_rem_s, lower_i32_udiv_urem, lower_i64_div_rem,
 };
-use crate::jit_fuel::{emit_fuel_tick, emit_call_depth_enter};
+use crate::jit_fuel::{emit_trap_epilogues, emit_fuel_tick, emit_call_depth_enter};
 use crate::vstack::LocalOpKind;
 use crate::jit_float::{emit_float_un, prepare_float_bin, emit_sse_float_op, emit_from_xmm0};
 use crate::vstack::emit_vpush_rax;
-use crate::jit_sfi::{emit_sfi_check, lower_i32_load, lower_i32_load8_u, lower_i32_store, lower_i32_store8, lower_i64_load, lower_i64_store, lower_i32_load16, lower_i32_store16};
+use crate::jit_sfi::{emit_guard_page_ea, GlobalOrMemOp, lower_global_or_mem_op, emit_sfi_check, lower_i32_load, lower_i32_load8_u, lower_i32_store, lower_i32_store8, lower_i64_load, lower_i64_store, lower_i32_load16, lower_i32_store16};
 use crate::types::{
-    FloatUnKind, IntBinKind, IntUnKind, MemLoadKind, MemStoreKind, SignExtKind, TrapCode, VerifiedFunc,
+    FloatUnKind, IntBinKind, IntUnKind, MemLoadKind, MemStoreKind, SignExtKind, VerifiedFunc,
     VerifiedModule, WasmOp,
 };
-use crate::branch_enc::{emit_jcc_rel32, lower_br_table};
-use crate::jit_guard_ea::emit_guard_page_ea;
-ghost { from X86.Init use eqNat, ◌==◌ };
+use crate::branch_enc::{BranchPath, emit_jcc_rel32, lower_branch};
+use crate::reloc::{CallPatch, link_direct_calls, JitCtrlKind, PcReloc, lower_ctrl_frame};
 use crate::lower_arith64::{I64ArithOp, lower_i64_arith};
 use crate::lower_arith32::{lower_i32_relop, lower_i64_relop, rel_cond};
 use crate::lower_bit64::{I64BitOp, lower_i64_bit_shift};
-use crate::vmctx::{VmCtxField, vmctx_offset};
+use crate::vmctx::{VmCtxField, vmctx_offset, lower_direct_call};
 use crate::simd_vec::SimdOp;
 use crate::x86_enc::*;
 use crate::x86_shift::{X86ShiftKind, emit_shift_cl};
@@ -38,6 +37,7 @@ use crate::x86_ops::{AluOp, emit_alu32, emit_alu64, emit_load64_disp32, emit_lzc
 
 ghost { from Rattle.verified_wasm_core.specs.LowerBitcount use SimulatesIntBitcountChunkOnX86Model };
 ghost { from Rattle.verified_wasm_core.types use types-IntUnKind as Kind };
+ghost { from X86.Init use ◌==◌, eqNat };
 ghost { from std.Bool use cond };
 
 ghost { from Rattle.verified_wasm_core.specs.DivEnc use DecodesOnX86ModelDiv };
@@ -70,25 +70,19 @@ pub const CTX_OFF_MEM_CAP_PAGES: i32 = 72;
 #[derive(Clone, Drop)]
 pub struct CompiledJitImage {
     pub code: Vec<u8>,
-    pub internal_func_offsets: Vec<u32>,
+    pub internal_func_offsets: Vec<usize>,
     pub trampoline_offsets: Vec<u32>,
-}
-
-#[derive(Clone, Copy)]
-struct PcReloc {
-    patch_pos: usize,
-    target_pc: usize,
-}
-
-#[derive(Clone, Copy)]
-struct CallReloc {
-    patch_pos: usize,
-    callee_idx: usize,
 }
 
 /// The divide of every lowered division: the divisor is in `rcx`, as the operand pops leave it.
 #[total]
+pub fn emit_div_rcx(code: &mut Vec<u8>, is_64: bool, signed: bool)
+    ensures { DecodesOnX86ModelDiv code.old code.new is_64 signed DivisorReg.Rcx }
+{
+    emit_div(code, is_64, signed, Reg::Rcx);
+}
 
+/// The index is already zero-extended. A zero offset needs no instructions.
 #[total]
 pub fn emit_sfi_addr_offset(buf: &mut Vec<u8>, offset: u32)
     ensures {
@@ -101,11 +95,12 @@ pub fn emit_sfi_addr_offset(buf: &mut Vec<u8>, offset: u32)
     }
 }
 
-#[total]
-pub fn emit_div_rcx(code: &mut Vec<u8>, is_64: bool, signed: bool)
-    ensures { DecodesOnX86ModelDiv code.old code.new is_64 signed DivisorReg.Rcx }
+pub fn link_switch(st: &mut crate::x86_ops::JitFuncState, arms: &[u32], fallback: u32, origin: usize, stubs: &[u8]) -> bool
+    requires { 1 ≤ st.old.sp }
 {
-    emit_div(code, is_64, signed, Reg::Rcx);
+    if !crate::x86_ops::lower_br_table(st, arms, fallback) || st.code.len() != origin { return false; }
+    st.code.extend_from_slice(stubs);
+    true
 }
 
 fn emit_vpop_reg(code: &mut Vec<u8>, dst: Reg) {
@@ -182,7 +177,7 @@ fn slot_disp32(slots: u32) -> i32 {
     ((slots & 0x00FF_FFFF) * 8) as i32
 }
 
-fn emit_reset_vstack(code: &mut Vec<u8>, total_locals: u32, target_base_sp: u32) {
+pub fn emit_reset_vstack(code: &mut Vec<u8>, total_locals: u32, target_base_sp: u32) {
     let byte_off = slot_disp32((total_locals & 0x007F_FFFF) + (target_base_sp & 0x007F_FFFF));
     emit_mov64(code, Reg::Rsi, Reg::Rbp);
     if byte_off != 0 {
@@ -243,6 +238,7 @@ pub type IntUnOp = IntUnKind;
 #[derive(Clone, Copy)]
 pub enum JitCompileErr {
     MissingOperand,
+    GlobalIndexOutOfRange,
 }
 
 #[total]
@@ -285,13 +281,51 @@ pub fn lower_int_bitcount(st: &mut JitFuncState, is_64: bool, op: IntUnOp) -> Re
     Ok(())
 }
 
+// Ordinary arithmetic on XMM0 and XMM1, after the two operand moves.
+// The extremum, comparison and sign paths have different semantics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FloatBinOp { Add, Sub, Mul, Div }
+
+ghost { from Rattle.verified_wasm_core.specs.FpCanon use SimulatesFpCanonBinopChunkOnX86Model };
+ghost { from Rattle.verified_wasm_core.types use jit-FloatBinOp as FpOp };
+
+#[total]
+fn fp_byte(op: FloatBinOp) -> u8
+    ensures { result ≡ elim op [ FpOp.Add ↦ 0x58 | FpOp.Sub ↦ 0x5C | FpOp.Mul ↦ 0x59 | FpOp.Div ↦ 0x5E ] }
+{
+    match op {
+        FloatBinOp::Add => 0x58,
+        FloatBinOp::Sub => 0x5C,
+        FloatBinOp::Mul => 0x59,
+        FloatBinOp::Div => 0x5E,
+    }
+}
+
+/// XMM0 and XMM1 contain the lower and top operands respectively.
+/// RAX receives the raw scalar result with every NaN canonicalized.
+#[total]
+pub fn lower_fp_canon_binop(st: &mut JitFuncState, is_f64: bool, op: FloatBinOp) -> Result<(), JitCompileErr>
+    requires { st.old.sp ≥ 2 }
+    ensures {
+        SimulatesFpCanonBinopChunkOnX86Model is_f64 op (drop (length st.old.code) st.new.code) st.old st.new result
+    }
+{
+    let b = fp_byte(op);
+    emit_sse_float_op(&mut st.code, is_f64, b, 0, 1);
+    emit_sse_float_op(&mut st.code, is_f64, 0x2E, 0, 0);
+    emit_from_xmm0(&mut st.code, is_f64);
+    st.sp -= 1;
+    Ok(())
+}
+
 fn compile_internal_func(
     code: &mut Vec<u8>,
     func: &VerifiedFunc,
-    func_ops: &[WasmOp],
-    all_funcs: &[VerifiedFunc],
-    call_relocs: &mut Vec<CallReloc>,
+    module: &VerifiedModule,
+    call_relocs: &mut Vec<CallPatch>,
+    cache: &mut crate::reloc::DispatchCache,
 ) -> bool {
+    let all_funcs = &module.funcs;
     let mut pc_relocs: Vec<PcReloc> = Vec::new();
     let mut trap_relocs: Vec<TrapReloc> = Vec::new();
 
@@ -321,27 +355,39 @@ fn compile_internal_func(
     // 3. Initialize virtual operand stack pointer `RSI = RBP + 8 * total_locals`.
     emit_reset_vstack(code, func.total_locals, 0);
 
-    // 4. Single-pass instruction lowering across `func.ops`.
-    let mut op_offsets: Vec<usize> = Vec::with_capacity(func_ops.len().saturating_add(1));
+    let ops = &func.ops;
+    let mut labels: Vec<crate::reloc::Destination> = Vec::new();
+    let mut op_offsets: Vec<usize> = Vec::with_capacity(ops.len().saturating_add(1));
     let mut pc: usize = 0;
-    while pc < func_ops.len() {
+    while pc < ops.len() {
         op_offsets.push(code.len());
-        let op = func_ops[pc];
+        let Ok(next) = crate::reloc::resolve_op(func, pc, &mut labels, code, &mut trap_relocs, &mut pc_relocs,
+            module, call_relocs, cache) else {
+            return false;
+        };
+        let Some(op) = next else { pc += 1; continue; };
 
         match op {
-            WasmOp::End => {}
-            WasmOp::ElseJump { end_pc } => {
-                let p = emit_jmp_rel32_placeholder(code);
-                pc_relocs.push(PcReloc {
-                    patch_pos: p,
-                    target_pc: end_pc as usize,
-                });
+            WasmOp::Block { .. } | WasmOp::Loop { .. } | WasmOp::If { .. }
+            | WasmOp::ElseJump { .. } | WasmOp::End => {
+                let (kind, arity, target_pc) = match op {
+                    WasmOp::Block { arity, .. } => (JitCtrlKind::Block, arity, 0),
+                    WasmOp::Loop { .. } => (JitCtrlKind::Loop, 0, 0),
+                    WasmOp::If { arity, false_pc, .. } => (JitCtrlKind::If, arity, false_pc),
+                    WasmOp::ElseJump { end_pc } => (JitCtrlKind::Else, 0, end_pc),
+                    _ => (JitCtrlKind::End, 0, 0),
+                };
+                let mut control = crate::reloc::JitFuncState {
+                    code: core::mem::take(code), traps: core::mem::take(&mut trap_relocs),
+                    pcs: core::mem::take(&mut pc_relocs), target_pc: target_pc as usize,
+                };
+                lower_ctrl_frame(&mut control, kind, arity as u32);
+                *code = control.code;
+                trap_relocs = control.traps;
+                pc_relocs = control.pcs;
             }
             WasmOp::Unreachable => crate::jit_fuel::lower_unreachable(code, &mut trap_relocs),
             WasmOp::Nop => crate::jit_fuel::lower_nop(code, &mut trap_relocs),
-            WasmOp::Block { .. } | WasmOp::Loop { .. } => {
-                emit_fuel_tick(code, &mut trap_relocs);
-            }
             WasmOp::Drop => crate::jit_fuel::lower_drop(code, &mut trap_relocs),
             WasmOp::Select => {
                 emit_fuel_tick(code, &mut trap_relocs);
@@ -407,10 +453,14 @@ fn compile_internal_func(
                 emit_vpop_reg(code, Reg::Rcx);
                 emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
                 match prepare_float_bin(code, kind) {
-                    Some((wide, opcode)) => {
-                        emit_sse_float_op(code, wide, opcode, 0, 1);
-                        emit_sse_float_op(code, wide, 0x2E, 0, 0);
-                        emit_from_xmm0(code, wide);
+                    Some((wide, kind)) => {
+                        let mut st = JitFuncState {
+                            code: core::mem::take(code), traps: core::mem::take(&mut trap_relocs), sp: 2,
+                        };
+                        let lowered = lower_fp_canon_binop(&mut st, wide, kind);
+                        *code = st.code;
+                        trap_relocs = st.traps;
+                        if let Err(_) = lowered { return false; }
                     }
                     None => {}
                 }
@@ -602,17 +652,18 @@ fn compile_internal_func(
                 trap_relocs = frame.traps;
                 if !valid { return false; }
             }
-            WasmOp::GlobalGet(idx) => {
-                emit_fuel_tick(code, &mut trap_relocs);
-                emit_load64_disp32(code, Reg::Rdx, Reg::Rbx, CTX_OFF_GLOBALS_BASE);
-                emit_load64_disp32(code, Reg::Rax, Reg::Rdx, slot_disp32(idx));
-                emit_vpush_rax(code, 0);
-            }
-            WasmOp::GlobalSet(idx) => {
-                emit_fuel_tick(code, &mut trap_relocs);
-                emit_vpop_reg(code, Reg::Rax);
-                emit_load64_disp32(code, Reg::Rdx, Reg::Rbx, CTX_OFF_GLOBALS_BASE);
-                emit_store64_disp32(code, Reg::Rdx, slot_disp32(idx), Reg::Rax);
+            WasmOp::GlobalGet(_) | WasmOp::GlobalSet(_) | WasmOp::MemorySize | WasmOp::MemoryGrow => {
+                let action = match op {
+                    WasmOp::GlobalGet(i) => GlobalOrMemOp::Get(i),
+                    WasmOp::GlobalSet(i) => GlobalOrMemOp::Set(i),
+                    WasmOp::MemorySize => GlobalOrMemOp::Size,
+                    _ => GlobalOrMemOp::Grow,
+                };
+                let mut slots = JitFuncState { code: core::mem::take(code), traps: core::mem::take(&mut trap_relocs), sp: 0 };
+                let done = lower_global_or_mem_op(&mut slots, action);
+                *code = slots.code;
+                trap_relocs = slots.traps;
+                if let Err(_) = done { return false; }
             }
             WasmOp::MemLoad { kind, offset } => {
                 emit_fuel_tick(code, &mut trap_relocs);
@@ -688,128 +739,35 @@ fn compile_internal_func(
                 *code = st.code;
                 trap_relocs = st.traps;
             }
-            WasmOp::MemorySize => {
-                emit_fuel_tick(code, &mut trap_relocs);
-                emit_ctx_load_rax(code, VmCtxField::MemLen);
-                emit_shr64_imm8(code, Reg::Rax, 16);
-                emit_vpush_rax(code, 0);
-            }
-            WasmOp::MemoryGrow => {
-                emit_fuel_tick(code, &mut trap_relocs);
-                emit_vpop32_reg(code, Reg::Rcx); // delta pages (zero-extended 32->64)
-                emit_ctx_load_rax(code, VmCtxField::MemLen);
-                emit_shr64_imm8(code, Reg::Rax, 16); // cur_pages
-                emit_mov64(code, Reg::Rdi, Reg::Rax);
-                emit_alu64(code, AluOp::Add, Reg::Rdi, Reg::Rcx); // new_pages = cur_pages + delta
-                emit_cmp64_disp32(code, Reg::Rdi, Reg::Rbx, CTX_OFF_MEM_CAP_PAGES);
-                let p_fail = reserve_jcc(code, CondCode::Above);
-                emit_shl64_imm8(code, Reg::Rdi, 16);
-                emit_store64_disp32(code, Reg::Rbx, CTX_OFF_MEM_LEN, Reg::Rdi);
-                let p_done = emit_jmp_rel32_placeholder(code);
-                let fail_pos = code.len();
-                emit_mov_imm32(code, Reg::Rax, 0xFFFF_FFFF);
-                let done_pos = code.len();
-                if !link_branch(code, p_fail, fail_pos) || !link_branch(code, p_done, done_pos) {
+            WasmOp::Br { .. } | WasmOp::BrIf { .. } | WasmOp::Return { .. } => {
+                let (conditional, depth, target, base, arity, exit) = match op {
+                    WasmOp::Br { depth, target_pc, target_base_sp, arity } =>
+                        (false, depth, target_pc, target_base_sp, arity, target_pc as usize == ops.len()),
+                    WasmOp::BrIf { depth, target_pc, target_base_sp, arity } =>
+                        (true, depth, target_pc, target_base_sp, arity, false),
+                    WasmOp::Return { arity } => (false, 0, 0, 0, arity, true),
+                    _ => return false,
+                };
+                if arity > 1 || func.total_locals > 0x007F_FFFF || base > 0x007F_FFFF {
                     return false;
                 }
-                emit_vpush_rax(code, 0);
-            }
-            WasmOp::If { false_pc, .. } => {
-                emit_fuel_tick(code, &mut trap_relocs);
-                emit_vpop32_reg(code, Reg::Rax);
-                emit_test32(code, Reg::Rax, Reg::Rax);
-                let p = reserve_jcc(code, CondCode::Eq);
-                pc_relocs.push(PcReloc {
-                    patch_pos: p,
-                    target_pc: false_pc as usize,
-                });
-            }
-            // The former validator rewrite of a function branch to Return
-            // lives here so the interpreter retains the source depth.
-            WasmOp::Br { target_pc, arity, .. } if target_pc as usize == func_ops.len() => {
-                emit_fuel_tick(code, &mut trap_relocs);
-                if arity == 1 {
-                    emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
-                } else {
-                    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
-                }
-                emit_ret(code);
-            }
-            WasmOp::Br {
-                target_pc,
-                target_base_sp,
-                arity, ..
-            } => {
-                emit_fuel_tick(code, &mut trap_relocs);
-                if arity == 1 {
-                    emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
-                    emit_reset_vstack(code, func.total_locals, target_base_sp);
-                    emit_vpush_rax(code, target_base_sp);
-                } else {
-                    emit_reset_vstack(code, func.total_locals, target_base_sp);
-                }
-                let p = emit_jmp_rel32_placeholder(code);
-                pc_relocs.push(PcReloc {
-                    patch_pos: p,
-                    target_pc: target_pc as usize,
-                });
-            }
-            WasmOp::BrIf {
-                target_pc,
-                target_base_sp,
-                arity, ..
-            } => {
-                emit_fuel_tick(code, &mut trap_relocs);
-                emit_vpop32_reg(code, Reg::Rcx);
-                emit_test32(code, Reg::Rcx, Reg::Rcx);
-                let p_skip = reserve_jcc(code, CondCode::Eq);
-                if arity == 1 {
-                    emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
-                    emit_reset_vstack(code, func.total_locals, target_base_sp);
-                    emit_vpush_rax(code, target_base_sp);
-                } else {
-                    emit_reset_vstack(code, func.total_locals, target_base_sp);
-                }
-                let p_br = emit_jmp_rel32_placeholder(code);
-                pc_relocs.push(PcReloc {
-                    patch_pos: p_br,
-                    target_pc: target_pc as usize,
-                });
-                let skip_pos = code.len();
-                if !link_branch(code, p_skip, skip_pos) {
+                let disp = (func.total_locals + base) * 8;
+                let path = if exit {
+                    if arity == 1 { BranchPath::ExitCarry } else { BranchPath::Exit }
+                } else if disp == 0 {
+                    if arity == 1 { BranchPath::Carry } else { BranchPath::Empty }
+                } else if arity == 1 { BranchPath::ShiftCarry } else { BranchPath::Shift };
+                let mut edge = crate::branch_enc::JitFuncState {
+                    code: core::mem::take(code), traps: core::mem::take(&mut trap_relocs),
+                    pcs: core::mem::take(&mut pc_relocs), target_pc: target as usize, path, disp,
+                };
+                let complete = lower_branch(&mut edge, conditional, depth);
+                *code = edge.code;
+                trap_relocs = edge.traps;
+                pc_relocs = edge.pcs;
+                if !complete || (conditional && code.len() > 2147483647) {
                     return false;
                 }
-            }
-            WasmOp::BrTable { first, count } => {
-                let last = first as usize + count as usize;
-                if last >= func.br_targets.len() {
-                    return false;
-                }
-                emit_vpop32_reg(code, Reg::Rax);
-                let mut st = JitFuncState { code: core::mem::take(code), traps: Vec::new(), sp: 1 };
-                let lowered = lower_br_table(&mut st, &func.br_targets[first as usize..last], func.br_targets[last]);
-                *code = st.code;
-                let slots = count as usize + 1;
-                if !lowered || code.len() < 5 * slots {
-                    return false;
-                }
-                let table = code.len() - 5 * slots;
-                let mut k: usize = 0;
-                while k < slots {
-                    let Some(tpc) = pc.checked_add(1).and_then(|x| x.checked_add(k)) else { return false; };
-                    let Some(ppos) = table.checked_add(5 * k + 1) else { return false; };
-                    pc_relocs.push(PcReloc { patch_pos: ppos, target_pc: tpc });
-                    k += 1;
-                }
-            }
-            WasmOp::Return { arity } => {
-                emit_fuel_tick(code, &mut trap_relocs);
-                if arity == 1 {
-                    emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
-                } else {
-                    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
-                }
-                emit_ret(code);
             }
             WasmOp::Simd(simd) => {
                 match simd {
@@ -823,53 +781,17 @@ fn compile_internal_func(
                 if c_idx >= all_funcs.len() {
                     return false;
                 }
-                let callee_params = all_funcs[c_idx].num_params;
-                let callee_results = all_funcs[c_idx].num_results;
-
-                emit_fuel_tick(code, &mut trap_relocs);
-
-                // Reuse the argument slots for the callee's first locals.
-                // Large argument lists can exceed the 4096-byte guard contract.
-                // Only the fall-through path completes any remaining adjustment.
-                if callee_params > 4096 {
+                let mut direct = crate::vmctx::JitFuncState {
+                    code: core::mem::take(code), traps: core::mem::take(&mut trap_relocs),
+                    calls: core::mem::take(call_relocs), params: all_funcs[c_idx].num_params,
+                    returns_one: all_funcs[c_idx].num_results == 1,
+                };
+                let lowered = lower_direct_call(&mut direct, c_u32);
+                *code = direct.code;
+                trap_relocs = direct.traps;
+                *call_relocs = direct.calls;
+                if !lowered {
                     return false;
-                }
-                let arg_bytes = callee_params * 8;
-                if arg_bytes <= 4096 {
-                    emit_call_depth_enter(code, arg_bytes, &mut trap_relocs);
-                } else {
-                    emit_call_depth_enter(code, 4096, &mut trap_relocs);
-                    emit_sub64_imm32(code, Reg::Rsi, (arg_bytes - 4096) as i32);
-                }
-                emit_push(code, Reg::Rbp);
-                emit_push(code, Reg::Rsi);
-                emit_mov64(code, Reg::Rbp, Reg::Rsi);
-
-                let p_call = emit_call_rel32_placeholder(code);
-                call_relocs.push(CallReloc {
-                    patch_pos: p_call,
-                    callee_idx: c_idx,
-                });
-
-                emit_pop(code, Reg::Rsi);
-                emit_pop(code, Reg::Rbp);
-
-                // Propagate trap immediately if callee trapped (`ctx.trap_code != 0`)
-                emit_load64_disp32(code, Reg::Rcx, Reg::Rbx, CTX_OFF_TRAP_CODE);
-                emit_test64(code, Reg::Rcx, Reg::Rcx);
-                let p_abort = reserve_jcc(code, CondCode::Ne);
-                trap_relocs.push(TrapReloc {
-                    patch_pos: p_abort,
-                    kind: TrapPadKind::AbortPropagate,
-                });
-
-                // Decrement call_depth & push return value if callee has 1 result
-                emit_load64_disp32(code, Reg::Rcx, Reg::Rbx, CTX_OFF_CALL_DEPTH);
-                emit_sub64_imm32(code, Reg::Rcx, 1);
-                emit_store64_disp32(code, Reg::Rbx, CTX_OFF_CALL_DEPTH, Reg::Rcx);
-
-                if callee_results == 1 {
-                    emit_vpush_rax(code, 0);
                 }
             }
         }
@@ -885,47 +807,6 @@ fn compile_internal_func(
     }
     emit_ret(code);
 
-    // Emit per-function trap landing pads
-    let pad_unreach = code.len();
-    emit_mov_imm32(code, Reg::Rax, TrapCode::Unreachable.to_u32());
-    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
-    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
-    emit_ret(code);
-
-    let pad_fuel = code.len();
-    emit_mov_imm32(code, Reg::Rax, TrapCode::OutOfFuel.to_u32());
-    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
-    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
-    emit_ret(code);
-
-    let pad_oob = code.len();
-    emit_mov_imm32(code, Reg::Rax, TrapCode::OutOfBoundsMemory.to_u32());
-    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
-    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
-    emit_ret(code);
-
-    let pad_div0 = code.len();
-    emit_mov_imm32(code, Reg::Rax, TrapCode::DivByZero.to_u32());
-    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
-    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
-    emit_ret(code);
-
-    let pad_ovf = code.len();
-    emit_mov_imm32(code, Reg::Rax, TrapCode::IntegerOverflow.to_u32());
-    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
-    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
-    emit_ret(code);
-
-    let pad_depth = code.len();
-    emit_mov_imm32(code, Reg::Rax, TrapCode::CallStackExhausted.to_u32());
-    emit_store64_disp32(code, Reg::Rbx, CTX_OFF_TRAP_CODE, Reg::Rax);
-    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
-    emit_ret(code);
-
-    let pad_abort = code.len();
-    emit_alu32(code, AluOp::Xor, Reg::Rax, Reg::Rax);
-    emit_ret(code);
-
     // Patch intra-function PC relocations
     let mut i: usize = 0;
     while i < pc_relocs.len() {
@@ -939,26 +820,7 @@ fn compile_internal_func(
         i += 1;
     }
 
-    // Patch intra-function trap relocations
-    let mut ti: usize = 0;
-    while ti < trap_relocs.len() {
-        let tr = trap_relocs[ti];
-        let target = match tr.kind {
-            TrapPadKind::Unreachable => pad_unreach,
-            TrapPadKind::OutOfFuel => pad_fuel,
-            TrapPadKind::OutOfBounds => pad_oob,
-            TrapPadKind::DivByZero => pad_div0,
-            TrapPadKind::IntOverflow => pad_ovf,
-            TrapPadKind::CallDepth => pad_depth,
-            TrapPadKind::AbortPropagate => pad_abort,
-        };
-        if !link_branch(code, tr.patch_pos, target) {
-            return false;
-        }
-        ti += 1;
-    }
-
-    true
+    emit_trap_epilogues(code, &trap_relocs)
 }
 
 // Truncate without using host FP modes. RCX receives the number of
@@ -1003,25 +865,19 @@ fn emit_float_trunc(code: &mut Vec<u8>, wide: bool) -> bool {
 }
 
 pub fn compile_module_x86_64(module: &VerifiedModule) -> Option<CompiledJitImage> {
-    if module.imports.items.is_empty() {
-        if !module.ops_arena.is_empty() {
-            if let Some(fast_img) = crate::jit_fast_compile::compile_module_x86_64(module) {
-                return Some(fast_img);
-            }
-        } else if let Some(rung8_img) = crate::jit_rung8::compile_module_x86_64(module) {
-            return Some(rung8_img);
-        }
-    }
-    if !module.imports.items.is_empty() { return None; }
+    if !module.imports.items.is_empty() || !module.imports.host_ids.is_empty() { return None; }
     let mut code: Vec<u8> = Vec::with_capacity(1024);
-    let mut internal_offsets: Vec<u32> = Vec::with_capacity(module.funcs.len());
-    let mut call_relocs: Vec<CallReloc> = Vec::new();
+    let mut internal_offsets: Vec<usize> = Vec::with_capacity(module.funcs.len());
+    let mut call_relocs: Vec<CallPatch> = Vec::new();
 
+    let mut cache = crate::reloc::DispatchCache {
+        offsets: Vec::new(), extra: 0,
+    };
     let mut fi: usize = 0;
     while fi < module.funcs.len() {
         if code.len() >= 0x7FFF_0000 { return None; }
-        internal_offsets.push(code.len() as u32);
-        if !compile_internal_func(&mut code, &module.funcs[fi], module.func_ops(fi), &module.funcs, &mut call_relocs) {
+        internal_offsets.push(code.len());
+        if !compile_internal_func(&mut code, &module.funcs[fi], module, &mut call_relocs, &mut cache) {
             return None;
         }
         fi += 1;
@@ -1033,10 +889,10 @@ pub fn compile_module_x86_64(module: &VerifiedModule) -> Option<CompiledJitImage
     while ti < module.funcs.len() {
         if code.len() >= 0x7FFF_0000 { return None; }
         trampoline_offsets.push(code.len() as u32);
-        emit_sysv_prologue(&mut code); // push rbx; push rbp; mov rbx, rdi
+        emit_entry_prologue(&mut code); // push rbx; push rbp; mov rbx, rdi
         emit_load64_disp32(&mut code, Reg::Rbp, Reg::Rbx, CTX_OFF_SCRATCH_BASE);
         let p_call = emit_call_rel32_placeholder(&mut code);
-        call_relocs.push(CallReloc {
+        call_relocs.push(CallPatch {
             patch_pos: p_call,
             callee_idx: ti,
         });
@@ -1049,17 +905,8 @@ pub fn compile_module_x86_64(module: &VerifiedModule) -> Option<CompiledJitImage
     }
 
     // Patch all inter-function & trampoline `call rel32` sites
-    let mut ci: usize = 0;
-    while ci < call_relocs.len() {
-        let cr = call_relocs[ci];
-        if cr.callee_idx >= internal_offsets.len() {
-            return None;
-        }
-        let target = internal_offsets[cr.callee_idx] as usize;
-        if !link_branch(&mut code, cr.patch_pos, target) {
-            return None;
-        }
-        ci += 1;
+    if !link_direct_calls(&mut code, &internal_offsets, &call_relocs) {
+        return None;
     }
 
     if code.is_empty() {
@@ -1088,4 +935,45 @@ fn extend_top_slot(code: &mut Vec<u8>, kind: SignExtKind) {
         SignExtKind::I64From32 => emit_movsxd(code, Reg::Rax, Reg::Rax),
     }
     emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
+}
+
+ghost { from Rattle.verified_wasm_core.specs.DirectUse use ArgumentWindow };
+// The small guard takes at most 4096 bytes. Above 512 parameters
+// complete the RSI adjustment after the guard, only on success.
+#[total]
+pub fn direct_adjust(code: &mut Vec<u8>, traps: &mut Vec<TrapReloc>, width: u32)
+    requires { width ≤ 32768 }
+    ensures { ArgumentWindow width code.old code.new traps.old traps.new }
+{
+    if width <= 4096 {
+        emit_call_depth_enter(code, width, traps);
+        return;
+    }
+    emit_call_depth_enter(code, 4096, traps);
+    let extra = width - 4096;
+    code.extend_from_bytes(&[0x48, 0x81, 0xEE]);
+    code.extend_from_bytes(&extra.to_le_bytes());
+}
+
+// Only scratch is read. All in-window arms go directly to a metered
+// adapter. The miss row continues at the next run or the final fault.
+// Because offset + len fits u32, low32(selector - offset) < len iff
+// offset <= selector < offset + len, even for offsets with bit 31 set.
+pub fn emit_call_window(
+    module: &VerifiedModule, run: &crate::element_section::WasmElemSeg, ty: u32,
+    code: &mut Vec<u8>, offsets: &mut Vec<usize>
+) -> bool {
+    if code.len() > 0x7FFF_0000 || run.refs.len() > 8388608 || module.funcs.len() >= 4294967295 { return false; }
+    let finish = code.len() + 40 + 8 * run.refs.len();
+    let miss = module.funcs.len() + 1;
+    if miss >= offsets.len() { return false; }
+    offsets[miss] = finish;
+    let mut st = crate::x86_ops::JitFuncState {
+        code: core::mem::take(code), offsets: core::mem::take(offsets), sp: 1,
+        window: Some(crate::x86_ops::CallWindow { base: run.info.offset, refs: &run.refs, funcs: &module.funcs, types: &module.types }),
+    };
+    let ok = crate::x86_ops::lower_call_indirect(&mut st, ty);
+    *code = st.code;
+    *offsets = st.offsets;
+    ok && code.len() == finish
 }

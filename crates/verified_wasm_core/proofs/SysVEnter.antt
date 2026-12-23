@@ -1,0 +1,163 @@
+-- The entry proof records the precise memory (including stack writes),
+-- all registers, and the invariant connecting two separate code chunks.
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.CallMachine use accesses, pushed
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemChunks use small
+from Rattle.verified_wasm_core.crate.proofs.DivRemMachine use move
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use elsewhere, readback, store_contained, written
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use wrap_same
+from Rattle.verified_wasm_core.crate.proofs.SysVStack use save
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use Post, Saved, advance, at_offset, one, pc, traced
+from VerifiedWasmJitProofs.LoweringProofs use accesses_contained_append, prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use
+    LowGpr, as_bytes, decode_mov64, decode_push64, x86_mov64, x86_push64
+from VerifiedWasmSpec.Semantics use Store, WasmVal
+from VerifiedWasmSpec.Syntax use U64, WasmModule
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, IsUserState64, JitEntryState, MemoryAccess, ModelWp,
+    SandboxRegions, SimulatesChunkOnModel, X86MachineState, read_u64_mem
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get, set
+from X86.Init use List, Nat, [], inr, refl, true, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Bytes use Contents-read_congr
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.List
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Instantiate the required stack window from the frozen entry convention.
+-- The two saved words are above the frame arena even at its minimum size.
+pub entry_slots : {entry : X86MachineState} {m : WasmModule} {fn : Nat}
+    {sb : SandboxRegions} {code : List Byte} {ret : U64} {fuel : Nat} {args : List WasmVal} {store : Store}
+    (j : JitEntryState m fn sb code ret fuel args store entry) →
+    let a = j.rsp0_nat - 16 in
+    (a % 8 ≡ 0) × (sb.scratch_base ≤ a) × (j.stack_low ≤ a)
+      × (a + 24 ≤ sb.scratch_base + sb.scratch_cap)
+      × (get entry.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8))
+      × (read_u64_mem entry.mem (a + 8 + 8) ≡ ret)
+entry_slots j =
+    let room = j.layout_stack_reserve in
+    let pos : j.rsp0_nat - 16 + 8 + 8 ≡ j.rsp0_nat = omega only room in
+    (omega only (j.rsp0_aligned, room),
+      omega only (j.layout_ctx_in_scratch, j.layout_ctx_before_globals, j.layout_globals_before_frames,
+        j.layout_frames_before_stack, room),
+      omega only room, omega only (j.layout_rsp_in_scratch, room),
+      j.rsp_is_rsp0 ∙ ap (Bits.ofNat 64) (sym pos), rw pos j.ret_slot_holds_ret_rip)
+
+pub above : (m : Contents) (a : Nat) (x : U64) (b : Nat) → a + 8 ≤ b →
+    read_u64_mem (written m a x) b ≡ read_u64_mem m b
+unfolding read_u64_mem
+above m a x b apart =
+    Contents-read_congr _ _ (List.range' b 8) 64
+      (λ p hit. elsewhere m a x p (inr (grind_qf only (apart, hit))))
+
+abbrev prepared : X86MachineState → Nat → U64 → U64 → X86MachineState
+prepared st a stop ctx =
+    let g = st.regs.gpr in
+    let spill = written st.mem (a + 8) (get g Gpr.rbx) in
+    record {
+      regs = record st.regs { rip = stop; gpr =
+        set (pushed (pushed st.regs (a + 8)) a).gpr Gpr.rbx ctx };
+      mem = written spill a (get g Gpr.rbp);
+    }
+
+abbrev established : List Nat → X86MachineState → Nat → U64 → U64 → X86MachineState → Type 0
+established chunk entry a target stop final =
+    let expected = prepared entry a stop (get entry.regs.gpr Gpr.rdi) in
+    (chunk ≡ [ 0x53, 0x55, 0x48, 0x89, 0xFB ])
+      × Saved entry a target final × IsUserState64 final.regs
+      × (final.regs ≡ expected.regs) × (final.mem ≡ expected.mem)
+
+finish : (st : X86MachineState) (a : Nat) (target stop : U64) →
+    IsUserState64 st.regs → get st.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8) →
+    read_u64_mem st.mem (a + 8 + 8) ≡ target →
+    established [ 0x53, 0x55, 0x48, 0x89, 0xFB ] st a target stop (prepared st a stop (get st.regs.gpr Gpr.rdi))
+finish st a target stop usr sp link =
+    let bx = get st.regs.gpr Gpr.rbx in
+    let bp = get st.regs.gpr Gpr.rbp in
+    let spill = written st.mem (a + 8) bx in
+    let out = prepared st a stop (get st.regs.gpr Gpr.rdi) in
+    (refl, (sp,
+       (unfold get set in refl),
+       readback spill a bp,
+       above spill a bp (a + 8) omega ∙ readback st.mem (a + 8) bx,
+       above spill a bp (a + 8 + 8) omega ∙ above st.mem (a + 8) bx (a + 8 + 8) omega ∙ link,
+       (unfold get set in refl),
+       (unfold get set in refl),
+       (unfold get set in refl),
+       (unfold get set in refl)), still_user st.regs stop out.regs.gpr st.regs.flags refl usr, refl, refl)
+
+abbrev emitted : List Nat
+emitted = [ 0x53, 0x55, 0x48, 0x89, 0xFB ]
+
+abbrev code_bytes : List Byte
+code_bytes = as_bytes emitted
+
+pub enter : (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState)
+    (a : Nat) (target : U64) →
+    let stop = pc sb (List.length before + 5) in
+    SimulatesChunkOnModel sb (before ++ (code_bytes ++ after))
+      (λ st. (st ≡ entry) × (st.regs.rip ≡ pc sb (List.length before))
+        × (a % 8 ≡ 0) × (sb.scratch_base ≤ a) × (a + 24 ≤ sb.scratch_base + sb.scratch_cap)
+        × (get st.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8))
+        × (read_u64_mem st.mem (a + 8 + 8) ≡ target))
+      stop (established emitted entry a target stop)
+unfolding ModelWp
+enter sb before after entry a target =
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip, aligned, lo, hi, sp, link).
+      let n = List.length before in
+      let buf = code_bytes ++ after in
+      let image = before ++ buf in
+      let stop = pc sb (n + 5) in
+      let low : sb.code_base + List.length image < 2 ^ 47 = omega only (valid.code_canonical, fits) in
+      let room : n + 5 ≤ List.length image =
+        omega only (length_append before buf, length_append code_bytes after) in
+      let end : Bits.toNat stop ≡ sb.code_base + (n + 5) = small (omega only (low, room)) in
+      let bx = get st.regs.gpr Gpr.rbx in
+      let bp = get st.regs.gpr Gpr.rbp in
+      let ctx = get st.regs.gpr Gpr.rdi in
+      let next1 = advance sb (n + 1) st.regs in
+      let r1 = pushed next1 (a + 8) in
+      let t1 = accesses (a + 8) bx in
+      let m1 = written st.mem (a + 8) bx in
+      let next2 = advance sb (n + 1 + 1) r1 in
+      let r2 = pushed next2 a in
+      let t2 = accesses a bp in
+      let m2 = written m1 a bp in
+      let next3 = advance sb (n + 1 + 1 + 3) r2 in
+      let ready = prepared st a stop ctx in
+      let post : Post = λ final trace. AllAccessesContained sb trace × established emitted entry a target stop final in
+      let cert = subst (λ caller. established emitted caller a target stop ready) same (finish st a target stop usr sp link) in
+      let contains : AllAccessesContained sb (t1 ++ t2) =
+        accesses_contained_append sb t1 t2 (store_contained sb (a + 8) bx (omega only lo) (omega only hi))
+          (store_contained sb a bp lo (omega only hi)) in
+      let keep_bp : get next2.gpr Gpr.rbp ≡ bp = unfold get set in refl in
+      let keep_ctx : get next3.gpr Gpr.rdi ≡ ctx = unfold get set in refl in
+      let arrived : next3.rip ≡ stop = ap (pc sb) omega in
+      let moved : record next3 { gpr = set next3.gpr Gpr.rbx ctx } ≡ ready.regs =
+        ap (λ ip. record st.regs { rip = ip; gpr = ready.regs.gpr }) arrived in
+      (3, one cpu sb image st.regs st.mem 2 n stop (as_bytes [ 0x53 ])
+        (as_bytes [ 0x55, 0x48, 0x89, 0xFB ] ++ after) (x86_push64 Gpr.rbx) post r1 m1 t1
+        low (decode_push64 LowGpr.rbx) omega (at_offset before buf n 0 omega)
+        (inr (omega only end)) (omega only room) rip
+        (λ P. save sb image cpu st.regs next1 st.mem P (a + 8) Gpr.rbx valid
+          (still_user st.regs next1.rip st.regs.gpr st.regs.flags refl usr) sp
+          (omega only aligned) (omega only lo) (omega only hi))
+        (one cpu sb image r1 m1 1 (n + 1) stop (as_bytes [ 0x55 ])
+          (as_bytes [ 0x48, 0x89, 0xFB ] ++ after) (x86_push64 Gpr.rbp) (traced t1 post) r2 m2 t2
+          low (decode_push64 LowGpr.rbp) omega (at_offset before buf (n + 1) 1 omega)
+          (inr (omega only end)) (omega only room) refl
+          (λ P done. save sb image cpu r1 next2 m1 P a Gpr.rbp valid
+            (still_user st.regs next2.rip r1.gpr st.regs.flags refl usr)
+            (unfold get set in refl) aligned lo (omega only hi) (rw keep_bp done))
+          (one cpu sb image r2 m2 0 (n + 1 + 1) stop (as_bytes [ 0x48, 0x89, 0xFB ])
+            after (x86_mov64 Gpr.rbx Gpr.rdi) (traced t2 (traced t1 post)) ready.regs m2 []
+            low (decode_mov64 LowGpr.rbx LowGpr.rdi) omega (at_offset before buf (n + 1 + 1) 2 omega)
+            (inr (omega only end)) (omega only room) refl
+            (λ P done. move sb image cpu r2 next3 m2 P true Gpr.rbx Gpr.rdi
+              (rw (wrap_same (get next3.gpr Gpr.rdi), keep_ctx) (subst (λ r. P r m2 []) (sym moved) done)))
+            (refl, rw (append-nil t2) (contains, cert)))))

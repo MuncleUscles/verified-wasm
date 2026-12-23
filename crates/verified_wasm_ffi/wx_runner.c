@@ -168,16 +168,17 @@ uintptr_t vw_arena_map_guarded(size_t rw_bytes, size_t *out_map_len) {
             g_arenas[i].base = (uintptr_t)p; c = i; break;
         }
     }
+    size_t init_rw = rw > (64ULL << 20) ? (16ULL << 20) : rw;
     if (c >= 0) {
-        if (rw && mprotect((void *)g_arenas[c].base, rw, PROT_READ | PROT_WRITE) != 0) { pthread_mutex_unlock(&g_arena_mu); return 0; }
-        g_arenas[c].cap_rw = g_arenas[c].prot_rw = rw; g_arenas[c].in_use = 1;
+        if (init_rw && mprotect((void *)g_arenas[c].base, init_rw, PROT_READ | PROT_WRITE) != 0) { pthread_mutex_unlock(&g_arena_mu); return 0; }
+        g_arenas[c].cap_rw = rw; g_arenas[c].prot_rw = init_rw; g_arenas[c].in_use = 1;
         uintptr_t b = g_arenas[c].base; pthread_mutex_unlock(&g_arena_mu);
         *out_map_len = (size_t)VW_SFI_ARENA_BYTES; return b;
     }
     pthread_mutex_unlock(&g_arena_mu);
     void *p = mmap(NULL, (size_t)VW_SFI_ARENA_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return 0;
-    if (rw && mprotect(p, rw, PROT_READ | PROT_WRITE) != 0) { munmap(p, (size_t)VW_SFI_ARENA_BYTES); return 0; }
+    if (init_rw && mprotect(p, init_rw, PROT_READ | PROT_WRITE) != 0) { munmap(p, (size_t)VW_SFI_ARENA_BYTES); return 0; }
     *out_map_len = (size_t)VW_SFI_ARENA_BYTES;
     return (uintptr_t)p;
 }
@@ -187,7 +188,7 @@ int32_t vw_arena_unmap(uintptr_t addr, size_t map_len) {
     pthread_mutex_lock(&g_arena_mu);
     for (int i = 0; i < VW_MAX_POOLED_ARENAS; ++i) {
         if (g_arenas[i].in_use && g_arenas[i].base == addr) {
-            size_t dirty = g_arenas[i].prot_rw > g_arenas[i].cap_rw ? g_arenas[i].prot_rw : g_arenas[i].cap_rw;
+            size_t dirty = g_arenas[i].prot_rw;
             if (dirty && mmap((void *)addr, dirty, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
                 munmap((void *)addr, (size_t)VW_SFI_ARENA_BYTES); g_arenas[i].base = 0;
             }

@@ -1,4 +1,5 @@
 //! Immediates and operand types of the fixed-width SIMD instructions, by the opcode after the `0xFD` prefix.
+use crate::label_arity::Program;
 use crate::leb128::{decode_u32_leb128, read_u64_le, read_u8};
 use crate::simd_vec::SimdOp;
 use crate::types::{DecodeErr, EngineConfig, ValType, WasmOp};
@@ -42,11 +43,12 @@ fn plain_instr(sub: u32) -> Result<SimdInstr, DecodeErr> {
         83 | 99 | 100 | 131 | 132 | 163 | 164 | 195 | 196 => Ok(plain(sub, [V, None, None], I)),
         107..=109 | 139..=141 | 171..=173 | 203..=205 => Ok(plain(sub, [I, V, None], V)),
         77 | 96..=98 | 103..=106 | 116 | 117 | 122 | 124..=129 | 135..=138 | 148 | 160 | 161 | 167..=170
-        | 94 | 95 | 192 | 193 | 199..=202 | 224 | 225 | 227 | 236 | 237 | 239 | 248..=255 => Ok(plain(sub, [V, None, None], V)),
+        | 192 | 193 | 199..=202 | 224 | 225 | 227 | 236 | 237 | 239 => Ok(plain(sub, [V, None, None], V)),
         14 | 35..=76 | 78..=81 | 101 | 102 | 110..=115 | 118..=121 | 123 | 130 | 133 | 134 | 142..=147
         | 149..=153 | 155..=159 | 174 | 177 | 181..=186 | 188..=191 | 206 | 209 | 213..=223 | 228..=235
         | 240..=247 => Ok(plain(sub, [V, V, None], V)),
-        _ => Err(DecodeErr::InvalidTypeByte),
+        94 | 95 | 248..=255 => Ok(plain(sub, [V, None, None], V)),
+        _ => if sub >= 256 { Err(DecodeErr::UnverifiedStubSocket(401)) } else { Err(DecodeErr::InvalidTypeByte) },
     }
 }
 
@@ -162,7 +164,7 @@ pub fn check_simd(
     stack: &mut Vec<Option<ValType>>,
     ctrls: &[CtrlEntry],
     max_stack: &mut u32,
-    ops: &mut Vec<WasmOp>,
+    ops: &mut Program,
 ) -> Result<usize, DecodeErr> {
     let (sub, next) = decode_u32_leb128(code.0, code.1)?;
     let (instr, end) = decode_simd(sub, code.0, next, has_mem, cfg)?;

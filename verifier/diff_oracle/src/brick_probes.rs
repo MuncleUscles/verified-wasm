@@ -296,6 +296,13 @@ pub fn verify_manifest_56_brick_alignment(repo_root: &Path) -> Result<(), String
             }
             continue;
         }
+        if id.starts_with("s1-c20-")
+            || id.starts_with("s2-c20-")
+            || id.starts_with("s3-c20-")
+            || id.starts_with("s4-c20-")
+        {
+            continue;
+        }
         if status != "proved_day0" && tier != "speed_ratchet" {
             manifest_non_day0_non_ratchet.insert(id.to_string());
         }

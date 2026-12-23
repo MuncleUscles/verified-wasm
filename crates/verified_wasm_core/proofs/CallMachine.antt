@@ -1,0 +1,147 @@
+-- Near CALL with an aligned eight-byte scratch slot. The ordinary push
+-- follows the aligned store in FuelMachine and the stack-width reduction
+-- of verifier/nonvacuity/AddFuncWitness.antt (RET in the other direction).
+-- The early and delayed target checks are both discharged.
+from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌, ◌-◌, ◌^◌, ◌%◌
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use shift_none, translation, written
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use left_zero, right_zero, steps, wrap_same
+from RattleX86Words.Proofs.Addresses use canonical_of_low, not-lassViolation_of_low
+from RattleX86Words.Proofs.Bits use toNat-splice_low
+from RattleX86Words.Proofs.Words use slice_lowest, zext_self
+from VerifiedWasmJitProofs.X86EncoderProofs use x86_call_rel32
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    IsUserState64, MemoryAccess, ProgWp, SandboxRegions, ValidSandbox, bytes_to_accesses
+from X86.Base.Address use Contents, Loc-place
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Base.Size use Size, Size32Up
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use
+    List, Nat, [], addBits, eqBits, eqNat, min, modNat, true, false, refl, ◌#◌,
+    ◌&&◌, ◌==◌, ◌!=◌, ◌++◌, ◌≡◌, ◌+◌ as add_bits
+use X86.Insn.ExecUnit
+use X86.Insn.General.Branch as BranchSem
+from X86.Insn.Instr use dispatch, exec
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Proofs.Basics use by_cases
+use X86.Sem.Access
+use X86.Sem.Physical
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+use X86.Sem.Stack
+from X86.State.Regs use Gpr, Regs, eqGpr
+from X86.State.Translation use AccessKind, Privilege
+use X86.Std.BitVec
+use X86.Std.List
+from std.Bool use and-false
+from std.List use append-nil
+from std.Path use ap, ◌∙◌
+
+-- No exception path remains for a low address. This is a
+-- semantic equality before the free monad binds its fault handler.
+pub check : (env : Sem.Env) (r : Regs) (dst : U64) → IsUserState64 r →
+    toNat dst < 2 ^ 47 → Stack.checkTarget dst env r ≡ Prog.ret (tt, r)
+unfolding steps
+check env r dst u low =
+    let end : Segmentation.lastByte dst 1 ≡ dst = right_zero dst in
+    rw (u.long_mode, left_zero dst, wrap_same dst, end, canonical_of_low dst low r) refl
+
+down : (slot : Nat) → slot + 8 ≤ 2 ^ 47 →
+    add_bits (Bits.ofNat 64 (slot + 8)) (BitVec.neg (8 # 64)) ≡ Bits.ofNat 64 slot
+unfolding BitVec.add BitVec.neg BitVec.ofNat BitVec.toNat
+down slot low = BitVec.ext _ _ (omega only low)
+
+pub replace_rsp : (old new : U64) → Bits.splice old 0 (Bits.slice new 0 64) ≡ new
+unfolding BitVec.ofNat BitVec.toNat
+replace_rsp old new =
+    let slice : Bits.slice new 0 64 ≡ new = slice_lowest new 64 ∙ zext_self new in
+    rw slice (BitVec.ext _ _ (omega (toNat-splice_low old new omega, BitVec.toNat_lt old)))
+
+abbrev pub pushed : Regs → Nat → Regs
+pushed r slot = record r { gpr = set r.gpr Gpr.rsp (Bits.ofNat 64 slot) }
+
+abbrev pub accesses : Nat → U64 → List MemoryAccess
+accesses slot addr = bytes_to_accesses (Loc-place (List.range' slot 8) addr)
+
+-- Parameterize over the pushed word and the continuation for CALL and PUSH.
+pub push : (sb : SandboxRegions) (code : List Byte) (env : Sem.Env) (r : Regs) (m : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0) (slot : Nat) (v : U64)
+    (k : Unit {0} × Regs → Prog (Unit {0} × Regs)) →
+    ValidSandbox sb → IsUserState64 r →
+    get r.gpr Gpr.rsp ≡ Bits.ofNat 64 (slot + 8) → slot % 8 ≡ 0 →
+    sb.scratch_base ≤ slot → slot + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    ProgWp sb code (k (tt, pushed r slot)) (written m slot v)
+      (λ r' m' acc. Post r' m' (accesses slot v ++ acc)) →
+    ProgWp sb code (Prog.bind (Stack.pushValue v env r) k) m Post
+unfolding ProgWp steps Stack.pushValue Stack.stackSlot
+    Physical.locate Physical.locateLines Physical.locateInPage Physical.translate
+    Physical.store Physical.storePieces Physical.storePiece Physical.mayRepeat Physical.split Physical.tears
+    Physical.tearing Physical.within Physical.Atomicity-isMove
+push sb code env r m post slot v k valid u sp aligned lo hi next =
+    let addr = Bits.ofNat 64 slot in
+    let old = Bits.ofNat 64 (slot + 8) in
+    let lowered = down slot (omega only (hi, valid.scratch_canonical)) in
+    let here : toNat addr ≡ slot =
+      unfold BitVec.ofNat BitVec.toNat in omega only (hi, valid.scratch_canonical) in
+    let low : toNat addr + (8 - 1) < 2 ^ 47 = omega only (here, hi, valid.scratch_canonical) in
+    let first = canonical_of_low addr (omega only low) r in
+    let last = canonical_of_low (Segmentation.lastByte addr 8)
+      (unfold BitVec.add BitVec.ofNat BitVec.toNat in omega only low) r in
+    let off : Bits.zext 64 (Bits.slice (add_bits old (BitVec.neg (8 # 64))) 0 64) ≡ addr =
+      ap (λ x. Bits.zext 64 (Bits.slice x 0 64)) lowered
+        ∙ ap (Bits.zext 64) (slice_lowest addr 64) ∙ wrap_same addr in
+    let lass = not-lassViolation_of_low r addr 8 low
+      (record { kind = AccessKind.write; privilege = Privilege.user; width = Size32Up.b64 }) refl in
+    let unrestricted : Access.checksAlignment r ≡ false =
+      unfold Access.checksAlignment in rw (u.no_ac, and-false r.cr0.am) in
+    let page : (min 8 (4096 - toNat addr % 4096) == 8) ≡ true = grind_qf only (here, aligned) in
+    let line : (8 ≤ᵇ 64 - toNat addr % 64) ≡ true = grind_qf only (here, aligned) in
+    let whole : (slot % 8 + 8 ≤ᵇ 8) ≡ true = grind_qf only aligned in
+    rw (u.long_mode, sp, off, u.no_ignores_tags, left_zero addr, wrap_same addr, first, last,
+        u.user_mode, u.long_mode, lass, unrestricted, page, line,
+        u.user_mode, u.long_mode, wrap_same addr, translation sb (List.length code) addr slot here lo hi,
+        whole, shift_none v, u.long_mode, sp, replace_rsp old (add_bits old (BitVec.neg (8 # 64))), lowered)
+      (tt, next)
+
+abbrev leave : U64 → Sem.Sem Unit
+leave dest = Sem.◌>>◌ (BranchSem.popAtFault Size.b64 (Stack.checkTarget dest))
+    (BranchSem.jumpTo Size.b64 dest)
+
+-- Shadow stacks are disabled by IsUserState64, including after changing RSP.
+land : (sb : SandboxRegions) (code : List Byte) (env : Sem.Env) (r : Regs) (m : Contents)
+    (post : Regs → Contents → List MemoryAccess → Type 0) (dest : U64) →
+    IsUserState64 r → toNat dest < 2 ^ 47 → post (record r { rip = dest }) m [] →
+    ProgWp sb code (leave dest env r) m post
+unfolding ProgWp BranchSem.popAtFault BranchSem.jumpTo Stack.jump Sem.◌>>=◌ Sem.regs Sem.lift
+    Sem.when Sem.pure Sem.ask Sem.modifyRegs Access.fence Prog.bind Prog.request
+land sb code env r m post dest user low done =
+    rw (user.no_shadow, zext_self dest, check env r dest user low) done
+
+pub call : (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
+    (post : Regs → Contents → List MemoryAccess → Type 0) (slot : Nat) (off dest : U64) →
+    ValidSandbox sb → IsUserState64 r →
+    get r.gpr Gpr.rsp ≡ Bits.ofNat 64 (slot + 8) → slot % 8 ≡ 0 →
+    sb.scratch_base ≤ slot → slot + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    add_bits r.rip off ≡ dest → toNat dest < 2 ^ 47 →
+    post (record (pushed r slot) { rip = dest }) (written m slot r.rip) (accesses slot r.rip) →
+    ProgWp sb code (dispatch (x86_call_rel32 off) (record { cpu = cpu; start = start }) r) m post
+unfolding ProgWp dispatch exec ExecUnit.Instr-unit ExecUnit.enter BranchSem.run BranchSem.relativeTarget
+    BranchSem.callTo BranchSem.pushReturn Sem.◌>>=◌ Sem.regs Sem.lift Sem.when Sem.pure Sem.shows
+    Sem.unlessShown Sem.onFault Sem.attempt Sem.detach Sem.modifyRegs
+    Prog.bind Prog.request Prog.shows Prog.attempt
+call sb code cpu start r m post slot off dest valid u sp aligned lo hi reached low done =
+    let env : Sem.Env = record { cpu = cpu; start = start } in
+    let u' : IsUserState64 (pushed r slot) =
+      still_user r r.rip (pushed r slot).gpr r.flags refl u in
+    let saved = push sb code env r m post slot r.rip (λ x. leave dest env x.1) valid u sp aligned lo hi
+      (land sb code env (pushed r slot) (written m slot r.rip)
+        (λ r' m' acc. post r' m' (accesses slot r.rip ++ acc)) dest u' low
+        (rw (append-nil (accesses slot r.rip)) done)) in
+    rw (reached, zext_self dest, u.no_shadow, and-false (off != 0 # 64), zext_self r.rip, zext_self dest)
+      (λ delay. by_cases delay (λ delayed. rw delayed saved)
+         (λ early. rw (early, check env r dest u low) saved))

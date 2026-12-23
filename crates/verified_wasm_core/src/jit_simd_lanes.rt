@@ -317,3 +317,65 @@ pub fn emit_binary(code: &mut Vec<u8>, op: u16) {
         }
     }
 }
+
+// Saturate before returning the four i32 words. Mask NaNs to zero.
+// CVTT returns INT_MIN on overflow. A comparison selects positive
+// overflow for the signed case so complementing it gives INT_MAX.
+pub fn emit_trunc_words(code: &mut Vec<u8>, wide: bool, unsigned: bool) {
+    if unsigned {
+        sse(code, 0xEF, 1, 1);
+        packed(code, wide, 0x5F, 0, 1); // max(x, +0) selects +0 for unordered
+    } else {
+        copy(code, 1, 0);
+        packed(code, wide, 0xC2, 1, 1);
+        code.push(0); // ordered equal
+        sse(code, 0xDB, 0, 1);
+    }
+    constant_splat(code, 1, if wide { 0x41E0_0000_0000_0000 } else { 0x4F00_0000_4F00_0000 });
+    if unsigned { copy(code, 2, 1); }
+    packed(code, wide, 0xC2, 1, 0);
+    code.push(2); // 2^31 <= x
+    if unsigned {
+        // Rebase the upper half to [0,2^31) exactly before truncating.
+        constant_splat(code, 3, if wide { 0x41F0_0000_0000_0000 } else { 0x4F80_0000_4F80_0000 });
+        packed(code, wide, 0xC2, 3, 0);
+        code.push(2); // 2^32 <= x
+        sse(code, 0xDB, 2, 1);
+        packed(code, wide, 0x5C, 0, 2);
+    }
+    if wide {
+        sse(code, 0xE6, 0, 0); // cvttpd2dq
+        sse(code, 0x70, 1, 1);
+        code.push(0x88);
+        if unsigned {
+            sse(code, 0x70, 3, 3);
+            code.push(0x88);
+        }
+    } else {
+        code.extend_from_slice(&[0xF3, 0x0F, 0x5B, 0xC0]); // cvttps2dq
+    }
+    if unsigned { code.extend_from_slice(&[0x66, 0x0F, 0x72, 0xF1, 31]); } // pslld xmm1, 31
+    sse(code, 0xEF, 0, 1);
+    if unsigned { sse(code, 0xEB, 0, 3); }
+    if wide { code.extend_from_slice(&[0xF3, 0x0F, 0x7E, 0xC0]); } // movq clears the top two words
+}
+
+// The signed input is exact in binary64, even after adding 2^31.
+// Round to binary32 once, including at the halfway cases above 2^24.
+pub fn emit_unsigned_words(code: &mut Vec<u8>, wide: bool) {
+    constant_splat(code, 1, 0x8000_0000_8000_0000);
+    sse(code, 0xEF, 0, 1);
+    constant_splat(code, 1, 0x41E0_0000_0000_0000);
+    if !wide {
+        high_half(code, 2, 0);
+        code.extend_from_slice(&[0xF3, 0x0F, 0xE6, 0xD2]); // cvtdq2pd
+        packed(code, true, 0x58, 2, 1);
+        packed(code, true, 0x5A, 2, 2); // cvtpd2ps
+    }
+    code.extend_from_slice(&[0xF3, 0x0F, 0xE6, 0xC0]);
+    packed(code, true, 0x58, 0, 1);
+    if !wide {
+        packed(code, true, 0x5A, 0, 0);
+        packed(code, false, 0x16, 0, 2); // movlhps
+    }
+}

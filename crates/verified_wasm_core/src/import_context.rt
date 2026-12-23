@@ -1,7 +1,10 @@
-//! The Core ABI accepts no host bindings. Keep the complete import list,
-//! the two index-space boundaries needed for validation, and every symbolic
-//! initializer. No slot in this context supplies an executable host value.
+//! Unresolved names and descriptors support validation without any implicit binding.
+//! Only the opt-in Core library linker can install the typed callback prefix.
 use crate::decoder::enabled_valtype;
+use crate::types::{FuncTypeDef, TrapCode, ValType, VerifiedFunc, VerifiedModule};
+use crate::interp::{VerifiedInstance, instantiate_verified_module};
+use crate::export_section::same_name;
+use crate::label_arity::Program;
 use crate::import_section::import_desc;
 use crate::import_section::{ImportDesc, WasmImport};
 use crate::leb128::{decode_u32_leb128, read_slice};
@@ -26,10 +29,11 @@ pub struct ImportContext {
     pub functions: usize,
     pub globals: usize,
     pub bindings: Vec<InitBinding>,
+    pub host_ids: Vec<u32>,
 }
 
 pub fn empty_imports() -> ImportContext {
-    ImportContext { items: Vec::new(), functions: 0, globals: 0, bindings: Vec::new() }
+    ImportContext { items: Vec::new(), functions: 0, globals: 0, bindings: Vec::new(), host_ids: Vec::new() }
 }
 
 // Only called following a rejected section. Keep bad names and unknown
@@ -118,7 +122,6 @@ use crate::decoder::{decode_const_init_expr, decode_enabled_valtype};
 use crate::element_fields::{active_element, elem_table, elem_type, ElemHead};
 use crate::element_section::{append_refs, elem_entry, WasmElemSeg};
 use crate::leb128::read_u8;
-use crate::types::ValType;
 
 fn import_get(
     bytes: &[u8], pos: usize, ty: ValType, target: InitTarget,
@@ -223,4 +226,91 @@ pub fn data_offset(
     let (bits, next) = decode_const_init_expr(bytes, pos, ValType::I32, cfg)?;
     if bits > 4294967295 { return Err(DecodeErr::TypeMismatch); }
     Ok((bits as u32, next))
+}
+
+/// Closed deterministic callbacks. Names are chosen by the embedder.
+/// Each binding is positional and must also match both full byte names.
+#[derive(Clone, Copy)]
+pub enum HostCallback {
+    ReadWord,   // (i32) -> i32
+    WriteWord,  // (i32, i32) -> ()
+    ByteLength, // () -> i64
+}
+
+#[derive(Clone, Drop)]
+pub struct HostBinding {
+    pub module_name: Vec<u8>,
+    pub field_name: Vec<u8>,
+    pub callback: HostCallback,
+}
+
+// Return the registry ID and the checked header arities together.
+fn checked_host(callback: HostCallback, ft: &FuncTypeDef) -> Option<(u32, u32, u8)> {
+    let n = ft.params.len();
+    let m = ft.results.len();
+    match callback {
+        HostCallback::ReadWord => {
+            if n == 1 && m == 1 && ft.params[0] == ValType::I32 && ft.results[0] == ValType::I32 {
+                return Some((1, 1, 1));
+            }
+        }
+        HostCallback::WriteWord => {
+            if n == 2 && m == 0 && ft.params[0] == ValType::I32 && ft.params[1] == ValType::I32 {
+                return Some((2, 2, 0));
+            }
+        }
+        HostCallback::ByteLength => {
+            if n == 0 && m == 1 && ft.results[0] == ValType::I64 { return Some((3, 0, 1)); }
+        }
+    }
+    None
+}
+
+fn header_for(row: &WasmImport, slot: &HostBinding, types: &[FuncTypeDef]) -> Result<(u32, VerifiedFunc), TrapCode> {
+    if !same_name(&row.module_name, &slot.module_name) || !same_name(&row.field_name, &slot.field_name) {
+        return Err(TrapCode::InvalidModule);
+    }
+    let ImportDesc::Func(t) = row.desc else { return Err(TrapCode::InvalidModule); };
+    if t as usize >= types.len() { return Err(TrapCode::InvalidModule); }
+    let ft = &types[t as usize];
+    let Some((number, arity, results)) = checked_host(slot.callback, ft) else { return Err(TrapCode::InvalidModule); };
+    let mut params = Vec::new();
+    params.extend_from_copies(&ft.params);
+    let header = VerifiedFunc {
+        type_idx: t, num_params: arity, num_extra_locals: 0, total_locals: arity, num_results: results,
+        max_stack: 0, local_types: params, ops: Program::with_direct_capacity(0),
+    };
+    Ok((number, header))
+}
+
+// Rebuild the absolute function index space before any start call. The
+// empty programs are reached through the same depth and return machinery
+// as defined functions, including direct exports and call_indirect.
+pub fn instantiate_with_bindings(
+    input: VerifiedModule, bindings: &[HostBinding],
+) -> Result<VerifiedInstance, TrapCode> {
+    let mut module = input;
+    let count = module.imports.functions;
+    if count != module.imports.items.len() || count != bindings.len() || !module.imports.host_ids.is_empty() {
+        return Err(TrapCode::InvalidModule);
+    }
+    if count == 0 { return instantiate_verified_module(module); }
+    let mut saved = Vec::with_capacity(module.funcs.len());
+    while !module.funcs.is_empty() {
+        let Some(body) = module.funcs.pop() else { return Err(TrapCode::InvalidModule); };
+        saved.push(body);
+    }
+    let mut i: usize = 0;
+    while i < count {
+        let (id, header) = header_for(&module.imports.items[i], &bindings[i], &module.types)?;
+        module.funcs.push(header);
+        module.imports.host_ids.push(id);
+        i += 1;
+    }
+    while !saved.is_empty() {
+        let Some(body) = saved.pop() else { return Err(TrapCode::InvalidModule); };
+        module.funcs.push(body);
+    }
+    module.imports.items.truncate(0);
+    instantiate_verified_module(module)
 }

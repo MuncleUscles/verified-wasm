@@ -1,0 +1,98 @@
+-- Successful whole-body parses have one ordered, bounded witness for
+-- every consumed field, close precisely at the final end byte, and
+-- reconstruct a balanced frozen instruction tree.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.verified_wasm_core.specs.BlockType use ValidBlockTypeEncoding
+from Rattle.verified_wasm_core.specs.MemArg use ValidMemArg
+from Rattle.verified_wasm_core.specs.Prefix use UlebPrefix
+from Rattle.verified_wasm_core.specs.SignedLeb use MatchesSleb32
+from Rattle.verified_wasm_core.specs.SignedWide use MatchesSleb64
+from Rattle.verified_wasm_core.types use
+    byte_cursor-CoreField as Field, byte_cursor-WasmInstr as Token, block_type-WasmBlockType as Block,
+    types-ValType as Value, memarg-WasmMemArg as Arg
+from RattleGenerated.Prelude use Option, Some
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Widths use of_ℤ, w32, w64
+from VerifiedWasmSpec.Syntax use
+    BlockType, Instr, InstrSeq, I32BinOp, I32RelOp, I32UnOp, I64BinOp, I64RelOp, I64UnOp,
+    MemArg, MemWidth, ValType
+from VerifiedWasmSpec.Validation use decode_uleb_bounded
+from X86.Base.Bits use Byte
+from X86.Init use Bool, List, Option as Maybe, [], true, false, some, none, ◌++◌, ◌#◌, ◌&&◌, ◌||◌, ◌∷◌
+use X86.Std.List
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use cond
+from std.List use map, reverse
+from std.Path use ◌≡◌
+
+abbrev pub ParsesWire :
+    (Bool → List Byte → List Byte) → List ℕ → ℕ → Token → ℕ → Type 0
+ParsesWire signs raw pos t next =
+    (let b = t.opcode in
+     let p = pos + 1 in
+     let suffix = λ (i : ℕ). map (λ a. a # 8) (take (length raw - i) (drop i raw)) in
+     let valid : Bool = elim t.field [
+        | Field.Header _ ↦ leb 2 b && leb b 4
+        | Field.Index _ ↦ eqb b 12 || eqb b 13 || eqb b 16 || (leb 32 b && leb b 36)
+        | Field.Mem _ ↦ eqb b 40 || eqb b 41 || (leb 44 b && leb b 55) || (leb 58 b && leb b 62)
+        | Field.Word _ ↦ eqb b 65
+        | Field.Double _ ↦ eqb b 66
+        | Field.Reserved ↦ eqb b 63 || eqb b 64
+        | Field.Plain ↦ leb b 1 || eqb b 5 || eqb b 11 || eqb b 15 || eqb b 26 || eqb b 27
+            || (leb 69 b && leb b 90) || (leb 103 b && leb b 138)
+            || eqb b 167 || eqb b 172 || eqb b 173
+     ] in
+     let fixed : ℕ = elim t.field [ Field.Reserved ↦ p + 1 | Field.Plain ↦ p | _ ↦ next ] in
+     let u32 : Maybe (ℕ × List Byte) = elim t.field [
+        | Field.Index n ↦ some (n, suffix next) | _ ↦ none ] in
+     let z : Maybe ℕ = elim t.field [ Field.Reserved ↦ get_elem? raw p | _ ↦ none ] in
+     let expected : Maybe (ℕ × List Byte) = elim t.field [
+        | Field.Index _ ↦ decode_uleb_bounded 5 32 (suffix p) | _ ↦ none ] in
+     let zero : Maybe ℕ = elim t.field [ Field.Reserved ↦ some 0 | _ ↦ none ] in
+     let obs : (Maybe ℕ × ℕ × ℕ × Bool × Bool × Bool × Maybe (ℕ × List Byte) × Maybe ℕ)
+          = (some b, t.next, next, valid, ltb pos next, leb next (length raw), u32, z) in
+     obs ≡ (get_elem? raw pos, next, fixed, true, true, true, expected, zero))
+    × ((bt : Block) → t.field ≡ Field.Header bt → ValidBlockTypeEncoding signs raw (pos + 1) (Some (bt, next)))
+    × ((arg : Arg) → t.field ≡ Field.Mem arg → ValidMemArg raw (pos + 1) 4294967295 (Some (arg, next)))
+    × ((z : ℤ) → t.field ≡ Field.Word z → MatchesSleb32 signs raw (pos + 1) (Some (z, next)))
+    × ((z : ℤ) → t.field ≡ Field.Double z → MatchesSleb64 raw (pos + 1) (Some (z, next)))
+
+-- Successful expressions account for every byte before the final
+-- delimiter. The fold over tags and typed operands must build a tree.
+abbrev pub DecodesToSpecInstrSeq :
+    (Bool → List Byte → List Byte) →
+    (List (ℕ × BlockType × Instr) → Maybe InstrSeq) →
+    (ℕ → Instr) → (ℕ → ℕ → Instr) → (ℕ → MemArg → Instr) →
+    List ℕ → ℕ → ℕ → Option (List Token × ℕ) → Type 0
+DecodesToSpecInstrSeq signs complete bare indexed slot raw pos end result =
+    (tokens : List Token) (next : ℕ) → result ≡ Some (tokens, next) →
+    (let header : (Block → BlockType) = λ bt. elim bt [
+        | Block.Empty ↦ BlockType.empty
+        | Block.Value t ↦ BlockType.val (elim t [
+            | Value.I32 ↦ ValType.i32 | Value.I64 ↦ ValType.i64
+            | Value.F32 ↦ ValType.f32 | Value.F64 ↦ ValType.f64 | Value.V128 ↦ ValType.v128
+          ])
+        | Block.TypeIndex i ↦ BlockType.type_idx i
+     ] in
+     let project : (Token → (ℕ × BlockType × Instr)) = λ t.
+        let op = t.opcode in
+        let bt : BlockType = elim t.field [ Field.Header b ↦ header b | _ ↦ BlockType.empty ] in
+        let atom : Instr = elim t.field [
+          | Field.Header _ ↦ Instr.nop
+          | Field.Index n ↦ indexed op n
+          | Field.Mem a ↦ slot op (record { align = a.align; offset = a.offset })
+          | Field.Word z ↦ Instr.i32_const (of_ℤ w32 z # 32)
+          | Field.Double z ↦ Instr.i64_const (of_ℤ w64 z # 64)
+          | Field.Reserved ↦ cond (eqb op 63) Instr.memory_size Instr.memory_grow
+          | Field.Plain ↦ bare op
+        ] in (op, bt, atom) in
+     let past : ℕ = elim (reverse tokens) [ [] ↦ pos | t ∷ _ ↦ t.next ] in
+     let program = complete (map project tokens) in
+     let observed : (Maybe InstrSeq × ℕ × Bool × ℕ × Maybe ℕ) =
+         (program, next, ltb pos end, past, get_elem? raw (end - 1)) in
+     observed ≡ (some (elim program [ some code ↦ code | none ↦ InstrSeq.snil ]), end, true, end - 1, some 11))
+    × ((before : List Token) (t : Token) (after : List Token) →
+       tokens ≡ before ++ (t ∷ after) →
+       ParsesWire signs (take (end - 1) raw)
+         (elim (reverse before) [ [] ↦ pos | prev ∷ _ ↦ prev.next ]) t t.next)

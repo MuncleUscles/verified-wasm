@@ -1,0 +1,97 @@
+-- Place each model execution at its offset in the live final image.
+from RattleGenerated.Prelude use ThisTarget
+mod TrapRun {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ◌+◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.TrapRet use advance_drop
+from Rattle.verified_wasm_core.crate.proofs.TrapMachine {𝓁} use propagate, raise
+from Rattle.verified_wasm_core.specs.TrapPads use TrapReturn
+from Rattle.verified_wasm_core.types use jit_divrem-TrapPadKind as Pad
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use Trap
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use SandboxRegions, X86MachineState, decode_trap_code
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Init use List, Nat, [], refl, ◌#◌, ◌++◌, ◌≡◌, ◌∷◌
+from X86.Proofs.Encode.Feed use length_append
+use X86.Std.BitVec
+use X86.Std.List
+from std.Path use ap, ◌∙◌
+
+abbrev pub offset : Pad → Nat
+offset = elim [
+  | Pad.Unreachable ↦ 0 | Pad.OutOfFuel ↦ 15 | Pad.OutOfBounds ↦ 30
+  | Pad.DivByZero ↦ 45 | Pad.IntOverflow ↦ 60 | Pad.CallDepth ↦ 75 | Pad.AbortPropagate ↦ 90
+]
+
+pub bound : (k : Pad) → offset k ≤ 90
+bound Pad.Unreachable = omega
+bound Pad.OutOfFuel = omega
+bound Pad.OutOfBounds = omega
+bound Pad.DivByZero = omega
+bound Pad.IntOverflow = omega
+bound Pad.CallDepth = omega
+bound Pad.AbortPropagate = omega
+
+abbrev pub layout : List Nat
+layout = [
+        0xB8, 1, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 2, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 3, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 4, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 5, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 6, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0x31, 0xC0, 0xC3
+  ]
+
+abbrev span : Pad → Nat
+span = elim [ Pad.AbortPropagate ↦ 3 | _ ↦ 15 ]
+
+run : (image : List Byte) (base : Nat) (tail : List Byte) (sb : SandboxRegions)
+    (entry : X86MachineState) (a : Nat) (target : U64) (kind : Pad) →
+    base + 93 ≤ List.length image → List.drop base image ≡ as_bytes layout ++ tail →
+    TrapReturn image (base + offset kind) (span kind) sb entry a target kind
+unfolding decode_trap_code Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+run image base tail sb entry a target Pad.Unreachable room installed =
+    raise image (base + 0) sb entry a target 1 (1 # 64) Trap.Unreachable
+      (List.drop 15 (as_bytes layout ++ tail)) (omega only room)
+      (advance_drop image base 0 ∙ ap (List.drop 0) installed) refl refl
+run image base tail sb entry a target Pad.OutOfFuel room installed =
+    raise image (base + 15) sb entry a target 2 (2 # 64) Trap.OutOfFuel
+      (List.drop 30 (as_bytes layout ++ tail)) (omega only room)
+      (advance_drop image base 15 ∙ ap (List.drop 15) installed) refl refl
+run image base tail sb entry a target Pad.OutOfBounds room installed =
+    raise image (base + 30) sb entry a target 3 (3 # 64) Trap.OutOfBoundsMemory
+      (List.drop 45 (as_bytes layout ++ tail)) (omega only room)
+      (advance_drop image base 30 ∙ ap (List.drop 30) installed) refl refl
+run image base tail sb entry a target Pad.DivByZero room installed =
+    raise image (base + 45) sb entry a target 4 (4 # 64) Trap.DivByZero
+      (List.drop 60 (as_bytes layout ++ tail)) (omega only room)
+      (advance_drop image base 45 ∙ ap (List.drop 45) installed) refl refl
+run image base tail sb entry a target Pad.IntOverflow room installed =
+    raise image (base + 60) sb entry a target 5 (5 # 64) Trap.IntegerOverflow
+      (List.drop 75 (as_bytes layout ++ tail)) (omega only room)
+      (advance_drop image base 60 ∙ ap (List.drop 60) installed) refl refl
+run image base tail sb entry a target Pad.CallDepth room installed =
+    raise image (base + 75) sb entry a target 6 (6 # 64) Trap.CallStackExhausted
+      (List.drop 90 (as_bytes layout ++ tail)) (omega only room)
+      (advance_drop image base 75 ∙ ap (List.drop 75) installed) refl refl
+run image base tail sb entry a target Pad.AbortPropagate room installed =
+    propagate image (base + 90) sb entry a target tail (omega only room)
+      (advance_drop image base 90 ∙ ap (List.drop 90) installed)
+
+extend : (xs ys : List Byte) (n : Nat) → n ≤ List.length xs →
+    List.drop n (xs ++ ys) ≡ List.drop n xs ++ ys
+extend xs ys zero _ = refl
+extend [] _ (suc _) enough = absurd (omega only enough)
+extend (_ ∷ xs) ys (suc n) enough = extend xs ys n (omega only enough)
+
+pub installed : (image : List Byte) (base : Nat) →
+    List.length image ≡ base + 93 → List.drop base image ≡ as_bytes layout →
+    (kind : Pad) (tail : List Byte) (sb : SandboxRegions) (entry : X86MachineState) (a : Nat) (target : U64) →
+    TrapReturn (image ++ tail) (base + offset kind) (span kind) sb entry a target kind
+installed image base sized suffix kind tail sb entry a target =
+    run (image ++ tail) base tail sb entry a target kind
+      (omega only (sized, length_append image tail))
+      (extend image tail base (omega only sized) ∙ ap (λ xs. xs ++ tail) suffix)

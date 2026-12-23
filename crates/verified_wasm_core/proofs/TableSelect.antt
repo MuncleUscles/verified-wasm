@@ -1,0 +1,30 @@
+from RattleGenerated.Prelude use ThisTarget
+mod TableSelect {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ℕ, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from X86.Init use List, [], none, some, ◌∷◌
+use X86.Std.List
+from native.List use get_elem?, length
+from std.Path use refl, ◌≡◌
+
+pub past : (xs : List ℕ) (i : ℕ) → length xs ≤ i → List.get? xs i ≡ none
+unfolding List.get?
+past [] _ _ = refl
+past (_ ∷ _) zero over = absurd (omega only over)
+past (_ ∷ xs) (suc i) over = past xs i (omega only over)
+
+pub inside : (xs : List ℕ) (i d : ℕ) → get_elem? xs i ≡ some d → List.get? xs i ≡ some d
+unfolding List.get?
+inside [] _ _ found = absurd (cc only found)
+inside (_ ∷ _) zero _ found = found
+inside (_ ∷ xs) (suc i) d found = inside xs i d found
+
+pub callframe-dispatch_br_table-returns-then-i-len :
+    needs.callframe-dispatch_br_table-returns-then-i-len-goal
+callframe-dispatch_br_table-returns-then-i-len it m s f fuel rest =
+    rw (past it.args.targets.now it.args.idx (omega only (it.i.is, it.if-i-len.is, it.len.ensures.value))) refl
+
+pub callframe-dispatch_br_table-returns : needs.callframe-dispatch_br_table-returns-goal
+callframe-dispatch_br_table-returns it m s f fuel rest =
+    rw (inside it.args.targets.now it.args.idx it.element-targets.value (rw it.i.is at it.element-targets.is)) refl

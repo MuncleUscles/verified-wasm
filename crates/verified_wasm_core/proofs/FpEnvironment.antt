@@ -1,0 +1,146 @@
+-- Scalar legacy SSE. Expose precisely the user-state controls consumed
+-- by the model while retaining all existing sticky exception flags.
+from Rattle.verified_wasm_core.crate.proofs.X86FloatFormats use default_controls
+from VerifiedWasmSpec.X86JitSpec use IsUserState64
+from X86.Arith.FloatArith use FloatOp-apply
+from X86.Arith.FloatCompare use CompareKind-raises, FloatOrder-flags, Precision-format
+from X86.Arith.Ieee use FloatResult, compare, unpack
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Init use Bool, List, Nat, [], eqBits, false, true, refl, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Insn.Instr use dispatch
+from X86.Insn.Simd.FloatEnv use raiseSimdExceptions
+from X86.Machine.Prog use Prog
+use X86.Proofs.Unfold
+use X86.Sem.Sem
+use X86.State.Mxcsr
+from X86.State.Mxcsr use FloatException, FloatException-isEarly
+from X86.State.Regs use Regs
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Rounding, Scalar, ScalarSource, VecMem
+from X86.Syntax.Simd use CompareKind, FloatOp, IeeePrecision, Precision, SimdFloat
+from std.Bool use cond
+from std.Path use ap, sym, ◌∙◌
+
+abbrev pub ready : Regs → Regs
+ready r = record r {
+    cr4 = record r.cr4 { osfxsr = true };
+    cr0 = record r.cr0 { em = false; ts = false };
+    mxcsr = default_controls r.mxcsr;
+}
+
+pub normal : (r : Regs) → IsUserState64 r → r ≡ ready r
+unfolding Mxcsr.initial
+normal r u = λ i. record r {
+    cr4 = record r.cr4 { osfxsr = u.has_sse i };
+    cr0 = record r.cr0 { em = u.no_em i; ts = u.no_ts i };
+    mxcsr = record r.mxcsr {
+      mode = (u.default_mxcsr i).mode;
+      masked = (u.default_mxcsr i).masked;
+      denormalsAreZero = (u.default_mxcsr i).denormalsAreZero;
+      flushToZero = (u.default_mxcsr i).flushToZero;
+    };
+}
+
+all_masked : (es : List FloatException) → List.all es (Table.get (Table.const true)) ≡ true
+unfolding Table.get Table.const
+all_masked [] = refl
+all_masked (_ ∷ es) = all_masked es
+
+abbrev pub flagged : Regs → List FloatException → Regs
+flagged r es = record r { mxcsr = Mxcsr.flagging r.mxcsr es }
+
+pub no_fault : (es : List FloatException) (env : Sem.Env) (r : Regs) →
+    raiseSimdExceptions es Rounding.mxcsr env (ready r) ≡ Prog.ret (tt, flagged (ready r) es)
+unfolding Unfold.all
+no_fault es env r = rw (all_masked (List.filter FloatException-isEarly es), all_masked es) refl
+
+abbrev pub low : (w index : Nat) → Regs → Bits.Bits w
+low w index r = Bits.zext w (Table.get r.vec (Bits.ofNat 5 index))
+
+-- Scalar arithmetic replaces the low lane of XMM0, preserving the
+-- remaining lanes and obeying the enabled-width rule of setVec.
+abbrev pub put : {w : Nat} → Regs → Bits.Bits w → Regs
+put r x =
+    let old = Table.get r.vec (0 # 5) in
+    let lane = Bits.splice (Bits.zext 128 old) 0 x in
+    let ymm = Bits.splice (Bits.zext 512 old) 0 lane in
+    let width : Nat = cond r.xcr0.zmmHi256 512 256 in
+    let zmm = Bits.splice old 0 (Bits.zext width ymm) in
+    record r { vec = Table.set r.vec (0 # 5) zmm }
+
+abbrev pub arithmetic : IeeePrecision → FloatOp → Instr
+arithmetic p op = Instr.simdFloat
+    (SimdFloat.scalar op p (Scalar.legacy (0 # 5) (VecMem.reg (1 # 5))))
+
+abbrev pub self_compare : Precision → Instr
+self_compare p = Instr.simdFloat
+    (SimdFloat.comis CompareKind.quiet p (0 # 5) (ScalarSource.legacy (VecMem.reg (0 # 5))))
+
+abbrev pub committed : {w : Nat} → Regs → FloatResult w → Regs
+committed r result = put (flagged r ((result.raised ++ []) ++ [])) result.value
+
+abbrev pub operation32 : FloatOp → Regs → FloatResult 32
+operation32 op r =
+    let x = low 32 0 r in
+    FloatOp-apply Precision.single op r.mxcsr x x (Bits.zext 32 (low 32 1 r))
+
+pub scalar32 : (op : FloatOp) (env : Sem.Env) (r : Regs) →
+    dispatch (arithmetic IeeePrecision.single op) env (ready r) ≡
+      Prog.ret (tt, committed (ready r) (operation32 op (ready r)))
+unfolding Unfold.all
+scalar32 op env r =
+    let result = operation32 op (ready r) in
+    rw (no_fault ((result.raised ++ []) ++ []) env r) refl
+
+abbrev pub operation64 : FloatOp → Regs → FloatResult 64
+operation64 op r =
+    let x = low 64 0 r in
+    FloatOp-apply Precision.double op r.mxcsr x x (Bits.zext 64 (low 64 1 r))
+
+pub scalar64 : (op : FloatOp) (env : Sem.Env) (r : Regs) →
+    dispatch (arithmetic IeeePrecision.double op) env (ready r) ≡
+      Prog.ret (tt, committed (ready r) (operation64 op (ready r)))
+unfolding Unfold.all
+scalar64 op env r =
+    let result = operation64 op (ready r) in
+    rw (no_fault ((result.raised ++ []) ++ []) env r) refl
+
+abbrev pub faults32 : Regs → List FloatException
+faults32 r =
+    let f = Precision-format Precision.single in
+    let read = unpack f r.mxcsr in
+    let x = low 32 0 r in
+    CompareKind-raises CompareKind.quiet f (read x) (read (Bits.zext 32 x))
+
+abbrev pub tested32 : Regs → Regs
+tested32 r =
+    let read = unpack (Precision-format Precision.single) r.mxcsr in
+    let x = low 32 0 r in
+    let flags = FloatOrder-flags (compare (read x) (read (Bits.zext 32 x))) r.flags in
+    record (flagged r (faults32 r)) { flags = flags }
+
+pub compare32 : (env : Sem.Env) (r : Regs) →
+    dispatch (self_compare Precision.single) env (ready r) ≡ Prog.ret (tt, tested32 (ready r))
+unfolding Unfold.all
+compare32 env r = rw (no_fault (faults32 (ready r)) env r) refl
+
+abbrev pub faults64 : Regs → List FloatException
+faults64 r =
+    let f = Precision-format Precision.double in
+    let read = unpack f r.mxcsr in
+    let x = low 64 0 r in
+    CompareKind-raises CompareKind.quiet f (read x) (read (Bits.zext 64 x))
+
+abbrev pub tested64 : Regs → Regs
+tested64 r =
+    let read = unpack (Precision-format Precision.double) r.mxcsr in
+    let x = low 64 0 r in
+    let flags = FloatOrder-flags (compare (read x) (read (Bits.zext 64 x))) r.flags in
+    record (flagged r (faults64 r)) { flags = flags }
+
+pub compare64 : (env : Sem.Env) (r : Regs) →
+    dispatch (self_compare Precision.double) env (ready r) ≡ Prog.ret (tt, tested64 (ready r))
+unfolding Unfold.all
+compare64 env r = rw (no_fault (faults64 (ready r)) env r) refl

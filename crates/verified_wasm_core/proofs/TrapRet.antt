@@ -1,0 +1,80 @@
+-- Shared end of every pad. XOR may leave some flags unspecified, so
+-- continue to the real near RET for every allowed flag outcome.
+from Prim.Native.Nat use suc, zero, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.CallMachine use pushed
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemMachine use clear, with_gpr, with_flags
+from Rattle.verified_wasm_core.crate.proofs.SysVStack use return_to, reads
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use Apart, Post, advance, dispatch_at, one, pc
+from VerifiedWasmJitProofs.X86EncoderProofs use LowGpr, as_bytes, decode_ret, decode_xor32, x86_alu32, x86_ret
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    IsUserState64, ModelWp, SandboxRegions, ValidSandbox, X86MachineState, read_u64_mem
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use List, Nat, [], inl, inr, refl, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.List
+from X86.Syntax.General use AluOp
+from std.List use append-nil
+from std.Path use ap, ◌∙◌
+
+abbrev pub exit : List Byte
+exit = as_bytes [ 0x31, 0xC0, 0xC3 ]
+
+nil_drop : (n : Nat) → [] ≡ List.drop {A = Byte} n []
+nil_drop zero = refl
+nil_drop (suc _) = refl
+
+pub advance_drop : (code : List Byte) (start n : Nat) →
+    List.drop (start + n) code ≡ List.drop n (List.drop start code)
+advance_drop code zero n = ap (λ k. List.drop k code) omega
+advance_drop [] (suc start) n =
+    let step : suc start + n ≡ suc (start + n) = omega only in
+    rw step (nil_drop n)
+advance_drop (_ ∷ code) (suc start) n =
+    let step : suc start + n ≡ suc (start + n) = omega only in
+    rw step (advance_drop code start n)
+
+abbrev pub Away : SandboxRegions → Nat → Nat → U64 → Type 0
+Away sb start width dest =
+    (toNat dest < sb.code_base + start) ⊎ (sb.code_base + start + width ≤ toNat dest)
+
+pub apart : (sb : SandboxRegions) (start width here : Nat) (dest : U64) →
+    Away sb start width dest → start ≤ here → here < start + width → Apart sb here dest
+apart _ _ _ _ _ (inl left) lo _ = inl (omega only (left, lo))
+apart _ _ _ _ _ (inr right) _ hi = inr (omega only (right, hi))
+
+pub finish : (cpu : CpuModel) (sb : SandboxRegions) (code : List Byte) (r : Regs) (m : Contents)
+    (start a : Nat) (dest : U64) (tail : List Byte) (Q : Post) →
+    ValidSandbox sb → sb.code_base + List.length code < 2 ^ 47 → IsUserState64 r →
+    start + 3 ≤ List.length code → List.drop start code ≡ exit ++ tail →
+    r.rip ≡ pc sb start → Apart sb start dest → Apart sb (start + 2) dest →
+    a % 8 ≡ 0 → sb.scratch_base ≤ a → a + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    get r.gpr Gpr.rsp ≡ Bits.ofNat 64 a → read_u64_mem m a ≡ dest → toNat dest < 2 ^ 47 →
+    ((out : X86MachineState) → out.regs.rip ≡ dest → IsUserState64 out.regs →
+      out.regs.gpr ≡ set (set r.gpr Gpr.rax (0 # 64)) Gpr.rsp (Bits.ofNat 64 (a + 8)) →
+      out.mem ≡ m → Q out (reads a)) →
+    ModelWp 2 cpu sb code dest (record { regs = r; mem = m }) Q
+unfolding ModelWp
+finish cpu sb code r m start a dest tail Q valid low user room crossed rip first last aligned lo hi sp link canonical done =
+    let next = advance sb (start + 2) r in
+    let at_ret : List.drop (start + 2) code ≡ as_bytes [ 0xC3 ] ++ tail =
+      advance_drop code start 2 ∙ ap (List.drop 2) crossed in
+    dispatch_at cpu sb code r m 1 start dest (as_bytes [ 0x31, 0xC0 ]) (as_bytes [ 0xC3 ] ++ tail)
+      (x86_alu32 AluOp.xor Gpr.rax Gpr.rax) Q low (decode_xor32 LowGpr.rax LowGpr.rax)
+      omega crossed first (omega only room) rip
+      (clear sb code cpu r next m _ Gpr.rax λ flags df.
+        let ready = with_flags (with_gpr next (set r.gpr Gpr.rax (0 # 64))) flags in
+        let ip = advance sb (start + 2 + 1) ready in
+        let final = record (pushed ip (a + 8)) { rip = dest } in
+        one cpu sb code ready m 0 (start + 2) dest (as_bytes [ 0xC3 ]) tail x86_ret Q final m (reads a)
+          low decode_ret omega at_ret last (omega only room) refl
+          (λ P. return_to sb code cpu ready ip m P a dest valid
+            (still_user r ip.rip ip.gpr flags df user)
+            (unfold get set in sp) aligned lo hi link canonical)
+          (refl, rw (append-nil (reads a))
+            (done (record { regs = final; mem = m }) refl (still_user r dest final.gpr flags df user) refl refl)))

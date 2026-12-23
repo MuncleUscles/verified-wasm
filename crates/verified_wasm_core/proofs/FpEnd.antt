@@ -1,0 +1,112 @@
+-- Observe the exact final result and frame. CMOVP overwrites RAX even
+-- when the source need not be read, hence upper zeros are explicit.
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.FpDecode use quiet, x86
+from Rattle.verified_wasm_core.crate.proofs.FpEnvironment use flagged, low, operation32, operation64
+from Rattle.verified_wasm_core.crate.proofs.FpMachine use
+    fifth, first, first_user, fourth, pick_word, placed, second, third
+from Rattle.verified_wasm_core.crate.proofs.FpValue use
+    arithmetic32, arithmetic64, output, parity32, parity64, put32, put64
+from Rattle.verified_wasm_core.specs.FpCanon use FpFrame
+from Rattle.verified_wasm_core.types use jit-FloatBinOp as Kind
+from RattleX86Words.Proofs.Words use zext-zext_wider, zext_self
+from VerifiedWasmSpec.Semantics use
+    CANON_F32_NAN, CANON_F64_NAN, canonicalize_f32, canonicalize_f64, is_nan_f32, is_nan_f64
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use IsUserState64, RegTable, X86MachineState
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Base.Table use get, set
+from X86.Init use Bool, [], eqBits, false, true, refl, if◌then◌else◌, ◌#◌, ◌++◌, ◌==◌, ◌≡◌
+use X86.State.Mxcsr
+use X86.Std.BitVec
+from X86.State.Regs use Gpr, Regs, eqGpr
+from std.Path use ap, sym, ◌∙◌
+
+abbrev prepared : Bool → Kind → Regs → Regs
+prepared w k r = fourth w (third w (second w (first w k r)))
+
+abbrev pub finish : Bool → Kind → Regs → Regs
+finish w k r = fifth w (prepared w k r)
+
+rd32 : (x : U32) → Bits.zext 32 (Bits.zext 64 x) ≡ x
+rd32 x = zext-zext_wider 32 64 x omega ∙ zext_self x
+
+select32 : (x : U32) (pf : Bool) → pf ≡ is_nan_f32 x →
+    Bits.zext 64 (if pf then Bits.zext 32 (quiet false) else Bits.zext 32 (Bits.zext 64 x))
+      ≡ Bits.zext 64 (canonicalize_f32 x)
+unfolding canonicalize_f32
+select32 x pf nan = rw (nan, rd32 CANON_F32_NAN, rd32 x) refl
+
+select64 : (x : U64) (pf : Bool) → pf ≡ is_nan_f64 x →
+    Bits.zext 64 (if pf then Bits.zext 64 (quiet true) else Bits.zext 64 (Bits.zext 64 x))
+      ≡ canonicalize_f64 x
+unfolding canonicalize_f64
+select64 x pf nan =
+    rw (nan, zext_self CANON_F64_NAN, zext_self (Bits.zext 64 x), zext_self x)
+      (zext_self (canonicalize_f64 x))
+
+word : (w : Bool) (k : Kind) (r : Regs) → IsUserState64 r →
+    pick_word w (prepared w k r) ≡ output w k (get r.vec (0 # 5)) (get r.vec (1 # 5))
+unfolding Table.set Table.get
+word false k r u =
+    let s = first false k r in
+    let raw = operation32 (x86 k) r in
+    let stored = put32 (flagged r ((raw.raised ++ []) ++ [])) raw.value in
+    let pf = (parity32 s (first_user false k r u)).0 in
+    select32 (low 32 0 s) (second false s).flags.pf pf
+      ∙ ap (Bits.zext 64) (ap canonicalize_f32 stored ∙ arithmetic32 r k u)
+word true k r u =
+    let s = first true k r in
+    let raw = operation64 (x86 k) r in
+    let stored = put64 (flagged r ((raw.raised ++ []) ++ [])) raw.value in
+    let pf = (parity64 s (first_user true k r u)).0 in
+    select64 (low 64 0 s) (second true s).flags.pf pf
+      ∙ ap canonicalize_f64 stored ∙ arithmetic64 r k u
+
+overwrite : (a b : Bool) (tmp c out old : U64) →
+    (if a then out else (if b then c else (if a then tmp else old)))
+      ≡ (if a then out else (if b then c else old))
+overwrite true b tmp c out old = refl
+overwrite false b tmp c out old = refl
+
+registers : (g : RegTable) (tmp c out : U64) →
+    set (set (set g Gpr.rax tmp) Gpr.rcx c) Gpr.rax out ≡ set (set g Gpr.rcx c) Gpr.rax out
+unfolding Table.get Table.set
+registers g tmp c out =
+    Table.ext _ _ (λ j. overwrite (j == Gpr.rax) (j == Gpr.rcx) tmp c out (get g j))
+
+gprs : (w : Bool) (k : Kind) (r : Regs) → IsUserState64 r →
+    (finish w k r).gpr ≡ set (set r.gpr Gpr.rcx (quiet w)) Gpr.rax
+      (output w k (get r.vec (0 # 5)) (get r.vec (1 # 5)))
+gprs false k r u =
+    registers r.gpr (Bits.zext 64 (low 32 0 (first false k r))) (quiet false)
+        (pick_word false (prepared false k r))
+      ∙ ap (set (set r.gpr Gpr.rcx (quiet false)) Gpr.rax) (word false k r u)
+gprs true k r u =
+    registers r.gpr (Bits.zext 64 (low 64 0 (first true k r))) (quiet true)
+        (pick_word true (prepared true k r))
+      ∙ ap (set (set r.gpr Gpr.rcx (quiet true)) Gpr.rax) (word true k r u)
+
+pub frame : (w : Bool) (k : Kind) (entry : X86MachineState) (stop : U64) →
+    let r = entry.regs in
+    let out = output w k (get r.vec (0 # 5)) (get r.vec (1 # 5)) in
+    IsUserState64 r → IsUserState64 (finish w k r) →
+    FpFrame entry stop out (quiet w) (record { regs = placed (finish w k r) stop; mem = entry.mem }) []
+unfolding Table.set Table.get Mxcsr.flagging BitVec.toNat BitVec.ofNat
+frame false k entry stop u ok =
+    let r = entry.regs in
+    let q = finish false k r in
+    let file = gprs false k r u in
+    let df = ok.df_clear ∙ sym u.df_clear in
+    ((λ i. (record { regs = record q { gpr = file i; rip = stop }; mem = entry.mem },
+             get (file i) Gpr.rax, df i, [])),
+      still_user q stop q.gpr q.flags refl ok)
+frame true k entry stop u ok =
+    let r = entry.regs in
+    let q = finish true k r in
+    let file = gprs true k r u in
+    let df = ok.df_clear ∙ sym u.df_clear in
+    ((λ i. (record { regs = record q { gpr = file i; rip = stop }; mem = entry.mem },
+             get (file i) Gpr.rax, df i, [])),
+      still_user q stop q.gpr q.flags refl ok)

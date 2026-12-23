@@ -1,0 +1,148 @@
+-- MOV EAX,tag zero-extends its 32-bit immediate. Store the entire word
+-- to the VM context before clearing RAX and popping the return address.
+from RattleGenerated.Prelude use ThisTarget
+mod TrapMachine {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.CallMachine use accesses
+from Rattle.verified_wasm_core.crate.proofs.ConstMov {𝓁} use mov32, mov32_decode, writes32
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use rax_store, readback, save_disp, store_contained, written
+from Rattle.verified_wasm_core.crate.proofs.SysVEnter use above
+from Rattle.verified_wasm_core.crate.proofs.SysVStack use contained, reads
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use Post, advance, one, pc, traced
+from Rattle.verified_wasm_core.crate.proofs.TrapRet use Away, advance_drop, apart, exit, finish
+from Rattle.verified_wasm_core.specs.TrapPads use TrapReturn
+from Rattle.verified_wasm_core.types use jit_divrem-TrapPadKind as Pad
+from VerifiedWasmJitProofs.LoweringProofs use accesses_contained_append, prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use DecodesBoth, as_bytes, vendor_pair_decode, x86_mov_imm32
+from VerifiedWasmSpec.Semantics use Trap
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, IsUserState64, ModelWp, RegTable, SandboxRegions,
+    SimulatesChunkOnModel, X86MachineState, decode_trap_code, read_u64_mem
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Base.Table use get, set
+from X86.Init use List, Nat, Option, [], ◌∷◌, addBits, refl, some, ◌#◌, ◌++◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Proofs.Encode.Feed use Parser-feed, bits
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from std.Path use ap, sym, ◌∙◌
+
+abbrev store : List Byte
+store = as_bytes [ 0x48, 0x89, 0x83, 48, 0, 0, 0 ]
+
+abbrev pub body : Nat → List Byte
+body n = as_bytes (mov32 n) ++ (store ++ exit)
+
+decoded : DecodesBoth store (rax_store Gpr.rbx (48 # 64))
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+decoded = refl
+
+abbrev at_ctx : X86MachineState → Nat
+at_ctx entry = toNat (get entry.regs.gpr Gpr.rbx)
+
+abbrev before : SandboxRegions → Nat → Nat → X86MachineState → Nat → U64 → X86MachineState → Type 0
+before sb start width entry a dest st =
+    let ctx = at_ctx entry in
+    (st ≡ entry) × (st.regs.rip ≡ pc sb start)
+    × (ctx % 8 ≡ 0) × (sb.scratch_base ≤ ctx) × (ctx + 80 ≤ a)
+    × (a % 8 ≡ 0) × (a + 8 ≤ sb.scratch_base + sb.scratch_cap)
+    × (get st.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 a) × (read_u64_mem st.mem a ≡ dest)
+    × (toNat dest < 2 ^ 47) × Away sb start width dest
+
+abbrev after : X86MachineState → Nat → U64 → U64 → Option Trap → Contents → X86MachineState → Type 0
+after entry a dest v reason m final =
+    let slot = at_ctx entry + 48 in
+    (final.regs.rip ≡ dest) × IsUserState64 final.regs
+      × (final.regs.gpr ≡ set (set entry.regs.gpr Gpr.rax (0 # 64)) Gpr.rsp (Bits.ofNat 64 (a + 8)))
+      × (final.mem ≡ m) × (read_u64_mem final.mem slot ≡ v)
+      × (decode_trap_code (toNat (read_u64_mem final.mem slot)) ≡ reason)
+
+abbrev pub Raises : List Byte → Nat → SandboxRegions → X86MachineState → Nat → U64 → U64 → Trap → Type 0
+Raises image start sb entry a dest v reason =
+    SimulatesChunkOnModel sb image (before sb start 15 entry a dest) dest
+      (after entry a dest v (some reason) (written entry.mem (at_ctx entry + 48) v))
+
+overwrite : (g : RegTable) (v : U64) →
+    set (set g Gpr.rax v) Gpr.rax (0 # 64) ≡ set g Gpr.rax (0 # 64)
+overwrite g v = Table.ext _ _ λ _. unfold get set in grind_qf
+
+pub raise : (image : List Byte) (start : Nat) (sb : SandboxRegions) (entry : X86MachineState)
+    (a : Nat) (dest : U64) (n : Nat) (v : U64) (reason : Trap) (tail : List Byte) →
+    start + 15 ≤ List.length image → List.drop start image ≡ body n ++ tail →
+    Bits.zext 64 (n # 32) ≡ v → decode_trap_code (toNat v) ≡ some reason →
+    Raises image start sb entry a dest v reason
+raise image start sb entry a dest n v reason tail room fetch value tag =
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip, aligned, lo, gap, align, hi, sp, link, canonical, away).
+      let low : sb.code_base + List.length image < 2 ^ 47 = omega only (valid.code_canonical, fits) in
+      let ctx = at_ctx entry in
+      let slot = ctx + 48 in
+      let changed = written st.mem slot v in
+      let writes = accesses slot v in
+      let post : Post = λ final trace. AllAccessesContained sb trace
+           × after entry a dest v (some reason) (written entry.mem slot v) final in
+      let r1 = record (advance sb (start + 5) st.regs) { gpr = set st.regs.gpr Gpr.rax v } in
+      let r2 = advance sb (start + 5 + 7) r1 in
+      let at_store : List.drop (start + 5) image ≡ store ++ (exit ++ tail) =
+        advance_drop image start 5 ∙ ap (List.drop 5) fetch in
+      let at_exit : List.drop (start + 5 + 7) image ≡ exit ++ tail =
+        advance_drop image (start + 5) 7 ∙ ap (List.drop 7) at_store in
+      let base : get r2.gpr Gpr.rbx ≡ get entry.regs.gpr Gpr.rbx =
+        unfold get set in ap (λ s. get s.regs.gpr Gpr.rbx) same in
+      let addr : toNat (add_bits (add_bits (get r2.gpr Gpr.rbx) (0 # 64)) (48 # 64)) ≡ slot =
+        rw base (unfold BitVec.add BitVec.ofNat BitVec.toNat in omega only (gap, hi, valid.scratch_canonical)) in
+      let user = still_user st.regs r2.rip r2.gpr r2.flags refl usr in
+      let ret = above st.mem slot v a (omega only gap) ∙ link in
+      let access = accesses_contained_append sb writes (reads a)
+         (store_contained sb slot v (omega only lo) (omega only (gap, hi)))
+         (contained sb a 8 (omega only (lo, gap)) hi) in
+      let separated = apart sb start 15 in
+      (4, one cpu sb image st.regs st.mem 3 start dest (as_bytes (mov32 n)) (store ++ (exit ++ tail))
+          (x86_mov_imm32 Gpr.rax (n # 32)) post r1 st.mem [] low (mov32_decode n) omega fetch
+          (separated start dest away omega omega) (omega only room) rip
+          (λ P done. writes32 (n # 32) sb image cpu st.regs (advance sb (start + 5) st.regs) st.mem P
+             (rw value done))
+          (one cpu sb image r1 st.mem 2 (start + 5) dest store (exit ++ tail) (rax_store Gpr.rbx (48 # 64))
+            post r2 changed writes low decoded omega at_store
+            (separated (start + 5) dest away omega omega) (omega only room) refl
+            (λ P. save_disp sb image cpu r1 r2 st.mem P slot v Gpr.rbx (48 # 64)
+              valid user addr (omega only aligned) (omega only lo) (omega only (gap, hi)) (unfold get set in refl))
+            (finish cpu sb image r2 changed (start + 5 + 7) a dest tail (traced writes post)
+              valid low user (omega only room) at_exit refl
+              (separated (start + 5 + 7) dest away omega omega)
+              (separated (start + 5 + 7 + 2) dest away omega omega)
+              align (omega only (lo, gap)) hi (unfold get set in sp) ret canonical
+              λ final back still regs memory.
+                let kept = regs ∙ ap (λ g. set g Gpr.rsp (Bits.ofNat 64 (a + 8)))
+                  (overwrite st.regs.gpr v ∙ ap (λ s. set s.regs.gpr Gpr.rax (0 # 64)) same) in
+                let stored = memory ∙ ap (λ s. written s.mem slot v) same in
+                let observed = ap (λ m. read_u64_mem m slot) memory ∙ readback st.mem slot v in
+                (access, (back, still, kept, stored, observed, ap (λ x. decode_trap_code (toNat x)) observed ∙ tag)))))
+
+-- Propagation is a genuine two-instruction path and writes no memory.
+pub propagate : (image : List Byte) (start : Nat) (sb : SandboxRegions) (entry : X86MachineState)
+    (a : Nat) (dest : U64) (tail : List Byte) →
+    start + 3 ≤ List.length image → List.drop start image ≡ exit ++ tail →
+    TrapReturn image start 3 sb entry a dest Pad.AbortPropagate
+propagate image start sb entry a dest tail room fetch =
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip, aligned, lo, gap, align, hi, sp, link, canonical, away).
+      let low : sb.code_base + List.length image < 2 ^ 47 = omega only (valid.code_canonical, fits) in
+      let access = contained sb a 8 (omega only (lo, gap)) hi in
+      (2, finish cpu sb image st.regs st.mem start a dest tail
+        (λ out trace. AllAccessesContained sb trace × after entry a dest
+          (read_u64_mem entry.mem (at_ctx entry + 48)) (decode_trap_code (toNat (read_u64_mem entry.mem (at_ctx entry + 48)))) entry.mem out)
+        valid low usr room fetch rip
+        (apart sb start 3 start dest away omega omega)
+        (apart sb start 3 (start + 2) dest away omega omega)
+        align (omega only (lo, gap)) hi sp link canonical
+        λ final back still regs memory.
+          let kept = regs ∙ ap (λ s. set (set s.regs.gpr Gpr.rax (0 # 64)) Gpr.rsp (Bits.ofNat 64 (a + 8))) same in
+          let restored = memory ∙ ap (λ s. s.mem) same in
+          let prior = ap (λ m. read_u64_mem m (at_ctx entry + 48)) restored in
+          (access, (back, still, kept, restored, prior, ap (λ x. decode_trap_code (toNat x)) prior)))

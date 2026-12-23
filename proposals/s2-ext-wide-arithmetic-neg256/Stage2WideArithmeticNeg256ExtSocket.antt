@@ -1,0 +1,136 @@
+from X86.Init use Nat, addNat, modNat, refl, subNat,
+    if◌then◌else◌, ◌%◌, ◌+◌, ◌-◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Stage-2 wide-arithmetic 256-bit negation: the two's
+-- complement of a four-limb integer, chaining the wide
+-- add/sub carry across the 128-bit seam twice. Each limb is
+-- complemented against 2^64 - 1 and one is added at the low
+-- limb; that addition carries into limb k exactly when every
+-- lower limb is zero. Zero therefore negates to zero, one
+-- negates to all-ones in every limb, and the all-ones value
+-- (minus one) negates to one. Nat inputs are the unsigned
+-- magnitudes of the limbs and every result limb is reduced
+-- modulo 2^64. The width_valid_for conjunct pins the i64
+-- limb width. Carried wide-arithmetic sockets add and
+-- subtract four limbs and negate three; none negates four.
+
+pub neg256_0_of : Nat → Nat → Nat → Nat → Nat
+neg256_0_of a0 a1 a2 a3 =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then (18446744073709551615 - a0 + 1) % 18446744073709551616
+    else 0
+
+pub neg256_1_of : Nat → Nat → Nat → Nat → Nat
+neg256_1_of a0 a1 a2 a3 =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then (18446744073709551615 - a1
+          + (if a0 ≤ᵇ 0 then 1 else 0)) % 18446744073709551616
+    else 0
+
+pub neg256_2_of : Nat → Nat → Nat → Nat → Nat
+neg256_2_of a0 a1 a2 a3 =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then (18446744073709551615 - a2
+          + (if a0 ≤ᵇ 0 then
+               if a1 ≤ᵇ 0 then 1 else 0
+             else 0)) % 18446744073709551616
+    else 0
+
+pub neg256_3_of : Nat → Nat → Nat → Nat → Nat
+neg256_3_of a0 a1 a2 a3 =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then (18446744073709551615 - a3
+          + (if a0 ≤ᵇ 0 then
+               if a1 ≤ᵇ 0 then
+                 if a2 ≤ᵇ 0 then 1 else 0
+               else 0
+             else 0)) % 18446744073709551616
+    else 0
+
+pub record Stage2WideArithmeticNeg256ExtSocket : Type 0 where
+  pub neg_0 : Nat → Nat → Nat → Nat → Nat
+  pub neg_1 : Nat → Nat → Nat → Nat → Nat
+  pub neg_2 : Nat → Nat → Nat → Nat → Nat
+  pub neg_3 : Nat → Nat → Nat → Nat → Nat
+  pub exact_neg_0 : (a0 : Nat) →
+    neg_0 a0 0 0 0 ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then (18446744073709551615 - a0 + 1) % 18446744073709551616
+       else 0)
+  pub exact_neg_1 : (a0 a1 : Nat) →
+    neg_1 a0 a1 0 0 ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then (18446744073709551615 - a1
+             + (if a0 ≤ᵇ 0 then 1 else 0)) % 18446744073709551616
+       else 0)
+  pub exact_neg_2 : (a0 a1 a2 : Nat) →
+    neg_2 a0 a1 a2 0 ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then (18446744073709551615 - a2
+             + (if a0 ≤ᵇ 0 then
+                  if a1 ≤ᵇ 0 then 1 else 0
+                else 0)) % 18446744073709551616
+       else 0)
+  pub exact_neg_3 : (a0 a1 a2 a3 : Nat) →
+    neg_3 a0 a1 a2 a3 ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then (18446744073709551615 - a3
+             + (if a0 ≤ᵇ 0 then
+                  if a1 ≤ᵇ 0 then
+                    if a2 ≤ᵇ 0 then 1 else 0
+                  else 0
+                else 0)) % 18446744073709551616
+       else 0)
+
+pub socket_witness : Stage2WideArithmeticNeg256ExtSocket
+unfolding neg256_0_of neg256_1_of neg256_2_of neg256_3_of
+socket_witness = record {
+  neg_0 = neg256_0_of;
+  neg_1 = neg256_1_of;
+  neg_2 = neg256_2_of;
+  neg_3 = neg256_3_of;
+  exact_neg_0 = λ a0. refl;
+  exact_neg_1 = λ a0 a1. refl;
+  exact_neg_2 = λ a0 a1 a2. refl;
+  exact_neg_3 = λ a0 a1 a2 a3. refl
+}
+
+-- One negates to all-ones in every limb.
+pub neg256_one : (neg256_0_of 1 0 0 0 ≡ 18446744073709551615)
+    × (neg256_1_of 1 0 0 0 ≡ 18446744073709551615)
+    × (neg256_2_of 1 0 0 0 ≡ 18446744073709551615)
+    × (neg256_3_of 1 0 0 0 ≡ 18446744073709551615)
+unfolding neg256_0_of neg256_1_of neg256_2_of neg256_3_of
+  width_valid_for
+neg256_one = (refl, refl, refl, refl)
+
+-- Zero negates to zero: the added one carries through all
+-- four complemented limbs and wraps away.
+pub neg256_zero : (neg256_0_of 0 0 0 0 ≡ 0)
+    × (neg256_1_of 0 0 0 0 ≡ 0)
+    × (neg256_2_of 0 0 0 0 ≡ 0)
+    × (neg256_3_of 0 0 0 0 ≡ 0)
+unfolding neg256_0_of neg256_1_of neg256_2_of neg256_3_of
+  width_valid_for
+neg256_zero = (refl, refl, refl, refl)
+
+-- Minus one (all limbs all-ones) negates to one.
+pub neg256_minus_one :
+    (neg256_0_of 18446744073709551615 18446744073709551615 18446744073709551615 18446744073709551615 ≡ 1)
+    × (neg256_1_of 18446744073709551615 18446744073709551615 18446744073709551615 18446744073709551615 ≡ 0)
+    × (neg256_3_of 18446744073709551615 18446744073709551615 18446744073709551615 18446744073709551615 ≡ 0)
+unfolding neg256_0_of neg256_1_of neg256_3_of width_valid_for
+neg256_minus_one = (refl, refl, refl)
+
+-- A zero low pair borrows through the 128-bit seam: the
+-- value 2^128 negates to 2^256 - 2^128.
+pub neg256_seam : (neg256_0_of 0 0 1 0 ≡ 0)
+    × (neg256_1_of 0 0 1 0 ≡ 0)
+    × (neg256_2_of 0 0 1 0 ≡ 18446744073709551615)
+    × (neg256_3_of 0 0 1 0 ≡ 18446744073709551615)
+unfolding neg256_0_of neg256_1_of neg256_2_of neg256_3_of
+  width_valid_for
+neg256_seam = (refl, refl, refl, refl)

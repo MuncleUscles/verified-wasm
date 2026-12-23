@@ -1,0 +1,246 @@
+-- Witnesses for every projection in the public contract and the
+-- concrete TypedInstrs theorem with no remaining projection premises.
+from RattleGenerated.Prelude use ThisTarget
+mod FunctionView {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, zero, suc
+from Rattle.verified_wasm_core.types use
+    block_type-ValContext as Context, block_type-Leaf as Leaf, block_type-WasmInstr as Token,
+    typecheck-PolyStack as Stack, typecheck-WasmInstr as Plain, types-ValType as LiveType,
+    types-FuncTypeDef as Signature
+from Rattle.verified_wasm_core.crate.proofs.TypeViews {𝓁} use vector_view, entry_view
+from Rattle.verified_wasm_core.specs.Typecheck use
+    IsAluLocalInstr, IsMemInstr, MatchesSpecStepSig, Represents, SameTypes, Steps
+from Rattle.verified_wasm_core.specs.LabelArity use MatchesSpecLabelLookup
+from Rattle.verified_wasm_core.specs.FunctionBody use BodyContext, LeafView, SoundFunction, TokenView
+from VerifiedWasmLemmas.CallTyping use check_call_some, check_br_if_some
+from VerifiedWasmLemmas.FuncSignatureResolution use resolve_func_sigs_from_indices, resolve_type_indices
+from VerifiedWasmSpec.Syntax use BlockType, FuncBody, FuncType, Instr, InstrSeq, MemType, ValType, WasmModule
+from VerifiedWasmSpec.Validation use
+    StackState, TypedInstrs, ValCtx, check_instr, check_seq, empty_stack, finish_frame, poly_stack, pop_list, pop_one, push_list,
+    all_globals, all_mems, all_tables, collect_module_refs, module_val_ctx, resolve_block_type, resolve_func_sigs, step_sig, validate_func
+from X86.Init use Bool, List, Option, false, none, some, true, [], ◌++◌, ◌∷◌
+use X86.Std.List
+from native.List use get_elem?
+from std.Bool use cond
+from std.List use foldr, map, map-append, reverse, reverse-append
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub tyrow : List LiveType → List ValType
+tyrow = map vector_view
+
+abbrev pub fn_at : List Signature → ℕ → FuncType
+fn_at types idx = elim (get_elem? types idx) [
+    | none ↦ record { params = []; results = [] }
+    | some ft ↦ entry_view ft
+  ]
+
+abbrev pub context_for : Context → List (List LiveType) → ValCtx
+context_for env rows = record {
+    types = map entry_view env.types.now; funcs = map (fn_at env.types.now) env.indices.now;
+    mems = cond env.plain.now.has_mem [ record { limits = record { min = 0; max = none } } ] [];
+    tables = []; globals = []; elems = []; datas = 0; refs = []; locals = tyrow env.plain.now.locals;
+    labels = reverse (map tyrow rows); return_ty = some (tyrow env.returns.now);
+  }
+
+-- Reuse the two upstream opcode definitions by solving their defining
+-- equations separately at each input. Neither lookup needs a witness
+-- of validity of the opcode or its operands.
+pub alu_at : (p : Plain) → (i : Option Instr) × IsAluLocalInstr p.op i
+alu_at p = (_, refl)
+pub mem_at : (p : Plain) → (i : Option Instr) × IsMemInstr p.op p.align p.float i
+mem_at p = (_, refl)
+
+pub leaves : (emit : Leaf → Option Instr) × LeafView (λ p. (alu_at p).0) (λ p. (mem_at p).0) emit
+leaves = (_, ((λ p. (alu_at p).1), (λ p. (mem_at p).1), refl))
+
+pub tokens : (project : Token → List InstrSeq → List InstrSeq) × TokenView leaves.0 project
+tokens = (_, refl)
+
+abbrev pub to_spec_ctx : Context → ValCtx
+to_spec_ctx env = context_for env [ env.returns.now ]
+
+abbrev pub to_spec_seq : List Token → InstrSeq
+to_spec_seq body = elim (foldr (λ f x. f x) [ InstrSeq.snil ] (map tokens.0 body)) [
+  | [] ↦ InstrSeq.snil
+  | code ∷ rest ↦ code
+]
+
+pub body_sound : (env : Context) (body : List Token) (ret : List LiveType) (accepted : Bool) →
+    SoundFunction env body ret accepted → accepted ≡ true →
+    TypedInstrs (to_spec_ctx env) (to_spec_seq body) [] (tyrow ret)
+unfolding SameTypes
+body_sound env body ret accepted rule yes_bit =
+    let observed : (Bool → ValCtx × Bool) = λ b. (to_spec_ctx env, b) in
+    rule (to_spec_ctx env) (tyrow ret) (λ p. (alu_at p).0) (λ p. (mem_at p).0)
+      leaves.0 tokens.0 (ap observed (count env.plain.now.has_mem)) refl leaves.1 tokens.1 yes_bit
+  where
+    mems : Bool → List MemType
+    mems b = cond b [ record { limits = record { min = 0; max = none } } ] []
+    count : (b : Bool) →
+      List.isEmpty (mems b) ≡ cond b false true
+    count true = refl
+    count false = refl
+
+pub exposed : (env : Context) (rows : List (List LiveType)) (C : ValCtx) →
+    BodyContext env rows C →
+    C ≡ record C {
+      types = map entry_view env.types.now; funcs = map (fn_at env.types.now) env.indices.now;
+      locals = tyrow env.plain.now.locals; labels = reverse (map tyrow rows);
+      return_ty = some (tyrow env.returns.now);
+    }
+exposed env rows C ctx = ap (λ (p : ValCtx × Bool). p.0) ctx
+
+pub inside : (env : Context) (rows : List (List LiveType)) (row : List LiveType) (C : ValCtx) →
+    BodyContext env rows C →
+    BodyContext env (rows ++ [ row ]) (record C { labels = tyrow row ∷ C.labels })
+inside env rows row C ctx =
+    let new = ap reverse (map-append tyrow rows [ row ]) ∙ reverse-append (map tyrow rows) [ tyrow row ] in
+    let push : (ValCtx × Bool → ValCtx × Bool) =
+          λ p. (record p.0 { labels = tyrow row ∷ p.0.labels }, p.1) in
+    rw new (ap push ctx)
+
+pub memory : (env : Context) (rows : List (List LiveType)) (C : ValCtx) →
+    BodyContext env rows C → List.isEmpty C.mems ≡ cond env.plain.now.has_mem false true
+memory env rows C ctx = ap (λ (p : ValCtx × Bool). p.1) ctx
+
+fn_index : (types : List Signature) (indices : List ℕ) (i ty : ℕ) →
+    get_elem? indices i ≡ some ty → List.get? (map (fn_at types) indices) i ≡ some (fn_at types ty)
+unfolding List.get?
+fn_index _ [] _ _ found = absurd (cc only found)
+fn_index types (idx ∷ _) zero ty found = ap (λ x. some (fn_at types x)) (cc only found)
+fn_index types (_ ∷ xs) (suc i) ty found = fn_index types xs i ty found
+
+pub direct_call : (env : Context) (rows : List (List LiveType)) (C : ValCtx) (i ty : ℕ)
+    (sig : Signature) (s t : StackState) (old new : Stack) (accepted : Bool) →
+    BodyContext env rows C → Represents old s → Represents new t →
+    get_elem? env.indices.now i ≡ some ty → get_elem? env.types.now ty ≡ some sig →
+    MatchesSpecStepSig old sig.params sig.results new accepted → accepted ≡ true →
+    check_instr C (Instr.call i) s ≡ some t
+unfolding MatchesSpecStepSig Steps SameTypes
+direct_call env rows C i ty sig s t old new accepted ctx b a num lookup checked good =
+    let index : List.get? C.funcs i ≡ some (entry_view sig) =
+          rw (exposed env rows C ctx) (fn_index env.types.now env.indices.now i ty num ∙
+            ap (λ o. some (elim o [ none ↦ record { params = []; results = [] } | some ft ↦ entry_view ft ])) lookup) in
+    check_call_some C i (entry_view sig) s index ∙
+      checked s t (tyrow sig.params) (tyrow sig.results) b a refl refl ∙
+      ap (λ r. cond r (some t) none) good
+
+pub conditional_jump : (env : Context) (rows : List (List LiveType)) (C : ValCtx) (d : ℕ)
+    (row : List LiveType) (s mid t : StackState) →
+    BodyContext env rows C → pop_one ValType.i32 s ≡ some mid →
+    MatchesSpecLabelLookup rows d (some row) → step_sig (tyrow row) (tyrow row) mid ≡ some t →
+    check_instr C (Instr.br_if d) s ≡ some t
+conditional_jump env rows C d row s mid t ctx test lookup step =
+    check_br_if_some C d (tyrow row) s mid test (rw (exposed env rows C ctx) lookup) ∙ step
+
+pub pop_row : (ins : List ValType) (s t : StackState) → step_sig ins [] s ≡ some t →
+    pop_list (reverse ins) s ≡ some t
+unfolding step_sig push_list
+pop_row ins s t check = identify (pop_list (reverse ins) s) check
+  where
+    identify : (o : Option StackState) →
+      elim o [ none ↦ none | some k ↦ some k ] ≡ some t → o ≡ some t
+    identify none found = found
+    identify (some _) found = found
+
+pub jump : (env : Context) (rows : List (List LiveType)) (C : ValCtx) (d : ℕ)
+    (row : List LiveType) (s t : StackState) →
+    BodyContext env rows C → MatchesSpecLabelLookup rows d (some row) → step_sig (tyrow row) [] s ≡ some t →
+    check_instr C (Instr.br d) s ≡ some poly_stack
+unfolding check_instr
+jump env rows C d row s t ctx lookup step =
+    let found : List.get? C.labels d ≡ some (tyrow row) = rw (exposed env rows C ctx) lookup in
+    rw (found, pop_row (tyrow row) s t step) refl
+
+pub exiting : (env : Context) (rows : List (List LiveType)) (C : ValCtx) (s t : StackState) →
+    BodyContext env rows C → step_sig (tyrow env.returns.now) [] s ≡ some t →
+    check_instr C Instr.return_instr s ≡ some poly_stack
+unfolding check_instr
+exiting env rows C s t ctx step = rw (exposed env rows C ctx, pop_row (tyrow env.returns.now) s t step) refl
+
+pub finish : (row : List ValType) (s t : StackState) → step_sig row [] s ≡ some t →
+    t.stack ≡ [] → finish_frame row s ≡ true
+unfolding finish_frame
+finish row s t step clean = rw (pop_row row s t step, clean) refl
+
+-- Connect the exact live type and function tables to the frozen
+-- module-wide signature resolution. A bad type index cannot contribute
+-- any synthetic signature to the resolved vector.
+selected : (types : List Signature) (index : ℕ) (ft : FuncType) →
+    List.get? (map entry_view types) index ≡ some ft → ft ≡ fn_at types index
+unfolding List.get?
+selected [] _ _ found = absurd (cc only found)
+selected (_ ∷ _) zero ft found = cc only found
+selected (_ ∷ types) (suc i) ft found = selected types i ft found
+
+parts : (ft : Option FuncType) (rest : Option (List FuncType)) (out : List FuncType) →
+    (elim ft [
+        | none ↦ none
+        | some f ↦ elim rest [ none ↦ none | some fs ↦ some (f ∷ fs) ]
+    ]) ≡ some out →
+    (f : FuncType) × (fs : List FuncType) × (ft ≡ some f) × (rest ≡ some fs) × (out ≡ f ∷ fs)
+parts none _ _ bad = absurd (cc only bad)
+parts (some _) none _ bad = absurd (cc only bad)
+parts (some f) (some fs) out ok = (f, fs, refl, refl, cc only ok)
+
+aligned : (types : List Signature) (indices : List ℕ) (sigs : List FuncType) →
+    resolve_type_indices (map entry_view types) indices ≡ some sigs →
+    sigs ≡ map (fn_at types) indices
+unfolding resolve_type_indices
+aligned types [] sigs resolved = cc only resolved
+aligned types (i ∷ rest) sigs resolved =
+    let (ft, more, head, tail, same) = parts (List.get? (map entry_view types) i)
+          (resolve_type_indices (map entry_view types) rest) sigs resolved in
+    same ∙ ap (λ f. f ∷ more) (selected types i ft head) ∙
+      ap (λ fs. fn_at types i ∷ fs) (aligned types rest more tail)
+
+pub signatures : (env : Context) (m : WasmModule) (sigs : List FuncType) →
+    m.types ≡ map entry_view env.types.now →
+    List.map (λ (f : FuncBody). f.type_idx) m.funcs ≡ env.indices.now →
+    resolve_func_sigs m.types m.funcs ≡ some sigs →
+    sigs ≡ map (fn_at env.types.now) env.indices.now
+signatures env m sigs types indices ready =
+    let same = resolve_func_sigs_from_indices m.types m.funcs ∙ ap (resolve_type_indices m.types) indices in
+    aligned env.types.now env.indices.now sigs (rw types at (sym same ∙ ready))
+
+frame_valid : (C : ValCtx) (code : InstrSeq) (out : List ValType) →
+    TypedInstrs C code [] out →
+    (elim (check_seq C code empty_stack) [ none ↦ false | some s ↦ finish_frame out s ]) ≡ true
+unfolding push_list
+frame_valid C code out typed = go (check_seq C code empty_stack) typed
+  where
+    go : (r : Option StackState) → (elim r [ none ↦ ⊥ | some s ↦ finish_frame out s ≡ true ]) →
+        (elim r [ none ↦ false | some s ↦ finish_frame out s ]) ≡ true
+    go none bad = absurd bad
+    go (some s) ok = ok
+
+-- Function validation uses the declared results and the function label
+-- in the same context. No premise asserts typing, successful execution,
+-- or equivalence of the two checkers. Only the decoder views, resolution
+-- and the success of the checked Rattle function are needed.
+pub validates_function :
+    (env : Context) (body : List Token) (accepted : Bool)
+    (m : WasmModule) (sigs : List FuncType) (f : FuncBody) (ft : FuncType) →
+    SoundFunction env body env.returns.now accepted → accepted ≡ true →
+    m.types ≡ map entry_view env.types.now →
+    List.map (λ (g : FuncBody). g.type_idx) m.funcs ≡ env.indices.now →
+    resolve_func_sigs m.types m.funcs ≡ some sigs →
+    List.get? m.types f.type_idx ≡ some ft →
+    ft.params ++ f.locals ≡ tyrow env.plain.now.locals →
+    ft.results ≡ tyrow env.returns.now →
+    List.isEmpty (all_mems m) ≡ cond env.plain.now.has_mem false true →
+    f.body ≡ to_spec_seq body →
+    validate_func m sigs f ≡ true
+unfolding validate_func module_val_ctx SameTypes all_tables all_mems all_globals collect_module_refs
+validates_function env body accepted m sigs f ft rule ok types indices ready found locals results mem code =
+    let C : ValCtx = record (module_val_ctx m sigs) {
+          locals = ft.params ++ f.locals; labels = [ ft.results ]; return_ty = some ft.results;
+        } in
+    let sig_ok = signatures env m sigs types indices ready in
+    let view : BodyContext env [ env.returns.now ] C =
+          rw (types, sig_ok, locals, results, mem) refl in
+    let typed : TypedInstrs C (to_spec_seq body) [] ft.results =
+          rule C ft.results (λ p. (alu_at p).0) (λ p. (mem_at p).0) leaves.0 tokens.0
+            view results leaves.1 tokens.1 ok in
+    rw (found, code) (frame_valid C (to_spec_seq body) ft.results typed)

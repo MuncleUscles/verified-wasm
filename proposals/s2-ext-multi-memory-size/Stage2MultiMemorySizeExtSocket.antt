@@ -1,120 +1,252 @@
--- Multi-memory memory.size: with several memories declared,
--- memory.size x reports the current page count of the memory
--- named by the explicit index x, and no other memory's size
--- enters the result. The page counts are modelled as a list
--- in declaration order; size_at resolves the index exactly
--- (List.get?), so an index naming no declared memory has no
--- size result, the first memory's size is the head count, and
--- appending further memories never changes an already
--- declared memory's reported size. The s2-ext-multi-memory-
--- grow socket fixes the per-index run-time grow result and
--- the s1 multi-memory sockets module validation and typing;
--- none fixes the per-index size report itself.
-from X86.Init use List, Nat, Option, [], addNat, none, refl, some, true,
-    if◌then◌else◌, ◌+◌, ◌∷◌, ◌++◌, ◌≡◌
+-- Multi-memory indexed `memory.size`: `memory.size $m` reports
+-- the page count of the explicitly indexed memory in a module
+-- with several memories (Core 2.0 size only ever reports the
+-- one memory). The judgment is over the module's list of
+-- memories: an unknown index traps `InvalidModule`, and a known
+-- index reports exactly that memory's byte length divided by
+-- the 65536-byte page, so no byte is lost or invented
+-- (size * 65536 ≤ length < (size + 1) * 65536). The reference
+-- probes the indexed memory through the frozen
+-- `mem_load_bytes` (a zero-width load at offset 0, which always
+-- succeeds) before reporting its length in pages, anchoring the
+-- equation in the frozen semantics; the witness resolves the
+-- index by walking the memory list and divides directly. The
+-- extra theorems pin every inhabitant: unknown-index trapping,
+-- the exact page-count bounds, the frame law (replacing another
+-- memory never changes this memory's reported size), readback
+-- after replacing the indexed memory, and concrete sizes.
+-- Carried multi-memory sockets state isolation, copy, fill,
+-- grow, init-fill, load/store and typing; none states the
+-- indexed size judgment.
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, effective_addr, mem_load_bytes, zero_bytes
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Std.BitVec
 use X86.Std.List
-from VerifiedWasmSpec.Syntax use MemWidth, ValType
-from VerifiedWasmSpec.Validation use width_valid_for
-from VerifiedWasmSpec.Semantics use mem_byte_width
+from X86.Init use
+    List, Nat, Option, [], addNat, divNat, mulNat, none, refl,
+    some, suc, zero, ◌#◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+from std.Path use ap, sym, ◌∙◌
 
--- The width_valid_for conjunct pins the i32 result width
--- memory.size pushes on a memory32 memory: a 32-bit access
--- width (mem_byte_width MemWidth.w32 = 4) is valid for
--- ValType.i32.
-pub size_at_of : List Nat → Nat → Option Nat
-size_at_of pages idx =
-    if width_valid_for ValType.i32 MemWidth.w32
-    then List.get? pages idx
-    else none
+-- Resolve a memory index in the module's memory list.
+unfoldable pub mms_read_mem : List (List Byte) → Nat
+    → Option (List Byte)
+mms_read_mem = elim [
+  | [] ↦ λ i. none
+  | m ∷ (ms → recRead) ↦ elim [
+      zero ↦ some m | suc i ↦ recRead i ]
+  ]
+
+-- Replace the memory at an index, leaving the rest of the list
+-- untouched; an out-of-range index changes nothing.
+unfoldable pub mms_update_mem : List (List Byte) → Nat
+    → List Byte → List (List Byte)
+mms_update_mem = elim [
+  | [] ↦ λ i v. []
+  | m ∷ (ms → recUpdate) ↦ elim [
+      | zero ↦ λ v. v ∷ ms
+      | suc i ↦ λ v. m ∷ recUpdate i v
+    ]
+  ]
+
+-- Frame law for resolution: updating one index never changes
+-- what another index reads, with no validity assumption on
+-- either index.
+pub mms_read_other :
+    (ms : List (List Byte)) (i j : Nat) (v : List Byte)
+    → (i ≡ j → Prim.⊥)
+    → mms_read_mem (mms_update_mem ms i v) j
+      ≡ mms_read_mem ms j
+unfolding mms_read_mem mms_update_mem
+mms_read_other [] _ _ _ _ = cc
+mms_read_other (_ ∷ _) zero zero _ ne = absurd (ne omega)
+mms_read_other (_ ∷ _) zero (suc _) _ _ = cc
+mms_read_other (_ ∷ _) (suc _) zero _ _ = cc
+mms_read_other (_ ∷ ms) (suc i) (suc j) v ne =
+    mms_read_other ms i j v (λ eq. ne (ap suc eq))
+
+-- Readback: updating an in-range index makes exactly the new
+-- memory readable there.
+pub mms_read_same :
+    (ms : List (List Byte)) (i : Nat) (v : List Byte)
+    → i < List.length ms
+    → mms_read_mem (mms_update_mem ms i v) i ≡ some v
+unfolding mms_read_mem mms_update_mem List.length
+mms_read_same [] _ _ h = absurd (omega only h)
+mms_read_same (_ ∷ _) zero _ _ = cc
+mms_read_same (_ ∷ ms) (suc i) v h =
+    mms_read_same ms i v (omega only h)
 
 pub record Stage2MultiMemorySizeExtSocket : Type 0 where
-  pub size_at : List Nat → Nat → Option Nat
-  pub exact_size_at : (pages : List Nat) → (idx : Nat) →
-      size_at pages idx ≡
-        (if width_valid_for ValType.i32 MemWidth.w32
-         then List.get? pages idx
-         else none)
+  pub size_mem : List (List Byte) → Nat → Result Nat
+  pub exact_size :
+    (ms : List (List Byte)) (idx : Nat)
+    → size_mem ms idx
+      ≡ (elim (mms_read_mem ms idx) [
+          | none ↦ Result.trap Trap.InvalidModule
+          | some mem ↦
+              elim (mem_load_bytes mem (0 # 32)
+                      (record { align = 0; offset = 0 }) 0) [
+                | Result.ok _ ↦
+                    Result.ok (List.length mem / 65536)
+                | Result.trap err ↦ Result.trap err
+              ]
+        ])
+
+-- The witness resolves the index and reports the page count
+-- directly; the reference reaches the same value through the
+-- frozen zero-width load probe, which always succeeds.
+abbrev mms_witness_size : List (List Byte) → Nat → Result Nat
+mms_witness_size ms idx =
+    elim (mms_read_mem ms idx) [
+      | none ↦ Result.trap Trap.InvalidModule
+      | some mem ↦ Result.ok (List.length mem / 65536)
+    ]
+
+mms_witness_correct :
+    (ms : List (List Byte)) (idx : Nat)
+    → mms_witness_size ms idx
+      ≡ (elim (mms_read_mem ms idx) [
+          | none ↦ Result.trap Trap.InvalidModule
+          | some mem ↦
+              elim (mem_load_bytes mem (0 # 32)
+                      (record { align = 0; offset = 0 }) 0) [
+                | Result.ok _ ↦
+                    Result.ok (List.length mem / 65536)
+                | Result.trap err ↦ Result.trap err
+              ]
+        ])
+unfolding mem_load_bytes effective_addr BitVec.toNat BitVec.ofNat
+mms_witness_correct ms idx = grind_qf (mms_read_mem ms idx)
+
+-- The frozen zero-fill has exactly the requested length.
+pub mms_length_zero_bytes :
+    (n : Nat) → List.length (zero_bytes n) ≡ n
+unfolding zero_bytes
+mms_length_zero_bytes zero = cc
+mms_length_zero_bytes (suc k) =
+    ap suc (mms_length_zero_bytes k)
 
 pub socket_witness : Stage2MultiMemorySizeExtSocket
-unfolding size_at_of
 socket_witness = record {
-  size_at = size_at_of;
-  exact_size_at = λ pages idx. refl
+    size_mem = mms_witness_size;
+    exact_size = mms_witness_correct
 }
 
--- The i32 result width itself: four bytes, valid for i32.
-pub size_result_width :
-    (mem_byte_width MemWidth.w32 ≡ 4)
-    × (width_valid_for ValType.i32 MemWidth.w32 ≡ true)
-unfolding mem_byte_width width_valid_for
-size_result_width = (refl, refl)
+-- Every inhabitant agrees with the direct index resolution.
+pub mms_size_witness_form :
+    (s : Stage2MultiMemorySizeExtSocket)
+    (ms : List (List Byte)) (idx : Nat)
+    → s.size_mem ms idx
+      ≡ (elim (mms_read_mem ms idx) [
+          | none ↦ Result.trap Trap.InvalidModule
+          | some mem ↦ Result.ok (List.length mem / 65536)
+        ])
+mms_size_witness_form s ms idx =
+    s.exact_size ms idx
+      ∙ ap (λ p. p) (sym (mms_witness_correct ms idx))
 
--- The first memory's size is the head page count, whatever
--- follows it.
-pub size_first : (s : Stage2MultiMemorySizeExtSocket)
-    (n : Nat) (rest : List Nat) →
-    s.size_at (n ∷ rest) 0 ≡ some n
-unfolding width_valid_for
-size_first s n rest = s.exact_size_at (n ∷ rest) 0
+-- Unknown memory index: size traps InvalidModule before any
+-- page-count question arises, for every inhabitant.
+pub mms_size_unknown :
+    (s : Stage2MultiMemorySizeExtSocket)
+    (ms : List (List Byte)) (idx : Nat)
+    → mms_read_mem ms idx ≡ none
+    → s.size_mem ms idx ≡ Result.trap Trap.InvalidModule
+mms_size_unknown s ms idx h =
+    mms_size_witness_form s ms idx ∙ rw h cc
 
--- The second memory reports its own count, not the first's.
-pub size_second : (s : Stage2MultiMemorySizeExtSocket)
-    (a b : Nat) (rest : List Nat) →
-    s.size_at (a ∷ b ∷ rest) 1 ≡ some b
-unfolding width_valid_for
-size_second s a b rest = s.exact_size_at (a ∷ b ∷ rest) 1
+-- Known index: the reported size is exactly the indexed
+-- memory's page count, for every inhabitant.
+pub mms_size_known :
+    (s : Stage2MultiMemorySizeExtSocket)
+    (ms : List (List Byte)) (idx : Nat) (mem : List Byte)
+    → mms_read_mem ms idx ≡ some mem
+    → s.size_mem ms idx
+      ≡ Result.ok (List.length mem / 65536)
+mms_size_known s ms idx mem h =
+    mms_size_witness_form s ms idx ∙ rw h cc
 
-pub size_third : (s : Stage2MultiMemorySizeExtSocket)
-    (a b c : Nat) (rest : List Nat) →
-    s.size_at (a ∷ b ∷ c ∷ rest) 2 ≡ some c
-unfolding width_valid_for
-size_third s a b c rest = s.exact_size_at (a ∷ b ∷ c ∷ rest) 2
+-- Exact page-count bounds: the reported size accounts for
+-- every whole page of the indexed memory and no partial page.
+pub mms_size_bounds :
+    (s : Stage2MultiMemorySizeExtSocket)
+    (ms : List (List Byte)) (idx : Nat) (mem : List Byte)
+    → mms_read_mem ms idx ≡ some mem
+    → (s.size_mem ms idx
+        ≡ Result.ok (List.length mem / 65536))
+      × ((List.length mem / 65536) * 65536
+          ≤ List.length mem)
+      × (List.length mem
+          < (List.length mem / 65536 + 1) * 65536)
+mms_size_bounds s ms idx mem h =
+    (mms_size_known s ms idx mem h, omega, omega)
 
--- Face theorems on the three-memory module of the wast
--- oracle: sizes 1, 2 and 3 pages at indices 0, 1 and 2, and
--- no size at index 3.
-pub size_faces :
-    (size_at_of [ 1, 2, 3 ] 0 ≡ some 1)
-    × (size_at_of [ 1, 2, 3 ] 1 ≡ some 2)
-    × (size_at_of [ 1, 2, 3 ] 2 ≡ some 3)
-    × (size_at_of [ 1, 2, 3 ] 3 ≡ none)
-unfolding size_at_of width_valid_for
-size_faces = (refl, refl, refl, refl)
+-- Frame law: replacing a different memory never changes the
+-- reported size of the indexed memory, with no validity
+-- assumption on either index.
+pub mms_size_other :
+    (s : Stage2MultiMemorySizeExtSocket)
+    (ms : List (List Byte)) (i j : Nat) (v : List Byte)
+    → (i ≡ j → Prim.⊥)
+    → s.size_mem (mms_update_mem ms i v) j
+      ≡ s.size_mem ms j
+mms_size_other s ms i j v ne =
+    mms_size_witness_form s (mms_update_mem ms i v) j
+      ∙ rw (mms_read_other ms i j v ne)
+          (sym (mms_size_witness_form s ms j))
 
--- With no memories declared there is no size to report.
-pub size_no_memories : (s : Stage2MultiMemorySizeExtSocket)
-    (idx : Nat) →
-    s.size_at [] idx ≡ none
-unfolding width_valid_for
-size_no_memories s idx = s.exact_size_at [] idx
+-- Readback: replacing the indexed memory makes its new page
+-- count the reported size.
+pub mms_size_same :
+    (s : Stage2MultiMemorySizeExtSocket)
+    (ms : List (List Byte)) (i : Nat) (v : List Byte)
+    → i < List.length ms
+    → s.size_mem (mms_update_mem ms i v) i
+      ≡ Result.ok (List.length v / 65536)
+mms_size_same s ms i v h =
+    mms_size_known s (mms_update_mem ms i v) i v
+      (mms_read_same ms i v h)
 
--- Growing the second memory changes only its own reported
--- size: the first and third memories keep theirs. Stated on
--- the concrete three-memory shape with a symbolic delta.
-pub size_grow_frame : (delta : Nat) →
-    (size_at_of [ 1, 2 + delta, 3 ] 0 ≡ some 1)
-    × (size_at_of [ 1, 2 + delta, 3 ] 1 ≡ some (2 + delta))
-    × (size_at_of [ 1, 2 + delta, 3 ] 2 ≡ some 3)
-unfolding size_at_of width_valid_for
-size_grow_frame delta = (refl, refl, refl)
+-- Concrete sizes: a one-page first memory and a two-page
+-- second memory report 1 and 2 at their own indices, an index
+-- past both traps, and a sub-page memory reports 0 whole
+-- pages, for every inhabitant.
+pub mms_size_concrete_first :
+    (s : Stage2MultiMemorySizeExtSocket)
+    → s.size_mem [ zero_bytes 65536, zero_bytes 131072 ] 0
+      ≡ Result.ok 1
+unfolding mms_read_mem
+mms_size_concrete_first s =
+    mms_size_known s [ zero_bytes 65536, zero_bytes 131072 ]
+      0 (zero_bytes 65536) cc
+      ∙ rw (mms_length_zero_bytes 65536) cc
 
--- Appending a further declared memory does not change the
--- size reported for an already declared index.
-pub size_append_frame : (extra : Nat) →
-    (size_at_of ([ 1, 2, 3 ] ++ [ extra ]) 0 ≡ some 1)
-    × (size_at_of ([ 1, 2, 3 ] ++ [ extra ]) 1 ≡ some 2)
-    × (size_at_of ([ 1, 2, 3 ] ++ [ extra ]) 2 ≡ some 3)
-    × (size_at_of ([ 1, 2, 3 ] ++ [ extra ]) 3 ≡ some extra)
-unfolding size_at_of width_valid_for
-size_append_frame extra = (refl, refl, refl, refl)
+pub mms_size_concrete_second :
+    (s : Stage2MultiMemorySizeExtSocket)
+    → s.size_mem [ zero_bytes 65536, zero_bytes 131072 ] 1
+      ≡ Result.ok 2
+unfolding mms_read_mem
+mms_size_concrete_second s =
+    mms_size_known s [ zero_bytes 65536, zero_bytes 131072 ]
+      1 (zero_bytes 131072) cc
+      ∙ rw (mms_length_zero_bytes 131072) cc
 
--- Distinct memories report distinct sizes when their page
--- counts differ: index selection is not collapsed to the
--- first memory.
-pub size_index_matters :
-    (size_at_of [ 1, 5 ] 0 ≡ some 1)
-    × (size_at_of [ 1, 5 ] 1 ≡ some 5)
-    × (size_at_of [ 5, 1 ] 0 ≡ some 5)
-    × (size_at_of [ 5, 1 ] 1 ≡ some 1)
-unfolding size_at_of width_valid_for
-size_index_matters = (refl, refl, refl, refl)
+pub mms_size_concrete_unknown :
+    (s : Stage2MultiMemorySizeExtSocket)
+    → s.size_mem [ zero_bytes 65536, zero_bytes 131072 ] 2
+      ≡ Result.trap Trap.InvalidModule
+unfolding mms_read_mem
+mms_size_concrete_unknown s =
+    mms_size_unknown s [ zero_bytes 65536, zero_bytes 131072 ]
+      2 cc
+
+pub mms_size_concrete_subpage :
+    (s : Stage2MultiMemorySizeExtSocket)
+    → s.size_mem [ [ 1 # 8, 2 # 8 ], [ 3 # 8 ] ] 0
+      ≡ Result.ok 0
+unfolding mms_read_mem BitVec.ofNat
+mms_size_concrete_subpage s =
+    mms_size_known s [ [ 1 # 8, 2 # 8 ], [ 3 # 8 ] ]
+      0 [ 1 # 8, 2 # 8 ] cc ∙ cc

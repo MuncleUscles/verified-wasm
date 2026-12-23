@@ -1,0 +1,242 @@
+-- Label lookup, exact status, bytes of every row, and model execution
+-- for the actual compiler result. The ordinary br step owns the transfer
+-- beyond the start of the selected restoration adapter.
+from RattleGenerated.Prelude use ThisTarget
+mod IndexGoals {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.IndexMachine use clamped
+from Rattle.verified_wasm_core.crate.proofs.IndexRows {𝓁} use
+    Ready, Rows, failed, first, join, later, none_written, one, read, ready_left, ready_right, reject, slot
+from Rattle.verified_wasm_core.crate.proofs.IndexRun {𝓁} use picker, run
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use empty, singleton
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use le32_bytes
+from Rattle.verified_wasm_core.crate.proofs.StateModel use map-append
+from Rattle.verified_wasm_core.crate.proofs.TableSelect {𝓁} use inside, past
+from Rattle.verified_wasm_core.specs.JumpTable use SlotSpan, SimulatesBrTableChunkOnX86Model
+from Rattle.verified_wasm_core.specs.TableSelect use MatchesSpecBrTableSelect
+from Rattle.verified_wasm_core.types use x86_ops-JitFuncState as State
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Base.Table use get
+from X86.Init use Bool, List, Nat, [], false, none, refl, some, true, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+from X86.State.Regs use Gpr
+use X86.Std.List
+from native.List use drop, drop_left, get_elem?, length, length-append, take, take-append-drop
+from std.Bool use cond
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+present : (xs : List Nat) (i d : Nat) → i < length xs → get_elem? xs i ≡ some (List.getD xs i d)
+present [] i d h = absurd (omega only h)
+present (x ∷ xs) zero _ _ = refl
+present (x ∷ xs) (suc i) d h = present xs i d (omega only h)
+
+-- This is also the empty table case. The default always occupies row N.
+choose : (xs : List Nat) (d i : Nat) →
+    get_elem? (xs ++ [ d ]) (clamped i (length xs)) ≡ some (List.getD xs i d)
+    × (List.getD xs i d ≡ elim (List.get? xs i) [ none ↦ d | some k ↦ k ])
+choose xs d i = by_cases (i <ᵇ length xs)
+    (λ h. let low : i < length xs = grind_qf only h in
+      let take_i = present xs i d low in
+      let actual = inside xs i (List.getD xs i d) take_i in
+      (rw h (first xs [ d ] i low ∙ take_i), rw actual refl))
+    (λ h. let over = past xs i (grind_qf only h) in
+      let z : length xs ≡ length xs + 0 = omega only in
+      let last = ap (get_elem? (xs ++ [ d ])) z ∙ later xs [ d ] 0 in
+      (rw (h, over) last, rw over refl))
+
+abbrev finish : State → List Nat → Nat
+finish old arms = length old.code + 32 + 8 * length arms
+
+refused : (old new : State) (arms : List Nat) (d : Nat) →
+    (finish old arms < 2 ^ 31 → Ready old.offsets (arms ++ [ d ]) (finish old arms) → ⊥) →
+    SimulatesBrTableChunkOnX86Model arms d (drop (length old.code) new.code) old new false
+refused old new arms d bad =
+    ((λ i fuel m s f rest fits ready. absurd (bad fits ready)),
+     (λ i fuel m s f rest ok. absurd (cc only ok)),
+     λ sb p tail entry ok. absurd (cc only ok))
+
+accepted : (old new : State) (arms : List Nat) (d : Nat) (after : List Nat) →
+    finish old arms < 2 ^ 31 →
+    let built = old.code ++ picker (length arms) in
+    new ≡ record old { code = after; sp = old.sp - 1 } →
+    SlotSpan built old.offsets (arms ++ [ d ]) (finish old arms) after true →
+    SimulatesBrTableChunkOnX86Model arms d (drop (length old.code) new.code) old new true
+accepted old new arms d after fit emitted span =
+    let n = length arms in
+    let built = old.code ++ picker n in
+    let (size, valid, (rows, exact, layout)) = span.1 refl in
+    let picked = picker n ++ rows in
+    let started : length built ≡ length old.code + 24 = length-append old.code (picker n) in
+    let size_ok : length after ≡ finish old arms = omega only (size, started, length-append arms [ d ]) in
+    let whole : new.code ≡ old.code ++ picked =
+      ap (λ st. st.code) emitted ∙ exact ∙ append_assoc old.code (picker n) rows in
+    let suffix = ap (drop (length old.code)) whole ∙ drop_left old.code picked in
+    let result : new ≡ record old { code = old.code ++ picked; sp = old.sp - 1 } =
+      emitted ∙ ap (λ xs. record old { code = xs; sp = old.sp - 1 })
+        (exact ∙ append_assoc old.code (picker n) rows) in
+    let size_new = ap (λ st. length st.code) emitted ∙ size_ok in
+    rw suffix (
+      (λ i fuel m s f rest short ready.
+        let (hit, agree) = choose arms d i in
+        let actual = read (arms ++ [ d ]) (clamped i n) (List.getD arms i d) hit ∙ agree in
+        rw actual refl),
+      (λ i fuel m s f rest ok.
+        let (hit, agree) = choose arms d i in
+        let actual = read (arms ++ [ d ]) (clamped i n) (List.getD arms i d) hit in
+        let (index, lo, hi) = valid (clamped i n) (List.getD arms i d) hit in
+        let valid_depth : (List.getD arms i d <ᵇ length old.offsets) ≡ true = grind_qf only index in
+        let target = List.getD old.offsets (List.getD arms i d) 0 in
+        let lower : (finish old arms ≤ᵇ target) ≡ true = grind_qf only lo in
+        let upper : (target <ᵇ 2 ^ 31) ≡ true = grind_qf only hi in
+        rw (actual, valid_depth, lower, upper, agree, size_new, result) refl),
+      λ sb before tail entry ok same within.
+        let i = toNat (Bits.zext 32 (get entry.regs.gpr Gpr.rcx)) in
+        let (hit, agree) = choose arms d i in
+        let depth = List.getD arms i d in
+        let agree_step : MatchesSpecBrTableSelect i arms d depth =
+          λ m s f fuel rest. rw agree refl in
+        let (index, ahead, short) = valid (clamped i n) depth hit in
+        let start : length built ≡ List.length before + 24 = omega only (started, same) in
+        run arms d old.offsets sb before (as_bytes rows) tail entry
+          (omega only fit) (rw start at layout) hit agree_step
+          (omega only (ahead, same)) short within)
+
+pub x86_ops-put_slot-returns-then-index-len : needs.x86_ops-put_slot-returns-then-index-len-goal
+x86_ops-put_slot-returns-then-index-len it =
+    failed it.args.code.old it.args.offsets.now [ it.args.depth ] it.args.code.new it.args.finish
+      (λ ready. absurd (omega only ((ready 0 it.args.depth refl).0,
+        it.if-index-len.is, it.index.is, it.len.ensures.value)))
+
+pub x86_ops-put_slot-returns-then-target-finish : needs.x86_ops-put_slot-returns-then-target-finish-goal
+x86_ops-put_slot-returns-then-target-finish it =
+    let hit = rw it.index.is at it.element-offsets.is in
+    let dest = read it.args.offsets.now it.args.depth it.element-offsets.value hit in
+    failed it.args.code.old it.args.offsets.now [ it.args.depth ] it.args.code.new it.args.finish
+      (λ ready. absurd (omega only ((ready 0 it.args.depth refl).1, dest, it.if-target-finish.is)))
+
+pub x86_ops-put_slot-returns-then-target-ge2147483648 : needs.x86_ops-put_slot-returns-then-target-ge2147483648-goal
+x86_ops-put_slot-returns-then-target-ge2147483648 it =
+    let hit = rw it.index.is at it.element-offsets.is in
+    let dest = read it.args.offsets.now it.args.depth it.element-offsets.value hit in
+    failed it.args.code.old it.args.offsets.now [ it.args.depth ] it.args.code.new it.args.finish
+      (λ ready. absurd (omega only ((ready 0 it.args.depth refl).2, dest, it.if-target-ge2147483648.is)))
+
+flat : (old head imm tail : List Nat) →
+    ((old ++ head) ++ imm) ++ tail ≡ old ++ (head ++ (imm ++ tail))
+flat old head imm tail =
+    append_assoc (old ++ head) imm tail ∙ append_assoc old head (imm ++ tail)
+
+pub x86_ops-put_slot-returns : needs.x86_ops-put_slot-returns-goal
+x86_ops-put_slot-returns it =
+    let hit = rw it.index.is at it.element-offsets.is in
+    let target = it.element-offsets.value in
+    let delta : it.delta.result ≡ target - (length it.args.code.old + 5) =
+      omega only (it.delta.is, it.next.is, it.len-2.ensures.value,
+         it.if-target-finish.is, it.if-target-ge2147483648.is, it.requires.0) in
+    let exact : it.args.code.new ≡ it.args.code.old ++ slot it.delta.result =
+      rw (it.extend_from_bytes-3.ensures.value, it.extend_from_bytes-2.ensures.value,
+          it.to_le_bytes.ensures.value, it.extend_from_bytes.ensures.value)
+        (flat it.args.code.old [ 0xE9 ] (le32_bytes it.delta.result) [ 0x90, 0x90, 0x90 ]) in
+    rw (exact, delta) (one it.args.code.old it.args.offsets.now it.args.depth it.args.finish target hit
+      it.requires.0 (omega only it.if-target-finish.is) (omega only it.if-target-ge2147483648.is))
+
+pub x86_ops-put_slots-returns-then-count-eq0 : needs.x86_ops-put_slots-returns-then-count-eq0-goal
+x86_ops-put_slots-returns-then-count-eq0 it =
+    rw (it.end-code, empty it.args.arms.now (sym it.len-count.ensures.value ∙ it.if-count-eq0.is))
+      (none_written it.args.code.old it.args.offsets.now it.args.finish)
+
+pub x86_ops-put_slots-returns-then-count-eq1 : needs.x86_ops-put_slots-returns-then-count-eq1-goal
+x86_ops-put_slots-returns-then-count-eq1 it =
+    rw (singleton it.args.arms.now it.element-arms.value
+      (sym it.len-count.ensures.value ∙ it.if-count-eq1.is) it.element-arms.is) it.put_slot.ensures.value
+
+pub x86_ops-put_slots-returns-then-not-put_slots : needs.x86_ops-put_slots-returns-then-not-put_slots-goal
+x86_ops-put_slots-returns-then-not-put_slots it =
+    let arms = it.args.arms.now in
+    let cut = it.cut.result in
+    rw (it.end-code, ← take-append-drop cut arms)
+      (reject it.args.code.old it.args.offsets.now (take cut arms) (drop cut arms)
+        it.borrow-put_slots.new it.args.finish
+        (rw (it.index.ensures.value, it.if-not-put_slots.is) at it.put_slots.ensures.value))
+
+pub x86_ops-put_slots-returns : needs.x86_ops-put_slots-returns-goal
+x86_ops-put_slots-returns it =
+    let arms = it.args.arms.now in
+    let cut = it.cut.result in
+    rw (← take-append-drop cut arms)
+      (join it.args.code.old it.args.offsets.now (take cut arms) (drop cut arms)
+        it.borrow-put_slots.new it.args.code.new it.args.finish it.put_slots-2.result
+        (rw (it.index.ensures.value, it.if-not-put_slots.is) at it.put_slots.ensures.value)
+        (rw it.index-2.ensures.value at it.put_slots-2.ensures.value))
+
+pub x86_ops-emit_picker-returns : needs.x86_ops-emit_picker-returns-goal
+x86_ops-emit_picker-returns it =
+    let count = it.args.count in
+    rw (it.extend_from_bytes-3.ensures.value, it.extend_from_bytes-2.ensures.value,
+        it.to_le_bytes.ensures.value, it.extend_from_bytes.ensures.value)
+      (flat it.args.code.old [ 0xB8 ] (le32_bytes count)
+        [ 0x39, 0xC8, 0x76, 2, 0x89, 0xC8, 0x48, 0x8D, 0x15, 6, 0, 0, 0, 0x48, 0x8D, 0x04, 0xC2, 0xFF, 0xE0 ])
+
+pub x86_ops-lower_br_table-returns-then-start-ge2147483648 :
+    needs.x86_ops-lower_br_table-returns-then-start-ge2147483648-goal
+x86_ops-lower_br_table-returns-then-start-ge2147483648 it =
+    refused it.args.st.old it.args.st.new it.args.targets.now it.args.def_lbl
+      (λ fit ready. absurd (omega only (fit, it.if-start-ge2147483648.is, it.len-start.ensures.value)))
+
+pub x86_ops-lower_br_table-returns-then-count-gt268435451 :
+    needs.x86_ops-lower_br_table-returns-then-count-gt268435451-goal
+x86_ops-lower_br_table-returns-then-count-gt268435451 it =
+    refused it.args.st.old it.args.st.new it.args.targets.now it.args.def_lbl
+      (λ fit ready. absurd (omega only (fit, it.if-count-gt268435451.is, it.len-count.ensures.value)))
+
+pub x86_ops-lower_br_table-returns-then-finish-ge2147483648 :
+    needs.x86_ops-lower_br_table-returns-then-finish-ge2147483648-goal
+x86_ops-lower_br_table-returns-then-finish-ge2147483648 it =
+    refused it.args.st.old it.args.st.new it.args.targets.now it.args.def_lbl
+      (λ fit ready. absurd (omega only (fit, it.if-finish-ge2147483648.is,
+        it.finish.is, it.len-start.ensures.value, it.len-count.ensures.value)))
+
+pub x86_ops-lower_br_table-returns-then-not-put_slots :
+    needs.x86_ops-lower_br_table-returns-then-not-put_slots-goal
+x86_ops-lower_br_table-returns-then-not-put_slots it =
+    let old = it.args.st.old in
+    let arms = it.args.targets.now in
+    let cut : it.finish.result ≡ finish old arms =
+      omega only (it.finish.is, it.len-start.ensures.value, it.len-count.ensures.value) in
+    let stop = rw (it.as_slice.ensures.value, cut, it.if-not-put_slots.is) at it.put_slots.ensures.value in
+    refused old it.args.st.new arms it.args.def_lbl λ fit ready.
+      absurd (cc only (stop.0 (ready_left old.offsets arms [ it.args.def_lbl ] (finish old arms) ready)))
+
+pub x86_ops-lower_br_table-returns-then-not-put_slot :
+    needs.x86_ops-lower_br_table-returns-then-not-put_slot-goal
+x86_ops-lower_br_table-returns-then-not-put_slot it =
+    let old = it.args.st.old in
+    let arms = it.args.targets.now in
+    let cut : it.finish.result ≡ finish old arms =
+      omega only (it.finish.is, it.len-start.ensures.value, it.len-count.ensures.value) in
+    let stop = rw (it.as_slice-2.ensures.value, cut, it.if-not-put_slot.is) at it.put_slot.ensures.value in
+    refused old it.args.st.new arms it.args.def_lbl λ fit ready.
+      absurd (cc only (stop.0 (ready_right old.offsets arms [ it.args.def_lbl ] (finish old arms) ready)))
+
+pub x86_ops-lower_br_table-returns : needs.x86_ops-lower_br_table-returns-goal
+x86_ops-lower_br_table-returns it =
+    let old = it.args.st.old in
+    let arms = it.args.targets.now in
+    let cut : it.finish.result ≡ finish old arms =
+      omega only (it.finish.is, it.len-start.ensures.value, it.len-count.ensures.value) in
+    let n : it.word.result ≡ length arms =
+      omega only (it.word.is, it.len-count.ensures.value, it.if-count-gt268435451.is) in
+    let emitted = rw n at it.emit_picker.ensures.value in
+    let left = rw (it.as_slice.ensures.value, cut, it.if-not-put_slots.is, emitted)
+      at it.put_slots.ensures.value in
+    let right = rw (it.as_slice-2.ensures.value, cut, it.if-not-put_slot.is) at it.put_slot.ensures.value in
+    accepted old it.args.st.new arms it.args.def_lbl it.borrow-put_slot.new
+      (omega only (cut, it.if-finish-ge2147483648.is)) it.end-st
+      (join (old.code ++ picker (length arms)) old.offsets arms [ it.args.def_lbl ]
+        it.borrow-put_slots.new it.borrow-put_slot.new (finish old arms) true left right)

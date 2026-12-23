@@ -1,0 +1,160 @@
+-- Combine emitted rows by their actual byte ranges. In particular,
+-- an index never skips into one of the padding bytes.
+from RattleGenerated.Prelude use ThisTarget
+mod IndexRows {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use drop_in
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use le32_bytes, le32_is_toBytes
+from Rattle.verified_wasm_core.crate.proofs.StateModel use map-append, mem_length
+from Rattle.verified_wasm_core.specs.JumpTable use SlotSpan
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Init use Bool, List, Nat, [], false, refl, some, true, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+from X86.Proofs.Encode.Feed use length_append
+use X86.Std.BitVec
+use X86.Std.List
+from native.List use get_elem?, length, length-append
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Ready : List Nat → List Nat → Nat → Type 0
+Ready offsets labels finish =
+    (i d : Nat) → get_elem? labels i ≡ some d →
+      (d < length offsets) × (finish ≤ List.getD offsets d 0) × (List.getD offsets d 0 < 2 ^ 31)
+
+-- Every lookup has a full five-byte JMP followed by three NOPs.
+-- The target is measured from the end of the JMP, before the padding.
+abbrev pub Rows : Nat → List Nat → List Nat → List Byte → Type 0
+Rows start offsets labels bytes =
+    (List.length bytes ≡ 8 * length labels)
+    × ((i d : Nat) → get_elem? labels i ≡ some d →
+        let off = Bits.ofNat 32 (List.getD offsets d 0 + 2 ^ 32 - (start + 8 * i + 5)) in
+        (tail : List Byte) → ((rest : List Byte) ×
+           (List.drop (8 * i) (bytes ++ tail) ≡
+             (0xE9 # 8 ∷ Bits.toBytes off) ++ (as_bytes [ 0x90, 0x90, 0x90 ] ++ rest))))
+
+pub found : (xs : List Nat) (i d : Nat) → get_elem? xs i ≡ some d → i < length xs
+found [] _ _ h = absurd (cc only h)
+found (x ∷ xs) zero _ _ = omega
+found (x ∷ xs) (suc i) d h = omega only (found xs i d h)
+
+pub read : (xs : List Nat) (i d : Nat) → get_elem? xs i ≡ some d → List.getD xs i 0 ≡ d
+read [] _ _ h = absurd (cc only h)
+read (x ∷ xs) zero d h = cc only h
+read (x ∷ xs) (suc i) d h = read xs i d h
+
+pub first : (xs ys : List Nat) (i : Nat) → i < length xs →
+    get_elem? (xs ++ ys) i ≡ get_elem? xs i
+first [] _ _ h = absurd (omega only h)
+first (x ∷ xs) ys zero _ = refl
+first (x ∷ xs) ys (suc i) h = first xs ys i (omega only h)
+
+pub later : (xs ys : List Nat) (i : Nat) →
+    get_elem? (xs ++ ys) (length xs + i) ≡ get_elem? ys i
+later [] ys i = ap (get_elem? ys) omega
+later (x ∷ xs) ys i =
+    let step : length (x ∷ xs) + i ≡ suc (length xs + i) = omega only in
+    ap (get_elem? ((x ∷ xs) ++ ys)) step ∙ later xs ys i
+
+pub ready_left : (offs xs ys : List Nat) (end : Nat) →
+    Ready offs (xs ++ ys) end → Ready offs xs end
+ready_left offs xs ys end good i d h = good i d (first xs ys i (found xs i d h) ∙ h)
+
+pub ready_right : (offs xs ys : List Nat) (end : Nat) →
+    Ready offs (xs ++ ys) end → Ready offs ys end
+ready_right offs xs ys end good i d h = good (length xs + i) d (later xs ys i ∙ h)
+
+ready_pair : (offs xs ys : List Nat) (end : Nat) →
+    Ready offs xs end → Ready offs ys end → Ready offs (xs ++ ys) end
+ready_pair offs xs ys end a b i d h =
+    by_cases (i <ᵇ length xs)
+      (λ low. a i d (sym (first xs ys i (grind_qf only low)) ∙ h))
+      (λ high. b (i - length xs) d (sym (later xs ys (i - length xs))
+          ∙ ap (get_elem? (xs ++ ys)) (grind_qf only high) ∙ h))
+
+pair : (start : Nat) (offs xs ys : List Nat) (left right : List Byte) →
+    Rows start offs xs left → Rows (start + 8 * length xs) offs ys right →
+    Rows start offs (xs ++ ys) (left ++ right)
+pair start offs xs ys left right a b =
+    (omega only (length_append left right, length-append xs ys, a.0, b.0), λ i d h tail.
+      by_cases (i <ᵇ length xs)
+        (λ low. let site = a.1 i d (sym (first xs ys i (grind_qf only low)) ∙ h) (right ++ tail) in
+          (site.0, ap (List.drop (8 * i)) (append_assoc left right tail) ∙ site.1))
+        (λ high.
+          let j = i - length xs in
+          let at_row : length xs + j ≡ i = grind_qf only high in
+          let take = sym (later xs ys j) ∙ ap (get_elem? (xs ++ ys)) at_row ∙ h in
+          let site = b.1 j d take tail in
+          let skip : 8 * i ≡ List.length left + 8 * j = omega only (a.0, at_row) in
+          let pos : start + 8 * length xs + 8 * j + 5 ≡ start + 8 * i + 5 = omega only at_row in
+          (site.0, ap (List.drop (8 * i)) (append_assoc left right tail)
+             ∙ ap (λ k. List.drop k (left ++ (right ++ tail))) skip
+             ∙ drop_in left (right ++ tail) (8 * j)
+             ∙ (rw pos at site.1))))
+
+pub none_written : (before offs : List Nat) (end : Nat) → SlotSpan before offs [] end before true
+none_written before offs end =
+    ((λ _. refl), λ _. (omega, (λ i d h. absurd (cc only h)),
+      ([], sym (append-nil before), (refl, λ i d h. absurd (cc only h)))))
+
+pub failed : (before offs xs after : List Nat) (end : Nat) →
+    (Ready offs xs end → ⊥) → SlotSpan before offs xs end after false
+failed before offs xs after end bad = ((λ ready. absurd (bad ready)), λ e. absurd (cc only e))
+
+pub reject : (before offs xs ys middle : List Nat) (end : Nat) →
+    SlotSpan before offs xs end middle false → SlotSpan before offs (xs ++ ys) end middle false
+reject before offs xs ys middle end left =
+    failed before offs (xs ++ ys) middle end λ good.
+      absurd (cc only (left.0 (ready_left offs xs ys end good)))
+
+pub join : (before offs xs ys middle after : List Nat) (end : Nat) (ok : Bool) →
+    SlotSpan before offs xs end middle true → SlotSpan middle offs ys end after ok →
+    SlotSpan before offs (xs ++ ys) end after ok
+join before offs xs ys middle after end ok left right =
+    ((λ good. right.0 (ready_right offs xs ys end good)), λ e.
+      let (ls, a, (l, pl, rl)) = left.1 refl in
+      let (rs, b, (r, pr, rr)) = right.1 e in
+      (omega only (ls, rs, length-append xs ys), ready_pair offs xs ys end a b,
+        (l ++ r, pr ∙ ap (λ bs. bs ++ r) pl ∙ append_assoc before l r,
+          rw (map-append l r) (pair (length before) offs xs ys (as_bytes l) (as_bytes r) rl (rw ls at rr)))))
+
+abbrev pub slot : Nat → List Nat
+slot delta = 0xE9 ∷ (le32_bytes delta ++ [ 0x90, 0x90, 0x90 ])
+
+bytes : (delta : Nat) → as_bytes (slot delta) ≡
+    (0xE9 # 8 ∷ Bits.toBytes (delta # 32)) ++ as_bytes [ 0x90, 0x90, 0x90 ]
+bytes delta = ap (λ bs. (0xE9 # 8 ∷ bs) ++ as_bytes [ 0x90, 0x90, 0x90 ]) (le32_is_toBytes delta)
+
+wrap : (dest base : Nat) → base ≤ dest →
+    Bits.ofNat 32 (dest - base) ≡ Bits.ofNat 32 (dest + 2 ^ 32 - base)
+unfolding BitVec.ofNat BitVec.toNat
+wrap dest base h = BitVec.ext _ _ (omega only h)
+
+pub one : (before offs : List Nat) (depth end target : Nat) →
+    get_elem? offs depth ≡ some target → length before + 8 ≤ end → end ≤ target → target < 2 ^ 31 →
+    let delta = target - (length before + 5) in
+    SlotSpan before offs [ depth ] end (before ++ slot delta) true
+one before offs depth end target entry room ahead short =
+    let dest = read offs depth target entry in
+    let unique : (i d : Nat) → get_elem? [ depth ] i ≡ some d → (i ≡ 0) × (d ≡ depth) =
+      λ i d h.
+        let z : i ≡ 0 = omega only (found [ depth ] i d h) in
+        let single = rw z at h in
+        (z, cc only single) in
+    let valid : Ready offs [ depth ] end = λ i d h.
+      rw ((unique i d h).1, dest) (found offs depth target entry, ahead, short) in
+    let delta = target - (length before + 5) in
+    let exact = bytes delta ∙ ap (λ x. (0xE9 # 8 ∷ Bits.toBytes x) ++ as_bytes [ 0x90, 0x90, 0x90 ])
+      (wrap target (length before + 5) (omega only (room, ahead))) in
+    let table : Rows (length before) offs [ depth ] (as_bytes (slot delta)) =
+      (refl, λ i d h tail.
+        let (z, same) = unique i d h in
+        let address : length before + 8 * 0 + 5 ≡ length before + 5 = omega only in
+        (tail, rw (z, same, dest, address) (ap (λ xs. xs ++ tail) exact
+          ∙ append_assoc (0xE9 # 8 ∷ Bits.toBytes (Bits.ofNat 32 (target + 2 ^ 32 - (length before + 5))))
+            (as_bytes [ 0x90, 0x90, 0x90 ]) tail))) in
+    ((λ _. refl), λ _. (omega only (length-append before (slot delta)), valid, (slot delta, refl, table)))

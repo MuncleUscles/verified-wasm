@@ -8,7 +8,6 @@
 
 use crate::core20_types::*;
 use crate::decoder::{decode_i32_immediate, decode_s64_leb128, verify_magic_and_version};
-use crate::float_validate::{float_sig, trunc_sig};
 use crate::framing::{check_section_order, next_section};
 use crate::leb128::{decode_u32_leb128, read_slice, read_u32_le, read_u64_le, read_u8};
 use crate::simd_vec::SimdOp;
@@ -1414,7 +1413,7 @@ fn validate_one_c20_func(
                 if !cfg.wasm_floats_enabled {
                     return Err(DecodeErr::FloatsDisabled);
                 }
-                let fsig = float_sig(op_byte);
+                let fsig = c20_float_sig(op_byte);
                 let in_ty = legacy_to_c20_valtype(fsig.input);
                 let out_ty = legacy_to_c20_valtype(fsig.output);
                 if fsig.binary {
@@ -1551,7 +1550,7 @@ fn validate_one_c20_func(
                         if !cfg.wasm_floats_enabled {
                             return Err(DecodeErr::FloatsDisabled);
                         }
-                        let fsig = trunc_sig(sub as u8, true);
+                        let fsig = c20_trunc_sig(sub as u8, true);
                         let in_ty = legacy_to_c20_valtype(fsig.input);
                         let out_ty = legacy_to_c20_valtype(fsig.output);
                         let _ = pop_type(&mut type_stack, &mut slot_height, &ctrls, Some(in_ty))?;
@@ -2311,4 +2310,101 @@ pub fn decode_and_validate_core20(bytes: &[u8], cfg: EngineConfig) -> Result<C20
         data_count,
         defined_funcs,
     })
+}
+
+#[derive(Clone, Copy)]
+struct C20FloatSig {
+    op: WasmOp,
+    input: ValType,
+    output: ValType,
+    binary: bool,
+}
+
+fn c20_f_unary(kind: crate::types::FloatUnKind, ty: ValType) -> C20FloatSig {
+    C20FloatSig { op: WasmOp::FloatUn(kind), input: ty, output: ty, binary: false }
+}
+
+fn c20_f_binary(kind: crate::types::FloatBinKind, input: ValType, output: ValType) -> C20FloatSig {
+    C20FloatSig { op: WasmOp::FloatBin(kind), input, output, binary: true }
+}
+
+fn c20_f_cast(kind: crate::word_convert::FloatCast, input: ValType, output: ValType) -> C20FloatSig {
+    C20FloatSig { op: WasmOp::FloatConvert(kind), input, output, binary: false }
+}
+
+fn c20_trunc_sig(n: u8, sat: bool) -> C20FloatSig {
+    let from64 = (n & 2) != 0;
+    let to64 = (n & 4) != 0;
+    let signed = (n & 1) == 0;
+    let src = if from64 { ValType::F64 } else { ValType::F32 };
+    let dst = if to64 { ValType::I64 } else { ValType::I32 };
+    c20_f_cast(crate::word_convert::FloatCast::Truncate { from64, to64, signed, sat }, src, dst)
+}
+
+fn c20_from_int_sig(n: u8, to64: bool) -> C20FloatSig {
+    let from64 = (n & 2) != 0;
+    let signed = (n & 1) == 0;
+    let src = if from64 { ValType::I64 } else { ValType::I32 };
+    let dst = if to64 { ValType::F64 } else { ValType::F32 };
+    c20_f_cast(crate::word_convert::FloatCast::FromInt { from64, to64, signed }, src, dst)
+}
+
+fn c20_float_sig(op_byte: u8) -> C20FloatSig {
+    use crate::types::{FloatBinKind, FloatRelKind, FloatUnKind};
+    use crate::word_convert::FloatCast;
+    match op_byte {
+        0x5B..=0x66 => {
+            let rel = match op_byte.wrapping_sub(0x5B) % 6 {
+                0 => FloatRelKind::Eq,
+                1 => FloatRelKind::Ne,
+                2 => FloatRelKind::Lt,
+                3 => FloatRelKind::Gt,
+                4 => FloatRelKind::Le,
+                _ => FloatRelKind::Ge,
+            };
+            if op_byte < 0x61 {
+                c20_f_binary(FloatBinKind::F32Rel(rel), ValType::F32, ValType::I32)
+            } else {
+                c20_f_binary(FloatBinKind::F64Rel(rel), ValType::F64, ValType::I32)
+            }
+        }
+        0x8B => C20FloatSig { op: WasmOp::F32Abs, input: ValType::F32, output: ValType::F32, binary: false },
+        0x8C => C20FloatSig { op: WasmOp::F32Neg, input: ValType::F32, output: ValType::F32, binary: false },
+        0x8D => c20_f_unary(FloatUnKind::F32Ceil, ValType::F32),
+        0x8E => c20_f_unary(FloatUnKind::F32Floor, ValType::F32),
+        0x8F => c20_f_unary(FloatUnKind::F32Trunc, ValType::F32),
+        0x90 => c20_f_unary(FloatUnKind::F32Nearest, ValType::F32),
+        0x91 => c20_f_unary(FloatUnKind::F32Sqrt, ValType::F32),
+        0x92 => c20_f_binary(FloatBinKind::F32Add, ValType::F32, ValType::F32),
+        0x93 => c20_f_binary(FloatBinKind::F32Sub, ValType::F32, ValType::F32),
+        0x94 => c20_f_binary(FloatBinKind::F32Mul, ValType::F32, ValType::F32),
+        0x95 => c20_f_binary(FloatBinKind::F32Div, ValType::F32, ValType::F32),
+        0x96 => c20_f_binary(FloatBinKind::F32Min, ValType::F32, ValType::F32),
+        0x97 => c20_f_binary(FloatBinKind::F32Max, ValType::F32, ValType::F32),
+        0x98 => C20FloatSig { op: WasmOp::F32Copysign, input: ValType::F32, output: ValType::F32, binary: true },
+        0x99 => C20FloatSig { op: WasmOp::F64Abs, input: ValType::F64, output: ValType::F64, binary: false },
+        0x9A => C20FloatSig { op: WasmOp::F64Neg, input: ValType::F64, output: ValType::F64, binary: false },
+        0x9B => c20_f_unary(FloatUnKind::F64Ceil, ValType::F64),
+        0x9C => c20_f_unary(FloatUnKind::F64Floor, ValType::F64),
+        0x9D => c20_f_unary(FloatUnKind::F64Trunc, ValType::F64),
+        0x9E => c20_f_unary(FloatUnKind::F64Nearest, ValType::F64),
+        0x9F => c20_f_unary(FloatUnKind::F64Sqrt, ValType::F64),
+        0xA0 => c20_f_binary(FloatBinKind::F64Add, ValType::F64, ValType::F64),
+        0xA1 => c20_f_binary(FloatBinKind::F64Sub, ValType::F64, ValType::F64),
+        0xA2 => c20_f_binary(FloatBinKind::F64Mul, ValType::F64, ValType::F64),
+        0xA3 => c20_f_binary(FloatBinKind::F64Div, ValType::F64, ValType::F64),
+        0xA4 => c20_f_binary(FloatBinKind::F64Min, ValType::F64, ValType::F64),
+        0xA5 => c20_f_binary(FloatBinKind::F64Max, ValType::F64, ValType::F64),
+        0xA6 => C20FloatSig { op: WasmOp::F64Copysign, input: ValType::F64, output: ValType::F64, binary: true },
+        0xA8..=0xAB => c20_trunc_sig(op_byte - 0xA8, false),
+        0xAE..=0xB1 => c20_trunc_sig(op_byte - 0xAE + 4, false),
+        0xB2..=0xB5 => c20_from_int_sig(op_byte - 0xB2, false),
+        0xB6 => c20_f_cast(FloatCast::Resize(false), ValType::F64, ValType::F32),
+        0xB7..=0xBA => c20_from_int_sig(op_byte - 0xB7, true),
+        0xBB => c20_f_cast(FloatCast::Resize(true), ValType::F32, ValType::F64),
+        0xBC => c20_f_cast(FloatCast::Reinterpret(false), ValType::F32, ValType::I32),
+        0xBD => c20_f_cast(FloatCast::Reinterpret(true), ValType::F64, ValType::I64),
+        0xBE => c20_f_cast(FloatCast::Reinterpret(false), ValType::I32, ValType::F32),
+        _ => c20_f_cast(FloatCast::Reinterpret(true), ValType::I64, ValType::F64),
+    }
 }

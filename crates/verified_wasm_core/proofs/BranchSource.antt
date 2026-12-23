@@ -1,0 +1,73 @@
+-- Eliminate a sequence of nested blocks/loops without assuming a
+-- successful unwind for the branch being proved. A function inside
+-- this prefix would be observed by unwind_return on an empty stack.
+from RattleGenerated.Prelude use ThisTarget
+mod BranchSource {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ◌-◌
+from Rattle.verified_wasm_core.crate.proofs.BranchRoute {𝓁} use paid
+from Rattle.verified_wasm_core.specs.LowerBranch use SelectedEdge, TakenEdge
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, StepResult, Store, WasmVal, apply_fuel, exec_instr, step, unwind_branch, unwind_return
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use Bool, List, Nat, [], none, refl, some, ◌++◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from native.Nat use sub-zero
+from std.Bool use cond
+from std.Path use ap, sym, ◌∙◌
+
+abbrev label : CtrlKind → List WasmVal → InstrSeq → CtrlFrame
+label kind saved next = record { kind = kind; saved_stack = saved; rest_code = next }
+
+module _ (f : Frame) (tail : List CtrlFrame) where
+  abbrev Skips : List CtrlFrame → Type 0
+  Skips xs = unwind_return [] xs ≡ none →
+      (unwind_branch (List.length xs) f.stack (xs ++ tail) f.locals
+          ≡ unwind_branch 0 f.stack tail f.locals)
+      × (unwind_return f.stack (xs ++ tail) ≡ unwind_return f.stack tail)
+
+  push : (xs : List CtrlFrame) (k : CtrlKind) (saved : List WasmVal) (next : InstrSeq) →
+      Skips xs → Skips (label k saved next ∷ xs)
+  unfolding unwind_return unwind_branch
+  push xs (CtrlKind.block_k _) saved next ih none_here = ih none_here
+  push xs (CtrlKind.loop_k _ _ _) saved next ih none_here = ih none_here
+  push xs (CtrlKind.func_k _ _) saved next ih none_here = absurd (cc only none_here)
+
+  skip : (xs : List CtrlFrame) → Skips xs
+  skip [] _ = (refl, refl)
+  skip (x ∷ xs) h = push xs x.kind x.saved_stack x.rest_code (skip xs) h
+
+returned : (f : Frame) (ctrls : List CtrlFrame) (back stack : List WasmVal) (next : InstrSeq) →
+    unwind_return f.stack ctrls ≡ some (back, stack, f.ctrls, next) →
+    (m : WasmModule) (s : Store) (n : Nat) (rest : InstrSeq) →
+    step m (suc n) s (record f { ctrls = ctrls }) (InstrSeq.scons Instr.return_instr rest)
+      ≡ StepResult.Running n s (record f { stack = stack; locals = back; call_depth = f.call_depth - 1 }) next
+unfolding unwind_return exec_instr step apply_fuel
+returned f [] back stack next impossible m s n rest = absurd (cc only impossible)
+returned f (x ∷ xs) back stack next resolved m s n rest = rw resolved refl
+
+pub selected : (depth : Nat) (carry : Bool) (word : WasmVal) (saved : List WasmVal) →
+    SelectedEdge depth carry word saved
+unfolding unwind_branch unwind_return
+selected depth carry word saved f inner back next body count shape within =
+    let arity = cond carry 1 0 in
+    let stack = cond carry [ word ] [] ++ saved in
+    let block = label (CtrlKind.block_k arity) saved next in
+    let loop = label (CtrlKind.loop_k arity count body) saved next in
+    let func = label (CtrlKind.func_k arity back) saved next in
+    let skip_to = λ (cf : CtrlFrame). skip f (cf ∷ f.ctrls) inner within in
+    let start = λ (cf : CtrlFrame). record f { ctrls = inner ++ (cf ∷ f.ctrls) } in
+    let values = ap (λ vs. vs ++ saved) shape in
+    let arrive = λ (cf : CtrlFrame) (len : List.length inner ≡ depth).
+      ap (λ d. unwind_branch d f.stack (inner ++ (cf ∷ f.ctrls)) f.locals) (sym len) ∙ (skip_to cf).0 in
+    (λ len.
+      ((λ m s n rest. rw (sub-zero f.call_depth) at
+        (paid m s (start block) n depth rest next f.locals stack f.ctrls 0
+          (arrive block len ∙ ap (λ vs. some (f.locals, vs, f.ctrls, next, 0)) values))),
+       (λ m s n rest. rw (sub-zero f.call_depth) at
+        (paid m s (start loop) n depth rest body f.locals stack (loop ∷ f.ctrls) 0
+          (arrive loop len ∙ ap (λ vs. some (f.locals, vs, loop ∷ f.ctrls, body, 0)) values))),
+       (λ m s n rest. paid m s (start func) n depth rest next back stack f.ctrls 1
+          (arrive func len ∙ ap (λ vs. some (back, vs, f.ctrls, next, 1)) values))),
+     returned f (inner ++ (func ∷ f.ctrls)) back stack next
+       ((skip_to func).1 ∙ ap (λ vs. some (back, vs, f.ctrls, next)) values))

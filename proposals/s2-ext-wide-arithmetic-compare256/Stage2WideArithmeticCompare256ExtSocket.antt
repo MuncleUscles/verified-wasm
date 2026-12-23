@@ -1,0 +1,172 @@
+from X86.Init use Bool, Nat, false, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌||◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Stage-2 wide-arithmetic 256-bit comparison: ordering of
+-- 256-bit integers held as four i64 limbs (low to high), the
+-- comparison companion of the carried four-limb add256 chain.
+-- Unsigned comparison decides on the highest limb first and
+-- descends only on equality of every higher limb; signed
+-- comparison interprets the top limb as signed, so a top limb
+-- at or above 2^63 is negative and orders below every
+-- non-negative top limb. Equality is limb equality in all
+-- four limbs. Nat inputs are the unsigned magnitudes of the
+-- limbs. The width_valid_for conjunct pins the i64 limb
+-- width against the frozen spec. Carried wide-arithmetic
+-- sockets compare two and three limbs and add four; none
+-- orders four limbs.
+
+pub lt256_u_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Bool
+lt256_u_of a0 a1 a2 a3 b0 b1 b2 b3 =
+    width_valid_for ValType.i64 MemWidth.w64
+    && ((a3 <ᵇ b3)
+        || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+            && ((a2 <ᵇ b2)
+                || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                    && ((a1 <ᵇ b1)
+                        || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                            && (a0 <ᵇ b0)))))))
+
+pub lt256_s_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Bool
+lt256_s_of a0 a1 a2 a3 b0 b1 b2 b3 =
+    width_valid_for ValType.i64 MemWidth.w64
+    && (if 9223372036854775808 ≤ᵇ a3 then
+          if 9223372036854775808 ≤ᵇ b3 then
+            (a3 <ᵇ b3)
+            || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+                && ((a2 <ᵇ b2)
+                    || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                        && ((a1 <ᵇ b1)
+                            || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                                && (a0 <ᵇ b0))))))
+          else true
+        else if 9223372036854775808 ≤ᵇ b3 then false
+        else (a3 <ᵇ b3)
+             || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+                 && ((a2 <ᵇ b2)
+                     || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                         && ((a1 <ᵇ b1)
+                             || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                                 && (a0 <ᵇ b0)))))))
+
+pub eq256_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Bool
+eq256_of a0 a1 a2 a3 b0 b1 b2 b3 =
+    width_valid_for ValType.i64 MemWidth.w64
+    && (a0 ≤ᵇ b0) && (b0 ≤ᵇ a0)
+    && (a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+    && (a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+    && (a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+
+pub record Stage2WideArithmeticCompare256ExtSocket : Type 0 where
+  pub lt_u : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Bool
+  pub lt_s : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Bool
+  pub eq256 : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Bool
+  pub exact_lt_u : (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) →
+    lt_u a0 a1 a2 a3 b0 b1 b2 b3 ≡
+      (width_valid_for ValType.i64 MemWidth.w64
+       && ((a3 <ᵇ b3)
+           || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+               && ((a2 <ᵇ b2)
+                   || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                       && ((a1 <ᵇ b1)
+                           || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                               && (a0 <ᵇ b0))))))))
+  pub exact_lt_s : (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) →
+    lt_s a0 a1 a2 a3 b0 b1 b2 b3 ≡
+      (width_valid_for ValType.i64 MemWidth.w64
+       && (if 9223372036854775808 ≤ᵇ a3 then
+             if 9223372036854775808 ≤ᵇ b3 then
+               (a3 <ᵇ b3)
+               || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+                   && ((a2 <ᵇ b2)
+                       || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                           && ((a1 <ᵇ b1)
+                               || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                                   && (a0 <ᵇ b0))))))
+             else true
+           else if 9223372036854775808 ≤ᵇ b3 then false
+           else (a3 <ᵇ b3)
+                || ((a3 ≤ᵇ b3) && (b3 ≤ᵇ a3)
+                    && ((a2 <ᵇ b2)
+                        || ((a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+                            && ((a1 <ᵇ b1)
+                                || ((a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+                                    && (a0 <ᵇ b0))))))))
+  pub exact_eq256 : (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) →
+    eq256 a0 a1 a2 a3 b0 b1 b2 b3 ≡
+      (width_valid_for ValType.i64 MemWidth.w64
+       && (a0 ≤ᵇ b0) && (b0 ≤ᵇ a0)
+       && (a1 ≤ᵇ b1) && (b1 ≤ᵇ a1)
+       && (a2 ≤ᵇ b2) && (b2 ≤ᵇ a2)
+       && (a3 ≤ᵇ b3) && (b3 ≤ᵇ a3))
+
+pub socket_witness : Stage2WideArithmeticCompare256ExtSocket
+unfolding lt256_u_of lt256_s_of eq256_of mem_byte_width
+socket_witness = record {
+  lt_u = lt256_u_of;
+  lt_s = lt256_s_of;
+  eq256 = eq256_of;
+  exact_lt_u = λ a0 a1 a2 a3 b0 b1 b2 b3. refl;
+  exact_lt_s = λ a0 a1 a2 a3 b0 b1 b2 b3. refl;
+  exact_eq256 = λ a0 a1 a2 a3 b0 b1 b2 b3. refl
+}
+
+-- The top limb decides over maximal lower limbs.
+pub lt256_top_decides :
+    lt256_u_of 18446744073709551615 18446744073709551615
+      18446744073709551615 0 0 0 0 1 ≡ true
+unfolding lt256_u_of width_valid_for
+lt256_top_decides = refl
+
+-- On top equality the third limb decides over maximal
+-- lower limbs.
+pub lt256_third_decides :
+    lt256_u_of 18446744073709551615 18446744073709551615 3 7
+      0 0 4 7 ≡ true
+unfolding lt256_u_of width_valid_for
+lt256_third_decides = refl
+
+-- On top and third equality the second limb decides.
+pub lt256_second_decides :
+    lt256_u_of 18446744073709551615 3 7 9 0 4 7 9 ≡ true
+unfolding lt256_u_of width_valid_for
+lt256_second_decides = refl
+
+-- On equality above, the low limb decides.
+pub lt256_low_decides :
+    lt256_u_of 5 7 9 11 6 7 9 11 ≡ true
+unfolding lt256_u_of width_valid_for
+lt256_low_decides = refl
+
+-- Signed: a negative top limb orders below zero however
+-- large the lower limbs are; unsigned it orders last.
+pub lt256_signed_negative_first :
+    lt256_s_of 18446744073709551615 18446744073709551615
+      18446744073709551615 18446744073709551615 0 0 0 0 ≡ true
+unfolding lt256_s_of width_valid_for
+lt256_signed_negative_first = refl
+
+pub lt256_unsigned_negative_last :
+    lt256_u_of 0 0 0 0 18446744073709551615
+      18446744073709551615 18446744073709551615
+      18446744073709551615 ≡ true
+unfolding lt256_u_of width_valid_for
+lt256_unsigned_negative_last = refl
+
+-- Equality needs all four limbs: a third-limb mismatch
+-- rejects even with equal low, second and top limbs.
+pub eq256_third_mismatch_rejected :
+    eq256_of 5 7 9 11 5 7 10 11 ≡ false
+unfolding eq256_of width_valid_for
+eq256_third_mismatch_rejected = refl
+
+pub eq256_refl_witness :
+    eq256_of 5 7 9 11 5 7 9 11 ≡ true
+unfolding eq256_of width_valid_for
+eq256_refl_witness = refl

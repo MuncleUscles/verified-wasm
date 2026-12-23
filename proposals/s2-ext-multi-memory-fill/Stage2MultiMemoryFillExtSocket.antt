@@ -1,186 +1,107 @@
--- Multi-memory `memory.fill $m`: fill `n` bytes of the indexed
--- memory with a repeated byte value, where the module has more
--- than one memory and the fill names its target explicitly
--- (Core 2.0 bulk memory only ever fills the one memory). The
--- fill is all-or-nothing: if the range `[off, off + n)` leaves
--- the target memory, the instruction traps with
--- `OutOfBoundsMemory` and neither memory changes; otherwise the
--- target receives exactly `n` copies of the byte at `off` and
--- the other memory is returned unchanged. The reference states
--- that judgment directly against the frozen vocabulary
--- (`write_bytes_at`, `Result`, `Trap.OutOfBoundsMemory`). The
--- witness routes through the frozen `mem_store_bytes` primitive,
--- whose bounds check is exactly the fill's bounds check once the
--- payload length is known to be `n`. The extra theorems pin
--- every inhabitant: the in-bounds result, trapping on overflow,
--- zero-length fills at the end and anywhere in bounds,
--- preservation of both memories' lengths, and a concrete fill.
-from VerifiedWasmSpec.Semantics use
-    Result, Trap, effective_addr, mem_store_bytes, write_bytes_at
-from VerifiedWasmSpec.Syntax use MemArg
-use X86.Base.Bits
-from X86.Base.Bits use Byte
-use X86.Std.BitVec
-use X86.Std.List
-from X86.Init use
-    Bool, List, Nat, [], addNat, false, refl, suc, true, zero,
-    if◌then◌else◌, ◌#◌, ◌&&◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
-from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
-from native.List use length-set
-from std.Path use ap, sym, ◌∙◌
+-- Multi-memory memory.fill: the per-slot fill judgment. A fill
+-- naming memory index idx succeeds exactly when idx names a
+-- declared slot and the half-open byte range
+-- [offset, offset+len) lies inside that slot's current byte
+-- size (pages * 65536); success writes len bytes and ends at
+-- offset+len, failure traps and writes nothing, so the end
+-- marker stays at offset. A zero-length fill flush with the
+-- end of the slot succeeds; one byte past it traps. Carried
+-- multi-memory sockets state validation, typing, grow and
+-- cross-memory copy; none states the fill range judgment.
+-- Both bounds are stated through the frozen limits_valid:
+-- limits_valid bound {min = x, max = some x} holds exactly
+-- when x does not pass bound, so the first conjunct is
+-- idx + 1 <= count (idx names a declared slot) and the
+-- second is offset + len <= pages * 65536 (range in bounds).
+from X86.Init use Bool, Nat, Option, addNat, mulNat, none, refl,
+    some, if◌then◌else◌, ◌&&◌, ◌+◌, ◌*◌, ◌≡◌
+from VerifiedWasmSpec.Syntax use Limits
+from VerifiedWasmSpec.Validation use limits_valid
 
--- The fill payload: `n` copies of the byte value.
-unfoldable pub fill_bytes : Nat → Byte → List Byte
-fill_bytes = elim [
-  | zero ↦ λ b. []
-  | suc (k → recFill) ↦ λ b. b ∷ recFill b
-  ]
+pub mmfill_cond : Nat → Nat → Nat → Nat → Nat → Bool
+mmfill_cond count idx offset len pages =
+    limits_valid count
+      (record { min = idx + 1; max = some (idx + 1) })
+    && limits_valid (pages * 65536)
+         (record { min = offset + len; max = some (offset + len) })
 
--- The payload has exactly the requested length, which is what
--- makes the frozen store's bounds check the fill's check.
-pub fill_bytes_length :
-    (n : Nat) (b : Byte) → List.length (fill_bytes n b) ≡ n
-unfolding fill_bytes
-fill_bytes_length zero _ = cc
-fill_bytes_length (suc k) b =
-    ap suc (fill_bytes_length k b)
+pub mmfill_result_of : Nat → Nat → Nat → Nat → Nat → Option Nat
+mmfill_result_of count idx offset len pages =
+    if mmfill_cond count idx offset len pages then some len else none
 
--- The reference judgment: the range in bounds, or trap. The
--- other memory is carried through untouched either way.
-abbrev reference :
-    List Byte → List Byte → Nat → Nat → Byte
-    → Result (List Byte × List Byte)
-reference target other off n val =
-    (if leb (off + n) (List.length target)
-     then Result.ok
-       (write_bytes_at target off (fill_bytes n val), other)
-     else Result.trap Trap.OutOfBoundsMemory)
+pub mmfill_end_of : Nat → Nat → Nat → Nat → Nat → Nat
+mmfill_end_of count idx offset len pages =
+    if mmfill_cond count idx offset len pages then offset + len else offset
 
 pub record Stage2MultiMemoryFillExtSocket : Type 0 where
-  pub fill_mem :
-    List Byte → List Byte → Nat → Nat → Byte
-    → Result (List Byte × List Byte)
-  pub exact_fill :
-    (target other : List Byte) (off n : Nat) (val : Byte)
-    → fill_mem target other off n val
-      ≡ (if leb (off + n) (List.length target)
-         then Result.ok
-           (write_bytes_at target off (fill_bytes n val), other)
-         else Result.trap Trap.OutOfBoundsMemory)
-
--- The witness route: store the payload through the frozen
--- `mem_store_bytes` at base 0 with the offset in the `MemArg`.
--- A trap from the primitive is the fill's trap, unchanged.
-abbrev witness_fill :
-    List Byte → List Byte → Nat → Nat → Byte
-    → Result (List Byte × List Byte)
-witness_fill target other off n val =
-    elim (mem_store_bytes target (0 # 32)
-            (record { align = 0; offset = off })
-            (fill_bytes n val)) [
-      | Result.trap err ↦ Result.trap err
-      | Result.ok target_after ↦ Result.ok (target_after, other)
-    ]
-
-witness_correct :
-    (target other : List Byte) (off n : Nat) (val : Byte)
-    → witness_fill target other off n val
-      ≡ (if leb (off + n) (List.length target)
-         then Result.ok
-           (write_bytes_at target off (fill_bytes n val), other)
-         else Result.trap Trap.OutOfBoundsMemory)
-unfolding mem_store_bytes effective_addr BitVec.toNat BitVec.ofNat
-witness_correct target other off n val =
-    grind_qf (fill_bytes_length n val)
+  pub fill_result : Nat → Nat → Nat → Nat → Nat → Option Nat
+  pub fill_end : Nat → Nat → Nat → Nat → Nat → Nat
+  pub exact_result : (count idx offset len pages : Nat) →
+    fill_result count idx offset len pages ≡
+      (if (limits_valid count
+             (record { min = idx + 1; max = some (idx + 1) })
+           && limits_valid (pages * 65536)
+                (record { min = offset + len;
+                          max = some (offset + len) }))
+       then some len else none)
+  pub exact_end : (count idx offset len pages : Nat) →
+    fill_end count idx offset len pages ≡
+      (if (limits_valid count
+             (record { min = idx + 1; max = some (idx + 1) })
+           && limits_valid (pages * 65536)
+                (record { min = offset + len;
+                          max = some (offset + len) }))
+       then offset + len else offset)
 
 pub socket_witness : Stage2MultiMemoryFillExtSocket
+unfolding mmfill_result_of mmfill_end_of mmfill_cond
 socket_witness = record {
-    fill_mem = witness_fill;
-    exact_fill = witness_correct
+  fill_result = mmfill_result_of;
+  fill_end = mmfill_end_of;
+  exact_result = λ count idx offset len pages. refl;
+  exact_end = λ count idx offset len pages. refl
 }
 
--- Writing bytes into a memory never changes its length.
-pub write_bytes_at_length :
-    (mem : List Byte) (idx : Nat) (bs : List Byte)
-    → List.length (write_bytes_at mem idx bs) ≡ List.length mem
-unfolding write_bytes_at
-write_bytes_at_length mem idx [] = cc
-write_bytes_at_length mem idx (b ∷ bs) =
-    write_bytes_at_length (List.set mem idx b) (suc idx) bs
-      ∙ length-set mem idx b
+pub mmfill_second_slot : mmfill_result_of 2 1 0 4 1 ≡ some 4
+unfolding mmfill_result_of mmfill_cond limits_valid
+mmfill_second_slot = refl
 
--- In-bounds fill, for every inhabitant: the target becomes the
--- reference write and the other memory is returned unchanged.
-pub fill_ok :
-    (s : Stage2MultiMemoryFillExtSocket)
-    (target other : List Byte) (off n : Nat) (val : Byte)
-    → off + n ≤ List.length target
-    → s.fill_mem target other off n val
-      ≡ Result.ok
-          (write_bytes_at target off (fill_bytes n val), other)
-fill_ok s target other off n val h =
-    s.exact_fill target other off n val
-      ∙ rw ((leb-eq-true_iff (off + n)
-                (List.length target)).1 (omega only h))
-          refl
+pub mmfill_end_second_slot : mmfill_end_of 2 1 10 4 1 ≡ 14
+unfolding mmfill_end_of mmfill_cond limits_valid
+mmfill_end_second_slot = refl
 
--- Overflow traps, however small the excess: the fill is
--- all-or-nothing and writes no prefix of the range.
-pub fill_trap :
-    (s : Stage2MultiMemoryFillExtSocket)
-    (target other : List Byte) (off n : Nat) (val : Byte)
-    → List.length target < off + n
-    → s.fill_mem target other off n val
-      ≡ Result.trap Trap.OutOfBoundsMemory
-fill_trap s target other off n val h =
-    s.exact_fill target other off n val
-      ∙ rw ((leb-eq-false_iff (off + n)
-                (List.length target)).1 (omega only h))
-          refl
+pub mmfill_flush_with_end : mmfill_result_of 2 1 65532 4 1 ≡ some 4
+unfolding mmfill_result_of mmfill_cond limits_valid
+mmfill_flush_with_end = refl
 
--- A zero-length fill at the very end of the target succeeds and
--- changes neither memory: the empty range at offset `length`
--- is in bounds.
-pub fill_zero_at_end :
-    (s : Stage2MultiMemoryFillExtSocket)
-    (target other : List Byte) (val : Byte)
-    → s.fill_mem target other (List.length target) 0 val
-      ≡ Result.ok (target, other)
-unfolding write_bytes_at fill_bytes
-fill_zero_at_end s target other val =
-    fill_ok s target other (List.length target) 0 val
-      omega ∙ cc
+pub mmfill_one_past_end : mmfill_result_of 2 1 65533 4 1 ≡ none
+unfolding mmfill_result_of mmfill_cond limits_valid
+mmfill_one_past_end = refl
 
--- A zero-length fill anywhere in bounds likewise changes
--- nothing, whatever byte value it carries.
-pub fill_zero :
-    (s : Stage2MultiMemoryFillExtSocket)
-    (target other : List Byte) (off : Nat) (val : Byte)
-    → off ≤ List.length target
-    → s.fill_mem target other off 0 val
-      ≡ Result.ok (target, other)
-unfolding write_bytes_at fill_bytes
-fill_zero s target other off val h =
-    fill_ok s target other off 0 val (omega only h) ∙ cc
+pub mmfill_end_unchanged_on_trap : mmfill_end_of 2 1 65533 4 1 ≡ 65533
+unfolding mmfill_end_of mmfill_cond limits_valid
+mmfill_end_unchanged_on_trap = refl
 
--- The target length after an in-bounds fill is the length
--- before it: filling grows no memory.
-pub fill_preserves_length :
-    (target : List Byte) (off n : Nat) (val : Byte)
-    → List.length
-        (write_bytes_at target off (fill_bytes n val))
-      ≡ List.length target
-fill_preserves_length target off n val =
-    write_bytes_at_length target off (fill_bytes n val)
+pub mmfill_zero_len_at_end : mmfill_result_of 2 0 65536 0 1 ≡ some 0
+unfolding mmfill_result_of mmfill_cond limits_valid
+mmfill_zero_len_at_end = refl
 
--- A concrete fill: two copies of 9 land at offset 1 of the
--- target, overwriting its last two bytes, and the other memory
--- comes back byte-for-byte unchanged.
-pub fill_concrete :
-    (s : Stage2MultiMemoryFillExtSocket)
-    → s.fill_mem [ 1 # 8, 2 # 8, 3 # 8 ] [ 7 # 8 ] 1 2 (9 # 8)
-      ≡ Result.ok ([ 1 # 8, 9 # 8, 9 # 8 ], [ 7 # 8 ])
-unfolding write_bytes_at fill_bytes
-fill_concrete s =
-    fill_ok s [ 1 # 8, 2 # 8, 3 # 8 ] [ 7 # 8 ] 1 2 (9 # 8)
-      omega ∙ cc
+pub mmfill_zero_len_past_end : mmfill_result_of 2 0 65537 0 1 ≡ none
+unfolding mmfill_result_of mmfill_cond limits_valid
+mmfill_zero_len_past_end = refl
+
+pub mmfill_undeclared_slot : mmfill_result_of 2 2 0 1 1 ≡ none
+unfolding mmfill_result_of mmfill_cond limits_valid
+mmfill_undeclared_slot = refl
+
+pub mmfill_no_slots : mmfill_result_of 0 0 0 0 1 ≡ none
+unfolding mmfill_result_of mmfill_cond limits_valid
+mmfill_no_slots = refl
+
+pub mmfill_two_page_slot : mmfill_result_of 3 2 131068 4 2 ≡ some 4
+unfolding mmfill_result_of mmfill_cond limits_valid
+mmfill_two_page_slot = refl
+
+pub mmfill_empty_slot : mmfill_result_of 1 0 0 1 0 ≡ none
+unfolding mmfill_result_of mmfill_cond limits_valid
+mmfill_empty_slot = refl

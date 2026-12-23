@@ -1,5 +1,5 @@
 ;; Extended-const multiplication probe: a global initializer
-;; multiplies two constants, and a
+;; multiplies constants, and a
 ;; second wraps modulo 2^32. Rejected by strict Core-2.0
 ;; wasmtime; accepted with only extended-const enabled.
 (module

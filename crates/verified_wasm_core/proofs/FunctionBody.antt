@@ -1,0 +1,142 @@
+-- The validator sees a half-open slice. The end markers and the
+-- checked slices together account for exactly that slice, including
+-- empty bodies, empty else arms and arbitrary surrounding labels.
+from RattleGenerated.Prelude use ThisTarget
+mod FunctionBody {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.core.specs.Traits.Clone use all_equal, same
+from Rattle.verified_wasm_core.types use
+    block_type-WasmInstr as Token, types-ValType as LiveType
+from Rattle.verified_wasm_core.crate.proofs.FunctionLeaves {𝓁} use stepped, selector
+from Rattle.verified_wasm_core.crate.proofs.FunctionParts {𝓁} use block_parts, if_parts
+from Rattle.verified_wasm_core.crate.proofs.FunctionPieces {𝓁} use
+    checked_child, close_run, empty_run, function, leaf_run, mix, on_block, on_loop, on_if, output
+from Rattle.verified_wasm_core.crate.proofs.TypecheckModel use represents, spec_state, state_is
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use empty, singleton
+from Rattle.verified_wasm_core.specs.Typecheck use Represents
+from VerifiedWasmSpec.Validation use empty_stack
+from X86.Init use List, Option, [], some, ◌∷◌
+from native.List use drop, get_elem?, length, take, take_left
+from std.List use map
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub block_type-span-returns-then-n-eq0 : needs.block_type-span-returns-then-n-eq0-goal
+block_type-span-returns-then-n-eq0 it C s t alu mem emit project ctx b a leaf word ok =
+    let nil = empty it.args.body.now (omega only (it.len-n.ensures.value, it.if-n-eq0.is)) in
+    rw (nil, state_is _ _ b, state_is _ _ a, it.end-st) (empty_run C (spec_state it.args.st.old))
+
+pub block_type-span-returns-then-cut-gt0 : needs.block_type-span-returns-then-cut-gt0-goal
+block_type-span-returns-then-cut-gt0 it C s t alu mem emit project ctx b a leaf word ok =
+    let mid = it.borrow-span-then-cut-gt0.new in
+    let restored = it.span.ensures.restored it.if-not-span.is in
+    let first = rw it.index.ensures.value at it.span.ensures.value in
+    let rest = rw (it.index-then-cut-gt0.ensures.value, restored) at it.span-then-cut-gt0.ensures.value in
+    mix C project it.args.body.now it.boundary-cut.result s (spec_state mid) t
+      (first C s (spec_state mid) alu mem emit project ctx b (represents mid) leaf word it.if-not-span.is)
+      (rest C (spec_state mid) t alu mem emit project ctx (represents mid) a leaf word ok)
+
+pub block_type-span-returns-then-n-eq1 : needs.block_type-span-returns-then-n-eq1-goal
+block_type-span-returns-then-n-eq1 it C s t alu mem emit project ctx b a leaf word ok =
+    let op = it.in-Op.field-0 in
+    let one = singleton it.args.body.now (Token.Op op) (omega only (it.len-n.ensures.value, it.if-n-eq1.is))
+          (it.element-body.is ∙ ap some it.in-Op.is) in
+    let check = rw it.deref.ensures.value at it.atom.ensures.value in
+    rw one (leaf_run C emit project op s t word (check C s t alu mem emit ctx b a leaf ok))
+
+pub block_type-span-returns : needs.block_type-span-returns-goal
+block_type-span-returns it C s t alu mem emit project ctx b a leaf word ok =
+    let env = it.args.ctx.now in
+    let rows = it.args.rows.old in
+    let body = it.args.body.now in
+    let end = it.end.result in
+    let wide : 0 < end = omega only (it.end.is, it.if-n-eq0.is, it.if-n-eq1.is) in
+    let size : end + 1 ≡ length body =
+          omega only (it.end.is, it.if-n-eq0.is, it.len-n.ensures.value) in
+    let last = it.element-body.is ∙ ap some it.in-Stop.is in
+    elim it.match-body-3.branch [
+      | inl way ↦
+          let ty = way.in-Block.field-0 in
+          let n = way.in-Block.field-1 in
+          let head = it.element-body-2.is ∙ ap some way.in-Block.is in
+          let pieces = block_parts body (Token.Block ty n) end wide size head last in
+          let inner = drop 1 (take end body) in
+          let proof = rw (way.index-in-Block.ensures.value, way.deref-in-Block.ensures.value,
+                way.result_row.ensures.value, way.result_row-out.ensures.value) at way.frame.ensures.value in
+          let checked = checked_child env rows C alu mem emit project inner (output ty) (output ty)
+                way.frame.result ctx leaf word proof way.if-not-frame.is in
+          let step = rw (way.index-in-Block-2.ensures.value, way.deref-in-Block-3.ensures.value,
+                way.result_row-out.ensures.value) at way.stack_step_sig.ensures.value in
+          let push = stepped [] (output ty) s t it.args.st.old it.args.st.new way.stack_step_sig.result
+                step b a (sym way.value-is ∙ ok) in
+          rw pieces (on_block C emit project ty n inner s t word checked push)
+      | inr (inl way) ↦
+          let ty = way.in-Loop.field-0 in
+          let n = way.in-Loop.field-1 in
+          let head = it.element-body-2.is ∙ ap some way.in-Loop.is in
+          let pieces = block_parts body (Token.Loop ty n) end wide size head last in
+          let inner = drop 1 (take end body) in
+          let proof = rw (way.index-in-Loop.ensures.value, way.deref-in-Loop.ensures.value,
+                way.new.ensures.value, way.result_row-out-in-Loop.ensures.value) at way.frame-in-Loop.ensures.value in
+          let checked = checked_child env rows C alu mem emit project inner [] (output ty)
+                way.frame-in-Loop.result ctx leaf word proof way.if-not-frame-in-Loop.is in
+          let step = rw (way.index-in-Loop-2.ensures.value, way.deref-in-Loop-3.ensures.value,
+                way.result_row-out-in-Loop.ensures.value) at way.stack_step_sig-in-Loop.ensures.value in
+          let push = stepped [] (output ty) s t it.args.st.old it.args.st.new way.stack_step_sig-in-Loop.result
+                step b a (sym way.value-is ∙ ok) in
+          rw pieces (on_loop C emit project ty n inner s t word checked push)
+      | inr (inr (inl way)) ↦
+          let ty = way.in-If.field-0 in
+          let n = way.in-If.field-1 in
+          let m = way.in-If.field-2 in
+          let head = it.element-body-2.is ∙ ap some way.in-If.is in
+          let middle = way.element-body-3.is ∙ ap some way.in-Stop-body.is in
+          let pieces = if_parts body (Token.If ty n m) m end (omega only way.if-mid-eq0.is) way.if-mid-end.is
+                size head middle last in
+          let mid = way.borrow-pop_type.new in
+          let test = selector s it.args.st.old mid way.pop_type.result way.pop_type.ensures.popped b way.if-not-pop_type.is in
+          let xs = drop 1 (take m body) in
+          let ys = drop (m + 1) (take end body) in
+          let left = rw (way.index-in-If.ensures.value, way.deref-in-If.ensures.value,
+                way.result_row-in-If.ensures.value, way.result_row-out-in-If.ensures.value) at way.frame-in-If.ensures.value in
+          let saved = way.frame-in-If.ensures.restored way.if-not-frame-in-If.is in
+          let right = rw (saved, way.index-in-If-2.ensures.value, way.deref-in-If-2.ensures.value,
+                way.result_row-in-If-2.ensures.value, way.result_row-out-in-If.ensures.value)
+                at way.frame-in-If-2.ensures.value in
+          let first = checked_child env rows C alu mem emit project xs (output ty) (output ty)
+                way.frame-in-If.result ctx leaf word left way.if-not-frame-in-If.is in
+          let second = checked_child env rows C alu mem emit project ys (output ty) (output ty)
+                way.frame-in-If-2.result ctx leaf word right way.if-not-frame-in-If-2.is in
+          let step = rw (way.index-in-If-3.ensures.value, way.deref-in-If-4.ensures.value,
+                way.result_row-out-in-If.ensures.value) at way.stack_step_sig-in-If.ensures.value in
+          let push = stepped [] (output ty) (spec_state mid) t mid it.args.st.new way.stack_step_sig-in-If.result
+                step (represents mid) a (sym way.value-is ∙ ok) in
+          rw pieces (on_if C emit project ty n m xs ys s (spec_state mid) t word test first second push)
+      | inr (inr (inr bad)) ↦ absurd (cc only (bad.value-is, ok))
+    ]
+
+pub block_type-frame-returns : needs.block_type-frame-returns-goal
+unfolding Represents
+block_type-frame-returns it C ret alu mem emit project ctx types leaf word ok =
+    let fresh = rw (it.push.ensures.value, it.new.ensures.value) at it.span.ensures.value in
+    let end = it.borrow-span.new in
+    let run = fresh C empty_stack (spec_state end) alu mem emit project ctx refl (represents end)
+          leaf word it.if-not-span.is in
+    let fin = it.close.ensures.value (spec_state end) ret (represents end) types ok in
+    close_run C (map project it.args.body.now) (spec_state end) ret run fin
+
+pub block_type-frame-returns-clause-restored : needs.block_type-frame-returns-clause-restored-goal
+block_type-frame-returns-clause-restored it _ =
+    it.truncate.ensures.keeps ∙
+      rw (it.len-n.ensures.value, it.span.ensures.restored it.if-not-span.is, it.push.ensures.value)
+        (take_left it.args.rows.old [ it.args.row ])
+
+pub block_type-check_func_body-returns : needs.block_type-check_func_body-returns-goal
+block_type-check_func_body-returns it C ret alu mem emit project ctx types leaf word ok =
+    let extended = rw it.new-function.ensures.value at it.extend_from_slice.ensures.value in
+    let copied : it.borrow-extend_from_slice.new ≡ it.args.ctx.now.returns.now =
+          extended.2 ∙ all_equal same it.args.ctx.now.returns.now extended.0 extended.1 in
+    let root = rw (it.new-rows.ensures.value, copied) at it.frame.ensures.value in
+    function C (map project it.args.body.now) ret (root C ret alu mem emit project ctx types leaf word ok)

@@ -1,0 +1,31 @@
+-- The Core syntax in this repository has no saturating vector cast.
+-- At biased exponents 127 through 157, the absolute value is
+-- (2^23 + fraction) * 2^7 / 2^(157-e). Integer division discards
+-- the fractional part before applying the sign. Larger non-NaNs
+-- saturate, including the exactly representable negative endpoint.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌^◌
+from RattleIntegers.Integer use ℤ
+from Rattle.core.specs.Numbers.Int use signed
+from VerifiedWasmSpec.Semantics use is_nan_f32
+from X86.Init use List, ◌#◌
+from native.Bool use leb
+from std.Bool use cond
+use X86.Std.List
+from std.Path use ◌≡◌
+
+abbrev pub SignedLane : ℕ → ℤ → Type 0
+SignedLane x z =
+    let e = (x / 8388608) % 256 in
+    let f = x % 8388608 in
+    let n = ((8388608 + f) * 128) / (2 ^ (157 - e)) in
+    let neg = leb 2147483648 x in
+    z ≡ signed 32 (cond (is_nan_f32 (x # 32)) 0
+      (cond (leb 158 e) (cond neg 2147483648 2147483647)
+        (cond (leb 127 e) (cond neg ((4294967296 - n) % 4294967296) n) 0)))
+
+abbrev pub MatchesW3CI32x4TruncSatF32x4S : List ℕ → List ℤ → Type 0
+MatchesW3CI32x4TruncSatF32x4S a result =
+    SignedLane (List.getD a 0 0) (List.getD result 0 (ℤ.pos 0)) ×
+    SignedLane (List.getD a 1 0) (List.getD result 1 (ℤ.pos 0)) ×
+    SignedLane (List.getD a 2 0) (List.getD result 2 (ℤ.pos 0)) ×
+    SignedLane (List.getD a 3 0) (List.getD result 3 (ℤ.pos 0))

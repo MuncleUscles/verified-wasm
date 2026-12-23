@@ -1,26 +1,18 @@
 //! An active prefix holds labels in frame insertion order. A Wasm depth
 //! counts from the end of this prefix. Borrow the complete target row.
-//!
-//! `br_table`: its typing rule (`s1-typecheck-br-table-indirect`) and the choice of its target (`s2-ctrl-br-table`).
-//!
-//! The frozen `Instr` has no `br_table`, but it has `br`. W3C Core 2.0 §3.3.8.8 says of each label of a table what the
-//! rule of `br` says of its own, and §4.4.8.8 reduces `br_table` to `br` with the label that the index picks. So
-//! specs/BranchTable.antt states both on the frozen `br`.
-use crate::types::{DecodeErr, FuncTypeDef, ValType, WasmTableType};
+use crate::types::{DecodeErr, FuncTypeDef, ValType, WasmOp, WasmTableType};
+use crate::typecheck::{PolyStack, ValContext, pop_type, stack_step_sig};
+use crate::leb128::decode_u32_leb128;
 use crate::value_type::WasmValType;
-use crate::typecheck::{PolyStack, pop_type, stack_step_sig};
-use crate::validator::{CtrlEntry, CtrlKind};
 
 ghost { from Rattle.verified_wasm_core.specs.LabelArity use MatchesSpecLabelLookup };
 ghost { from X86.Init use none, some };
-ghost { from Rattle.verified_wasm_core.specs.BranchTable use HasLabels, MatchesSpecBrTableSelect, SoundBrTableTyping };
-ghost { from Rattle.verified_wasm_core.specs.BranchTable use SoundCallIndirectTyping };
-ghost { from Rattle.verified_wasm_core.specs.Typecheck use Represents, SameTypes };
-ghost { from Rattle.verified_wasm_core.types use validator-CtrlKind as Kind };
-ghost { from VerifiedWasmSpec.Syntax use Instr, ValType as SpecType };
-ghost { from VerifiedWasmSpec.Validation use StackState, ValCtx, check_instr, pop_list };
-ghost { use X86.Std.List as SpecList };
-ghost { from X86.Init use ◌==◌, eqNat };
+ghost {
+    from Rattle.verified_wasm_core.specs.TableTyping use
+        AcceptsTop, ChecksIndirect, SoundBrTableTyping, TypedArm, TypedArms
+};
+ghost { from native.Bool use eqb };
+ghost { from native.List use get_elem? };
 
 #[total]
 pub fn resolve_label_arity(labels: &[Vec<WasmValType>], depth: u32) -> Option<&[WasmValType]>
@@ -57,129 +49,178 @@ pub fn set_label(labels: &mut Vec<Vec<WasmValType>>, slot: usize, ty: Option<Was
     Ok(())
 }
 
-/// The control frames around the instruction, with the innermost one last.
-#[derive(Clone, Copy)]
-pub struct ValContext<'a> {
-    pub frames: &'a [CtrlEntry],
-}
-
-/// What a branch to `frame` carries: nothing to the start of a loop, the result to the end of any other frame.
+// A polymorphic operand may satisfy different types at the same arity.
+// Every alternative reads the SAME post-selector stack without copying it.
 #[total]
-pub fn label_type(frame: &CtrlEntry) -> Option<ValType>
-    ensures { result ≡ elim frame.now.kind [ Kind.Loop ↦ None | _ ↦ frame.now.result_ty ] }
+fn accepts_top(st: &PolyStack, expected: ValType) -> bool
+    ensures { AcceptsTop st.now expected result }
 {
-    match frame.kind {
-        CtrlKind::Loop => None,
-        _ => frame.result_ty,
-    }
-}
-
-/// Whether the top of the stack can be what a label of type `label` takes. Leaves the stack as it is.
-#[total]
-fn label_fits(st: &PolyStack, label: Option<ValType>) -> bool
-    ensures {
-        (state : StackState) (types : List SpecType) → Represents st.now state
-        → SameTypes (elim label [ None ↦ [] | Some ty ↦ [ ty ] ]) types
-        → result ≡ elim (pop_list types state) [ None ↦ false | Some _ ↦ true ]
-    }
-{
-    let Some(expected) = label else {
-        return true;
-    };
     let len = st.stack.len();
-    if len <= st.base {
-        return st.poly;
-    }
+    if len <= st.base { return st.poly; }
     match st.stack[len - 1] {
         Some(actual) => actual == expected,
         None => st.poly,
     }
 }
 
-/// Whether every label of `targets` exists, fits the stack and takes as many operands as `shared`. The list is halved, so
-/// the recursion is shallow.
-fn targets_fit(frames: &[CtrlEntry], targets: &[u32], shared: Option<ValType>, st: &PolyStack) -> bool
+// The scalar profile has zero loop parameters and at most one result.
+// Missing labels are different from successful, empty payloads.
+fn arm(ctx: &ValContext, depth: u32, st: &PolyStack) -> Option<usize>
     ensures {
-        (C : ValCtx) (state : StackState) → HasLabels frames.now C → Represents st.now state
-        → result ≡ SpecList.all targets.now (λ l. elim (check_instr C (Instr.br l) state) [
-            | None ↦ false
-            | Some _ ↦ SpecList.length (elim (SpecList.get? C.labels l) [ None ↦ [] | Some types ↦ types ])
-                == elim shared [ None ↦ 0 | Some _ ↦ 1 ]
-          ])
+        TypedArm ctx.now depth st.now (elim result [ None ↦ none | Some n ↦ some n ])
     }
 {
-    let count = targets.len();
-    if count == 0 {
-        return true;
-    }
-    if count == 1 {
-        let l = targets[0] as usize;
-        if l >= frames.len() {
-            return false;
-        }
-        let label = label_type(&frames[frames.len() - 1 - l]);
-        return label.is_some() == shared.is_some() && label_fits(st, label);
-    }
-    let half = count / 2;
-    targets_fit(frames, &targets[..half], shared, st) && targets_fit(frames, &targets[half..], shared, st)
+    let Some(row) = resolve_label_arity(&ctx.labels, depth) else { return None; };
+    let n = row.len();
+    if n == 0 { return Some(0); }
+    if n > 1 { return None; }
+    if !accepts_top(st, row[0]) { return None; }
+    Some(1)
 }
 
-/// Types `br_table targets default_lbl`: an `i32` index, and labels that all exist, take equally many operands and fit
-/// the stack below the index. The code after it is unreachable.
+// Balanced recursion keeps the host call depth logarithmic, including
+// when all entries denote the same label. The empty vector succeeds.
+fn arms(ctx: &ValContext, targets: &[u32], arity: usize, st: &PolyStack) -> bool
+    ensures { TypedArms ctx.now targets.now arity st.now result }
+{
+    let n = targets.len();
+    if n == 0 { return true; }
+    if n == 1 {
+        let Some(k) = arm(ctx, targets[0], st) else { return false; };
+        return k == arity;
+    }
+    let cut = n / 2;
+    if !arms(ctx, &targets[0..cut], arity, st) { return false; }
+    arms(ctx, &targets[cut..], arity, st)
+}
+
 pub fn check_br_table(ctx: &ValContext, targets: &[u32], default_lbl: u32, st: &mut PolyStack) -> bool
     ensures { SoundBrTableTyping ctx.now targets.now default_lbl st.old st.new result }
 {
-    if !pop_type(st, ValType::I32) {
-        return false;
-    }
-    let depth = ctx.frames.len();
-    let last = default_lbl as usize;
-    if last >= depth {
-        return false;
-    }
-    let shared = label_type(&ctx.frames[depth - 1 - last]);
-    if !label_fits(st, shared) || !targets_fit(ctx.frames, targets, shared, st) {
-        return false;
-    }
+    if !pop_type(st, ValType::I32) { return false; }
+    let Some(arity) = arm(ctx, default_lbl, st) else { return false; };
+    if !arms(ctx, targets, arity, st) { return false; }
     st.stack.truncate(st.base);
     st.poly = true;
     true
 }
 
-/// Types `call_indirect type_idx`: a table, then an `i32` index into it, then the operands and results of the type.
-pub fn check_call_indirect(types: &[FuncTypeDef], type_idx: u32, has_table: bool, st: &mut PolyStack) -> bool
-    ensures { SoundCallIndirectTyping types.now type_idx has_table st.old st.new result }
-{
-    if !has_table || !pop_type(st, ValType::I32) {
-        return false;
-    }
-    let idx = type_idx as usize;
-    if idx >= types.len() {
-        return false;
-    }
-    stack_step_sig(st, &types[idx].params, &types[idx].results)
-}
-
-/// Types the `call_indirect` whose immediates are `type_idx` and `table_idx`, and says why it refuses one.
-pub fn type_call_indirect(
-    types: &[FuncTypeDef], tables: &[WasmTableType], type_idx: u32, table_idx: u32, st: &mut PolyStack,
-) -> Result<(), DecodeErr> {
-    let slot = table_idx as usize;
-    if slot >= tables.len() || type_idx as usize >= types.len() {
-        return Err(DecodeErr::UnknownIndex);
-    }
-    if !check_call_indirect(types, type_idx, tables[slot].tag == 0x70, st) {
-        let empty = st.stack.len() <= st.base;
-        return Err(if empty { DecodeErr::StackUnderflow } else { DecodeErr::TypeMismatch });
-    }
-    Ok(())
-}
-
-/// The label that `br_table` takes: the one at `idx`, or the default if the table has none there.
+// Project the selected funcref table into the frozen single-table rule.
+// The live table selector is explicit even for nonzero table numbers.
 #[total]
-pub fn dispatch_br_table(idx: u32, targets: &[u32], default_lbl: u32) -> u32
-    ensures { MatchesSpecBrTableSelect idx targets.now default_lbl result }
+fn has_funcref(tables: &[WasmTableType], table: u32) -> bool
+    ensures { result ≡ elim (get_elem? tables.now table) [ none ↦ false | some row ↦ eqb row.tag 112 ] }
 {
-    let i = idx as usize;
-    if i < targets.len() { targets[i] } else { default_lbl }
+    let i = table as usize;
+    if i >= tables.len() { return false; }
+    tables[i].tag == 0x70
+}
+
+pub fn check_indirect(types: &[FuncTypeDef], tables: &[WasmTableType], ty: u32, table: u32, st: &mut PolyStack) -> bool
+    ensures { ChecksIndirect types.now tables.now ty table st.old st.new result }
+{
+    if !has_funcref(tables, table) { return false; }
+    if !pop_type(st, ValType::I32) { return false; }
+    let i = ty as usize;
+    if i >= types.len() { return false; }
+    let sig = &types[i];
+    stack_step_sig(st, &sig.params, &sig.results)
+}
+
+// A function without an indexed operation keeps its compact direct instruction stream.
+// On its first indexed operation promote once, preserving ALL PCs (including pending
+// patches). Every switch borrows a range in the same flat depth vector.
+#[derive(Clone, Copy)]
+pub enum Instruction {
+    Direct(WasmOp),
+    Table(usize, usize, u32),
+    Indirect(u32, u32),
+}
+
+#[derive(Clone, Drop)]
+pub struct Program {
+    pub direct: Vec<WasmOp>,
+    indexed: Vec<Instruction>,
+    pub depths: Vec<u32>,
+}
+
+impl Program {
+    pub fn with_direct_capacity(capacity: usize) -> Program {
+        Program { direct: Vec::with_capacity(capacity), indexed: Vec::new(), depths: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        if self.indexed.is_empty() { self.direct.len() } else { self.indexed.len() }
+    }
+
+    // Only indexed streams need a stack of lexical branch destinations.
+    pub fn indexed_ops(&self) -> bool {
+        !self.indexed.is_empty()
+    }
+
+    pub fn get(&self, pc: usize) -> Result<Instruction, DecodeErr> {
+        if self.indexed.is_empty() {
+            if pc >= self.direct.len() { return Err(DecodeErr::ControlMismatch); }
+            Ok(Instruction::Direct(self.direct[pc]))
+        } else {
+            if pc >= self.indexed.len() { return Err(DecodeErr::ControlMismatch); }
+            Ok(self.indexed[pc])
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, op: WasmOp) {
+        if self.indexed.is_empty() {
+            self.direct.push(op);
+        } else {
+            self.indexed.push(Instruction::Direct(op));
+        }
+    }
+
+    pub fn push_indexed(&mut self, op: Instruction) {
+        if self.indexed.is_empty() {
+            let mut pc = 0;
+            while pc < self.direct.len() {
+                self.indexed.push(Instruction::Direct(self.direct[pc]));
+                pc += 1;
+            }
+            self.direct = Vec::new();
+        }
+        self.indexed.push(op);
+    }
+
+    pub fn control(&self, pc: usize) -> Result<WasmOp, DecodeErr> {
+        match self.get(pc)? {
+            Instruction::Direct(op) => Ok(op),
+            Instruction::Table(_, _, _) | Instruction::Indirect(_, _) => Err(DecodeErr::ControlMismatch),
+        }
+    }
+
+    pub fn patch(&mut self, pc: usize, op: WasmOp) -> Result<(), DecodeErr> {
+        if self.indexed.is_empty() {
+            if pc >= self.direct.len() { return Err(DecodeErr::ControlMismatch); }
+            self.direct[pc] = op;
+        } else {
+            if pc >= self.indexed.len() { return Err(DecodeErr::ControlMismatch); }
+            self.indexed[pc] = Instruction::Direct(op);
+        }
+        Ok(())
+    }
+}
+
+pub fn decode_targets(bytes: &[u8], pos: usize, depths: &mut Vec<u32>) -> Result<(usize, usize, u32, usize), DecodeErr> {
+    let (n, mut next) = decode_u32_leb128(bytes, pos)?;
+    // Every target and the required default occupy at least one byte.
+    if next > bytes.len() { return Err(DecodeErr::UnexpectedEof); }
+    if n as usize >= bytes.len() - next { return Err(DecodeErr::UnexpectedEof); }
+    let first = depths.len();
+    let mut i = 0;
+    while i < n {
+        let (depth, past) = decode_u32_leb128(bytes, next)?;
+        depths.push(depth);
+        next = past;
+        i += 1;
+    }
+    let (default_lbl, end) = decode_u32_leb128(bytes, next)?;
+    Ok((first, depths.len(), default_lbl, end))
 }

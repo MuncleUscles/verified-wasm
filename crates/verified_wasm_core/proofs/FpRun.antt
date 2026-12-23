@@ -1,0 +1,183 @@
+-- Compose pure register instructions in one fixed code image. The
+-- prefix, continuation, APX bit and surrounding memory are arbitrary.
+from RattleGenerated.Prelude use ThisTarget
+mod FpRun {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.BitcountRun {𝓁} use fetch_one
+from Rattle.verified_wasm_core.crate.proofs.FpDecode use
+    body, calc, calc_ins, decode_calc, decode_load, decode_move, decode_pick,
+    decode_test, load, load_ins, move, move_ins, pick, pick_ins, quiet, test, test_ins
+from Rattle.verified_wasm_core.crate.proofs.FpEnd use finish, frame
+from Rattle.verified_wasm_core.crate.proofs.FpMachine use
+    Action, calc_action, fifth, first, fourth, load_action, move_action,
+    pick_action, placed, second, test_action, third
+from Rattle.verified_wasm_core.crate.proofs.FpValue use output
+from Rattle.verified_wasm_core.crate.proofs.ScalarTables use feature
+from Rattle.verified_wasm_core.crate.proofs.SfiGuard use further
+from Rattle.verified_wasm_core.specs.FpCanon use FpExecution, FpFrame
+from Rattle.verified_wasm_core.types use jit-FloatBinOp as Kind
+from VerifiedWasmJitProofs.LoweringProofs use model_wp_every_exec, model_wp_exists_exec
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    DecodesX86, IsUserState64, MemoryAccess, ModelWp, SandboxRegions, ValidSandbox, X86MachineState
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get
+from X86.Config.Config use CpuModel, CpuModel-has
+from X86.Config.Feature use cmov, sse, sse2
+from X86.Init use Bool, List, Nat, [], true, false, refl, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Regs use Regs
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev Segment : CpuModel → List Byte → Nat → (Regs → Regs) → Type 1
+Segment cpu packet n f =
+    (sb : SandboxRegions) (image : List Byte) (here stop : Nat) (tail : List Byte)
+    (r : Regs) (m : Contents) (Q : X86MachineState → List MemoryAccess → Type 0) →
+    sb.code_base + List.length image < 2 ^ 47 →
+    List.drop here image ≡ packet ++ tail →
+    here + List.length packet ≡ stop → stop ≤ List.length image → IsUserState64 r →
+    (IsUserState64 (f r) →
+      Q (record { regs = placed (f r) (Bits.ofNat 64 (sb.code_base + stop)); mem = m }) []) →
+    ModelWp n cpu sb image (Bits.ofNat 64 (sb.code_base + stop))
+      (record { regs = placed r (Bits.ofNat 64 (sb.code_base + here)); mem = m }) Q
+
+drop_packet : (p tail : List Byte) → List.drop (List.length p) (p ++ tail) ≡ tail
+drop_packet [] tail = refl
+drop_packet (x ∷ p) tail = drop_packet p tail
+
+empty : (cpu : CpuModel) → Segment cpu [] 0 (λ r. r)
+unfolding ModelWp
+empty cpu sb image here stop tail r m Q bound held target inside u done =
+    let same : here ≡ stop = omega only target in
+    (ap (λ i. Bits.ofNat 64 (sb.code_base + i)) same, rw same (done u))
+
+join : (cpu : CpuModel) (chunk rest : List Byte) (ins : Instr) (n : Nat) (f g : Regs → Regs) →
+    DecodesX86 cpu chunk ins → 0 < List.length chunk → Action ins f → Segment cpu rest n g →
+    Segment cpu (chunk ++ rest) (suc n) (λ r. g (f r))
+join cpu chunk rest ins n f g parsed nonempty action more sb image here stop tail r m Q bound held target inside u done =
+    let at_here = held ∙ append_assoc chunk rest tail in
+    let ip = Bits.ofNat 64 (sb.code_base + here) in
+    let next = here + List.length chunk in
+    let at_next = further image chunk (rest ++ tail) here (List.length chunk) refl at_here in
+    let final : next + List.length rest ≡ stop = omega only (target, length_append chunk rest) in
+    fetch_one {steps = n} cpu sb image (placed r ip) m here stop chunk (rest ++ tail) ins Q bound parsed nonempty at_here
+      (omega only (final, nonempty)) inside (omega only (final, inside)) refl
+      (action (record { cpu = cpu; start = placed r ip }) r (Bits.ofNat 64 (sb.code_base + next))
+        sb image m (λ q mem a. ModelWp n cpu sb image (Bits.ofNat 64 (sb.code_base + stop))
+          (record { regs = q; mem = mem }) (λ z b. Q z (a ++ b))) u
+        (λ ok. more sb image next stop tail (f r) m Q bound at_next final inside ok done))
+
+abbrev stream : Bool → Kind → List Byte
+stream w k = as_bytes (calc w k) ++ (as_bytes (test w) ++ (as_bytes (move w)
+             ++ (as_bytes (load w) ++ (as_bytes (pick w) ++ []))))
+
+packed : (w : Bool) (k : Kind) → stream w k ≡ as_bytes (body w k)
+packed false Kind.Add = refl
+packed false Kind.Sub = refl
+packed false Kind.Mul = refl
+packed false Kind.Div = refl
+packed true Kind.Add = refl
+packed true Kind.Sub = refl
+packed true Kind.Mul = refl
+packed true Kind.Div = refl
+
+positive : (w : Bool) (k : Kind) → 0 < List.length (as_bytes (calc w k))
+positive false Kind.Add = omega
+positive false Kind.Sub = omega
+positive false Kind.Mul = omega
+positive false Kind.Div = omega
+positive true Kind.Add = omega
+positive true Kind.Sub = omega
+positive true Kind.Mul = omega
+positive true Kind.Div = omega
+
+nonempty_test : (w : Bool) → 0 < List.length (as_bytes (test w))
+nonempty_test false = omega
+nonempty_test true = omega
+
+nonempty_move : (w : Bool) → 0 < List.length (as_bytes (move w))
+nonempty_move false = omega
+nonempty_move true = omega
+
+nonempty_load : (w : Bool) → 0 < List.length (as_bytes (load w))
+nonempty_load false = omega
+nonempty_load true = omega
+
+nonempty_pick : (w : Bool) → 0 < List.length (as_bytes (pick w))
+nonempty_pick false = omega
+nonempty_pick true = omega
+
+has_width : (w : Bool) (cpu : CpuModel) → CpuModel-has cpu sse ≡ true → CpuModel-has cpu sse2 ≡ true →
+    CpuModel-has cpu (feature w) ≡ true
+has_width false _ h _ = h
+has_width true _ _ h = h
+
+chain : (w : Bool) (k : Kind) (cpu : CpuModel) →
+    CpuModel-has cpu sse ≡ true → CpuModel-has cpu sse2 ≡ true → CpuModel-has cpu cmov ≡ true →
+    Segment cpu (as_bytes (body w k)) 5 (finish w k)
+chain w k cpu s1 s2 cm =
+    let has = has_width w cpu s1 s2 in
+    let a = as_bytes (calc w k) in
+    let b = as_bytes (test w) in
+    let c = as_bytes (move w) in
+    let d = as_bytes (load w) in
+    let e = as_bytes (pick w) in
+    let last = join cpu e [] (pick_ins w) 0 (fifth w) (λ r. r)
+          (decode_pick w cpu cm) (nonempty_pick w) (pick_action w) (empty cpu) in
+    let last2 = join cpu d (e ++ []) (load_ins w) 1 (fourth w) (fifth w)
+          (decode_load w cpu) (nonempty_load w) (load_action w) last in
+    let last3 = join cpu c (d ++ (e ++ [])) (move_ins w) 2 (third w) (λ r. fifth w (fourth w r))
+          (decode_move w cpu s2) (nonempty_move w) (move_action w) last2 in
+    let last4 = join cpu b (c ++ (d ++ (e ++ []))) (test_ins w) 3 (second w) (λ r. fifth w (fourth w (third w r)))
+          (decode_test w cpu has) (nonempty_test w) (test_action w) last3 in
+    subst (λ bs. Segment cpu bs 5 (finish w k)) (packed w k)
+      (join cpu a (b ++ (c ++ (d ++ (e ++ [])))) (calc_ins w k) 4 (first w k)
+        (λ r. fifth w (fourth w (third w (second w r))))
+        (decode_calc w k cpu has) (positive w k) (calc_action w k) last4)
+
+complete : (cpu : CpuModel) (sb : SandboxRegions) (image : List Byte) (stop : U64)
+    (entry : X86MachineState) (out q : U64) →
+    ModelWp 5 cpu sb image stop entry (FpFrame entry stop out q) →
+    FpExecution cpu sb image stop entry out q
+complete cpu sb image stop entry out q wp =
+    (wp, model_wp_exists_exec 5 {Post = FpFrame entry stop out q} wp,
+      λ final trace run.
+        let post = model_wp_every_exec 5 {Post = FpFrame entry stop out q} wp run in
+        let empty : trace ≡ [] = λ i. (post.0 i).3 in
+        (rw empty tt, post))
+
+pub simulate : (w : Bool) (k : Kind) (a b : Bits.Bits 512) (cpu : CpuModel) (sb : SandboxRegions)
+    (before after : List Byte) (entry : X86MachineState) →
+    let bytes = as_bytes (body w k) in
+    let image = before ++ (bytes ++ after) in
+    let stop = Bits.ofNat 64 (sb.code_base + (List.length before + List.length bytes)) in
+    CpuModel-has cpu sse ≡ true → CpuModel-has cpu sse2 ≡ true → CpuModel-has cpu cmov ≡ true →
+    ValidSandbox sb → List.length image ≤ sb.code_len → IsUserState64 entry.regs →
+    entry.regs.rip ≡ Bits.ofNat 64 (sb.code_base + List.length before) →
+    get entry.regs.vec (0 # 5) ≡ a → get entry.regs.vec (1 # 5) ≡ b →
+    FpExecution cpu sb image stop entry (output w k a b) (quiet w)
+simulate w k a b cpu sb before after entry s1 s2 cm valid fits u rip ax bx =
+    let bytes = as_bytes (body w k) in
+    let image = before ++ (bytes ++ after) in
+    let end = List.length before + List.length bytes in
+    let stop = Bits.ofNat 64 (sb.code_base + end) in
+    let out = output w k a b in
+    let bound : sb.code_base + List.length image < 2 ^ 47 = omega only (fits, valid.code_canonical) in
+    let inside : end ≤ List.length image =
+      omega only (length_append before (bytes ++ after), length_append bytes after) in
+    let post = FpFrame entry stop out (quiet w) in
+    let answer : output w k (get entry.regs.vec (0 # 5)) (get entry.regs.vec (1 # 5)) ≡ out =
+      λ i. output w k (ax i) (bx i) in
+    let wp = chain w k cpu s1 s2 cm sb image (List.length before) end after entry.regs entry.mem post
+          bound (drop_packet before (bytes ++ after)) refl inside u
+          (λ ok. rw (sym answer) (frame w k entry stop u ok)) in
+    complete cpu sb image stop entry out (quiet w)
+      (subst (λ ip. ModelWp 5 cpu sb image stop (record entry { regs = placed entry.regs ip }) post)
+        (sym rip) wp)

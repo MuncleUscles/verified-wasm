@@ -1,0 +1,106 @@
+-- The emitter cannot succeed without a window and a declared
+-- signature. On valid input it uses the entries it resolved and the
+-- exact proof of the indexed block emitted into the current image.
+from RattleGenerated.Prelude use ThisTarget
+mod TypedDispatch {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} use past
+from Rattle.verified_wasm_core.crate.proofs.TypedRows {𝓁} use recovered
+from Rattle.verified_wasm_core.specs.JumpTable use SimulatesBrTableChunkOnX86Model
+from Rattle.verified_wasm_core.crate.proofs.SelectorRange {𝓁} use count, routed
+from Rattle.verified_wasm_core.crate.proofs.SelectorStart {𝓁} use width
+from Rattle.verified_wasm_core.specs.TypedDispatch use SelectorStart, TypedRows, SimulatesCallIndirectChunkOnX86Model
+from Rattle.verified_wasm_core.types use
+    x86_ops-JitFuncState as State, x86_ops-CallWindow as Window,
+    callframe-WasmFuncType as Signature, types-FuncTypeDef as Decl
+from RattleGenerated.Prelude use Some, None
+from X86.Init use Bool, List, Nat, [], false, some
+from native.List use drop, drop-drop, get_elem?, length
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev expected : Window → Decl → Signature
+expected w ft = record { params = record { now = ft.params }; results = record { now = ft.results };
+                          funcs = w.funcs; types = w.types }
+
+rejected : (ty : Nat) (old : State) →
+    ((w : Window) (ft : Decl) → old.window ≡ Some w → get_elem? w.types.now ty ≡ some ft →
+     length w.funcs.now < 4294967295 → ⊥) →
+    SimulatesCallIndirectChunkOnX86Model ty (drop (length old.code) old.code) old old false
+rejected ty old invalid =
+    ((λ absent. refl), (λ w h oob. refl), (λ w h large. refl),
+      λ w ft h read small. absurd (invalid w ft h read small))
+
+assembled : (ty : Nat) (old new : State) (ok : Bool) (w : Window) (ft : Decl) (rows mid : List Nat) →
+    old.window ≡ Some w → get_elem? w.types.now ty ≡ some ft → length w.funcs.now < 4294967295 →
+    TypedRows w.refs.now (expected w ft) (length w.funcs.now) [] rows →
+    SelectorStart w.base old.code mid →
+    SimulatesBrTableChunkOnX86Model rows (length w.funcs.now + 1)
+      (drop (length mid) new.code) (record old { code = mid }) new ok →
+    SimulatesCallIndirectChunkOnX86Model ty (drop (length old.code) new.code) old new ok
+assembled ty old new ok w ft rows mid h read small filled prefix dispatch =
+    let cut = width w.base old.code mid prefix in
+    let tail : drop 8 (drop (length old.code) new.code) ≡ drop (length mid) new.code =
+      drop-drop 8 (length old.code) new.code ∙ ap (λ k. drop k new.code) (omega only cut) in
+    let run = rw (← tail) at dispatch in
+    let start : State = record old { code = mid } in
+    let size = count w.refs.now (expected w ft) (length w.funcs.now) rows filled in
+    let absolute = routed w.base (length w.refs.now) (length w.funcs.now + 1)
+      rows (drop 8 (drop (length old.code) new.code)) start new ok size run in
+    ((λ absent. absurd (cc only (h, absent))),
+     (λ y hy past_end.
+       let same : y ≡ w = cc only (h, hy) in
+       let missing = past w.types.now ty (rw same at past_end) in
+       absurd (cc only (read, missing))),
+     (λ y hy large.
+       let same : y ≡ w = cc only (h, hy) in
+       let large' = rw same at large in
+       absurd (omega only (small, large'))),
+     λ y decl hy seen enough.
+       let same : y ≡ w = cc only (h, hy) in
+       let hit = rw same at seen in
+       let exact : decl ≡ ft = cc only (read, hit) in
+       rw (same, exact) (rows, filled, recovered w.refs.now (expected w ft) rows filled, (mid, prefix, run, absolute)))
+
+pub x86_ops-lower_call_indirect-returns-else-window :
+    needs.x86_ops-lower_call_indirect-returns-else-window-goal
+x86_ops-lower_call_indirect-returns-else-window it =
+    rw it.end-st (rejected it.args.type_idx it.args.st.old λ w ft h read small.
+      absurd (cc only (h, it.in-None.is)))
+
+pub x86_ops-lower_call_indirect-returns-then-index-len :
+    needs.x86_ops-lower_call_indirect-returns-then-index-len-goal
+x86_ops-lower_call_indirect-returns-then-index-len it =
+    let w = it.in-Some.field-0 in
+    let missing = past w.types.now it.args.type_idx
+      (omega only (it.if-index-len.is, it.index.is, it.len.ensures.value)) in
+    rw it.end-st (rejected it.args.type_idx it.args.st.old λ y ft h read small.
+      let same : y ≡ w = cc only (h, it.in-Some.is) in
+      let hit = rw same at read in
+      absurd (cc only (hit, missing)))
+
+pub x86_ops-lower_call_indirect-returns-then-count-ge4294967295 :
+    needs.x86_ops-lower_call_indirect-returns-then-count-ge4294967295-goal
+x86_ops-lower_call_indirect-returns-then-count-ge4294967295 it =
+    rw it.end-st (rejected it.args.type_idx it.args.st.old λ y ft h read small.
+      let same : y ≡ it.in-Some.field-0 = cc only (h, it.in-Some.is) in
+      let short = rw same at small in
+      absurd (omega only (short, it.len-count.ensures.value, it.if-count-ge4294967295.is)))
+
+pub x86_ops-lower_call_indirect-returns : needs.x86_ops-lower_call_indirect-returns-goal
+x86_ops-lower_call_indirect-returns it =
+    let w = it.in-Some.field-0 in
+    let ft = it.element-window-types.value in
+    let read = rw it.index.is at it.element-window-types.is in
+    let small : length w.funcs.now < 4294967295 =
+      omega only (it.len-count.ensures.value, it.if-count-ge4294967295.is) in
+    let fault : it.fault.result ≡ length w.funcs.now = omega only
+      (it.fault.is, it.len-count.ensures.value, it.if-count-ge4294967295.is) in
+    let miss : it.miss.result ≡ length w.funcs.now + 1 = omega only (fault, it.miss.is) in
+    let exact = rw (it.deref.ensures.value, it.deref-2.ensures.value, fault, it.new-rows.ensures.value)
+      at it.typed_rows.ensures.value in
+    let run = rw (it.as_slice.ensures.value, miss) at it.lower_br_table.ensures.value in
+    assembled it.args.type_idx it.args.st.old it.args.st.new it.lower_br_table.result w ft
+      it.borrow-typed_rows.new it.borrow-normalize_selector.new it.in-Some.is read small exact
+      it.normalize_selector.ensures.value run

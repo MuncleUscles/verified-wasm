@@ -10,4 +10,4 @@
 (assert_invalid
   (module (memory 1 (pagesize 4096))
     (func (result i32) (i32.load (i32.const 0))))
-  "invalid page size")
+  "invalid custom page size")

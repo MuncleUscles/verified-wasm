@@ -1,0 +1,254 @@
+-- Memory64 atomic wait/notify outcome envelope: the first
+-- suspension socket in the extension lane. Every carried
+-- atomic socket states a deterministic value transition
+-- (load/store/rmw returns the old cell and stores a fixed
+-- new one); memory.atomic.wait32 on a shared memory64
+-- memory has no such function. If the i32 cell differs from
+-- the expected value it must return 1 (not-equal) without
+-- suspending, however long the timeout. If the cell matches
+-- the agent may suspend: with an infinite timeout the only
+-- admissible return is 0 (woken, possibly spuriously),
+-- with a finite timeout both 0 and 2 (timed-out) are
+-- admissible and 1 is not. A misaligned i64 address, an
+-- address whose 4-byte cell leaves pages * 65536, an
+-- unshared memory or invalid limits at the 2^48-page bound
+-- trap, so no return code is admissible. The companion
+-- memory.atomic.notify judgment wakes exactly
+-- min(count, waiters) agents under the same gate and traps
+-- (none) outside it; notify never inspects the cell value,
+-- so a notify on a mismatched cell still wakes waiters.
+-- This envelope, not a transition function, is what a
+-- futex/scheduler lowering must preserve: treating wait as
+-- a pure rmw would either suspend on mismatch (deadlock)
+-- or return not-equal after a match (lost wakeup). The
+-- width_valid_for, mem_byte_width, max_align_log2 and
+-- limits_valid conjuncts anchor the i64 address width, the
+-- i32 cell width, natural 4-byte alignment and the
+-- memory64 page bound to the frozen spec.
+from X86.Init use Bool, Mod, Nat, Option, addNat, modNat,
+    mulNat, none, refl, some, false, true,
+    if◌then◌else◌, ◌&&◌, ◌||◌, ◌%◌, ◌*◌, ◌+◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemType, MemWidth, ValType
+from VerifiedWasmSpec.Validation use limits_valid,
+    max_align_log2, width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+pub m64_wait_gate : MemType → Bool → Nat → Nat → Bool
+m64_wait_gate mt shared pages addr =
+    limits_valid 281474976710656 mt.limits
+    && shared
+    && width_valid_for ValType.i64 MemWidth.w64
+    && width_valid_for ValType.i32 MemWidth.w32
+    && (addr % mem_byte_width MemWidth.w32 ≤ᵇ 0)
+    && (addr + mem_byte_width MemWidth.w32
+        ≤ᵇ pages * 65536)
+    && (max_align_log2 MemWidth.w32 ≤ᵇ 2)
+
+-- Admissible return codes of wait32: timeout none is the
+-- infinite (-1) timeout, some t a finite nanosecond bound.
+pub m64_wait_possible_of :
+    MemType → Bool → Nat → Nat → Nat → Nat
+    → Option Nat → Nat → Bool
+m64_wait_possible_of mt shared pages addr cell expected
+    timeout code =
+    if m64_wait_gate mt shared pages addr
+    then if (cell ≤ᵇ expected) && (expected ≤ᵇ cell)
+         then elim timeout
+           [ none ↦ (code ≤ᵇ 0) && (0 ≤ᵇ code)
+           | some t ↦ ((code ≤ᵇ 0) && (0 ≤ᵇ code))
+                      || ((code ≤ᵇ 2) && (2 ≤ᵇ code)) ]
+         else (code ≤ᵇ 1) && (1 ≤ᵇ code)
+    else false
+
+-- Agents woken by notify: min(count, waiters) under the
+-- gate, none (trap) outside it.
+pub m64_notify_woken_of :
+    MemType → Bool → Nat → Nat → Nat → Nat → Option Nat
+m64_notify_woken_of mt shared pages addr count waiters =
+    if m64_wait_gate mt shared pages addr
+    then some (if count ≤ᵇ waiters then count else waiters)
+    else none
+
+pub record Stage2Memory64AtomicWaitNotifyExtSocket :
+    Type 0 where
+  pub wait_possible : MemType → Bool → Nat → Nat → Nat
+    → Nat → Option Nat → Nat → Bool
+  pub notify_woken : MemType → Bool → Nat → Nat → Nat
+    → Nat → Option Nat
+  pub exact_wait_possible : (mt : MemType) →
+      (shared : Bool) → (pages addr cell expected : Nat) →
+      (timeout : Option Nat) → (code : Nat) →
+      wait_possible mt shared pages addr cell expected
+          timeout code ≡
+        (if (limits_valid 281474976710656 mt.limits
+             && shared
+             && width_valid_for ValType.i64 MemWidth.w64
+             && width_valid_for ValType.i32 MemWidth.w32
+             && (addr % mem_byte_width MemWidth.w32 ≤ᵇ 0)
+             && (addr + mem_byte_width MemWidth.w32
+                 ≤ᵇ pages * 65536)
+             && (max_align_log2 MemWidth.w32 ≤ᵇ 2))
+         then if (cell ≤ᵇ expected)
+                 && (expected ≤ᵇ cell)
+              then elim timeout
+                [ none ↦ (code ≤ᵇ 0) && (0 ≤ᵇ code)
+                | some t ↦ ((code ≤ᵇ 0) && (0 ≤ᵇ code))
+                           || ((code ≤ᵇ 2)
+                               && (2 ≤ᵇ code)) ]
+              else (code ≤ᵇ 1) && (1 ≤ᵇ code)
+         else false)
+  pub exact_notify_woken : (mt : MemType) →
+      (shared : Bool) → (pages addr count waiters : Nat) →
+      notify_woken mt shared pages addr count waiters ≡
+        (if (limits_valid 281474976710656 mt.limits
+             && shared
+             && width_valid_for ValType.i64 MemWidth.w64
+             && width_valid_for ValType.i32 MemWidth.w32
+             && (addr % mem_byte_width MemWidth.w32 ≤ᵇ 0)
+             && (addr + mem_byte_width MemWidth.w32
+                 ≤ᵇ pages * 65536)
+             && (max_align_log2 MemWidth.w32 ≤ᵇ 2))
+         then some (if count ≤ᵇ waiters
+                    then count else waiters)
+         else none)
+
+pub socket_witness :
+    Stage2Memory64AtomicWaitNotifyExtSocket
+unfolding m64_wait_possible_of m64_notify_woken_of
+  m64_wait_gate
+socket_witness = record {
+  wait_possible = m64_wait_possible_of;
+  notify_woken = m64_notify_woken_of;
+  exact_wait_possible =
+    λ mt shared pages addr cell expected timeout code.
+      refl;
+  exact_notify_woken =
+    λ mt shared pages addr count waiters. refl
+}
+
+-- Mismatch short-circuits: only code 1 is admissible, for
+-- infinite and finite timeouts alike; the agent must not
+-- suspend and must not report a wakeup or a timeout.
+pub m64_wait_mismatch_only_not_equal :
+    (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 8 none 1 ≡ true)
+    × (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 8 none 0 ≡ false)
+    × (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 8 (some 1000) 2 ≡ false)
+unfolding m64_wait_possible_of m64_wait_gate limits_valid
+  width_valid_for mem_byte_width max_align_log2
+m64_wait_mismatch_only_not_equal = (refl, refl, refl)
+
+-- Match with an infinite timeout: only code 0 (woken) is
+-- admissible; not-equal and timed-out are both excluded.
+pub m64_wait_match_infinite_only_woken :
+    (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 7 none 0 ≡ true)
+    × (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 7 none 1 ≡ false)
+    × (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 7 none 2 ≡ false)
+unfolding m64_wait_possible_of m64_wait_gate limits_valid
+  width_valid_for mem_byte_width max_align_log2
+m64_wait_match_infinite_only_woken = (refl, refl, refl)
+
+-- Match with a finite timeout: woken and timed-out are
+-- both admissible (the race is genuine nondeterminism),
+-- not-equal never is.
+pub m64_wait_match_finite_woken_or_timeout :
+    (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 7 (some 1000) 0 ≡ true)
+    × (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 7 (some 1000) 2 ≡ true)
+    × (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 7 (some 1000) 1 ≡ false)
+unfolding m64_wait_possible_of m64_wait_gate limits_valid
+  width_valid_for mem_byte_width max_align_log2
+m64_wait_match_finite_woken_or_timeout = (refl, refl, refl)
+
+-- No other codes exist: code 3 is inadmissible on match
+-- and on mismatch.
+pub m64_wait_no_other_codes :
+    (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 7 (some 1000) 3 ≡ false)
+    × (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 7 8 none 3 ≡ false)
+unfolding m64_wait_possible_of m64_wait_gate limits_valid
+  width_valid_for mem_byte_width max_align_log2
+m64_wait_no_other_codes = (refl, refl)
+
+-- Trap face: a misaligned address, a cell past the end of
+-- the memory, an unshared memory and invalid limits admit
+-- no return code at all and make notify trap.
+pub m64_wait_notify_traps :
+    (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 18 7 7 none 0 ≡ false)
+    × (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 65536 7 7 none 0 ≡ false)
+    × (m64_wait_possible_of
+       (record { limits = record { min = 1; max = some 3 } })
+       false 1 16 7 7 none 0 ≡ false)
+    × (m64_wait_possible_of
+       (record { limits = record { min = 3; max = some 2 } })
+       true 3 16 7 7 none 0 ≡ false)
+    × (m64_notify_woken_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 18 5 3 ≡ none)
+    × (m64_notify_woken_of
+       (record { limits = record { min = 1; max = some 3 } })
+       false 1 16 5 3 ≡ none)
+unfolding m64_wait_possible_of m64_notify_woken_of
+  m64_wait_gate limits_valid width_valid_for
+  mem_byte_width max_align_log2
+m64_wait_notify_traps =
+  (refl, refl, refl, refl, refl, refl)
+
+-- Notify wakes exactly min(count, waiters), flush at the
+-- end of the page, and waking nobody is a success (some 0)
+-- rather than a trap.
+pub m64_notify_wakes_min :
+    (m64_notify_woken_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 5 3 ≡ some 3)
+    × (m64_notify_woken_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 65532 2 3 ≡ some 2)
+    × (m64_notify_woken_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 0 3 ≡ some 0)
+    × (m64_notify_woken_of
+       (record { limits = record { min = 1; max = some 3 } })
+       true 1 16 5 0 ≡ some 0)
+unfolding m64_notify_woken_of m64_wait_gate limits_valid
+  width_valid_for mem_byte_width max_align_log2
+m64_notify_wakes_min = (refl, refl, refl, refl)
+
+-- Past the memory32 page bound: a shared memory64 memory
+-- holding more than 65536 pages still waits and notifies
+-- at an i64 address no memory32 socket can name.
+pub m64_wait_past_memory32_bound :
+    (m64_wait_possible_of
+       (record { limits = record { min = 70000; max = none } })
+       true 70000 4294967296 7 8 none 1 ≡ true)
+    × (m64_notify_woken_of
+       (record { limits = record { min = 70000; max = none } })
+       true 70000 4294967296 5 3 ≡ some 3)
+unfolding m64_wait_possible_of m64_notify_woken_of
+  m64_wait_gate limits_valid width_valid_for
+  mem_byte_width max_align_log2
+m64_wait_past_memory32_bound = (refl, refl)

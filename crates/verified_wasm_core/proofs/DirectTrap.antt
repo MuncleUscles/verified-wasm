@@ -1,0 +1,232 @@
+-- The returned trap word is full-width. A nonzero value bypasses both
+-- normal cleanup and the result push, independent of the return value.
+from RattleGenerated.Prelude use ThisTarget
+mod DirectTrap {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.BranchEnc {𝓁} use decode_jcc_field
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use reaches, still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemChunks use done, landed, on_unequal, small
+from Rattle.verified_wasm_core.crate.proofs.DivRemLink use patch, patch_in
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.DivRemMachine use low, test_self
+from Rattle.verified_wasm_core.crate.proofs.DivRemProgram use
+    Compares, Frame, Here, Runs, falls_through, jumps, one, pos, regs_at
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use drop_prefix
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use load_slot
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use frame, other, same, settle
+from Rattle.verified_wasm_core.specs.DirectUse use DirectTrap
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches
+from Rattle.verified_wasm_core.types use
+    jit_divrem-TrapPadKind as Pad, jit_divrem-TrapReloc as Patch, x86_enc-CondCode as Code
+from RattleX86Words.Proofs.Words use zext_self
+from VerifiedWasmJitProofs.LoweringProofs use prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use
+    DecodesBoth, LowGpr, as_bytes, decode_test64, disp32_addr, vendor_pair_decode, x86_jcc_rel32, x86_test64
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, IsUserState64, ModelWp, RegTable, SandboxRegions, ValidSandbox, X86MachineState, read_u64_mem
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Size use Size
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use
+    List, Nat, [], addBits, eqBits, false, refl, true, ◌#◌, ◌++◌, ◌∷◌, ◌==◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from X86.Proofs.Encode.Feed use Parser-feed, bits, length_append
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Seg, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.General use Move
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Cond, Reg, RegMemImm, TwoOperands
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Run a contiguous, forward local stage from an arbitrary state.
+pub run_to : (sb : SandboxRegions) (before body after : List Byte) (entry : X86MachineState)
+    (stop k : Nat) (Good : X86MachineState → Type 0)
+    (room : List.length before + List.length body ≤ stop)
+    (inside : stop ≤ List.length (before ++ (body ++ after))) →
+    ((cpu : CpuModel) (valid : ValidSandbox sb)
+       (fits : List.length (before ++ (body ++ after)) ≤ sb.code_len) (usr : IsUserState64 entry.regs) →
+       let C = frame sb valid cpu before body after stop entry.regs usr Good fits room inside entry.mem in
+       Runs C k (regs_at C 0 entry.regs.gpr entry.regs.flags)) →
+    Reaches sb (before ++ (body ++ after)) (List.length before) stop entry Good
+run_to sb before body after entry stop k Good room inside run =
+    let image = before ++ (body ++ after) in
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (is, rip).
+      let regs_same = ap (λ s. s.regs) is in
+      let here : Bits.ofNat 64 (sb.code_base + (List.length before + 0)) ≡ entry.regs.rip =
+        ap (λ n. Bits.ofNat 64 (sb.code_base + n)) omega ∙ sym rip ∙ ap (λ r. r.rip) regs_same in
+      let wp = run cpu valid fits (subst IsUserState64 regs_same usr) in
+      (k, subst (λ s. ModelWp k cpu sb image (Bits.ofNat 64 (sb.code_base + stop)) s
+            (λ final acc. AllAccessesContained sb acc × Good final)) (sym is)
+          (subst (λ p. ModelWp k cpu sb image (Bits.ofNat 64 (sb.code_base + stop))
+              (record { regs = record entry.regs { rip = p }; mem = entry.mem })
+              (λ final acc. AllAccessesContained sb acc × Good final)) here wp))
+
+abbrev pub stem : List Nat
+stem = [ 0x48, 0x8B, 0x8B, 48, 0, 0, 0, 0x48, 0x85, 0xC9, 0x0F, 0x85 ]
+
+abbrev raw : List Nat
+raw = stem ++ [ 0, 0, 0, 0 ]
+
+abbrev reading : List Byte
+reading = as_bytes [ 0x48, 0x8B, 0x8B, 48, 0, 0, 0 ]
+
+abbrev testing : List Byte
+testing = as_bytes [ 0x48, 0x85, 0xC9 ]
+
+abbrev jumping : U32 → List Byte
+jumping d = 0x0F # 8 ∷ 0x85 # 8 ∷ Bits.toBytes d
+
+abbrev body : U32 → List Byte
+body d = reading ++ (testing ++ jumping d)
+
+abbrev load : Instr
+load = Instr.move (Move.mov Size.b64 (TwoOperands.reg (Reg.low Gpr.rcx)
+    (RegMemImm.mem (disp32_addr Gpr.rbx Seg.ds (48 # 64)))))
+
+decoded : DecodesBoth reading load
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+decoded = refl
+
+linked : (before after : List Byte) (d : U32) →
+    patch (List.length before + 12) d (before ++ (as_bytes raw ++ after))
+    ≡ before ++ (body d ++ after)
+unfolding Bits.toBytes
+linked before after d = patch_in before (as_bytes raw ++ after) 12 d
+
+width : (d : U32) → List.length (body d) ≡ 16
+unfolding Bits.toBytes
+width _ = refl
+
+module _ (sb : SandboxRegions) (before after : List Byte) (dest : Nat) (entry : X86MachineState) where
+  abbrev n : Nat
+  n = List.length before
+
+  abbrev d : U32
+  d = rel32 (n + 12) dest
+
+  abbrev ctx : Nat
+  ctx = toNat (get entry.regs.gpr Gpr.rbx)
+
+  abbrev value : U64
+  value = read_u64_mem entry.mem (ctx + 48)
+
+  abbrev loaded : RegTable
+  loaded = set entry.regs.gpr Gpr.rcx value
+
+  abbrev image : List Byte
+  image = before ++ (body d ++ after)
+
+  abbrev Good : X86MachineState → Type 0
+  Good final = IsUserState64 final.regs × (final.mem ≡ entry.mem)
+    × (get final.regs.gpr Gpr.rcx ≡ value)
+    × ((r : Gpr) → r ≢ Gpr.rcx → get final.regs.gpr r ≡ get entry.regs.gpr r)
+
+  module _ (aligned : ctx % 8 ≡ 0) (lo : sb.scratch_base ≤ ctx)
+      (hi : ctx + 80 ≤ sb.scratch_base + sb.scratch_cap)
+      (stop : Nat) (room : n + List.length (body d) ≤ stop) (inside : stop ≤ List.length image)
+      (cpu : CpuModel) (valid : ValidSandbox sb) (fits : List.length image ≤ sb.code_len)
+      (usr : IsUserState64 entry.regs) where
+    abbrev C : Frame
+    C = frame sb valid cpu before (body d) after stop entry.regs usr Good fits room inside entry.mem
+
+    first : Here C 0 7 load
+    unfolding Bits.toBytes
+    first = record { bytes = reading; rest = testing ++ (jumping d ++ after);
+      sized = refl; filled = omega; fits = omega only (width d); found = refl; both = decoded }
+
+    test : Here C 7 3 (x86_test64 Gpr.rcx Gpr.rcx)
+    unfolding Bits.toBytes
+    test = record { bytes = testing; rest = jumping d ++ after; sized = refl; filled = omega;
+      fits = omega only (width d); found = refl; both = decode_test64 LowGpr.rcx LowGpr.rcx }
+
+    branch : Here C 10 6 (x86_jcc_rel32 Cond.notEqual (Bits.sext 64 d))
+    unfolding Bits.toBytes
+    branch = record { bytes = jumping d; rest = after; sized = refl; filled = omega;
+      fits = omega only (width d); found = refl; both = decode_jcc_field Code.Ne d }
+
+    compare : Compares C 7 3 loaded entry.regs.flags (x86_test64 Gpr.rcx Gpr.rcx) (value == 0 # 64)
+    compare =
+        let cx : low true loaded Gpr.rcx ≡ value =
+          ap (Bits.zext 64) (same entry.regs.gpr Gpr.rcx value) ∙ zext_self value in
+        λ post next. test_self sb image cpu _ _ entry.mem post true (rw cx next)
+
+    begin : Runs C 2 (regs_at C 7 loaded entry.regs.flags) →
+        Runs C 3 (regs_at C 0 entry.regs.gpr entry.regs.flags)
+    begin next =
+        let here : toNat (add_bits (get entry.regs.gpr Gpr.rbx) (48 # 64)) ≡ ctx + 48 =
+          unfold BitVec.add BitVec.ofNat BitVec.toNat in omega only (hi, valid.scratch_canonical) in
+        one C 2 0 7 _ _ _ first
+          (load_slot sb _ cpu _ _ entry.mem _ valid (still_user entry.regs _ _ _ refl usr)
+            Gpr.rbx (48 # 64) (ctx + 48) here (omega only aligned) (omega only lo) (omega only hi) Gpr.rcx
+            λ acc held. settle sb valid cpu before (body d) after stop entry.regs usr Good fits room inside
+              entry.mem entry.mem 2 _ acc held next)
+
+    clean : value ≡ 0 # 64 → n + 16 ≡ stop → Runs C 3 (regs_at C 0 entry.regs.gpr entry.regs.flags)
+    clean zero at_end =
+        let ok : (value == 0 # 64) ≡ true = grind_qf only zero in
+        begin (falls_through C 0 7 3 loaded entry.regs.flags _ Cond.notEqual (Bits.sext 64 d)
+          (value == 0 # 64) test branch compare
+          (λ f eq. on_unequal _ f eq ∙ rw ok refl)
+          (λ f df. done C 0 16 loaded f at_end (tt, (still_user entry.regs _ loaded f df usr, refl,
+            same entry.regs.gpr Gpr.rcx value, λ r h. other entry.regs.gpr Gpr.rcx r value h))))
+
+    abort : value ≢ 0 # 64 → stop ≡ dest → dest < 2 ^ 31 →
+        Runs C 3 (regs_at C 0 entry.regs.gpr entry.regs.flags)
+    abort bad to_dest near =
+        let failed : (value == 0 # 64) ≡ false =
+          by_cases (value == 0 # 64) (λ eq. absurd (bad (eq_of_beq value (0 # 64) eq))) (λ ne. ne) in
+        let low_addr : sb.code_base + dest < 2 ^ 47 = omega only (to_dest, inside, fits, valid.code_canonical) in
+        let field_end : pos C 16 ≡ Bits.ofNat 64 (sb.code_base + (n + 12 + 4)) =
+          ap (λ off. Bits.ofNat 64 (sb.code_base + off)) omega in
+        let landed_at : add_bits (pos C 16) (Bits.sext 64 d) ≡ Bits.ofNat 64 (sb.code_base + stop) =
+          ap (λ ip. add_bits ip (Bits.sext 64 d)) field_end ∙
+            reaches sb.code_base (n + 12) dest (omega only (room, width d, to_dest, near)) near low_addr ∙
+            ap (λ off. Bits.ofNat 64 (sb.code_base + off)) (sym to_dest) in
+        begin (jumps C 0 7 3 loaded entry.regs.flags _ Cond.notEqual (Bits.sext 64 d)
+          (value == 0 # 64) test branch compare (Bits.ofNat 64 (sb.code_base + stop))
+          (λ f eq. on_unequal _ f eq ∙ rw failed refl) landed_at
+          (rw (to_dest, small low_addr) low_addr)
+          (λ f df. landed C loaded f (tt, (still_user entry.regs _ loaded f df usr, refl,
+            same entry.regs.gpr Gpr.rcx value, λ r h. other entry.regs.gpr Gpr.rcx r value h))))
+
+  both : n + 16 < dest → dest < List.length image → dest < 2 ^ 31 →
+      ctx % 8 ≡ 0 → sb.scratch_base ≤ ctx → ctx + 80 ≤ sb.scratch_base + sb.scratch_cap →
+      (value ≡ 0 # 64 → Reaches sb image n (n + 16) entry Good)
+      × (value ≢ 0 # 64 → Reaches sb image n dest entry Good)
+  both beyond inside near aligned lo hi =
+      let end_room : n + List.length (body d) ≤ n + 16 = omega only (width d) in
+      let end_inside : n + 16 ≤ List.length image = omega only (beyond, inside) in
+      let afar : n + List.length (body d) ≤ dest = omega only (beyond, width d) in
+      let within : dest ≤ List.length image = omega only inside in
+      ((λ ok. run_to sb before (body d) after entry (n + 16) 3 Good end_room end_inside
+          λ cpu valid fits usr. clean aligned lo hi (n + 16) end_room end_inside cpu valid fits usr ok refl),
+        λ bad. run_to sb before (body d) after entry dest 3 Good afar within
+          λ cpu valid fits usr. abort aligned lo hi dest afar within cpu valid fits usr bad refl near)
+
+pub assembled : (old new : List Nat) (traps next : List Patch) →
+    new ≡ old ++ raw → next ≡ traps ++ [ record { patch_pos = List.length old + 12; kind = Pad.AbortPropagate } ] →
+    DirectTrap old new traps next
+assembled old new traps next out sites =
+    let suffix = ap (List.drop (List.length old)) out ∙ drop_prefix old raw in
+    (rw (out, sites) refl, λ sb before after dest entry matched beyond inside near.
+      let d = rel32 (List.length before + 12) dest in
+      let size : List.length (before ++ (as_bytes raw ++ after)) ≡ List.length (before ++ (body d ++ after)) =
+        rw (length_append before (as_bytes raw ++ after), length_append (as_bytes raw) after,
+          length_append before (body d ++ after), length_append (body d) after, width d) refl in
+      let within = rw (suffix, size) at inside in
+      let ahead = rw (sym matched) at beyond in
+      let origin = List.length before in
+      let buf = before ++ (as_bytes raw ++ after) in
+      let cut : origin + 16 ≡ origin + 12 + 4 = omega in
+      let relocate = λ (next : Nat). List.take (origin + 12) buf ++
+        (Bits.toBytes (Bits.ofNat 32 (dest + 2 ^ 32 - next)) ++ List.drop next buf) in
+      let placed : relocate (origin + 16) ≡ before ++ (body d ++ after) =
+        ap relocate cut ∙ linked before after d in
+      rw (suffix, sym matched, placed) (both sb before after dest entry ahead within near))

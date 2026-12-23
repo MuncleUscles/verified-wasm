@@ -1,0 +1,200 @@
+-- Custom-page-sizes iterated growth: a chain of n one-page
+-- memory.grow steps on a memory whose page size is 1 byte
+-- or the Core 65536 bytes. One grow (result, page count,
+-- zero-fill region) is already covered by carried sockets;
+-- this socket is the iteration law at a custom page size.
+-- Each step succeeds exactly while the page size is valid,
+-- the declared limits are valid at the page-size-scaled
+-- bound (2^32 one-byte pages, 65536 Core pages), and the
+-- next page stays within the declared maximum or that
+-- bound; a failed step leaves the size unchanged, so the
+-- chain climbs one page per step until it reaches the cap
+-- and then stays there. The exact judgment is anchored to
+-- the frozen limits_valid and width_valid_for. The witness
+-- really iterates the one-step transition n times and the
+-- closed form is proved by induction on n, not assumed.
+from X86.Init use
+    Bool, Nat, Option, addNat, false, mulNat, none, refl,
+    some, suc, true, zero,
+    if◌then◌else◌, ◌&&◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌, ◌||◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Path use ap, sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use Limits, MemWidth, ValType
+from VerifiedWasmSpec.Validation use limits_valid, width_valid_for
+
+pub cps_chain_page_size_ok : Nat → Bool
+cps_chain_page_size_ok ps = (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+    || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+
+pub cps_chain_bound : Nat → Nat
+cps_chain_bound ps = if ps ≤ᵇ 1 then 4294967296 else 65536
+
+pub cps_chain_valid : Nat → Limits → Bool
+cps_chain_valid ps lim =
+    width_valid_for ValType.i32 MemWidth.w32
+    && cps_chain_page_size_ok ps
+    && limits_valid (cps_chain_bound ps) lim
+
+abbrev pub cps_chain_cap : Nat → Limits → Nat
+cps_chain_cap ps lim = elim lim.max
+  [ none ↦ cps_chain_bound ps | some hi ↦ hi ]
+
+unfoldable pub cps_chain_step :
+    Bool → Nat → Nat → Nat
+cps_chain_step valid cap pages =
+    if valid && (pages + 1 ≤ᵇ cap)
+    then pages + 1 else pages
+
+unfoldable pub iter_cps_chain :
+    Nat → Bool → Nat → Nat → Nat
+iter_cps_chain zero valid cap pages = pages
+iter_cps_chain (suc k) valid cap pages =
+    iter_cps_chain k valid cap
+      (cps_chain_step valid cap pages)
+
+pub iter_cps_chain_eq :
+    (n : Nat) (valid : Bool) (cap pages : Nat)
+    → iter_cps_chain n valid cap pages
+        ≡ (if valid && (pages ≤ᵇ cap)
+           then (if pages + n ≤ᵇ cap
+                 then pages + n else cap)
+           else pages)
+unfolding iter_cps_chain cps_chain_step
+iter_cps_chain_eq zero valid cap pages = grind_qf
+iter_cps_chain_eq (suc k) valid cap pages =
+    iter_cps_chain_eq k valid cap
+        (cps_chain_step valid cap pages)
+      ∙ grind_qf
+
+pub record Stage2CustomPageGrowChainExtSocket
+    : Type 0 where
+  pub grow_chain : Nat → Limits → Nat → Nat → Nat
+  pub exact_grow_chain :
+    (ps : Nat) → (lim : Limits) → (pages : Nat) → (n : Nat)
+    → grow_chain ps lim pages n
+        ≡ (if (width_valid_for ValType.i32 MemWidth.w32
+               && cps_chain_page_size_ok ps
+               && limits_valid (cps_chain_bound ps) lim
+               && (pages ≤ᵇ elim lim.max
+                     [ none ↦ cps_chain_bound ps
+                     | some hi ↦ hi ]))
+           then (if pages + n ≤ᵇ elim lim.max
+                   [ none ↦ cps_chain_bound ps
+                   | some hi ↦ hi ]
+                 then pages + n
+                 else elim lim.max
+                   [ none ↦ cps_chain_bound ps
+                   | some hi ↦ hi ])
+           else pages)
+
+abbrev witness_cps_chain :
+    Nat → Limits → Nat → Nat → Nat
+witness_cps_chain ps lim pages n =
+    iter_cps_chain n
+      (cps_chain_valid ps lim)
+      (cps_chain_cap ps lim) pages
+
+witness_cps_chain_correct :
+    (ps : Nat) → (lim : Limits) → (pages : Nat) → (n : Nat)
+    → witness_cps_chain ps lim pages n
+        ≡ (if (width_valid_for ValType.i32 MemWidth.w32
+               && cps_chain_page_size_ok ps
+               && limits_valid (cps_chain_bound ps) lim
+               && (pages ≤ᵇ elim lim.max
+                     [ none ↦ cps_chain_bound ps
+                     | some hi ↦ hi ]))
+           then (if pages + n ≤ᵇ elim lim.max
+                   [ none ↦ cps_chain_bound ps
+                   | some hi ↦ hi ]
+                 then pages + n
+                 else elim lim.max
+                   [ none ↦ cps_chain_bound ps
+                   | some hi ↦ hi ])
+           else pages)
+unfolding witness_cps_chain cps_chain_cap cps_chain_valid
+witness_cps_chain_correct ps lim pages n =
+    iter_cps_chain_eq n
+      (cps_chain_valid ps lim)
+      (elim lim.max
+        [ none ↦ cps_chain_bound ps | some hi ↦ hi ])
+      pages
+
+pub socket_witness : Stage2CustomPageGrowChainExtSocket
+socket_witness = record {
+    grow_chain = witness_cps_chain;
+    exact_grow_chain = witness_cps_chain_correct
+}
+
+-- Below the cap the chain grows by exactly one page
+-- per step, for every inhabitant.
+pub cps_chain_below_cap :
+    (s : Stage2CustomPageGrowChainExtSocket)
+    (ps : Nat) (lim : Limits) (pages n : Nat)
+    → cps_chain_valid ps lim ≡ true
+    → pages + n ≤ cps_chain_cap ps lim
+    → s.grow_chain ps lim pages n ≡ pages + n
+unfolding cps_chain_cap width_valid_for cps_chain_page_size_ok limits_valid cps_chain_bound cps_chain_valid
+cps_chain_below_cap s ps lim pages n hvalid hle =
+    s.exact_grow_chain ps lim pages n
+      ∙ grind_qf only (hvalid, hle)
+
+-- A chain long enough to reach the cap ends exactly
+-- at the cap and stays there.
+pub cps_chain_saturates :
+    (s : Stage2CustomPageGrowChainExtSocket)
+    (ps : Nat) (lim : Limits) (pages n : Nat)
+    → cps_chain_valid ps lim ≡ true
+    → pages ≤ cps_chain_cap ps lim
+    → cps_chain_cap ps lim ≤ pages + n
+    → s.grow_chain ps lim pages n ≡ cps_chain_cap ps lim
+unfolding cps_chain_cap width_valid_for cps_chain_page_size_ok limits_valid cps_chain_bound cps_chain_valid
+cps_chain_saturates s ps lim pages n hvalid hle hge =
+    s.exact_grow_chain ps lim pages n
+      ∙ grind_qf only (hvalid, hle, hge)
+
+-- Zero steps never change the size.
+pub cps_chain_zero_steps :
+    (s : Stage2CustomPageGrowChainExtSocket)
+    (ps : Nat) (lim : Limits) (pages : Nat)
+    → cps_chain_valid ps lim ≡ true
+    → pages ≤ cps_chain_cap ps lim
+    → s.grow_chain ps lim pages 0 ≡ pages
+unfolding cps_chain_cap
+cps_chain_zero_steps s ps lim pages hvalid hle =
+    s.exact_grow_chain ps lim pages 0
+      ∙ grind_qf only (hvalid, hle)
+
+-- Invalid page size or limits: no step ever succeeds.
+pub cps_chain_invalid :
+    (s : Stage2CustomPageGrowChainExtSocket)
+    (ps : Nat) (lim : Limits) (pages n : Nat)
+    → cps_chain_valid ps lim ≡ false
+    → s.grow_chain ps lim pages n ≡ pages
+unfolding width_valid_for cps_chain_page_size_ok limits_valid cps_chain_bound cps_chain_valid
+cps_chain_invalid s ps lim pages n hinvalid =
+    s.exact_grow_chain ps lim pages n
+      ∙ grind_qf only hinvalid
+
+-- Starting past the cap: every step fails atomically.
+pub cps_chain_past_cap_stuck :
+    (s : Stage2CustomPageGrowChainExtSocket)
+    (ps : Nat) (lim : Limits) (pages n : Nat)
+    → cps_chain_cap ps lim < pages
+    → s.grow_chain ps lim pages n ≡ pages
+unfolding cps_chain_cap
+cps_chain_past_cap_stuck s ps lim pages n hgt =
+    s.exact_grow_chain ps lim pages n
+      ∙ grind_qf only hgt
+
+-- Byte capacity after a below-cap chain is exactly
+-- (pages + n) pages of ps bytes.
+pub cps_chain_capacity_bytes :
+    (s : Stage2CustomPageGrowChainExtSocket)
+    (ps : Nat) (lim : Limits) (pages n : Nat)
+    → cps_chain_valid ps lim ≡ true
+    → pages + n ≤ cps_chain_cap ps lim
+    → s.grow_chain ps lim pages n * ps
+        ≡ (pages + n) * ps
+cps_chain_capacity_bytes s ps lim pages n hvalid hle =
+    ap (λ p. p * ps)
+      (cps_chain_below_cap s ps lim pages n hvalid hle)

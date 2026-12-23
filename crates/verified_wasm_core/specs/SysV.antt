@@ -1,0 +1,83 @@
+-- The live trampoline has two independently located pieces. Slot a holds
+-- saved RBP, a+8 saved RBX, and a+16 the host's return address. During
+-- the body both RBX and RBP may change, as may the result in RAX.
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes, x86_push64, x86_mov64, x86_pop64, x86_ret
+from VerifiedWasmSpec.Syntax use U64, WasmModule
+from VerifiedWasmSpec.X86JitSpec use
+    DecodeJitExit, EncodesX86Seq, IsUserState64, SandboxRegions, SimulatesChunkOnModel, SysVReturnPreserved, X86MachineState, read_u64_mem
+from X86.Base.Address use Contents-write, Loc-place
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get, set
+from X86.Init use List, Nat, [], ◌∷◌, ◌#◌, ◌++◌, ◌≡◌, ◌⊎◌
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.List
+
+-- The host continuation must be low-canonical and outside the loaded
+-- code. Both normal and trap receipts leave the trampoline in RAX.
+abbrev pub SysVReturnChunk : List Nat → SandboxRegions → List Byte → List Byte →
+    X86MachineState → X86MachineState → Nat → U64 → Type 0
+SysVReturnChunk chunk sb before after caller body a target =
+      SimulatesChunkOnModel sb (before ++ (as_bytes chunk ++ after))
+        (λ st. (st ≡ body) × (st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + List.length before))
+          × (a % 8 ≡ 0) × (sb.scratch_base ≤ a) × (a + 24 ≤ sb.scratch_base + sb.scratch_cap)
+          × (Bits.toNat target < 2 ^ 47)
+          × ((Bits.toNat target < sb.code_base) ⊎ (sb.code_base + sb.code_len ≤ Bits.toNat target))
+          × ((get caller.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8))
+              × (get st.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 a)
+              × (read_u64_mem st.mem a ≡ get caller.regs.gpr Gpr.rbp)
+              × (read_u64_mem st.mem (a + 8) ≡ get caller.regs.gpr Gpr.rbx)
+              × (read_u64_mem st.mem (a + 8 + 8) ≡ target)
+              × (get st.regs.gpr Gpr.r12 ≡ get caller.regs.gpr Gpr.r12)
+              × (get st.regs.gpr Gpr.r13 ≡ get caller.regs.gpr Gpr.r13)
+              × (get st.regs.gpr Gpr.r14 ≡ get caller.regs.gpr Gpr.r14)
+              × (get st.regs.gpr Gpr.r15 ≡ get caller.regs.gpr Gpr.r15)))
+        target
+        (λ final. (chunk ≡ [ 0x5D, 0x5B, 0xC3 ]) × SysVReturnPreserved caller.regs.gpr final.regs.gpr
+          × (final.regs.rip ≡ target) × (get final.regs.gpr Gpr.rax ≡ get body.regs.gpr Gpr.rax)
+          × (final.mem ≡ body.mem) × (final.regs.flags ≡ body.regs.flags) × IsUserState64 final.regs
+          × ((m : WasmModule) (fn : Nat) →
+            DecodeJitExit m fn sb caller final ≡ DecodeJitExit m fn sb caller body))
+
+abbrev pub RestoresSysVOnX86Model : List Nat → Type 0
+RestoresSysVOnX86Model chunk =
+    EncodesX86Seq (as_bytes chunk) [ x86_pop64 Gpr.rbp, x86_pop64 Gpr.rbx, x86_ret ]
+    × ((sb : SandboxRegions) (before after : List Byte)
+        (caller body : X86MachineState) (a : Nat) (target : U64) →
+      SysVReturnChunk chunk sb before after caller body a target)
+
+-- A prologue establishes the exact stack invariant required by the
+-- epilogue. Its two writes leave the host return slot undisturbed.
+abbrev pub SimulatesSysVPrologueEpilogueOnX86Model : List Nat → Type 0
+SimulatesSysVPrologueEpilogueOnX86Model chunk =
+    EncodesX86Seq (as_bytes chunk) [ x86_push64 Gpr.rbx, x86_push64 Gpr.rbp, x86_mov64 Gpr.rbx Gpr.rdi ]
+    × ((sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState)
+        (a : Nat) (target : U64) →
+      ((ret_prefix ret_suffix : List Byte) (body : X86MachineState) →
+        SysVReturnChunk [ 0x5D, 0x5B, 0xC3 ] sb ret_prefix ret_suffix entry body a target)
+      × SimulatesChunkOnModel sb (before ++ (as_bytes chunk ++ after))
+        (λ st. (st ≡ entry) × (st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + List.length before))
+          × (a % 8 ≡ 0) × (sb.scratch_base ≤ a) × (a + 24 ≤ sb.scratch_base + sb.scratch_cap)
+          × (get st.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8))
+          × (read_u64_mem st.mem (a + 8 + 8) ≡ target))
+        (Bits.ofNat 64 (sb.code_base + (List.length before + 5)))
+        (λ final.
+          let stop = Bits.ofNat 64 (sb.code_base + (List.length before + 5)) in
+          let g = entry.regs.gpr in
+          let spill = Contents-write entry.mem (Loc-place (List.range' (a + 8) 8) (get g Gpr.rbx)) in
+          (chunk ≡ [ 0x53, 0x55, 0x48, 0x89, 0xFB ])
+          × ((get entry.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8))
+              × (get final.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 a)
+              × (read_u64_mem final.mem a ≡ get entry.regs.gpr Gpr.rbp)
+              × (read_u64_mem final.mem (a + 8) ≡ get entry.regs.gpr Gpr.rbx)
+              × (read_u64_mem final.mem (a + 8 + 8) ≡ target)
+              × (get final.regs.gpr Gpr.r12 ≡ get entry.regs.gpr Gpr.r12)
+              × (get final.regs.gpr Gpr.r13 ≡ get entry.regs.gpr Gpr.r13)
+              × (get final.regs.gpr Gpr.r14 ≡ get entry.regs.gpr Gpr.r14)
+              × (get final.regs.gpr Gpr.r15 ≡ get entry.regs.gpr Gpr.r15))
+          × IsUserState64 final.regs
+          × (final.regs ≡ record entry.regs { rip = stop; gpr =
+                set (set (set g Gpr.rsp (Bits.ofNat 64 (a + 8))) Gpr.rsp (Bits.ofNat 64 a))
+                  Gpr.rbx (get g Gpr.rdi) })
+          × (final.mem ≡ Contents-write spill (Loc-place (List.range' a 8) (get g Gpr.rbp)))))

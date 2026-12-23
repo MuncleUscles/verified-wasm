@@ -1,27 +1,27 @@
 //! Stage 1 Bricks `s1-polymorphic-stack` .. `s1-config-floats-gate`:
 //! Operand-stack and control-flow validation for the supported Wasm subset.
 //! Implements W3C WebAssembly Core 2.0 Appendix A.3 validation with stack polymorphism
-//! after `unreachable`, `br`, and `return`, while resolving structured branches into `Vec<WasmOp>`.
+//! after `unreachable`, `br`, and `return`, while resolving structured branches into direct or indexed programs.
 
-use crate::decoder::{decode_i32_immediate, decode_s64_leb128, RawModule, decode_raw_module, enabled_valtype};
-use crate::leb128::{decode_u32_leb128, read_u32_le, read_u64_le, read_u8};
+use crate::decoder::{RawModule, decode_raw_module, enabled_valtype};
+use crate::leb128::{decode_u32_leb128, read_u32_le, read_u64_le};
 use crate::memarg::decode_memarg;
-use crate::label_arity::{ValContext as BranchContext, check_br_table, label_type, resolve_label_arity, set_label, type_call_indirect};
-use crate::block_type::{WasmBlockType, block_type_error, decode_blocktype};
+use crate::byte_cursor::{plain_alu, CoreField, decode_instr_seq, tail_wire, core_index, core_constant, core_zero, core_memarg};
+use crate::label_arity::{Instruction, Program, check_br_table, check_indirect, decode_targets, resolve_label_arity, set_label};
+use crate::block_type::{WasmBlockType, block_type_error, decode_blocktype, Leaf, check_func_body};
 use crate::typecheck::{
     PolyStack, ValContext, WasmInstr, check_alu_or_local, check_mem_instr, load_shape, stack_step_sig, store_shape,
 };
 use crate::simd_validate::{check_parametric, check_simd};
 use crate::types::{
-    DecodeErr, EngineConfig, ExportKind, FuncTypeDef, GlobalDef, IntBinKind, IntRelKind,
-    IntUnKind, MemLoadKind, MemStoreKind, SignExtKind, ValType, VerifiedFunc, VerifiedModule, WasmOp, WasmTableType,
+    DecodeErr, EngineConfig, ExportKind, FuncTypeDef, GlobalDef, MemLoadKind, MemStoreKind, SignExtKind, ValType, VerifiedFunc, VerifiedModule, WasmOp, WasmTableType,
 };
 
 ghost { from native.List use get_elem? };
 ghost { from Rattle.verified_wasm_core.types use types-FuncTypeDef as FuncTypeDef };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CtrlKind {
+enum CtrlKind {
     Func,
     Block,
     Loop,
@@ -30,8 +30,8 @@ pub enum CtrlKind {
 
 #[derive(Drop)]
 pub struct CtrlEntry {
-    pub kind: CtrlKind,
-    pub result_ty: Option<ValType>,
+    kind: CtrlKind,
+    result_ty: Option<ValType>,
     height: usize,
     unreachable: bool,
     header_pc: usize,
@@ -134,27 +134,6 @@ fn peek_label_arity(
     Ok(())
 }
 
-
-fn branch_to_op(ctrls: &mut [CtrlEntry], depth: u32, at: usize, is_cond: bool) -> Result<WasmOp, DecodeErr> {
-    if depth as usize >= ctrls.len() {
-        return Err(DecodeErr::UnknownIndex);
-    }
-    let idx = ctrls.len() - 1 - depth as usize;
-    let arity = if label_type(&ctrls[idx]).is_some() { 1 } else { 0 };
-    let target_base_sp = sat_u32(ctrls[idx].height)?;
-    let mut target_pc = 0;
-    if ctrls[idx].kind == CtrlKind::Loop {
-        target_pc = sat_u32(ctrls[idx].header_pc)?.checked_add(1).ok_or(DecodeErr::TooManyLocals)?;
-    } else {
-        ctrls[idx].fwd_patches.push(at);
-    }
-    Ok(if is_cond {
-        WasmOp::BrIf { depth, target_pc, target_base_sp, arity }
-    } else {
-        WasmOp::Br { depth, target_pc, target_base_sp, arity }
-    })
-}
-
 fn mark_unreachable(stack: &mut Vec<Option<ValType>>, ctrls: &mut [CtrlEntry]) -> Result<(), DecodeErr> {
     if ctrls.is_empty() {
         return Err(DecodeErr::ControlMismatch);
@@ -167,6 +146,7 @@ fn mark_unreachable(stack: &mut Vec<Option<ValType>>, ctrls: &mut [CtrlEntry]) -
 }
 
 fn decode_block_result(
+    field: CoreField,
     bytes: &[u8],
     pos: usize,
     types: &[FuncTypeDef],
@@ -175,8 +155,12 @@ fn decode_block_result(
     if pos > bytes.len() {
         return Err(DecodeErr::UnexpectedEof);
     }
-    let Some((bt, next)) = decode_blocktype(bytes, pos) else {
-        return Err(block_type_error(bytes, pos));
+    let (bt, next) = match field {
+        CoreField::Header(bt) => (bt, pos),
+        _ => match decode_blocktype(bytes, pos) {
+            Some(pair) => pair,
+            None => return Err(block_type_error(bytes, pos)),
+        },
     };
     let tidx = match bt {
         WasmBlockType::Empty => return Ok((None, next)),
@@ -226,6 +210,43 @@ struct Deferred {
     float_numeric: bool,
 }
 
+// Consume a consecutive span of checked ALU and local rows directly.
+// No byte or LEB read is required here. The first other row stays
+// pending for the full dispatcher with the same frame and stack.
+fn check_rows(
+    rows: &[crate::byte_cursor::WasmInstr], mut idx: usize, limit: usize,
+    ctx: &ValContext, st: &mut PolyStack, ops: &mut Program,
+    trace: &mut crate::block_type::BodyTrace, height: &mut u32,
+) -> Result<usize, DecodeErr> {
+    while idx < rows.len() {
+        let row = rows[idx];
+        if row.next > limit { return Err(DecodeErr::UnexpectedEof); }
+        let op = match row.field {
+            CoreField::Index(i) => match row.opcode {
+                0x20 => WasmOp::LocalGet(i),
+                0x21 => WasmOp::LocalSet(i),
+                0x22 => WasmOp::LocalTee(i),
+                _ => break,
+            },
+            CoreField::Word(x) => WasmOp::I32Const(x.cast_unsigned()),
+            CoreField::Double(x) => WasmOp::I64Const(x.cast_unsigned()),
+            CoreField::Plain => match plain_alu(row.opcode) {
+                Some(op) => op,
+                None => break,
+            },
+            _ => break,
+        };
+        trace.observe(row.opcode);
+        let ins = WasmInstr { op, align: 0, float: false };
+        trace.leaf(Leaf::Alu(ins));
+        if !check_alu_or_local(ctx, &ins, st) { return Err(refusal(ctx, &ins, st)); }
+        note_height(st.stack.len(), height)?;
+        ops.push(op);
+        idx += 1;
+    }
+    Ok(idx)
+}
+
 fn validate_one_func(
     func_type_idx: u32,
     extra_locals: &[ValType],
@@ -233,7 +254,7 @@ fn validate_one_func(
     types: &[FuncTypeDef],
     func_type_indices: &[u32],
     has_mem: bool,
-    globals: &[GlobalDef],
+    tables: &[WasmTableType], globals: &[GlobalDef],
     declared_data: Option<u32>,
     deferred: &mut Deferred,
     labels: &mut Vec<Vec<ValType>>,
@@ -250,27 +271,17 @@ fn validate_one_func(
     let func_res = if sig.results.is_empty() { None } else { Some(sig.results[0]) };
 
     let mut local_types = Vec::new();
-    let mut i: usize = 0;
-    while i < sig.params.len() {
-        local_types.push(sig.params[i]);
-        i += 1;
-    }
-    let mut j: usize = 0;
-    while j < extra_locals.len() {
-        local_types.push(extra_locals[j]);
-        j += 1;
-    }
+    local_types.extend_from_slice(&sig.params);
+    local_types.extend_from_slice(extra_locals);
     if local_types.len() > 4096 {
         return Err(DecodeErr::TooManyLocals);
     }
 
-    let ctx = ValContext { locals: local_types, has_mem };
+    let mut ctx = ValContext { locals: local_types, has_mem, labels: core::mem::take(labels) };
     let mut st = PolyStack { stack: Vec::new(), base: 0, poly: false };
     let mut max_stack: u32 = 0;
-    let mut ops: Vec<WasmOp> = Vec::with_capacity(expr.len() / 2);
-    let mut br_targets: Vec<u32> = Vec::new();
     let mut ctrls: Vec<CtrlEntry> = Vec::new();
-    set_label(labels, ctrls.len(), func_res)?;
+    set_label(&mut ctx.labels, ctrls.len(), func_res)?;
     ctrls.push(CtrlEntry {
         kind: CtrlKind::Func,
         result_ty: func_res,
@@ -281,11 +292,31 @@ fn validate_one_func(
         fwd_patches: Vec::new(),
     });
 
+    let mut trace = crate::block_type::BodyTrace::begin_trace();
+    let mut ordinal: usize = 0;
+    let (tokens, end) = match decode_instr_seq(expr, 0, expr.len()) {
+        Some(parsed) => parsed,
+        None => (Vec::new(), 0),
+    };
+    // Successful scans have one explicit row per direct operation
+    // followed by the implicit outer end. A failed scan has no rows.
+    let reserve = if end == 0 { expr.len() / 2 } else { tokens.len().saturating_add(1) };
+    let mut ops = Program::with_direct_capacity(reserve);
     let mut pos: usize = 0;
     while !ctrls.is_empty() {
-        let (op_byte, p1) = read_u8(expr, pos)?;
-        pos = p1;
+        if ordinal < tokens.len() {
+            ordinal = check_rows(&tokens, ordinal, expr.len(), &ctx, &mut st, &mut ops, &mut trace, &mut max_stack)?;
+        }
+        let wire = if ordinal < tokens.len() {
+            let item = tokens[ordinal];
+            ordinal += 1;
+            item
+        } else { tail_wire(expr, end, pos)? };
+        if wire.next > expr.len() { return Err(DecodeErr::UnexpectedEof); }
+        let op_byte = wire.opcode;
+        pos = wire.next;
 
+        trace.observe(op_byte);
         let float_mem = op_byte == 0x2A || op_byte == 0x2B || op_byte == 0x38 || op_byte == 0x39;
         if float_mem && !cfg.wasm_floats_enabled {
             return Err(DecodeErr::FloatsDisabled);
@@ -295,31 +326,28 @@ fn validate_one_func(
         }
         let (op, align, memory) = match op_byte {
             0x00 => {
+                trace.leaf(Leaf::Unreachable);
                 ops.push(WasmOp::Unreachable);
                 mark_unreachable(&mut st.stack, &mut ctrls)?;
                 enter_frame(&mut st, &ctrls)?;
                 continue;
             }
             0x01 => {
+                trace.leaf(Leaf::Nop);
                 ops.push(WasmOp::Nop);
                 continue;
             }
             0x02 => {
-                let (res_ty, np) = decode_block_result(expr, pos, types, cfg)?;
+                let (res_ty, np) = decode_block_result(wire.field, expr, pos, types, cfg)?;
                 pos = np;
                 let h = st.stack.len();
                 let hpc = ops.len();
                 let arity = if res_ty.is_some() { 1 } else { 0 };
-                ops.push(WasmOp::Block {
-                    arity,
-                    base_sp: sat_u32(h)?,
-                    end_pc: 0,
-                });
-                set_label(labels, ctrls.len(), res_ty)?;
+                trace.open(crate::block_type::WasmInstr::Block(res_ty, 0));
+                ops.push(WasmOp::Block { arity, base_sp: sat_u32(h)?, end_pc: 0 });
+                set_label(&mut ctx.labels, ctrls.len(), res_ty)?;
                 ctrls.push(CtrlEntry {
-                    kind: CtrlKind::Block,
-                    result_ty: res_ty,
-                    height: h,
+                    kind: CtrlKind::Block, result_ty: res_ty, height: h,
                     unreachable: false,
                     header_pc: hpc,
                     else_jump_pc: None,
@@ -330,22 +358,17 @@ fn validate_one_func(
                 continue;
             }
             0x03 => {
-                let (res_ty, np) = decode_block_result(expr, pos, types, cfg)?;
+                let (res_ty, np) = decode_block_result(wire.field, expr, pos, types, cfg)?;
                 pos = np;
                 let h = st.stack.len();
                 let hpc = ops.len();
                 let start_pc = sat_u32(hpc)?.checked_add(1).ok_or(DecodeErr::TooManyLocals)?;
-                ops.push(WasmOp::Loop {
-                    base_sp: sat_u32(h)?,
-                    start_pc,
-                    end_pc: 0,
-                });
+                trace.open(crate::block_type::WasmInstr::Loop(res_ty, 0));
+                ops.push(WasmOp::Loop { base_sp: sat_u32(h)?, start_pc, end_pc: 0 });
                 // A branch to a loop supplies its entry parameters, empty here.
-                set_label(labels, ctrls.len(), None)?;
+                set_label(&mut ctx.labels, ctrls.len(), None)?;
                 ctrls.push(CtrlEntry {
-                    kind: CtrlKind::Loop,
-                    result_ty: res_ty,
-                    height: h,
+                    kind: CtrlKind::Loop, result_ty: res_ty, height: h,
                     unreachable: false,
                     header_pc: hpc,
                     else_jump_pc: None,
@@ -356,23 +379,22 @@ fn validate_one_func(
                 continue;
             }
             0x04 => {
-                let (res_ty, np) = decode_block_result(expr, pos, types, cfg)?;
+                let (res_ty, np) = decode_block_result(wire.field, expr, pos, types, cfg)?;
                 pos = np;
                 let _ = pop_expect(&mut st.stack, &ctrls, Some(ValType::I32))?;
                 let h = st.stack.len();
                 let hpc = ops.len();
                 let arity = if res_ty.is_some() { 1 } else { 0 };
+                trace.open(crate::block_type::WasmInstr::If(res_ty, 0, 0));
                 ops.push(WasmOp::If {
                     arity,
                     base_sp: sat_u32(h)?,
                     false_pc: 0,
                     end_pc: 0,
                 });
-                set_label(labels, ctrls.len(), res_ty)?;
+                set_label(&mut ctx.labels, ctrls.len(), res_ty)?;
                 ctrls.push(CtrlEntry {
-                    kind: CtrlKind::If,
-                    result_ty: res_ty,
-                    height: h,
+                    kind: CtrlKind::If, result_ty: res_ty, height: h,
                     unreachable: false,
                     header_pc: hpc,
                     else_jump_pc: None,
@@ -395,6 +417,7 @@ fn validate_one_func(
                     return Err(DecodeErr::TypeMismatch);
                 }
                 let ej_pc = ops.len();
+                trace.alternative()?;
                 ops.push(WasmOp::ElseJump { end_pc: 0 });
                 let false_target = sat_u32(ops.len())?;
                 let hpc = ctrls[top_idx].header_pc;
@@ -404,14 +427,14 @@ fn validate_one_func(
                     base_sp,
                     end_pc,
                     ..
-                } = ops[hpc]
+                } = ops.control(hpc)?
                 {
-                    ops[hpc] = WasmOp::If {
+                    ops.patch(hpc, WasmOp::If {
                         arity,
                         base_sp,
                         false_pc: false_target,
                         end_pc,
-                    };
+                    })?;
                 }
                 ctrls[top_idx].else_jump_pc = Some(ej_pc);
                 ctrls[top_idx].else_seen = true;
@@ -436,30 +459,31 @@ fn validate_one_func(
                 };
                 let end_pc = ops.len();
                 let end_pc_u32 = sat_u32(end_pc)?;
+                trace.end_trace()?;
                 ops.push(WasmOp::End);
                 let after_end = sat_u32(ops.len())?;
                 if frame.header_pc >= ops.len() { return Err(DecodeErr::ControlMismatch); }
 
                 match frame.kind {
                     CtrlKind::Block => {
-                        if let WasmOp::Block { arity, base_sp, .. } = ops[frame.header_pc] {
-                            ops[frame.header_pc] = WasmOp::Block {
+                        if let WasmOp::Block { arity, base_sp, .. } = ops.control(frame.header_pc)? {
+                            ops.patch(frame.header_pc, WasmOp::Block {
                                 arity,
                                 base_sp,
                                 end_pc: end_pc_u32,
-                            };
+                            })?;
                         }
                     }
                     CtrlKind::Loop => {
                         if let WasmOp::Loop {
                             base_sp, start_pc, ..
-                        } = ops[frame.header_pc]
+                        } = ops.control(frame.header_pc)?
                         {
-                            ops[frame.header_pc] = WasmOp::Loop {
+                            ops.patch(frame.header_pc, WasmOp::Loop {
                                 base_sp,
                                 start_pc,
                                 end_pc: end_pc_u32,
-                            };
+                            })?;
                         }
                     }
                     CtrlKind::If => {
@@ -468,25 +492,25 @@ fn validate_one_func(
                             base_sp,
                             false_pc,
                             ..
-                        } = ops[frame.header_pc]
+                        } = ops.control(frame.header_pc)?
                         {
                             let fp = if frame.else_seen {
                                 false_pc
                             } else {
                                 end_pc_u32
                             };
-                            ops[frame.header_pc] = WasmOp::If {
+                            ops.patch(frame.header_pc, WasmOp::If {
                                 arity,
                                 base_sp,
                                 false_pc: fp,
                                 end_pc: end_pc_u32,
-                            };
+                            })?;
                         }
                         if let Some(ej) = frame.else_jump_pc {
                             if ej < ops.len() {
-                                ops[ej] = WasmOp::ElseJump {
+                                ops.patch(ej, WasmOp::ElseJump {
                                     end_pc: end_pc_u32,
-                                };
+                                })?;
                             }
                         }
                     }
@@ -500,28 +524,28 @@ fn validate_one_func(
                 while pi < frame.fwd_patches.len() {
                     let bpc = frame.fwd_patches[pi];
                     if bpc >= ops.len() { return Err(DecodeErr::ControlMismatch); }
-                    match ops[bpc] {
+                    match ops.control(bpc)? {
                         WasmOp::Br {
                             depth, target_base_sp,
                             arity,
                             ..
                         } => {
-                            ops[bpc] = WasmOp::Br {
+                            ops.patch(bpc, WasmOp::Br {
                                 depth, target_pc: after_end,
                                 target_base_sp,
                                 arity,
-                            };
+                            })?;
                         }
                         WasmOp::BrIf {
                             depth, target_base_sp,
                             arity,
                             ..
                         } => {
-                            ops[bpc] = WasmOp::BrIf {
+                            ops.patch(bpc, WasmOp::BrIf {
                                 depth, target_pc: after_end,
                                 target_base_sp,
                                 arity,
-                            };
+                            })?;
                         }
                         _ => {}
                     }
@@ -538,16 +562,16 @@ fn validate_one_func(
             }
             0x0C | 0x0D => {
                 let is_cond = op_byte == 0x0D;
-                let (depth, np) = decode_u32_leb128(expr, pos)?;
+                let (depth, np) = core_index(expr, pos, wire.field)?;
                 pos = np;
                 if is_cond {
                     let _ = pop_expect(&mut st.stack, &ctrls, Some(ValType::I32))?;
                 }
                 let active = ctrls.len();
-                if active > labels.len() {
+                if active > ctx.labels.len() {
                     return Err(DecodeErr::ControlMismatch);
                 }
-                let Some(row) = resolve_label_arity(&labels[0..active], depth) else {
+                let Some(row) = resolve_label_arity(&ctx.labels[0..active], depth) else {
                     return Err(DecodeErr::UnknownIndex);
                 };
                 if depth as usize >= active {
@@ -562,85 +586,49 @@ fn validate_one_func(
 
                 // Keep even the implicit function label's depth. The interpreter
                 // consumes it directly and the JIT uses the patched PC.
-                if is_loop {
-                    let loop_start = sat_u32(ctrls[target_idx].header_pc)?.checked_add(1).ok_or(DecodeErr::TooManyLocals)?;
-                    if is_cond {
-                        ops.push(WasmOp::BrIf {
-                            depth, target_pc: loop_start,
-                            target_base_sp,
-                            arity: 0,
-                        });
-                    } else {
-                        ops.push(WasmOp::Br {
-                            depth, target_pc: loop_start,
-                            target_base_sp,
-                            arity: 0,
-                        });
-                        mark_unreachable(&mut st.stack, &mut ctrls)?;
-                    }
+                let target_pc = if is_loop {
+                    sat_u32(ctrls[target_idx].header_pc)?.checked_add(1).ok_or(DecodeErr::TooManyLocals)?
                 } else {
-                    let bpc = ops.len();
-                    if is_cond {
-                        ops.push(WasmOp::BrIf {
-                            depth, target_pc: 0,
-                            target_base_sp,
-                            arity,
-                        });
-                        ctrls[target_idx].fwd_patches.push(bpc);
-                    } else {
-                        ops.push(WasmOp::Br {
-                            depth, target_pc: 0,
-                            target_base_sp,
-                            arity,
-                        });
-                        ctrls[target_idx].fwd_patches.push(bpc);
-                        mark_unreachable(&mut st.stack, &mut ctrls)?;
-                    }
+                    ctrls[target_idx].fwd_patches.push(ops.len());
+                    0
+                };
+                if is_cond {
+                    trace.leaf(Leaf::Conditional(depth));
+                    ops.push(WasmOp::BrIf { depth, target_pc, target_base_sp, arity });
+                } else {
+                    trace.leaf(Leaf::Branch(depth));
+                    ops.push(WasmOp::Br { depth, target_pc, target_base_sp, arity });
+                    mark_unreachable(&mut st.stack, &mut ctrls)?;
                 }
                 enter_frame(&mut st, &ctrls)?;
                 continue;
             }
             0x0E => {
-                let (count, np) = decode_u32_leb128(expr, pos)?;
-                pos = np;
-                let first = br_targets.len();
-                let mut left = count as u64 + 1;
-                while left > 0 {
-                    let (l, np) = decode_u32_leb128(expr, pos)?;
-                    pos = np;
-                    if l as usize >= ctrls.len() {
-                        return Err(DecodeErr::UnknownIndex);
-                    }
-                    br_targets.push(l);
-                    left -= 1;
+                let (first, end, d, next) = decode_targets(expr, pos, &mut ops.depths)?;
+                let active = ctrls.len();
+                if active > ctx.labels.len() { return Err(DecodeErr::ControlMismatch); }
+                // Remove stale high-water rows before lending the context.
+                ctx.labels.truncate(active);
+                if first > end || end > ops.depths.len() { return Err(DecodeErr::ControlMismatch); }
+                if !check_br_table(&ctx, &ops.depths[first..end], d, &mut st) {
+                    return Err(DecodeErr::TypeMismatch);
                 }
-                if br_targets.len() <= first {
-                    return Err(DecodeErr::ControlMismatch);
-                }
-                let last = br_targets.len() - 1;
-                if !check_br_table(&BranchContext { frames: &ctrls }, &br_targets[first..last], br_targets[last], &mut st) {
-                    let empty = st.stack.len() <= st.base;
-                    return Err(if empty { DecodeErr::StackUnderflow } else { DecodeErr::TypeMismatch });
-                }
-                ops.push(WasmOp::BrTable { first: sat_u32(first)?, count });
-                for &label in &br_targets[first..] {
-                    let op = branch_to_op(&mut ctrls, label, ops.len(), false)?;
-                    ops.push(op);
-                }
-                mark_unreachable(&mut st.stack, &mut ctrls)?;
-                enter_frame(&mut st, &ctrls)?;
+                ctrls[active - 1].unreachable = true;
+                ops.push_indexed(Instruction::Table(first, end, d));
+                pos = next;
                 continue;
             }
             0x0F => {
                 peek_label_arity(&mut st.stack, &ctrls, func_res)?;
                 let arity = if func_res.is_some() { 1 } else { 0 };
+                trace.leaf(Leaf::Return);
                 ops.push(WasmOp::Return { arity });
                 mark_unreachable(&mut st.stack, &mut ctrls)?;
                 enter_frame(&mut st, &ctrls)?;
                 continue;
             }
             0x10 => {
-                let (callee_idx, np) = decode_u32_leb128(expr, pos)?;
+                let (callee_idx, np) = core_index(expr, pos, wire.field)?;
                 pos = np;
                 let c_usize = callee_idx as usize;
                 if c_usize >= func_type_indices.len() {
@@ -662,19 +650,32 @@ fn validate_one_func(
                 if !csig.results.is_empty() {
                     note_height(st.stack.len(), &mut max_stack)?;
                 }
-                ops.push(WasmOp::Call {
-                    func_idx: callee_idx,
-                });
+                trace.leaf(Leaf::Call(callee_idx));
+                ops.push(WasmOp::Call { func_idx: callee_idx });
                 continue;
             }
-            0x11 => return Err(DecodeErr::UnverifiedStubSocket(236)),
+            0x11 => {
+                let (ty, p) = decode_u32_leb128(expr, pos)?;
+                let (table, next) = decode_u32_leb128(expr, p)?;
+                if !check_indirect(types, tables, ty, table, &mut st) {
+                    if ty as usize >= types.len() || table as usize >= tables.len() {
+                        return Err(DecodeErr::UnknownIndex);
+                    }
+                    return Err(DecodeErr::TypeMismatch);
+                }
+                note_height(st.stack.len(), &mut max_stack)?;
+                ops.push_indexed(Instruction::Indirect(ty, table));
+                pos = next;
+                continue;
+            }
             0x1A | 0x1B => {
+                if op_byte == 0x1A { trace.leaf(Leaf::Drop); }
                 let op = check_parametric(op_byte == 0x1B, &mut st.stack, &ctrls, &mut max_stack)?;
                 ops.push(op);
                 continue;
             }
             0x20..=0x22 => {
-                let (lidx, np) = decode_u32_leb128(expr, pos)?;
+                let (lidx, np) = core_index(expr, pos, wire.field)?;
                 pos = np;
                 let op = match op_byte {
                     0x20 => WasmOp::LocalGet(lidx),
@@ -684,7 +685,7 @@ fn validate_one_func(
                 (op, 0, false)
             }
             0x23 => {
-                let (gidx, np) = decode_u32_leb128(expr, pos)?;
+                let (gidx, np) = core_index(expr, pos, wire.field)?;
                 pos = np;
                 let gu = gidx as usize;
                 if gu >= globals.len() {
@@ -695,7 +696,7 @@ fn validate_one_func(
                 continue;
             }
             0x24 => {
-                let (gidx, np) = decode_u32_leb128(expr, pos)?;
+                let (gidx, np) = core_index(expr, pos, wire.field)?;
                 pos = np;
                 let gu = gidx as usize;
                 if gu >= globals.len() || !globals[gu].mutable {
@@ -720,7 +721,7 @@ fn validate_one_func(
                     0x34 => MemLoadKind::I64Load32S,
                     _ => MemLoadKind::I64Load32U,
                 };
-                let (align, offset, np) = decode_checked_memarg(expr, pos, load_shape(kind).1, ctx.has_mem)?;
+                let (align, offset, np) = core_memarg(expr, pos, load_shape(kind).1, ctx.has_mem, wire.field)?;
                 pos = np;
                 (WasmOp::MemLoad { kind, offset }, align, true)
             }
@@ -734,35 +735,19 @@ fn validate_one_func(
                     0x3D => MemStoreKind::I64Store16,
                     _ => MemStoreKind::I64Store32,
                 };
-                let (align, offset, np) = decode_checked_memarg(expr, pos, store_shape(kind).1, ctx.has_mem)?;
+                let (align, offset, np) = core_memarg(expr, pos, store_shape(kind).1, ctx.has_mem, wire.field)?;
                 pos = np;
                 (WasmOp::MemStore { kind, offset }, align, true)
             }
-            0x3F => {
-                let (mem_zero, np) = read_u8(expr, pos)?;
-                pos = np;
-                if mem_zero != 0x00 {
-                    return Err(DecodeErr::UnknownIndex);
-                }
-                (WasmOp::MemorySize, 0, true)
+            0x3F | 0x40 => {
+                pos = core_zero(expr, pos, wire.field)?;
+                let op = if op_byte == 0x3F { WasmOp::MemorySize } else { WasmOp::MemoryGrow };
+                (op, 0, true)
             }
-            0x40 => {
-                let (mem_zero, np) = read_u8(expr, pos)?;
+            0x41 | 0x42 => {
+                let (op, np) = core_constant(expr, pos, op_byte, wire.field)?;
                 pos = np;
-                if mem_zero != 0x00 {
-                    return Err(DecodeErr::UnknownIndex);
-                }
-                (WasmOp::MemoryGrow, 0, true)
-            }
-            0x41 => {
-                let (v, np) = decode_i32_immediate(expr, pos)?;
-                pos = np;
-                (WasmOp::I32Const(v.cast_unsigned()), 0, false)
-            }
-            0x42 => {
-                let (v, np) = decode_s64_leb128(expr, pos)?;
-                pos = np;
-                (WasmOp::I64Const(v.cast_unsigned()), 0, false)
+                (op, 0, false)
             }
             0x43 => {
                 if !cfg.wasm_floats_enabled {
@@ -780,41 +765,9 @@ fn validate_one_func(
                 pos = np;
                 (WasmOp::F64Const(v), 0, false)
             }
-            0x45 => {
-                (WasmOp::I32Eqz, 0, false)
-            }
-            0x46..=0x4F => {
-                let kind = match op_byte {
-                    0x46 => IntRelKind::Eq,
-                    0x47 => IntRelKind::Ne,
-                    0x48 => IntRelKind::LtS,
-                    0x49 => IntRelKind::LtU,
-                    0x4A => IntRelKind::GtS,
-                    0x4B => IntRelKind::GtU,
-                    0x4C => IntRelKind::LeS,
-                    0x4D => IntRelKind::LeU,
-                    0x4E => IntRelKind::GeS,
-                    _ => IntRelKind::GeU,
-                };
-                (WasmOp::I32Rel(kind), 0, false)
-            }
-            0x50 => {
-                (WasmOp::I64Eqz, 0, false)
-            }
-            0x51..=0x5A => {
-                let kind = match op_byte {
-                    0x51 => IntRelKind::Eq,
-                    0x52 => IntRelKind::Ne,
-                    0x53 => IntRelKind::LtS,
-                    0x54 => IntRelKind::LtU,
-                    0x55 => IntRelKind::GtS,
-                    0x56 => IntRelKind::GtU,
-                    0x57 => IntRelKind::LeS,
-                    0x58 => IntRelKind::LeU,
-                    0x59 => IntRelKind::GeS,
-                    _ => IntRelKind::GeU,
-                };
-                (WasmOp::I64Rel(kind), 0, false)
+            0x45..=0x5A | 0x67..=0x8A | 0xA7 | 0xAC | 0xAD => {
+                let Some(op) = plain_alu(op_byte) else { return Err(DecodeErr::InvalidTypeByte); };
+                (op, 0, false)
             }
             0x5B..=0x66 | 0x8B..=0xA6 | 0xA8..=0xAB | 0xAE..=0xBF => {
                 if !cfg.wasm_floats_enabled { return Err(DecodeErr::FloatsDisabled); }
@@ -830,71 +783,6 @@ fn validate_one_func(
                 }
                 ops.push(sig.op);
                 continue;
-            }
-            0x67..=0x69 => {
-                let kind = match op_byte {
-                    0x67 => IntUnKind::Clz,
-                    0x68 => IntUnKind::Ctz,
-                    _ => IntUnKind::Popcnt,
-                };
-                (WasmOp::I32Un(kind), 0, false)
-            }
-            0x6A..=0x78 => {
-                let kind = match op_byte {
-                    0x6A => IntBinKind::Add,
-                    0x6B => IntBinKind::Sub,
-                    0x6C => IntBinKind::Mul,
-                    0x6D => IntBinKind::DivS,
-                    0x6E => IntBinKind::DivU,
-                    0x6F => IntBinKind::RemS,
-                    0x70 => IntBinKind::RemU,
-                    0x71 => IntBinKind::And,
-                    0x72 => IntBinKind::Or,
-                    0x73 => IntBinKind::Xor,
-                    0x74 => IntBinKind::Shl,
-                    0x75 => IntBinKind::ShrS,
-                    0x76 => IntBinKind::ShrU,
-                    0x77 => IntBinKind::Rotl,
-                    _ => IntBinKind::Rotr,
-                };
-                (WasmOp::I32Bin(kind), 0, false)
-            }
-            0x79..=0x7B => {
-                let kind = match op_byte {
-                    0x79 => IntUnKind::Clz,
-                    0x7A => IntUnKind::Ctz,
-                    _ => IntUnKind::Popcnt,
-                };
-                (WasmOp::I64Un(kind), 0, false)
-            }
-            0x7C..=0x8A => {
-                let kind = match op_byte {
-                    0x7C => IntBinKind::Add,
-                    0x7D => IntBinKind::Sub,
-                    0x7E => IntBinKind::Mul,
-                    0x7F => IntBinKind::DivS,
-                    0x80 => IntBinKind::DivU,
-                    0x81 => IntBinKind::RemS,
-                    0x82 => IntBinKind::RemU,
-                    0x83 => IntBinKind::And,
-                    0x84 => IntBinKind::Or,
-                    0x85 => IntBinKind::Xor,
-                    0x86 => IntBinKind::Shl,
-                    0x87 => IntBinKind::ShrS,
-                    0x88 => IntBinKind::ShrU,
-                    0x89 => IntBinKind::Rotl,
-                    _ => IntBinKind::Rotr,
-                };
-                (WasmOp::I64Bin(kind), 0, false)
-            }
-            0xA7 => {
-                (WasmOp::I32WrapI64, 0, false)
-            }
-            0xAC => {
-                (WasmOp::I64ExtendI32S, 0, false)
-            }
-            0xAD => {
-                (WasmOp::I64ExtendI32U, 0, false)
             }
             0xC0..=0xC4 => {
                 let (kind, ty) = match op_byte {
@@ -943,6 +831,7 @@ fn validate_one_func(
 
         // Every instruction that is left is typed by a proved checker, in the frame that `st` shows.
         let ins = WasmInstr { op, align, float: float_mem };
+        trace.leaf(if memory { Leaf::Memory(ins) } else { Leaf::Alu(ins) });
         let typed = if memory {
             check_mem_instr(&ctx, &ins, &mut st)
         } else {
@@ -959,6 +848,11 @@ fn validate_one_func(
         return Err(DecodeErr::ControlMismatch);
     }
 
+    if let Some(body) = trace.body() {
+        let scope = crate::block_type::ValContext { plain: &ctx, types, indices: func_type_indices, returns: &sig.results };
+        if !check_func_body(&scope, body, &sig.results) { return Err(DecodeErr::TypeMismatch); }
+    }
+    *labels = ctx.labels;
     Ok(VerifiedFunc {
         type_idx: func_type_idx,
         num_params: sat_u32(sig.params.len())?,
@@ -968,9 +862,6 @@ fn validate_one_func(
         max_stack: max_stack.checked_add(4).ok_or(DecodeErr::TooManyLocals)?,
         local_types: ctx.locals,
         ops,
-        br_targets,
-        ops_start: 0,
-        ops_end: 0,
     })
 }
 
@@ -1003,11 +894,6 @@ pub fn decode_and_validate_module(
     bytes: &[u8],
     cfg: EngineConfig,
 ) -> Result<VerifiedModule, DecodeErr> {
-    if bytes.len() >= 8192 {
-        if let Ok(fast_mod) = crate::validator_fast::decode_and_validate_module_fast(bytes, cfg) {
-            return Ok(fast_mod);
-        }
-    }
     let raw: RawModule = decode_raw_module(bytes, cfg)?;
     // Validate all export target indices per W3C Core §3.2.10
     let mut ei: usize = 0;
@@ -1065,7 +951,7 @@ pub fn decode_and_validate_module(
             &row.locals,
             &raw.code_section[row.expr_start..row.end],
             &raw.types, &raw.func_type_indices, has_mem,
-            &raw.globals, raw.declared_data,
+            &raw.tables, &raw.globals, raw.declared_data,
             &mut deferred, &mut labels, cfg,
         )?;
         funcs.push(vf);
@@ -1079,8 +965,9 @@ pub fn decode_and_validate_module(
     }
     // Keep raw float transport (including sign edits) and scalar computation separate
     // until the full float decoder is proved. Check types and indices before fallback.
-    let _ = deferred.float_memory;
-    let _ = deferred.float_numeric;
+    if deferred.float_memory && deferred.float_numeric {
+        return Err(DecodeErr::UnverifiedStubSocket(224));
+    }
     Ok(VerifiedModule {
         imports: raw.imports,
         config: cfg,
@@ -1093,6 +980,5 @@ pub fn decode_and_validate_module(
         exports: raw.exports,
         datas: raw.datas,
         start: raw.start,
-        ops_arena: Vec::new(),
     })
 }

@@ -1,0 +1,196 @@
+from X86.Init use Bool, Nat, false, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌||◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Stage-2 wide-arithmetic 192-bit clamp: clamp a three-limb
+-- unsigned value into the interval between a low bound and
+-- a high bound, selecting whole operands under the unsigned
+-- three-limb ordering (high limb decides, then middle on
+-- high equality, then low on middle equality). Below the
+-- low bound the result is every limb of the low bound,
+-- above the high bound every limb of the high bound, and
+-- inside the interval every limb of the value itself; no
+-- limb is ever taken from another operand. Nat inputs are
+-- limb magnitudes; width_valid_for pins the i64 limb width.
+-- Carried wide sockets compare, negate and take min/max of
+-- three limbs; none clamps a value between two 192-bit
+-- bounds.
+
+pub clamp192_lt_u_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Bool
+clamp192_lt_u_of alo amid ahi blo bmid bhi =
+    width_valid_for ValType.i64 MemWidth.w64
+    && ((ahi <ᵇ bhi)
+        || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+            && ((amid <ᵇ bmid)
+                || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                    && (alo <ᵇ blo)))))
+
+pub clamp192_lo_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat
+clamp192_lo_of xlo xmid xhi llo lmid lhi hlo hmid hhi =
+    if (width_valid_for ValType.i64 MemWidth.w64
+        && ((xhi <ᵇ lhi)
+            || ((xhi ≤ᵇ lhi) && (lhi ≤ᵇ xhi)
+                && ((xmid <ᵇ lmid)
+                    || ((xmid ≤ᵇ lmid) && (lmid ≤ᵇ xmid)
+                        && (xlo <ᵇ llo))))))
+    then llo
+    else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((hhi <ᵇ xhi)
+            || ((hhi ≤ᵇ xhi) && (xhi ≤ᵇ hhi)
+                && ((hmid <ᵇ xmid)
+                    || ((hmid ≤ᵇ xmid) && (xmid ≤ᵇ hmid)
+                        && (hlo <ᵇ xlo))))))
+         then hlo else xlo
+
+pub clamp192_mid_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat
+clamp192_mid_of xlo xmid xhi llo lmid lhi hlo hmid hhi =
+    if (width_valid_for ValType.i64 MemWidth.w64
+        && ((xhi <ᵇ lhi)
+            || ((xhi ≤ᵇ lhi) && (lhi ≤ᵇ xhi)
+                && ((xmid <ᵇ lmid)
+                    || ((xmid ≤ᵇ lmid) && (lmid ≤ᵇ xmid)
+                        && (xlo <ᵇ llo))))))
+    then lmid
+    else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((hhi <ᵇ xhi)
+            || ((hhi ≤ᵇ xhi) && (xhi ≤ᵇ hhi)
+                && ((hmid <ᵇ xmid)
+                    || ((hmid ≤ᵇ xmid) && (xmid ≤ᵇ hmid)
+                        && (hlo <ᵇ xlo))))))
+         then hmid else xmid
+
+pub clamp192_hi_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat
+clamp192_hi_of xlo xmid xhi llo lmid lhi hlo hmid hhi =
+    if (width_valid_for ValType.i64 MemWidth.w64
+        && ((xhi <ᵇ lhi)
+            || ((xhi ≤ᵇ lhi) && (lhi ≤ᵇ xhi)
+                && ((xmid <ᵇ lmid)
+                    || ((xmid ≤ᵇ lmid) && (lmid ≤ᵇ xmid)
+                        && (xlo <ᵇ llo))))))
+    then lhi
+    else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((hhi <ᵇ xhi)
+            || ((hhi ≤ᵇ xhi) && (xhi ≤ᵇ hhi)
+                && ((hmid <ᵇ xmid)
+                    || ((hmid ≤ᵇ xmid) && (xmid ≤ᵇ hmid)
+                        && (hlo <ᵇ xlo))))))
+         then hhi else xhi
+
+pub record Stage2WideArithmeticClamp192ExtSocket
+    : Type 0 where
+  pub clamp_lo : Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat
+  pub clamp_mid : Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat
+  pub clamp_hi : Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Nat → Nat → Nat
+  pub exact_clamp_lo :
+    (xlo xmid xhi llo lmid lhi hlo hmid hhi : Nat) →
+    clamp_lo xlo xmid xhi llo lmid lhi hlo hmid hhi ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((xhi <ᵇ lhi)
+            || ((xhi ≤ᵇ lhi) && (lhi ≤ᵇ xhi)
+                && ((xmid <ᵇ lmid)
+                    || ((xmid ≤ᵇ lmid) && (lmid ≤ᵇ xmid)
+                        && (xlo <ᵇ llo))))))
+       then llo
+       else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((hhi <ᵇ xhi)
+            || ((hhi ≤ᵇ xhi) && (xhi ≤ᵇ hhi)
+                && ((hmid <ᵇ xmid)
+                    || ((hmid ≤ᵇ xmid) && (xmid ≤ᵇ hmid)
+                        && (hlo <ᵇ xlo))))))
+            then hlo else xlo)
+  pub exact_clamp_mid :
+    (xlo xmid xhi llo lmid lhi hlo hmid hhi : Nat) →
+    clamp_mid xlo xmid xhi llo lmid lhi hlo hmid hhi ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((xhi <ᵇ lhi)
+            || ((xhi ≤ᵇ lhi) && (lhi ≤ᵇ xhi)
+                && ((xmid <ᵇ lmid)
+                    || ((xmid ≤ᵇ lmid) && (lmid ≤ᵇ xmid)
+                        && (xlo <ᵇ llo))))))
+       then lmid
+       else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((hhi <ᵇ xhi)
+            || ((hhi ≤ᵇ xhi) && (xhi ≤ᵇ hhi)
+                && ((hmid <ᵇ xmid)
+                    || ((hmid ≤ᵇ xmid) && (xmid ≤ᵇ hmid)
+                        && (hlo <ᵇ xlo))))))
+            then hmid else xmid)
+  pub exact_clamp_hi :
+    (xlo xmid xhi llo lmid lhi hlo hmid hhi : Nat) →
+    clamp_hi xlo xmid xhi llo lmid lhi hlo hmid hhi ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((xhi <ᵇ lhi)
+            || ((xhi ≤ᵇ lhi) && (lhi ≤ᵇ xhi)
+                && ((xmid <ᵇ lmid)
+                    || ((xmid ≤ᵇ lmid) && (lmid ≤ᵇ xmid)
+                        && (xlo <ᵇ llo))))))
+       then lhi
+       else if (width_valid_for ValType.i64 MemWidth.w64
+        && ((hhi <ᵇ xhi)
+            || ((hhi ≤ᵇ xhi) && (xhi ≤ᵇ hhi)
+                && ((hmid <ᵇ xmid)
+                    || ((hmid ≤ᵇ xmid) && (xmid ≤ᵇ hmid)
+                        && (hlo <ᵇ xlo))))))
+            then hhi else xhi)
+
+pub socket_witness : Stage2WideArithmeticClamp192ExtSocket
+unfolding clamp192_lo_of clamp192_mid_of clamp192_hi_of
+socket_witness = record {
+  clamp_lo = clamp192_lo_of;
+  clamp_mid = clamp192_mid_of;
+  clamp_hi = clamp192_hi_of;
+  exact_clamp_lo = λ a b c d e f g h i. refl;
+  exact_clamp_mid = λ a b c d e f g h i. refl;
+  exact_clamp_hi = λ a b c d e f g h i. refl
+}
+
+-- Below the low bound by the high limb: the whole low bound
+-- is selected, maximal lower limbs of the value discarded.
+pub clamp192_below_low :
+    (clamp192_lo_of 18446744073709551615 18446744073709551615 0 5 6 1 7 8 2 ≡ 5)
+    × (clamp192_mid_of 18446744073709551615 18446744073709551615 0 5 6 1 7 8 2 ≡ 6)
+    × (clamp192_hi_of 18446744073709551615 18446744073709551615 0 5 6 1 7 8 2 ≡ 1)
+unfolding clamp192_lo_of clamp192_mid_of clamp192_hi_of
+  clamp192_lt_u_of width_valid_for
+clamp192_below_low = (refl, refl, refl)
+
+-- Above the high bound: the whole high bound is selected.
+pub clamp192_above_high :
+    (clamp192_lo_of 9 9 3 5 6 1 7 8 2 ≡ 7)
+    × (clamp192_mid_of 9 9 3 5 6 1 7 8 2 ≡ 8)
+    × (clamp192_hi_of 9 9 3 5 6 1 7 8 2 ≡ 2)
+unfolding clamp192_lo_of clamp192_mid_of clamp192_hi_of
+  clamp192_lt_u_of width_valid_for
+clamp192_above_high = (refl, refl, refl)
+
+-- Inside the interval the value itself is selected, limb
+-- for limb, decided on middle then low equality.
+pub clamp192_inside :
+    (clamp192_lo_of 6 7 1 5 6 1 7 8 2 ≡ 6)
+    × (clamp192_mid_of 6 7 1 5 6 1 7 8 2 ≡ 7)
+    × (clamp192_hi_of 6 7 1 5 6 1 7 8 2 ≡ 1)
+unfolding clamp192_lo_of clamp192_mid_of clamp192_hi_of
+  clamp192_lt_u_of width_valid_for
+clamp192_inside = (refl, refl, refl)
+
+-- Exactly at either bound the value is kept, not replaced.
+pub clamp192_at_bounds :
+    (clamp192_lo_of 5 6 1 5 6 1 7 8 2 ≡ 5)
+    × (clamp192_hi_of 5 6 1 5 6 1 7 8 2 ≡ 1)
+    × (clamp192_lo_of 7 8 2 5 6 1 7 8 2 ≡ 7)
+    × (clamp192_hi_of 7 8 2 5 6 1 7 8 2 ≡ 2)
+unfolding clamp192_lo_of clamp192_hi_of
+  clamp192_lt_u_of width_valid_for
+clamp192_at_bounds = (refl, refl, refl, refl)

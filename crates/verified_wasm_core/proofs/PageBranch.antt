@@ -1,0 +1,114 @@
+-- Common prefix of memory.grow. Reading ECX discards any stale high
+-- half in the stack slot before the full-width addition and comparison.
+from RattleGenerated.Prelude use ThisTarget
+mod PageBranch {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.ContextSteps {𝓁} use
+    At, C, Keep, env, fetch, inside, read, slot, stop, word
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemMachine use move
+from Rattle.verified_wasm_core.crate.proofs.DivRemProgram use one
+from Rattle.verified_wasm_core.crate.proofs.LocalAccess {𝓁} use at_stack, back
+from Rattle.verified_wasm_core.crate.proofs.PageCode {𝓁} use
+    add, add_ok, copy, copy_ok, delta, delta_ok, grow_code, limit, limit_ok, narrow, narrow_ok,
+    pages, pages_ok, right, right_ok
+from Rattle.verified_wasm_core.crate.proofs.PageMath {𝓁} use added, divide, total
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use compare_length, copy_address
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use above, other, same, settle
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Syntax use U32
+from VerifiedWasmSpec.X86JitSpec use
+    IsUserState64, RegTable, SandboxRegions, ValidSandbox, X86MachineState, read_u64_mem
+from X86.Arith.Scalar use Cond-holds, resultFlags, subFlags
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use List, Nat, addBits, false, refl, ◌#◌, ◌++◌, ◌≡◌, ◌+◌ as add_bits
+from X86.State.Control use Flags
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.Operand use Cond
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub checked : (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState)
+    (good : X86MachineState → Type 0) (cpu : CpuModel) (valid : ValidSandbox sb)
+    (fits : List.length (before ++ (as_bytes grow_code ++ after)) ≤ sb.code_len)
+    (usr : IsUserState64 entry.regs) (k top n cap : Nat) (d : U32) →
+    let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+    let w = env sb before (as_bytes grow_code) after entry good cpu valid fits usr in
+    let cur = n / 65536 in
+    let count = cur + toNat d in
+    ctx % 8 ≡ 0 → sb.scratch_base ≤ ctx → ctx + 80 ≤ top →
+    top % 8 ≡ 0 → top + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    toNat (get entry.regs.gpr Gpr.rsi) ≡ top + 8 →
+    Bits.zext 32 (read_u64_mem entry.mem top) ≡ d →
+    toNat (read_u64_mem entry.mem (ctx + 8)) ≡ n →
+    toNat (read_u64_mem entry.mem (ctx + 72)) ≡ cap → cur ≤ cap → cap ≤ 65536 →
+    ((g : RegTable) (f : Flags) → f.df ≡ entry.regs.flags.df →
+      toNat (get g Gpr.rbx) ≡ ctx → toNat (get g Gpr.rsi) ≡ top + 8 →
+      get g Gpr.rax ≡ Bits.ofNat 64 cur → toNat (get g Gpr.rdi) ≡ count →
+      Keep entry.regs.gpr g → Cond-holds f Cond.above ≡ (cap <ᵇ count) →
+      At w entry.mem k 33 g f) →
+    At w entry.mem (suc (suc (suc (suc (suc (suc (suc k))))))) 0 entry.regs.gpr entry.regs.flags
+unfolding subFlags resultFlags
+checked sb before after entry good cpu valid fits usr k top n cap d al lo gap exact hi sp input held max cur_ok bound next =
+    let w = env sb before (as_bytes grow_code) after entry good cpu valid fits usr in
+    let m = entry.mem in
+    let g = entry.regs.gpr in
+    let f = entry.regs.flags in
+    let ctx = toNat (get g Gpr.rbx) in
+    let cur = n / 65536 in
+    let count = cur + toNat d in
+    let raw = read_u64_mem m top in
+    let extra = Bits.zext 64 d in
+    let len = read_u64_mem m (ctx + 8) in
+    let capword = read_u64_mem m (ctx + 72) in
+    let now = Bits.ofNat 64 cur in
+    let g1 = set g Gpr.rcx raw in
+    let g2 = set g1 Gpr.rcx extra in
+    let g3 = set g2 Gpr.rax len in
+    let g4 = set g3 Gpr.rax now in
+    let g5 = set g4 Gpr.rdi (get g4 Gpr.rax) in
+    let sum = add_bits (get g5 Gpr.rdi) (get g5 Gpr.rcx) in
+    let g6 = set g5 Gpr.rdi sum in
+    let kept : Keep g g6 = λ r a c _ _ j.
+      other g5 Gpr.rdi r sum j ∙ other g4 Gpr.rdi r (get g4 Gpr.rax) j
+      ∙ other g3 Gpr.rax r now a ∙ other g2 Gpr.rax r len a
+      ∙ other g1 Gpr.rcx r extra c ∙ other g Gpr.rcx r raw c in
+    let full : top + 8 < 2 ^ 47 = omega only (hi, valid.scratch_canonical) in
+    let combined : toNat (get g6 Gpr.rdi) ≡ count =
+      ap toNat (same g5 Gpr.rdi sum ∙ (unfold get set in added cur d))
+      ∙ word count (omega only (cur_ok, bound, BitVec.toNat_lt d)) in
+    let test : (toNat capword <ᵇ toNat (get g6 Gpr.rdi)) ≡ (cap <ᵇ count) =
+      rw (max, combined) refl in
+    let tail : At w m (suc (suc (suc (suc (suc k))))) 9 g2 f =
+      read w m _ 9 g2 f Gpr.rax Gpr.rbx (8 # 64) (ctx + 8) len
+        (fetch w m 9 7 pages pages_ok refl omega omega refl) refl
+        (slot _ ctx 8 (unfold get set in refl) (omega only (gap, full))) (omega only al)
+        (omega only lo) (omega only (gap, hi)) refl
+        (one (C w m) _ 16 4 g3 f _ (fetch w m 16 4 right right_ok refl omega omega refl)
+          (divide sb _ cpu _ _ m _ n (ap toNat (same g2 Gpr.rax len) ∙ held) λ f1 df1.
+            one (C w m) _ 20 3 g4 f1 _ (fetch w m 20 3 copy copy_ok refl omega omega refl)
+              (copy_address sb _ cpu _ _ m _ valid (still_user entry.regs _ g4 f1 df1 usr)
+                (one (C w m) _ 23 3 g5 f1 _ (fetch w m 23 3 add add_ok refl omega omega refl)
+                  (total sb _ cpu _ _ m _ λ f2 df2.
+                    one (C w m) k 26 7 g6 f2 _ (fetch w m 26 7 limit limit_ok refl omega omega refl)
+                      (compare_length sb _ cpu _ _ m _ valid (still_user entry.regs _ g6 f2 (df2 ∙ df1) usr)
+                        Gpr.rbx (72 # 64) (ctx + 72) (slot _ ctx 72 (unfold get set in refl) (omega only (gap, full)))
+                        (omega only al) (omega only lo) (omega only (gap, hi))
+                        λ acc safe. settle sb valid cpu before (as_bytes grow_code) after (stop w) entry.regs usr
+                          good fits omega (inside w) m m k _ acc safe
+                          (next g6 _ (df2 ∙ df1) (unfold get set in refl) (unfold get set in sp)
+                            (unfold get set in refl) combined kept (above (get g6 Gpr.rdi) capword f2 ∙ test)))))))) in
+    let low : Bits.zext 32 (get g1 Gpr.rcx) ≡ d = ap (Bits.zext 32) (same g Gpr.rcx raw) ∙ input in
+    read w m _ 0 g f Gpr.rcx Gpr.rsi back top raw
+      (fetch w m 0 7 delta delta_ok refl omega omega refl) refl
+      (at_stack _ top sp) exact (omega only (lo, gap)) hi refl
+      (one (C w m) _ 7 2 g1 f _ (fetch w m 7 2 narrow narrow_ok refl omega omega refl)
+        (move sb _ cpu _ _ m _ false Gpr.rcx Gpr.rcx
+          (subst (λ x. At w m (suc (suc (suc (suc (suc k))))) 9 (set g1 Gpr.rcx (Bits.zext 64 x)) f)
+             (sym low) tail)))

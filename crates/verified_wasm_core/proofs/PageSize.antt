@@ -1,0 +1,64 @@
+-- Load the logical byte length, divide by the WebAssembly page size,
+-- and materialize the zero-extended page count in the next free slot.
+from RattleGenerated.Prelude use ThisTarget
+mod PageSize {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.verified_wasm_core.crate.proofs.ContextSteps {𝓁} use
+    C, Keep, arrive, bump, env, fetch, launch, read, slot, write
+from Rattle.verified_wasm_core.crate.proofs.DivRemProgram use one
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use written
+from Rattle.verified_wasm_core.crate.proofs.PageCode {𝓁} use
+    inc, inc_ok, pages, pages_ok, put, put_ok, right, right_ok, size_code
+from Rattle.verified_wasm_core.crate.proofs.PageMath {𝓁} use as_result, divide
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use right_zero
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use other, same
+from Rattle.verified_wasm_core.specs.GlobalPages use Arrived, PageCount
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use exec_instr
+from VerifiedWasmSpec.X86JitSpec use ModelWp, read_u64_mem
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+from X86.Base.Table use get, set
+from X86.Init use List, addBits, refl, ◌#◌, ◌≡◌, ◌+◌ as add_bits
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.List
+from std.Path use ap, sym, ◌∙◌
+
+pub size : PageCount (as_bytes size_code)
+unfolding exec_instr ModelWp
+size m s f rest sb before after entry top (al, lo, gap) exact hi sp held small =
+    let mem = entry.mem in
+    let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+    let n = List.length s.mem in
+    let p = read_u64_mem mem (ctx + 8) in
+    let v = Bits.ofNat 64 (n / 65536) in
+    let now = written mem top v in
+    let good = Arrived entry (top + 8) top v mem in
+    (refl, rw (sym (as_result (n / 65536) (omega only small)))
+      (launch sb before (as_bytes size_code) after entry good 4 λ cpu valid fits usr.
+      let w = env sb before (as_bytes size_code) after entry good cpu valid fits usr in
+      let g = entry.regs.gpr in
+      let fl = entry.regs.flags in
+      let g1 = set g Gpr.rax p in
+      let g2 = set g1 Gpr.rax v in
+      let t = get g2 Gpr.rsi in
+      let last = add_bits t (8 # 64) in
+      let g3 = set g2 Gpr.rsi last in
+      let bound : top + 8 < 2 ^ 47 = omega only (hi, valid.scratch_canonical) in
+      let rsp : toNat t ≡ top = unfold get set in sp in
+      let finish : toNat (get g3 Gpr.rsi) ≡ top + 8 =
+        ap toNat (same g2 Gpr.rsi last) ∙ slot t top 8 rsp bound in
+      let keep : Keep g g3 = λ r a _ _ h _.
+        other g2 Gpr.rsi r last h ∙ other g1 Gpr.rax r v a ∙ other g Gpr.rax r p a in
+      read w mem 3 0 g fl Gpr.rax Gpr.rbx (8 # 64) (ctx + 8) p
+        (fetch w mem 0 7 pages pages_ok refl omega omega refl) refl
+        (slot _ ctx 8 refl (omega only (bound, gap))) (omega only al) (omega only lo)
+        (omega only (gap, hi)) refl
+        (one (C w mem) 2 7 4 g1 fl _ (fetch w mem 7 4 right right_ok refl omega omega refl)
+          (divide sb _ cpu _ _ mem _ n (ap toNat (same g Gpr.rax p) ∙ held) λ flags df.
+            write w mem 1 11 g2 flags Gpr.rax Gpr.rsi (0 # 64) top v
+              (fetch w mem 11 7 put put_ok refl omega omega refl) df
+              (ap toNat (right_zero t) ∙ rsp) exact (omega only (lo, gap)) hi (same g1 Gpr.rax v)
+              (bump w now 18 g2 flags (fetch w now 18 7 inc inc_ok refl omega omega refl) df
+                λ flags' df'. (refl, (tt, arrive w (top + 8) top v mem g3 flags' df' finish keep)))))))

@@ -92,7 +92,7 @@ store_contained _ _ _ lo hi =
                 (inr (omega only lo, omega only hi),
                   (inr (omega only lo, omega only hi), tt))))))))
 
-shift_none : (x : U64) → (x >>> 0) ≡ x
+pub shift_none : (x : U64) → (x >>> 0) ≡ x
 unfolding BitVec.◌>>>◌ BitVec.ofNat BitVec.toNat
 shift_none x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
 
@@ -100,7 +100,7 @@ zero_add : (x : U64) → add_bits (0 # 64) x ≡ x
 unfolding BitVec.add BitVec.ofNat BitVec.toNat
 zero_add x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
 
-translation : (sb : SandboxRegions) (len : Nat) (la : U64) (addr : Nat) →
+pub translation : (sb : SandboxRegions) (len : Nat) (la : U64) (addr : Nat) →
     toNat la ≡ addr → sb.scratch_base ≤ addr → addr + 8 ≤ sb.scratch_base + sb.scratch_cap →
     flat_translate sb len la (record { kind = AccessKind.write; privilege = Privilege.user; width = Size32Up.b64 })
       ≡ Translation.ok addr
@@ -110,24 +110,24 @@ translation sb len la addr here lo hi =
       grind_qf only (lo, hi) in
     rw (here, inside, or_true ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap)))
 
--- MOV [base+d], RAX. Long mode gives both DS and SS a zero base. Each
+-- MOV [base+d], src. Long mode gives both DS and SS a zero base. Each
 -- successful access is a single aligned word in scratch.
-abbrev pub rax_to : Seg → Gpr → U64 → Instr
-rax_to seg base d = Instr.move (Move.mov Size.b64
-    (TwoOperands.mem (disp32_addr base seg d) (RegImm.reg (Reg.low Gpr.rax))))
+abbrev pub reg_to : Gpr → Seg → Gpr → U64 → Instr
+reg_to src seg base d = Instr.move (Move.mov Size.b64
+    (TwoOperands.mem (disp32_addr base seg d) (RegImm.reg (Reg.low src))))
 
-pub save_to : (seg : Seg) → (seg ≡ Seg.ds) ⊎ (seg ≡ Seg.ss) → (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
+pub save_reg : (src : Gpr) (seg : Seg) → (seg ≡ Seg.ds) ⊎ (seg ≡ Seg.ss) → (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
     (Post : Regs → Contents → List MemoryAccess → Type 0) (addr : Nat) (v : U64) (base : Gpr) (d : U64) →
     ValidSandbox sb → IsUserState64 r →
     toNat (add_bits (add_bits (get r.gpr base) (0 # 64)) d) ≡ addr →
     addr % 8 ≡ 0 → sb.scratch_base ≤ addr → addr + 8 ≤ sb.scratch_base + sb.scratch_cap →
-    get r.gpr Gpr.rax ≡ v →
+    get r.gpr src ≡ v →
     Post r (written m addr v) (bytes_to_accesses (Loc-place (List.range' addr 8) v)) →
-    ProgWp sb code (dispatch (rax_to seg base d) (record { cpu = cpu; start = start }) r) m Post
+    ProgWp sb code (dispatch (reg_to src seg base d) (record { cpu = cpu; start = start }) r) m Post
 unfolding ProgWp steps Physical.locate Physical.locateLines Physical.locateInPage Physical.translate
     Physical.store Physical.storePieces Physical.storePiece Physical.mayRepeat Physical.split Physical.tears
     Physical.tearing Physical.within Physical.Atomicity-isMove
-save_to seg tag sb code cpu start r m post addr v base d valid user here aligned lo hi at_ax next =
+save_reg src seg tag sb code cpu start r m post addr v base d valid user here aligned lo hi held next =
     let la = add_bits (add_bits (get r.gpr base) (0 # 64)) d in
     let low : toNat la + (8 - 1) < 2 ^ 47 = omega only (here, hi, valid.scratch_canonical) in
     let first = canonical_of_low la (omega only low) r in
@@ -145,16 +145,29 @@ save_to seg tag sb code cpu start r m post addr v base d valid user here aligned
       | inl is ↦ rw (is, user.long_mode, user.no_ignores_tags, wrapped, zero_add la, wrapped,
             first, last, user.user_mode, user.long_mode, lass, unrestricted, page, line,
             user.user_mode, user.long_mode, wrapped, translation sb (List.length code) la addr here lo hi,
-            whole, zext_self (get r.gpr Gpr.rax), at_ax, shift_none v,
+            whole, zext_self (get r.gpr src), held, shift_none v,
             append-nil (bytes_to_accesses (Loc-place (List.range' addr 8) v)))
           (tt, next)
       | inr is ↦ rw (is, user.long_mode, user.no_ignores_tags, wrapped, zero_add la, wrapped,
             first, last, user.user_mode, user.long_mode, lass, unrestricted, page, line,
             user.user_mode, user.long_mode, wrapped, translation sb (List.length code) la addr here lo hi,
-            whole, zext_self (get r.gpr Gpr.rax), at_ax, shift_none v,
+            whole, zext_self (get r.gpr src), held, shift_none v,
             append-nil (bytes_to_accesses (Loc-place (List.range' addr 8) v)))
           (tt, next)
     ]
+
+abbrev pub rax_to : Seg → Gpr → U64 → Instr
+rax_to = reg_to Gpr.rax
+
+pub save_to : (seg : Seg) → (seg ≡ Seg.ds) ⊎ (seg ≡ Seg.ss) → (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0) (addr : Nat) (v : U64) (base : Gpr) (d : U64) →
+    ValidSandbox sb → IsUserState64 r →
+    toNat (add_bits (add_bits (get r.gpr base) (0 # 64)) d) ≡ addr →
+    addr % 8 ≡ 0 → sb.scratch_base ≤ addr → addr + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    get r.gpr Gpr.rax ≡ v →
+    Post r (written m addr v) (bytes_to_accesses (Loc-place (List.range' addr 8) v)) →
+    ProgWp sb code (dispatch (rax_to seg base d) (record { cpu = cpu; start = start }) r) m Post
+save_to = save_reg Gpr.rax
 
 abbrev pub rax_store : Gpr → U64 → Instr
 rax_store = rax_to Seg.ds

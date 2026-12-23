@@ -1,0 +1,153 @@
+-- Machine images are split at the metering and conditional cut points.
+-- Before and after may contain any bytes, including already patched sites.
+from Prim.Native.Nat use suc, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches, SimulatesSpecFuelTickOnX86Model
+from Rattle.verified_wasm_core.types use branch_enc-JitFuncState as State, branch_enc-BranchPath as Route, reloc-PcReloc as Reloc
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, WasmVal, apply_fuel, exec_instr, step, unwind_return
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, U64, WasmModule
+from VerifiedWasmSpec.X86JitSpec use
+    HasSlotVals, IsUserState64, SandboxRegions, SimulatesChunkOnModel, X86MachineState, encode_wasm_val64, read_u64_mem
+from X86.Base.Address use Contents-read
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get
+from X86.Init use
+    Bool, List, Nat, [], eqBits, false, if◌then◌else◌, none, true, ◌#◌, ◌==◌, ◌!=◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.State.Regs use Gpr
+use X86.Std.List
+from std.Bool use cond
+from std.List use reverse
+from std.Logic use ◌≢◌
+
+abbrev pub TakenEdge : Nat → Frame → Frame → InstrSeq → Type 0
+TakenEdge depth f out next =
+    (m : WasmModule) (s : Store) (n : Nat) (rest : InstrSeq) →
+    (step m (suc n) s f (InstrSeq.scons (Instr.br depth) rest) ≡ StepResult.Running n s out next)
+    × ((c : U32) → (c == 0 # 32) ≡ false →
+      step m (suc n) s (record f { stack = WasmVal.v32 c ∷ f.stack })
+        (InstrSeq.scons (Instr.br_if depth) rest) ≡ StepResult.Running n s out next)
+
+-- No function is crossed in the discarded prefix. Block and function
+-- targets leave their label, whereas the loop target retains its label.
+abbrev pub SelectedEdge : Nat → Bool → WasmVal → List WasmVal → Type 0
+SelectedEdge depth carry word saved =
+    (f : Frame) (inner : List CtrlFrame) (back : List WasmVal) (next body : InstrSeq) (out_count : Nat) →
+    let arity = cond carry 1 0 in
+    let values = cond carry [ word ] [] in
+    let stack = values ++ saved in
+    let block : CtrlFrame = record { kind = CtrlKind.block_k arity; saved_stack = saved; rest_code = next } in
+    let loop : CtrlFrame = record { kind = CtrlKind.loop_k arity out_count body; saved_stack = saved; rest_code = next } in
+    let func : CtrlFrame = record { kind = CtrlKind.func_k arity back; saved_stack = saved; rest_code = next } in
+    let start = λ (label : CtrlFrame). record f { ctrls = inner ++ (label ∷ f.ctrls) } in
+    let resumed = record f { stack = stack; locals = back; call_depth = f.call_depth - 1 } in
+    List.take arity f.stack ≡ values → unwind_return [] inner ≡ none →
+      ((List.length inner ≡ depth →
+        TakenEdge depth (start block) (record f { stack = stack }) next
+        × TakenEdge depth (start loop) (record f { stack = stack; ctrls = loop ∷ f.ctrls }) body
+        × TakenEdge depth (start func) resumed next)
+      × ((m : WasmModule) (s : Store) (n : Nat) (rest : InstrSeq) →
+        step m (suc n) s (start func) (InstrSeq.scons Instr.return_instr rest) ≡ StepResult.Running n s resumed next))
+
+-- A branch condition occupies one physical slot but only ECX is read.
+-- A true condition falls into the shuffle, false skips it in full.
+abbrev pub GuardEdge : Nat → List Nat → Nat → Type 0
+GuardEdge depth guard skip =
+    (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (a : Nat) (c : U32) →
+    let image = before ++ (as_bytes guard ++ after) in
+    let start = List.length before in
+    let end = start + List.length guard in
+    let stop = if c != 0 # 32 then end else end + skip in
+    end + skip < 2 ^ 31 → end + skip ≤ List.length image →
+    sb.scratch_base ≤ a → a % 8 ≡ 0 → a + 8 ≤ sb.scratch_base + sb.scratch_cap →
+    toNat (get entry.regs.gpr Gpr.rsi) ≡ a + 8 → Contents-read entry.mem 32 (List.range' a 4) ≡ c →
+    Reaches sb image start stop entry (λ final.
+      IsUserState64 final.regs × (get final.regs.gpr Gpr.rsi ≡ (a # 64))
+      × (get final.regs.gpr Gpr.rcx ≡ Bits.zext 64 c)
+      × ((r : Gpr) → r ≢ Gpr.rcx → r ≢ Gpr.rsi → get final.regs.gpr r ≡ get entry.regs.gpr r)
+      × (final.mem ≡ entry.mem)
+      × ((m : WasmModule) (s : Store) (f : Frame) (n : Nat) (rest : InstrSeq) → (c == 0 # 32) ≡ true →
+         step m (suc n) s (record f { stack = WasmVal.v32 c ∷ f.stack })
+           (InstrSeq.scons (Instr.br_if depth) rest) ≡ StepResult.Running n s f rest))
+
+-- The target height counts physical slots. Only a carried scalar uses
+-- the top-slot premise. Other discarded bytes need no value invariant.
+abbrev pub ShuffledEdge : Nat → Bool → Nat → Nat → List Nat → Type 0
+ShuffledEdge depth carry disp target_pc raw =
+    (sb : SandboxRegions) (before after : List Byte) (offsets : Nat → Nat)
+    (entry : X86MachineState) (bp base top : Nat) (saved : List WasmVal) (word : WasmVal) →
+    let start = List.length before in
+    let last = start + List.length raw in
+    let field = last - 4 in
+    let dest = offsets target_pc in
+    let original = before ++ (as_bytes raw ++ after) in
+    let image = List.take field original ++ (Bits.toBytes (Bits.ofNat 32 (dest + 2 ^ 32 - (field + 4)))
+        ++ List.drop (field + 4) original) in
+    last < 2 ^ 31 → offsets target_pc < 2 ^ 31 → offsets target_pc ≤ List.length image → (offsets target_pc < start) ⊎ (last ≤ offsets target_pc) →
+    let slot = bp + disp in
+    let end = cond carry (slot + 8) slot in
+    get entry.regs.gpr Gpr.rbp ≡ (bp # 64) → slot ≡ base + 8 * List.length (reverse saved) →
+    sb.scratch_base ≤ base → (bp + disp) % 8 ≡ 0 → end ≤ sb.scratch_base + sb.scratch_cap →
+    HasSlotVals entry.mem base (reverse saved) →
+    (carry ≡ true → (slot ≤ top) × (top % 8 ≡ 0) × (top + 8 ≤ sb.scratch_base + sb.scratch_cap)
+        × (toNat (get entry.regs.gpr Gpr.rsi) ≡ top + 8) × (read_u64_mem entry.mem top ≡ encode_wasm_val64 word)) →
+    Reaches sb image start dest entry (λ final.
+      IsUserState64 final.regs × (get final.regs.gpr Gpr.rsi ≡ (end # 64))
+      × ((r : Gpr) → r ≢ Gpr.rax → r ≢ Gpr.rsi → get final.regs.gpr r ≡ get entry.regs.gpr r)
+      × HasSlotVals final.mem base (reverse (cond carry [ word ] [] ++ saved))
+      × ((p : Nat) → (p < slot) ⊎ (end ≤ p) → get final.mem p ≡ get entry.mem p)
+      × SelectedEdge depth carry word saved)
+
+-- One hardware RET after placing the scalar result (or zero) in RAX.
+-- The caller restores its own virtual frame. Its continuation can be
+-- elsewhere inside the image, including a lower address.
+abbrev pub ReturningEdge : Nat → Bool → List Nat → Type 0
+ReturningEdge depth carry raw =
+    (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (sp top : Nat) (dest : U64)
+    (word : WasmVal) →
+    let start = List.length before in
+    let image = before ++ (as_bytes raw ++ after) in
+    (toNat dest < sb.code_base + start) ⊎ (sb.code_base + (start + List.length raw) ≤ toNat dest) →
+    toNat dest < 2 ^ 47 → get entry.regs.gpr Gpr.rsp ≡ (sp # 64) → sp % 8 ≡ 0 →
+    sb.scratch_base ≤ sp → sp + 8 ≤ sb.scratch_base + sb.scratch_cap → read_u64_mem entry.mem sp ≡ dest →
+    (carry ≡ true → (sb.scratch_base ≤ top) × (top % 8 ≡ 0) × (top + 8 ≤ sb.scratch_base + sb.scratch_cap)
+        × (toNat (get entry.regs.gpr Gpr.rsi) ≡ top + 8) × (read_u64_mem entry.mem top ≡ encode_wasm_val64 word)) →
+    SimulatesChunkOnModel sb image
+      (λ st. (st ≡ entry) × (st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + start))) dest (λ final.
+        IsUserState64 final.regs × (final.mem ≡ entry.mem)
+        × (get final.regs.gpr Gpr.rsp ≡ ((sp + 8) # 64))
+        × (get final.regs.gpr Gpr.rax ≡ cond carry (encode_wasm_val64 word) (0 # 64))
+        × ((r : Gpr) → r ≢ Gpr.rax → r ≢ Gpr.rsp → get final.regs.gpr r ≡ get entry.regs.gpr r)
+        × ((saved : List WasmVal) → SelectedEdge depth carry word saved))
+
+abbrev pub EdgeBody : Route → Nat → Nat → Nat → List Nat → Type 0
+EdgeBody Route.Empty depth _ pc raw = ShuffledEdge depth false 0 pc raw
+EdgeBody Route.Shift depth d pc raw = ShuffledEdge depth false d pc raw
+EdgeBody Route.Carry depth _ pc raw = ShuffledEdge depth true 0 pc raw
+EdgeBody Route.ShiftCarry depth d pc raw = ShuffledEdge depth true d pc raw
+EdgeBody Route.Exit depth _ _ raw = ReturningEdge depth false raw
+EdgeBody Route.ExitCarry depth _ _ raw = ReturningEdge depth true raw
+
+abbrev pub SimulatesBranchChunkOnX86Model : Bool → Nat → List Nat → State → State → Bool → Type 0
+SimulatesBranchChunkOnX86Model conditional depth chunk old new result =
+    (charged : List Nat) × (raw : List Nat) ×
+    SimulatesSpecFuelTickOnX86Model (List.drop (List.length old.code) charged) old.traps new.traps old.code charged
+    × (let test = cond conditional
+          [ 0x48, 0x81, 0xEE, 8, 0, 0, 0, 0x8B, 0x8E, 0, 0, 0, 0, 0x85, 0xC9,
+            0x0F, 0x84, List.length raw, 0, 0, 0 ] [] in
+       let prefix = charged ++ test in
+       let code = prefix ++ raw in
+       let pcs = old.pcs ++ [ record { patch_pos = List.length prefix + (List.length raw - 4); target_pc = old.target_pc } ] in
+       let linked : List Reloc = elim old.path [ Route.Exit ↦ old.pcs | Route.ExitCarry ↦ old.pcs | _ ↦ pcs ] in
+       let ins : Instr = cond conditional (Instr.br_if depth)
+           (elim old.path [ Route.Exit ↦ Instr.return_instr | Route.ExitCarry ↦ Instr.return_instr | _ ↦ Instr.br depth ]) in
+       (m : WasmModule) (s : Store) (f : Frame) (rest : InstrSeq) (n : Nat) →
+       let observed : (StepResult × Bool × List Nat × State) =
+         (step m (suc n) s f (InstrSeq.scons ins rest), result, chunk, new) in
+       observed ≡ (apply_fuel n (exec_instr m ins rest s f), true, List.drop (List.length old.code) code,
+          record old { code = code; traps = new.traps; pcs = linked }))
+    × (conditional ≡ true → GuardEdge depth
+          [ 0x48, 0x81, 0xEE, 8, 0, 0, 0, 0x8B, 0x8E, 0, 0, 0, 0, 0x85, 0xC9,
+            0x0F, 0x84, List.length raw, 0, 0, 0 ] (List.length raw))
+    × EdgeBody old.path depth old.disp old.target_pc raw

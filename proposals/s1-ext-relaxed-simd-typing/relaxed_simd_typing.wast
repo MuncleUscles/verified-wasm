@@ -14,3 +14,7 @@
         (v128.const f32x4 1.5 2.5 3.5 4.5)))))
 (assert_return (invoke "sel") (i32.const 1))
 (assert_return (invoke "trunc") (i32.const 2))
+(assert_invalid
+  (module (func (param v128) (result v128)
+    (f32x4.relaxed_min (local.get 0))))
+  "type mismatch: expected v128")

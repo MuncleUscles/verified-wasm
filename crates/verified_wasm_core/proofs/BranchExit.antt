@@ -1,0 +1,103 @@
+-- Machine return from a native Wasm function, distinct from the host
+-- entry epilogue that restores RBX and RBP. The RSP slot determines RIP.
+from RattleGenerated.Prelude use ThisTarget
+mod BranchExit {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.BranchMachine {𝓁} use leave, ret, save_top, wipe, zero_ax
+from Rattle.verified_wasm_core.crate.proofs.BranchSource {𝓁} use selected
+from Rattle.verified_wasm_core.crate.proofs.BranchTrace use Chain, Run, Span, cut
+from Rattle.verified_wasm_core.crate.proofs.CallMachine use pushed
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use drop_in, still_user
+from Rattle.verified_wasm_core.crate.proofs.LocalAccess {𝓁} use peek
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use other, same
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use pc
+from Rattle.verified_wasm_core.specs.LowerBranch use ReturningEdge, SelectedEdge
+from VerifiedWasmJitProofs.LoweringProofs use prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use WasmVal
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use IsUserState64, X86MachineState, encode_wasm_val64, read_u64_mem
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get, set
+from X86.Init use ◌∷◌, Bool, List, Nat, [], false, refl, true, ◌#◌, ◌++◌, ◌≡◌
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from std.Bool use cond
+from std.Logic use ◌≢◌
+from std.Path use ap, sym, ◌∙◌
+
+abbrev pub body : Bool → List Nat
+body carry = cond carry (peek ++ [ 0xC3 ]) [ 0x31, 0xC0, 0xC3 ]
+
+size : (carry : Bool) → List.length (as_bytes (body carry)) ≡ List.length (body carry)
+size false = refl
+size true = refl
+
+abbrev Good : Nat → Bool → X86MachineState → Nat → WasmVal → X86MachineState → Type 0
+Good depth carry entry sp word final =
+    IsUserState64 final.regs × (final.mem ≡ entry.mem)
+    × (get final.regs.gpr Gpr.rsp ≡ ((sp + 8) # 64))
+    × (get final.regs.gpr Gpr.rax ≡ cond carry (encode_wasm_val64 word) (0 # 64))
+    × ((r : Gpr) → r ≢ Gpr.rax → r ≢ Gpr.rsp → get final.regs.gpr r ≡ get entry.regs.gpr r)
+    × ((saved : List WasmVal) → SelectedEdge depth carry word saved)
+
+module _ (C : Chain) (entry : X86MachineState) (p sp top : Nat) (word : WasmVal) (depth : Nat)
+    (user : IsUserState64 entry.regs) (rip : entry.regs.rip ≡ pc C.sb p)
+    (low : toNat C.stop < 2 ^ 47) (stack : get entry.regs.gpr Gpr.rsp ≡ (sp # 64)) (exact : sp % 8 ≡ 0)
+    (lo : C.sb.scratch_base ≤ sp) (hi : sp + 8 ≤ C.sb.scratch_base + C.sb.scratch_cap)
+    (target : read_u64_mem entry.mem sp ≡ C.stop) where
+
+  finish : (carry : Bool) (at_ret : Nat) → Span C at_ret (at_ret + 1) ret →
+      ((out : X86MachineState) → Good depth carry entry sp word out → C.good out) →
+      (r : Regs) → IsUserState64 r → r.rip ≡ pc C.sb at_ret →
+      r.gpr ≡ set entry.regs.gpr Gpr.rax (cond carry (encode_wasm_val64 word) (0 # 64)) →
+      Run C 1 r entry.mem
+  finish carry at_ret h good r u ip g =
+      let v = cond carry (encode_wasm_val64 word) (0 # 64) in
+      let g0 = entry.regs.gpr in
+      let changed = λ (x : Gpr). ap (λ t. get t x) g in
+      let sp_now = changed Gpr.rsp ∙ other g0 Gpr.rax Gpr.rsp v (λ e. absurd cc) ∙ stack in
+      let after = (sp + 8) # 64 in
+      let out = record (pushed r (sp + 8)) { rip = C.stop } in
+      leave C at_ret r entry.mem u ip sp h sp_now exact lo hi target low
+        (good _ (still_user r C.stop out.gpr r.flags refl u, refl,
+          same r.gpr Gpr.rsp after,
+          other r.gpr Gpr.rsp Gpr.rax after (λ e. absurd cc) ∙ changed Gpr.rax ∙ same g0 Gpr.rax v,
+          (λ x ax rsp. other r.gpr Gpr.rsp x after rsp ∙ changed x ∙ other g0 Gpr.rax x v ax),
+          selected depth carry word))
+
+  run : (carry : Bool) → Span C p (p + List.length (body carry)) (as_bytes (body carry)) →
+      ((out : X86MachineState) → Good depth carry entry sp word out → C.good out) →
+      (carry ≡ true → (C.sb.scratch_base ≤ top) × (top % 8 ≡ 0)
+        × (top + 8 ≤ C.sb.scratch_base + C.sb.scratch_cap)
+        × (toNat (get entry.regs.gpr Gpr.rsi) ≡ top + 8) × (read_u64_mem entry.mem top ≡ encode_wasm_val64 word)) →
+      Run C 2 entry.regs entry.mem
+  run false h good _ =
+      let (x, y) = cut C p (p + 2) (p + 3) wipe ret h omega in
+      let last : p + 3 ≡ p + 2 + 1 = omega in
+      zero_ax C p entry.regs entry.mem user rip 1 x (finish false (p + 2) (rw last at y) good)
+  run true h good read =
+      let (x, y) = cut C p (p + 7) (p + 8) (as_bytes peek) ret h omega in
+      let last : p + 8 ≡ p + 7 + 1 = omega in
+      let (start, aligned, end, ptr, value) = read refl in
+      save_top C p entry.regs entry.mem user rip 1 top x ptr aligned start end
+        (rw value (finish true (p + 7) (rw last at y) good))
+
+pub returning : (depth : Nat) (carry : Bool) → ReturningEdge depth carry (body carry)
+returning depth carry sb before after entry sp top dest word apart low stack exact lo hi target read =
+    let p = List.length before in
+    let bytes = as_bytes (body carry) in
+    let image = before ++ (bytes ++ after) in
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (eq, rip).
+      let C : Chain = record { cpu = cpu; sb = sb; image = image; stop = dest;
+          good = Good depth carry entry sp word; valid = valid; fits = fits } in
+      let span : Span C p (p + List.length (body carry)) bytes = record {
+          rest = after; seen = drop_in before (bytes ++ after); sized = omega only (size carry);
+          room = omega only (size carry, length_append before (bytes ++ after), length_append bytes after);
+          outside = apart } in
+      (2, rw eq (run C entry p sp top word depth (rw eq at usr) (rw eq at rip)
+          low stack exact lo hi target carry span (λ _ h. h) read))

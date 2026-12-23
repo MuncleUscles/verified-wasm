@@ -1,19 +1,15 @@
 //! Six-byte near conditional jumps. The displacement is relative to the
 //! instruction following the four-byte field, including for backward jumps.
-//!
-//! s3-lower-br-table: `br_table` as a jump table of near jumps, addressed relative to RIP. The index is clamped to the
-//! default's slot, so no index leaves the table. The table is code and is never read as data.
-use crate::jit_divrem::JitFuncState;
 use crate::x86_enc::CondCode;
+use crate::jit_divrem::TrapReloc;
+use crate::jit_fuel::emit_fuel_tick;
+use crate::reloc::PcReloc;
+use crate::vstack::append_scratch_push;
 
 pub type X86Cond = CondCode;
 
 ghost { from Rattle.verified_wasm_core.specs.BranchEnc use DecodesOnX86ModelJcc };
 ghost { from Rattle.verified_wasm_core.types use x86_enc-CondCode as BranchCond };
-ghost { from Rattle.verified_wasm_core.specs.BrTableLowering use SimulatesBrTableChunkOnX86Model };
-ghost { from native.List use drop, length, replicate };
-ghost { from std.List use foldr, ◌++◌, ◌∷◌ };
-ghost { from Prim.Native.Nat use ℕ };
 
 #[total]
 fn branch_opcode(cc: X86Cond) -> u8
@@ -50,43 +46,103 @@ pub fn emit_jcc_rel32(buf: &mut Vec<u8>, cond: X86Cond, rel32: i32)
     buf.extend_from_bytes(&rel32.cast_unsigned().to_le_bytes());
 }
 
-/// `count` slots of `jmp rel32`, for the caller to link. The count is halved, so the recursion is shallow.
-fn emit_slots(code: &mut Vec<u8>, count: u32)
-    ensures { code.new ≡ code.old ++ foldr {A = ℕ} (λ _ more. 0xE9 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ more) [] (replicate count 0) }
-{
-    if count == 0 {
-        return;
-    }
-    if count == 1 {
-        code.extend_from_bytes(&[0xE9, 0, 0, 0, 0]);
-        return;
-    }
-    let half = count / 2;
-    emit_slots(code, half);
-    emit_slots(code, count - half);
+ghost { from std.Bool use cond };
+ghost { from Rattle.verified_wasm_core.specs.LowerBranch use SimulatesBranchChunkOnX86Model };
+
+/// Empty and Carry reset directly to RBP. The displaced variants add
+/// the frame prefix (locals plus retained physical operand slots) in bytes.
+/// Return variants leave the operand pointer for the caller to restore.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BranchPath { Empty, Shift, Carry, ShiftCarry, Exit, ExitCarry }
+
+pub struct JitFuncState {
+    pub code: Vec<u8>,
+    pub traps: Vec<TrapReloc>,
+    pub pcs: Vec<PcReloc>,
+    pub target_pc: usize,
+    pub path: BranchPath,
+    pub disp: u32,
 }
 
-/// Takes the index, zero-extended, in RAX. Slot `i` belongs to `targets[i]` and the last one to `def_lbl`. `false`, with
-/// the state unchanged, is for a table too long for the 32-bit offsets.
-pub fn lower_br_table(st: &mut JitFuncState, targets: &[u32], def_lbl: u32) -> bool
-    requires { 1 ≤ st.old.sp }
-    ensures { SimulatesBrTableChunkOnX86Model targets.now def_lbl (drop (length st.old.code) st.new.code) st.old st.new result }
-{
-    if targets.len() >= 0x0100_0000 {
-        return false;
+// The skip is the exact length of the taken path, including the final
+// transfer. This is a local constant, independent of either relocation.
+#[total]
+fn test_branch(code: &mut Vec<u8>, conditional: bool, skip: u8)
+    ensures {
+        code.new ≡ code.old ++ cond conditional
+            [ 0x48, 0x81, 0xEE, 8, 0, 0, 0, 0x8B, 0x8E, 0, 0, 0, 0, 0x85, 0xC9,
+              0x0F, 0x84, skip, 0, 0, 0 ] []
     }
-    let count = targets.len() as u32;
-    let [a, b, c, d] = count.to_le_bytes();
-    st.code.extend_from_bytes(&[
-        0x48, 0x81, 0xF8, a, b, c, d, // cmp rax, count
-        0x0F, 0x82, 5, 0, 0, 0, // jb +5
-        0xB8, a, b, c, d, // mov eax, count
-        0x48, 0x8D, 0x04, 0x80, // lea rax, [rax + 4*rax]
-        0x48, 0x8D, 0x0D, 5, 0, 0, 0, // lea rcx, [rip + 5], the first slot
-        0x48, 0x01, 0xC8, // add rax, rcx
-        0xFF, 0xE0, // jmp rax
-    ]);
-    emit_slots(&mut st.code, count + 1);
-    st.sp -= 1;
-    true
+{
+    if conditional {
+        code.extend_from_bytes(&[0x48, 0x81, 0xEE, 8, 0, 0, 0, 0x8B, 0x8E, 0, 0, 0, 0,
+            0x85, 0xC9, 0x0F, 0x84, skip, 0, 0, 0]);
+        return;
+    }
+}
+
+#[total]
+fn branch_jump(st: &mut JitFuncState)
+    ensures {
+        st.new ≡ record st.old { code = st.old.code ++ [ 0xE9, 0, 0, 0, 0 ];
+            pcs = st.old.pcs ++ [ record { patch_pos = length st.old.code + 1; target_pc = st.old.target_pc } ] }
+    }
+{
+    st.code.extend_from_bytes(&[0xE9]);
+    st.pcs.push(PcReloc { patch_pos: st.code.len(), target_pc: st.target_pc });
+    st.code.extend_from_bytes(&[0, 0, 0, 0]);
+}
+
+// Validation resolves the depth and supplies the destination shape.
+// Keep the original depth for the structured source rule even though
+// native destinations are patched by absolute operation index.
+#[total]
+pub fn lower_branch(st: &mut JitFuncState, cond_only: bool, label_depth: u32) -> bool
+    requires { st.old.disp < 2147483648 }
+    ensures {
+        SimulatesBranchChunkOnX86Model cond_only label_depth (drop (length st.old.code) st.new.code) st.old st.new result
+    }
+{
+    emit_fuel_tick(&mut st.code, &mut st.traps);
+    match st.path {
+        BranchPath::Empty => {
+            test_branch(&mut st.code, cond_only, 8);
+            st.code.extend_from_bytes(&[0x48, 0x89, 0xEE]);
+            branch_jump(st);
+            return true;
+        }
+        BranchPath::Shift => {
+            test_branch(&mut st.code, cond_only, 15);
+            st.code.extend_from_bytes(&[0x48, 0x89, 0xEE, 0x48, 0x81, 0xC6]);
+            st.code.extend_from_bytes(&st.disp.to_le_bytes());
+            branch_jump(st);
+            return true;
+        }
+        BranchPath::Carry => {
+            test_branch(&mut st.code, cond_only, 29);
+            st.code.extend_from_bytes(&[0x48, 0x8B, 0x86, 0xF8, 0xFF, 0xFF, 0xFF, 0x48, 0x89, 0xEE]);
+            append_scratch_push(&mut st.code);
+            branch_jump(st);
+            return true;
+        }
+        BranchPath::ShiftCarry => {
+            test_branch(&mut st.code, cond_only, 36);
+            st.code.extend_from_bytes(&[0x48, 0x8B, 0x86, 0xF8, 0xFF, 0xFF, 0xFF,
+                0x48, 0x89, 0xEE, 0x48, 0x81, 0xC6]);
+            st.code.extend_from_bytes(&st.disp.to_le_bytes());
+            append_scratch_push(&mut st.code);
+            branch_jump(st);
+            return true;
+        }
+        BranchPath::Exit => {
+            test_branch(&mut st.code, cond_only, 3);
+            st.code.extend_from_bytes(&[0x31, 0xC0, 0xC3]);
+            return true;
+        }
+        BranchPath::ExitCarry => {
+            test_branch(&mut st.code, cond_only, 8);
+            st.code.extend_from_bytes(&[0x48, 0x8B, 0x86, 0xF8, 0xFF, 0xFF, 0xFF, 0xC3]);
+            return true;
+        }
+    }
 }

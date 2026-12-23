@@ -1,0 +1,161 @@
+-- Move between evidence for checked half-open slices and exact frozen
+-- sequences. Syntax is reconstructed without reading span hints.
+from RattleGenerated.Prelude use ThisTarget
+mod FunctionPieces {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.verified_wasm_core.types use
+    block_type-ValContext as Context, block_type-Leaf as Leaf, block_type-WasmInstr as Token,
+    typecheck-PolyStack as Stack, typecheck-WasmInstr as Plain, types-ValType as LiveType
+from Rattle.verified_wasm_core.crate.proofs.TypeViews {𝓁} use vector_view
+from Rattle.verified_wasm_core.crate.proofs.FunctionView {𝓁} use inside, tyrow
+from Rattle.verified_wasm_core.specs.Typecheck use SameTypes
+from Rattle.verified_wasm_core.specs.FunctionBody use BodyContext, FrameRule, LeafView, Recovered, TokenView
+from VerifiedWasmLemmas.InstrSeqAppend use append_seq, append_seq_snil
+from VerifiedWasmLemmas.StructuredCode use
+    Closed, Mark, Renders, Span, as_sequence, assemble, block_span, child, close_span,
+    emit_atom, empty_span, if_span, join_span, loop_span, one_span, open_block, open_loop, open_if, boundary
+from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, TypedInstrs, ValCtx, check_instr, check_seq, empty_stack, finish_frame, pop_list,
+    pop_one, push_list, resolve_block_type, step_sig
+from X86.Init use Bool, List, Option, none, some, true, [], ◌++◌, ◌∷◌
+from native.List use drop, take, take-append-drop
+from std.List use map, map-append
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Run : ValCtx → List Mark → StackState → StackState → Type 0
+Run C words s t =
+    (code : InstrSeq) × Recovered append_seq words code × (check_seq C code s ≡ some t)
+
+abbrev pub Typed : ValCtx → List Mark → List ValType → Type 0
+Typed C words ret = (code : InstrSeq) × Recovered append_seq words code × TypedInstrs C code [] ret
+
+recover : (words : List Mark) (code : InstrSeq) → Renders words code → Recovered append_seq words code
+unfolding append_seq
+recover words InstrSeq.snil enc = enc
+recover words (InstrSeq.scons _ _) enc = enc
+
+expose : (words : List Mark) (code : InstrSeq) → Recovered append_seq words code → Renders words code
+unfolding append_seq
+expose words InstrSeq.snil enc = enc
+expose words (InstrSeq.scons _ _) enc = enc
+
+pack : (C : ValCtx) (words : List Mark) (s t : StackState) → Span C words s t → Run C words s t
+pack C words s t (code, enc, ok) = (code, recover words code enc, ok)
+
+unpack : (C : ValCtx) (words : List Mark) (s t : StackState) → Run C words s t → Span C words s t
+unpack C words s t (code, enc, ok) = (code, expose words code enc, ok)
+
+pub close_run : (C : ValCtx) (words : List Mark) (s : StackState) (ret : List ValType) →
+    Run C words empty_stack s → finish_frame ret s ≡ true → Typed C words ret
+close_run C words s ret run fin =
+    let closed = close_span C words s ret (unpack C words empty_stack s run) fin in
+    (closed.0, recover words closed.0 closed.1, closed.2)
+
+-- Dropping the outer continuation leaves exactly one complete body.
+pub root : (words : List Mark) (code : InstrSeq) → Recovered append_seq words code →
+    assemble words [ InstrSeq.snil ] ≡ [ code ]
+root words InstrSeq.snil shape = shape InstrSeq.snil []
+root words (InstrSeq.scons i rest) shape =
+    shape InstrSeq.snil [] ∙ ap (λ s. [ InstrSeq.scons i s ]) (append_seq_snil rest)
+
+pub function : (C : ValCtx) (words : List Mark) (ret : List ValType) →
+    Typed C words ret → TypedInstrs C (as_sequence words) [] ret
+function C words ret (code, shape, ok) = rw (root words code shape) ok
+
+pub empty_run : (C : ValCtx) (s : StackState) → Run C [] s s
+empty_run C s = pack C [] s s (empty_span C s)
+
+pub mix : (C : ValCtx) (project : Token → Mark) (body : List Token) (cut : ℕ) (s mid t : StackState) →
+    Run C (map project (take cut body)) s mid → Run C (map project (drop cut body)) mid t →
+    Run C (map project body) s t
+mix C project body cut s mid t left right =
+    let xs = map project (take cut body) in
+    let ys = map project (drop cut body) in
+    let split = ap (map project) (sym (take-append-drop cut body)) ∙
+          map-append project (take cut body) (drop cut body) in
+    rw split (pack C (xs ++ ys) s t (join_span C xs ys s mid t
+      (unpack C xs s mid left) (unpack C ys mid t right)))
+
+pub leaf_run : (C : ValCtx) (emit : Leaf → Option Instr) (project : Token → Mark)
+    (op : Leaf) (s t : StackState) → TokenView emit project →
+    elim (emit op) [ none ↦ none | some i ↦ check_instr C i s ] ≡ some t →
+    Run C (map project [ Token.Op op ]) s t
+leaf_run C emit project op s t at_token typed = rw at_token (one (emit op) typed)
+  where
+    one : (ins : Option Instr) →
+        elim ins [ none ↦ none | some i ↦ check_instr C i s ] ≡ some t →
+        Run C [ elim ins [ none ↦ λ _. [] | some i ↦ emit_atom i ] ] s t
+    one none bad = absurd (cc only bad)
+    one (some i) ok = pack C [ emit_atom i ] s t (one_span C i s t ok)
+
+abbrev pub output : Option LiveType → List LiveType
+output = elim [ none ↦ [] | some ty ↦ [ ty ] ]
+
+abbrev bt : Option LiveType → BlockType
+bt = elim [ none ↦ BlockType.empty | some ty ↦ BlockType.val (vector_view ty) ]
+
+resolves : (C : ValCtx) (ty : Option LiveType) →
+    resolve_block_type C.types (bt ty) ≡ some (record { params = []; results = tyrow (output ty) })
+unfolding resolve_block_type
+resolves C none = refl
+resolves C (some _) = refl
+
+pub checked_child : (env : Context) (rows : List (List LiveType)) (C : ValCtx)
+    (alu mem : Plain → Option Instr) (emit : Leaf → Option Instr) (project : Token → Mark)
+    (body : List Token) (row out : List LiveType) (accepted : Bool) →
+    BodyContext env rows C → LeafView alu mem emit → TokenView emit project →
+    FrameRule append_seq env rows body row out accepted → accepted ≡ true →
+    Closed (child C (tyrow row)) (map project body) (tyrow out)
+unfolding SameTypes
+checked_child env rows C alu mem emit project body row out accepted ctx plain word frame ok =
+    let checked = frame (child C (tyrow row)) (tyrow out) alu mem emit project
+          (inside env rows row C ctx) refl plain word ok in
+    (checked.0, expose (map project body) checked.0 checked.1, checked.2)
+
+push_eq : (row : List ValType) (s t : StackState) →
+    step_sig [] row s ≡ some t → t ≡ push_list row s
+unfolding step_sig pop_list
+push_eq row s t checked = cc only checked
+
+pub on_block : (C : ValCtx) (emit : Leaf → Option Instr) (project : Token → Mark)
+    (ty : Option LiveType) (n : ℕ) (body : List Token) (s t : StackState) →
+    TokenView emit project →
+    Closed (child C (tyrow (output ty))) (map project body) (tyrow (output ty)) →
+    step_sig [] (tyrow (output ty)) s ≡ some t →
+    Run C (map project (Token.Block ty n ∷ (body ++ [ Token.Stop ]))) s t
+on_block C emit project ty n body s t word inside_body stepped =
+    let checked = block_span C (bt ty) (map project body) (tyrow (output ty)) s (resolves C ty) inside_body in
+    let add_stop = map-append project body [ Token.Stop ] in
+    let packed = pack C (open_block (bt ty) ∷ (map project body ++ [ boundary ]))
+          s (push_list (tyrow (output ty)) s) checked in
+    rw (push_eq _ _ _ stepped, add_stop, word) (rw word at packed)
+
+pub on_loop : (C : ValCtx) (emit : Leaf → Option Instr) (project : Token → Mark)
+    (ty : Option LiveType) (n : ℕ) (body : List Token) (s t : StackState) →
+    TokenView emit project →
+    Closed (child C []) (map project body) (tyrow (output ty)) →
+    step_sig [] (tyrow (output ty)) s ≡ some t →
+    Run C (map project (Token.Loop ty n ∷ (body ++ [ Token.Stop ]))) s t
+on_loop C emit project ty n body s t word inside_body stepped =
+    let checked = loop_span C (bt ty) (map project body) (tyrow (output ty)) s (resolves C ty) inside_body in
+    let add_stop = map-append project body [ Token.Stop ] in
+    let packed = pack C (open_loop (bt ty) ∷ (map project body ++ [ boundary ]))
+          s (push_list (tyrow (output ty)) s) checked in
+    rw (push_eq _ _ _ stepped, add_stop, word) (rw word at packed)
+
+pub on_if : (C : ValCtx) (emit : Leaf → Option Instr) (project : Token → Mark)
+    (ty : Option LiveType) (n m : ℕ) (xs ys : List Token) (s mid t : StackState) →
+    TokenView emit project → pop_one ValType.i32 s ≡ some mid →
+    Closed (child C (tyrow (output ty))) (map project xs) (tyrow (output ty)) →
+    Closed (child C (tyrow (output ty))) (map project ys) (tyrow (output ty)) →
+    step_sig [] (tyrow (output ty)) mid ≡ some t →
+    Run C (map project (Token.If ty n m ∷ (xs ++ Token.Stop ∷ (ys ++ [ Token.Stop ])))) s t
+on_if C emit project ty n m xs ys s mid t word selector left right stepped =
+    let checked = if_span C (bt ty) (map project xs) (map project ys) (tyrow (output ty)) s mid
+          (resolves C ty) selector left right in
+    let packed = pack C (open_if (bt ty) ∷ (map project xs ++ boundary ∷ (map project ys ++ [ boundary ])))
+          s (push_list (tyrow (output ty)) mid) checked in
+    rw (push_eq _ _ _ stepped, map-append project xs (Token.Stop ∷ (ys ++ [ Token.Stop ])),
+      map-append project ys [ Token.Stop ], word) (rw word at packed)

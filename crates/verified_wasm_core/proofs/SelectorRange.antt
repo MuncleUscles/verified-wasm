@@ -1,0 +1,80 @@
+-- Translate the unsigned local selector back to the absolute table
+-- interval. A non-wrapping installation prevents a borrowed subtraction
+-- from selecting any valid entry, even for offsets above 0x7fffffff.
+from RattleGenerated.Prelude use ThisTarget
+mod SelectorRange {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.TypedRows {𝓁} use number
+from Rattle.verified_wasm_core.specs.JumpTable use SimulatesBrTableChunkOnX86Model
+from Rattle.verified_wasm_core.specs.TypedDispatch use SelectorRange, TypedRows
+from Rattle.verified_wasm_core.types use x86_ops-JitFuncState as State, callframe-WasmFuncType as Signature
+from RattleGenerated.Prelude use Option
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+from X86.Base.Table use get
+from X86.Init use Bool, List, Nat, [], false, refl, true, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+from X86.State.Regs use Gpr
+use X86.Std.List
+from native.Bool use leb
+from native.List use length
+from std.Bool use cond
+from std.List use map
+from std.Path use ap, sym, ◌∙◌
+
+same_count : (f : Option Nat → Nat) (refs : List (Option Nat)) → length (map f refs) ≡ length refs
+same_count f [] = refl
+same_count f (_ ∷ xs) = ap suc (same_count f xs)
+
+pub count : (refs : List (Option Nat)) (sig : Signature) (fault : Nat) (labels : List Nat) →
+    TypedRows refs sig fault [] labels → length labels ≡ length refs
+count refs sig fault labels known =
+    let full : labels ≡ map (number sig fault) refs = known in
+    ap length full ∙ same_count (number sig fault) refs
+
+missed : (rows : List Nat) (miss i : Nat) → length rows ≤ i → List.getD rows i miss ≡ miss
+missed [] miss i h = refl
+missed (x ∷ xs) miss zero h = absurd (omega only h)
+missed (x ∷ xs) miss (suc i) h = missed xs miss i (omega only h)
+
+abbrev relative : Nat → Nat → Nat
+relative x base = (x + 2 ^ 32 - base) % 2 ^ 32
+
+abbrev absolute : Nat → Nat → Nat → Nat → List Nat → Nat
+absolute x base n miss labels =
+    cond (leb base x) (cond (leb (base + n) x) miss (List.getD labels (x - base) miss)) miss
+
+range : (base n miss : Nat) (labels : List Nat) (x size : Nat) →
+    length labels ≡ n → base + n ≤ size → size < 2 ^ 32 → x < 2 ^ 32 →
+    List.getD labels (relative x base) miss ≡ absolute x base n miss labels
+range base n miss labels x size exact installed small valid =
+    by_cases (leb base x)
+      (λ above.
+        let lo : base ≤ x = grind_qf only above in
+        let actual : relative x base ≡ x - base = omega only (lo, valid) in
+        by_cases (leb (base + n) x)
+          (λ beyond.
+            let hi : base + n ≤ x = grind_qf only beyond in
+            rw (above, beyond, actual) (missed labels miss (x - base) (omega only (exact, hi))))
+          (λ below. rw (above, below, actual) refl))
+      (λ early.
+        let high : x < base = grind_qf only early in
+        let outside : length labels ≤ relative x base = omega only (exact, installed, small, high) in
+        rw early (missed labels miss (relative x base) outside))
+
+pub routed : (base n miss : Nat) (labels block : List Nat) (start finish : State) (ok : Bool) →
+    length labels ≡ n → SimulatesBrTableChunkOnX86Model labels miss block start finish ok →
+    SelectorRange base n miss labels block start ok
+routed base n miss labels block start finish ok exact compiled x size sb before after entry
+    success installed small valid normalized offset inside =
+    let input = toNat (Bits.zext 32 (get entry.regs.gpr Gpr.rcx)) in
+    let row : List.getD labels input miss ≡ absolute x base n miss labels =
+      ap (λ i. List.getD labels i miss) normalized ∙ range base n miss labels x size exact installed small valid in
+    let (accept, lookup, machine) = compiled in
+    let reached = rw row at (machine sb before after entry success offset) in
+    λ cpu st valid_sb fits usr ready.
+      let (wp, every) = reached inside cpu st valid_sb fits usr ready in
+      (wp, λ final accesses done.
+        let (safe, (mem, still, rip, held, selected)) = every final accesses done in
+        (safe, (mem, still, rip, held)))

@@ -1,5 +1,5 @@
 //! Binary decoding of a WebAssembly memory instruction's alignment and offset.
-use crate::prefix::uleb_prefix;
+use crate::prefix::wire_u32;
 
 ghost { from Rattle.verified_wasm_core.specs.MemArg use ValidMemArg };
 ghost { from Rattle.verified_wasm_core.types use memarg-WasmMemArg as ModelMemArg };
@@ -15,7 +15,7 @@ pub fn decode_memarg(bytes: &[u8], pos: usize, max_align: u32) -> Option<(WasmMe
     ensures { ValidMemArg bytes.now pos max_align result }
     ensures cursor { (arg : ModelMemArg) (next : ℕ) → result ≡ Some (arg, next) → (pos < next) × (next ≤ length bytes.now) }
 {
-    let align_read = match uleb_prefix(bytes, pos, bytes.len(), 5, 32) {
+    let align_read = match wire_u32(bytes, pos, bytes.len()) {
         Some(parsed) => parsed,
         None => return None,
     };
@@ -23,7 +23,7 @@ pub fn decode_memarg(bytes: &[u8], pos: usize, max_align: u32) -> Option<(WasmMe
     if align > max_align {
         return None;
     }
-    let offset_read = match uleb_prefix(bytes, align_read.1, bytes.len(), 5, 32) {
+    let offset_read = match wire_u32(bytes, align_read.1, bytes.len()) {
         Some(parsed) => parsed,
         None => return None,
     };

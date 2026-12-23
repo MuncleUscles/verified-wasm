@@ -7,6 +7,7 @@
 //! allows is made inside the sandbox and gives what the interpreter gives. One that it traps on leaves through
 //! the recorded jump with memory as it was.
 
+use crate::jit::emit_sfi_addr_offset;
 use crate::jit_divrem::{JitFuncState, TrapPadKind, TrapReloc};
 
 ghost { from Rattle.verified_wasm_core.specs.SfiLowering use SimulatesSfiBoundsGuardOnX86Model };
@@ -21,6 +22,21 @@ ghost { from Rattle.verified_wasm_core.specs.SfiLowering use SimulatesSfiStore16
 ghost { from Rattle.verified_wasm_core.types use jit_divrem-TrapPadKind as Pad };
 ghost { from X86.Init use ◌==◌, eqNat };
 ghost { from std.Bool use cond };
+
+// s3-sfi-4gib-guard-lowering by evgk (#131). The width and trap checks still follow this prefix.
+ghost { from Rattle.verified_wasm_core.specs.GuardEaRun use Simulates4GiBGuardEaOnX86Model, AppendsGuardEa };
+
+/// RAX starts with the zero-extended index. Writing EDX zero-extends the
+/// immediate, so the 64-bit addition retains a possible carry past bit 31.
+#[total]
+pub fn emit_guard_page_ea(buf: &mut Vec<u8>, offset: u32)
+    ensures { AppendsGuardEa buf.old offset buf.new }
+    ensures { Simulates4GiBGuardEaOnX86Model offset (drop (length buf.old) buf.new) }
+{
+    buf.extend_from_bytes(&[0xBA]);
+    buf.extend_from_bytes(&offset.to_le_bytes());
+    buf.extend_from_bytes(&[0x48, 0x01, 0xD0]);
+}
 
 /// `mov edx, offset; add rax, rdx` for an offset, then `mov rdi, rax; add rdi, width; cmp rdi, [rbx + 8]`,
 /// `ja` to the exit, and `mov rdx, [rbx]`. No sum wraps at 32 bits.
@@ -38,11 +54,7 @@ fn emit_guard(buf: &mut Vec<u8>, offset: u32, width: u32, patches: &mut Vec<Trap
             patch_pos = length buf.old + cond (offset == 0) 19 27; kind = Pad.OutOfBounds } ]
     }
 {
-    if offset != 0 {
-        buf.extend_from_bytes(&[0xBA]);
-        buf.extend_from_bytes(&offset.to_le_bytes());
-        buf.extend_from_bytes(&[0x48, 0x01, 0xD0]);
-    }
+    emit_sfi_addr_offset(buf, offset);
     buf.extend_from_bytes(&[0x48, 0x89, 0xC7, 0x48, 0x81, 0xC7]);
     buf.extend_from_bytes(&width.to_le_bytes());
     buf.extend_from_bytes(&[0x48, 0x3B, 0xBB, 0x08, 0, 0, 0, 0x0F, 0x87, 0, 0, 0, 0]);
@@ -145,4 +157,67 @@ pub fn lower_i32_store16(st: &mut JitFuncState, offset: u32)
     emit_guard(&mut st.code, offset, 2, &mut st.traps);
     st.code.extend_from_bytes(&[0x66, 0x89, 0x0C, 0x02]);
     st.sp -= 2;
+}
+
+// VM context operations enter and leave with all operands materialized.
+// Each global slot holds one encoded scalar. The high address displacement
+// bit is never set, even when adding a large positive global index.
+use crate::jit::JitCompileErr;
+use crate::jit_fuel::emit_fuel_tick;
+use crate::vstack::append_scratch_push;
+ghost { from Rattle.verified_wasm_core.specs.GlobalPages use SimulatesGlobalOrMemChunkOnX86Model };
+
+#[derive(Clone, Copy)]
+pub enum GlobalOrMemOp { Get(u32), Set(u32), Size, Grow }
+
+#[total]
+pub fn lower_global_or_mem_op(st: &mut JitFuncState, op: GlobalOrMemOp) -> Result<(), JitCompileErr>
+    requires { st.old.sp ≡ 0 }
+    ensures {
+        SimulatesGlobalOrMemChunkOnX86Model op (drop (length st.old.code) st.new.code) st.old st.new result
+    }
+{
+    match op {
+        GlobalOrMemOp::Get(index) => {
+            if index >= 268435456 { return Err(JitCompileErr::GlobalIndexOutOfRange); }
+            emit_fuel_tick(&mut st.code, &mut st.traps);
+            let d = 8 * index;
+            st.code.extend_from_bytes(&[0x48, 0x8B, 0x93, 56, 0, 0, 0, 0x48, 0x8B, 0x82]);
+            st.code.extend_from_bytes(&d.to_le_bytes());
+            append_scratch_push(&mut st.code);
+            return Ok(());
+        }
+        GlobalOrMemOp::Set(index) => {
+            if index >= 268435456 { return Err(JitCompileErr::GlobalIndexOutOfRange); }
+            emit_fuel_tick(&mut st.code, &mut st.traps);
+            let d = 8 * index;
+            st.code.extend_from_bytes(&[0x48, 0x81, 0xEE, 8, 0, 0, 0, 0x48, 0x8B, 0x86, 0, 0, 0, 0,
+                0x48, 0x8B, 0x93, 56, 0, 0, 0, 0x48, 0x89, 0x82]);
+            st.code.extend_from_bytes(&d.to_le_bytes());
+            return Ok(());
+        }
+        GlobalOrMemOp::Size => {
+            emit_fuel_tick(&mut st.code, &mut st.traps);
+            st.code.extend_from_bytes(&[0x48, 0x8B, 0x83, 8, 0, 0, 0, 0x48, 0xC1, 0xE8, 16]);
+            append_scratch_push(&mut st.code);
+            return Ok(());
+        }
+        GlobalOrMemOp::Grow => {
+            emit_fuel_tick(&mut st.code, &mut st.traps);
+            // Load the existing slot, narrow to the unsigned i32 delta,
+            // and add in 64 bits. JA skips the commit and its jump.
+            // Success exposes only the pre-zeroed reserve. Either path
+            // replaces the delta in place and leaves RSI unchanged.
+            st.code.extend_from_bytes(&[
+                0x48, 0x8B, 0x8E, 0xF8, 0xFF, 0xFF, 0xFF, 0x89, 0xC9,
+                0x48, 0x8B, 0x83, 8, 0, 0, 0, 0x48, 0xC1, 0xE8, 16,
+                0x48, 0x89, 0xC7, 0x48, 0x01, 0xCF,
+                0x48, 0x3B, 0xBB, 72, 0, 0, 0, 0x0F, 0x87, 16, 0, 0, 0,
+                0x48, 0xC1, 0xE7, 16, 0x48, 0x89, 0xBB, 8, 0, 0, 0,
+                0xE9, 5, 0, 0, 0, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF,
+                0x48, 0x89, 0x86, 0xF8, 0xFF, 0xFF, 0xFF
+            ]);
+            return Ok(());
+        }
+    }
 }

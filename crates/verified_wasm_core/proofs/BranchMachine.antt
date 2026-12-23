@@ -1,0 +1,183 @@
+-- Machine-level branch operands. Reuse the local peek, SFI address and
+-- fuel store rules with the precise bytes emitted by this lowering.
+from RattleGenerated.Prelude use ThisTarget
+mod BranchMachine {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.BranchTrace use Chain, Run, Span, Then, cut, settle, use_ins
+from Rattle.verified_wasm_core.crate.proofs.CallMachine use pushed
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use reaches, still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemChunks use small
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.DivRemMachine use clear, move
+from Rattle.verified_wasm_core.crate.proofs.DivRemSteps use jump
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use rax_store, save_disp, store_contained, written
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use le32_bytes, le32_is_toBytes
+from Rattle.verified_wasm_core.crate.proofs.LocalAccess {𝓁} use at_stack, back, peek, peek_both, read_ax
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use load_from, steps, wrap_same
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use same
+from Rattle.verified_wasm_core.crate.proofs.SysVStack use contained, reads, return_to
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use advance, pc
+from Rattle.verified_wasm_core.crate.proofs.TrapJump {𝓁} use decoded, exiting, width
+from RattleX86Words.Proofs.Words use zext_self
+from VerifiedWasmJitProofs.X86EncoderProofs use
+    DecodesBoth, LowGpr, as_bytes, decode_mov64, decode_ret, decode_xor32, vendor_pair_decode,
+    x86_alu32, x86_jmp_rel32, x86_mov64, x86_ret
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use IsUserState64, ModelWp, ProgWp, RegTable, X86MachineState, read_u64_mem
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Size use Size
+from X86.Base.Table use get, set
+from X86.Init use Bool, List, Nat, [], addBits, eqBits, false, inl, refl, true, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Address use ofBytes_toBytes, zext_self as same_width
+from X86.Proofs.Encode.Feed use Parser-feed, bits
+use X86.Proofs.Unfold
+from X86.State.Control use Flags
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.General use AluOp, Arithmetic, FlagEffect
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Ndd, Reg, RegMemImm, RmwOperands
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub copy : List Byte
+copy = as_bytes [ 0x48, 0x89, 0xEE ]
+
+abbrev pub bump : Nat → List Byte
+bump n = as_bytes ([ 0x48, 0x81, 0xC6 ] ++ le32_bytes n)
+
+abbrev pub spill : List Byte
+spill = as_bytes [ 0x48, 0x89, 0x86, 0, 0, 0, 0 ]
+
+abbrev pub wipe : List Byte
+wipe = as_bytes [ 0x31, 0xC0 ]
+
+abbrev pub ret : List Byte
+ret = as_bytes [ 0xC3 ]
+
+abbrev add_si : U64 → Instr
+add_si d = Instr.arithmetic (Arithmetic.alu AluOp.add Size.b64
+    (Ndd.inPlace (RmwOperands.reg (Reg.low Gpr.rsi) (RegMemImm.imm d))) FlagEffect.set)
+
+put_both : DecodesBoth spill (rax_store Gpr.rsi (0 # 64))
+unfolding Unfold.all vendor_pair_decode Parser-feed bits
+put_both = refl
+
+-- Like DepthMachine.decode_sub, reconstruct a symbolic signed imm32.
+add_both : (d : U32) → DecodesBoth (0x48 # 8 ∷ 0x81 # 8 ∷ 0xC6 # 8 ∷ Bits.toBytes d) (add_si (Bits.sext 64 d))
+unfolding Bits.toBytes vendor_pair_decode Unfold.all Parser-feed bits
+add_both d = subst (λ x. DecodesBoth (0x48 # 8 ∷ 0x81 # 8 ∷ 0xC6 # 8 ∷ Bits.toBytes d) (add_si x))
+    (same_width 64 (Bits.sext 64 (Bits.ofBytes 32 (Bits.toBytes d))) ∙
+      ap (Bits.sext 64) (ofBytes_toBytes 32 refl 32 d ∙ same_width 32 d)) refl
+
+positive : (n : Nat) → n < 2 ^ 31 → Bits.sext 64 (n # 32) ≡ (n # 64)
+unfolding bits Bits.sext BitVec.signExtend BitVec.ofInt BitVec.toInt
+positive n bound = BitVec.ext _ _ (grind_qf only bound)
+
+decoded_add : (n : Nat) → n < 2 ^ 31 → DecodesBoth (bump n) (add_si (n # 64))
+decoded_add n bound =
+    let bytes : bump n ≡ (0x48 # 8 ∷ 0x81 # 8 ∷ 0xC6 # 8 ∷ Bits.toBytes (n # 32)) =
+      ap (λ bs. 0x48 # 8 ∷ 0x81 # 8 ∷ 0xC6 # 8 ∷ bs) (le32_is_toBytes n) in
+    rw bytes (subst (λ d. DecodesBoth (0x48 # 8 ∷ 0x81 # 8 ∷ 0xC6 # 8 ∷ Bits.toBytes (n # 32)) (add_si d)) (positive n bound) (add_both (n # 32)))
+
+module _ (C : Chain) where
+  abbrev pub Continue : Nat → Nat → RegTable → Contents → Type 0
+  Continue k q g m = (r : Regs) → IsUserState64 r → r.rip ≡ pc C.sb q → r.gpr ≡ g → Run C k r m
+
+  module _ (p : Nat) (r : Regs) (m : Contents) (u : IsUserState64 r) (rip : r.rip ≡ pc C.sb p) where
+    pub save_top : (k a : Nat) → Span C p (p + 7) (as_bytes peek) →
+        toNat (get r.gpr Gpr.rsi) ≡ a + 8 → a % 8 ≡ 0 →
+        C.sb.scratch_base ≤ a → a + 8 ≤ C.sb.scratch_base + C.sb.scratch_cap →
+        Continue k (p + 7) (set r.gpr Gpr.rax (read_u64_mem m a)) m → Run C (suc k) r m
+    save_top k a h ptr aligned lo hi next =
+        let q = p + 7 in
+        let now = advance C.sb q r in
+        let g = set r.gpr Gpr.rax (read_u64_mem m a) in
+        let out = record now { gpr = g } in
+        use_ins C k p q r m _ (read_ax Gpr.rsi Seg.ds back) h peek_both omega rip
+          (load_from C.sb C.image C.cpu r now m (Then C k) C.valid (still_user r now.rip r.gpr r.flags refl u)
+            Gpr.rsi back a (at_stack _ a ptr) aligned lo hi Seg.ds (inl refl) Gpr.rax λ acc safe.
+            settle C k out m acc safe (next out (still_user r now.rip g r.flags refl u) refl refl))
+
+    pub reset : (k : Nat) → Span C p (p + 3) copy →
+        Continue k (p + 3) (set r.gpr Gpr.rsi (get r.gpr Gpr.rbp)) m → Run C (suc k) r m
+    reset k h next =
+        let now = advance C.sb (p + 3) r in
+        let g = set r.gpr Gpr.rsi (get r.gpr Gpr.rbp) in
+        use_ins C k p (p + 3) r m copy (x86_mov64 Gpr.rsi Gpr.rbp) h
+          (decode_mov64 LowGpr.rsi LowGpr.rbp) omega rip
+          (move C.sb C.image C.cpu r now m (Then C k) true Gpr.rsi Gpr.rbp
+            (rw (wrap_same (get r.gpr Gpr.rbp))
+              (next (record now { gpr = g }) (still_user r now.rip g r.flags refl u) refl refl)))
+
+    pub add : (k a n : Nat) → Span C p (p + 7) (bump n) → n < 2 ^ 31 →
+        get r.gpr Gpr.rsi ≡ (a # 64) → a + n < 2 ^ 47 →
+        Continue k (p + 7) (set r.gpr Gpr.rsi ((a + n) # 64)) m → Run C (suc k) r m
+    unfolding ProgWp steps
+    add k a n h bound value low next =
+        let now = advance C.sb (p + 7) r in
+        let g = set r.gpr Gpr.rsi ((a + n) # 64) in
+        let moved : add_bits (get r.gpr Gpr.rsi) (n # 64) ≡ ((a + n) # 64) =
+          rw value (unfold BitVec.add BitVec.ofNat BitVec.toNat in BitVec.ext _ _ (omega only low)) in
+        let done : (f : Flags) → f.df ≡ r.flags.df → Then C k (record now { gpr = g; flags = f }) m [] =
+          λ f df. next _ (still_user r now.rip g f df u) refl refl in
+        use_ins C k p (p + 7) r m _ (add_si (n # 64)) h (decoded_add n bound) omega rip
+          (rw (zext_self (get r.gpr Gpr.rsi), moved, zext_self ((a + n) # 64)) (done _ refl))
+
+    pub put : (k a : Nat) (v : U64) → Span C p (p + 7) spill →
+        get r.gpr Gpr.rsi ≡ (a # 64) → get r.gpr Gpr.rax ≡ v → a % 8 ≡ 0 →
+        C.sb.scratch_base ≤ a → a + 8 ≤ C.sb.scratch_base + C.sb.scratch_cap →
+        Run C k (advance C.sb (p + 7) r) (written m a v) → Run C (suc k) r m
+    put k a v h ptr value aligned lo hi next =
+        let now = advance C.sb (p + 7) r in
+        let address : toNat (add_bits (add_bits (get r.gpr Gpr.rsi) (0 # 64)) (0 # 64)) ≡ a =
+          rw ptr (unfold BitVec.add BitVec.ofNat BitVec.toNat in omega only (hi, C.valid.scratch_canonical)) in
+        use_ins C k p (p + 7) r m spill (rax_store Gpr.rsi (0 # 64)) h put_both omega rip
+          (save_disp C.sb C.image C.cpu r now m (Then C k) a v Gpr.rsi (0 # 64) C.valid
+            (still_user r now.rip r.gpr r.flags refl u) address aligned lo hi value
+            (settle C k now (written m a v) _ (store_contained C.sb a v lo hi) next))
+
+    pub zero_ax : (k : Nat) → Span C p (p + 2) wipe →
+        Continue k (p + 2) (set r.gpr Gpr.rax (0 # 64)) m → Run C (suc k) r m
+    zero_ax k h next =
+        let now = advance C.sb (p + 2) r in
+        let g = set r.gpr Gpr.rax (0 # 64) in
+        use_ins C k p (p + 2) r m _ (x86_alu32 AluOp.xor Gpr.rax Gpr.rax) h
+          (decode_xor32 LowGpr.rax LowGpr.rax) omega rip
+          (clear C.sb C.image C.cpu r now m (Then C k) Gpr.rax
+            λ f df. next _ (still_user r now.rip g f df u) refl refl)
+
+    pub land : (dest : Nat) → Span C p (p + 5) (exiting (rel32 (p + 1) dest)) →
+        p + 5 < 2 ^ 31 → dest < 2 ^ 31 → dest ≤ List.length C.image → C.stop ≡ pc C.sb dest →
+        C.good (record { regs = record r { rip = C.stop }; mem = m }) → Run C 1 r m
+    unfolding ModelWp
+    land dest h begin near inside target done =
+        let d = rel32 (p + 1) dest in
+        let now = advance C.sb (p + 5) r in
+        let low : C.sb.code_base + dest < 2 ^ 47 = omega only (C.valid.code_canonical, C.fits, inside) in
+        let off = Bits.sext 64 d in
+        let reached : add_bits now.rip off ≡ C.stop =
+          let actual : now.rip ≡ pc C.sb (p + 1 + 4) = ap (pc C.sb) omega in
+          ap (λ x. add_bits x off) actual ∙ reaches C.sb.code_base (p + 1) dest (omega only begin) near low ∙ sym target in
+        use_ins C 0 p (p + 5) r m (exiting d) (x86_jmp_rel32 off) h (decoded d) omega rip
+          (jump C.sb C.image C.cpu r now m (Then C 0) off C.stop
+            (still_user r now.rip r.gpr r.flags refl u).long_mode reached
+            (rw (target, small low) low) (refl, (tt, done)))
+
+    pub leave : (a : Nat) → Span C p (p + 1) ret →
+        get r.gpr Gpr.rsp ≡ (a # 64) → a % 8 ≡ 0 →
+        C.sb.scratch_base ≤ a → a + 8 ≤ C.sb.scratch_base + C.sb.scratch_cap →
+        read_u64_mem m a ≡ C.stop → toNat C.stop < 2 ^ 47 →
+        C.good (record { regs = record (pushed r (a + 8)) { rip = C.stop }; mem = m }) → Run C 1 r m
+    unfolding ModelWp
+    leave a h sp aligned lo hi value low done =
+        let now = advance C.sb (p + 1) r in
+        use_ins C 0 p (p + 1) r m ret x86_ret h decode_ret omega rip
+          (return_to C.sb C.image C.cpu r now m (Then C 0) a C.stop C.valid
+            (still_user r now.rip r.gpr r.flags refl u) sp aligned lo hi value low
+            (refl, rw (append-nil (reads a)) (contained C.sb a 8 lo hi, done)))

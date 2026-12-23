@@ -5,7 +5,6 @@ use crate::interp::{eval_float_bin, eval_float_un};
 use crate::simd_vec::*;
 use crate::state::low32;
 use crate::types::{FloatBinKind, FloatRelKind, FloatUnKind};
-use crate::word_convert::{FloatCast, convert as float_cast_convert};
 
 pub fn shuffle(a: Vec128, b: Vec128, picks: Vec128) -> Vec128 {
     let mut v = Vec128 { lo: 0, hi: 0 };
@@ -251,70 +250,7 @@ fn int_unary_lane(kind: u16, bits: u32, x: u64) -> u64 {
     }
 }
 
-fn cast_ok(kind: FloatCast, x: u64) -> u64 {
-    match float_cast_convert(kind, x) {
-        Ok(v) => v,
-        Err(_) => 0,
-    }
-}
-
-fn convert_simd_unary(op: u16, a: Vec128) -> Vec128 {
-    match op {
-        94 => {
-            let mut out = Vec128 { lo: 0, hi: 0 };
-            out = place(out, 32, 0, cast_ok(FloatCast::Resize(false), lane(a, 64, 0)));
-            out = place(out, 32, 1, cast_ok(FloatCast::Resize(false), lane(a, 64, 1)));
-            out
-        }
-        95 => Vec128 {
-            lo: cast_ok(FloatCast::Resize(true), lane(a, 32, 0)),
-            hi: cast_ok(FloatCast::Resize(true), lane(a, 32, 1)),
-        },
-        248 | 249 => {
-            let signed = op == 248;
-            let kind = FloatCast::Truncate { from64: false, to64: false, signed, sat: true };
-            let mut out = Vec128 { lo: 0, hi: 0 };
-            let mut i: u32 = 0;
-            while i < 4 {
-                out = place(out, 32, i, cast_ok(kind, lane(a, 32, i)));
-                i += 1;
-            }
-            out
-        }
-        250 | 251 => {
-            let signed = op == 250;
-            let kind = FloatCast::FromInt { from64: false, to64: false, signed };
-            let mut out = Vec128 { lo: 0, hi: 0 };
-            let mut i: u32 = 0;
-            while i < 4 {
-                out = place(out, 32, i, cast_ok(kind, lane(a, 32, i)));
-                i += 1;
-            }
-            out
-        }
-        252 | 253 => {
-            let signed = op == 252;
-            let kind = FloatCast::Truncate { from64: true, to64: false, signed, sat: true };
-            let mut out = Vec128 { lo: 0, hi: 0 };
-            out = place(out, 32, 0, cast_ok(kind, lane(a, 64, 0)));
-            out = place(out, 32, 1, cast_ok(kind, lane(a, 64, 1)));
-            out
-        }
-        _ => {
-            let signed = op == 254;
-            let kind = FloatCast::FromInt { from64: false, to64: true, signed };
-            Vec128 {
-                lo: cast_ok(kind, lane(a, 32, 0)),
-                hi: cast_ok(kind, lane(a, 32, 1)),
-            }
-        }
-    }
-}
-
 pub fn unary(op: u16, a: Vec128) -> Vec128 {
-    if op == 94 || op == 95 || op >= 248 {
-        return convert_simd_unary(op, a);
-    }
     let kind = op % 32;
     if op >= 124 && op <= 127 {
         let bits: u32 = if op < 126 { 16 } else { 32 };

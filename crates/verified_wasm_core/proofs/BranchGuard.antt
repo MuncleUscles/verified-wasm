@@ -1,0 +1,52 @@
+-- In a br_if the skip target is local. The displacement is the full
+-- size of the shuffle and transfer, independent of the global label.
+from RattleGenerated.Prelude use ThisTarget
+mod BranchGuard {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.BranchRoute {𝓁} use not_taken
+from Rattle.verified_wasm_core.crate.proofs.CtrlPayload {𝓁} use Taken, payload, transfer
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.specs.LowerBranch use GuardEdge
+from VerifiedWasmJitProofs.LoweringProofs use model_wp_mono, prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+use X86.Base.Bits
+from X86.Init use ◌∷◌, List, Nat, [], eqBits, false, if◌then◌else◌, refl, true, ◌#◌, ◌!=◌, ◌++◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+from X86.Proofs.Encode.Feed use bits
+use X86.Std.BitVec
+use X86.Std.List
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub test : Nat → List Nat
+test n = [ 0x48, 0x81, 0xEE, 8, 0, 0, 0, 0x8B, 0x8E, 0, 0, 0, 0, 0x85, 0xC9,
+           0x0F, 0x84, n, 0, 0, 0 ]
+
+relative : (start n : Nat) → (n # 32) ≡ rel32 (start + 17) (start + 21 + n)
+unfolding bits
+relative start n = BitVec.ext _ _ (omega only)
+
+pub guard : (depth n : Nat) → as_bytes (test n) ≡ payload true (n # 32) → GuardEdge depth (test n) n
+guard depth n bytes sb before after entry a c short inside lo aligned hi ptr read =
+    let end = List.length before + 21 in
+    let dest = end + n in
+    let stop = if c != 0 # 32 then end else dest in
+    let image = before ++ (as_bytes (test n) ++ after) in
+    let placed : image ≡ before ++ (payload true (n # 32) ++ after) =
+      ap (λ body. before ++ (body ++ after)) bytes in
+    let yes_path : (c != 0 # 32) ≡ true → stop ≡ end = λ nz. rw nz refl in
+    let no_path : (c != 0 # 32) ≡ false → stop ≡ dest = λ z. rw z refl in
+    let bounds : (end ≤ stop) × (stop ≤ List.length image) =
+      by_cases (c != 0 # 32)
+        (λ nz. (omega only (yes_path nz), omega only (yes_path nz, inside)))
+        (λ z. (omega only (no_path z), omega only (no_path z, inside))) in
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip).
+      let ran = transfer true sb before after cpu entry a c dest stop (n # 32) valid
+        (rw same at usr) lo aligned hi (relative (List.length before) n) omega short
+        bounds.0 yes_path no_path (subst (λ code. stop ≤ List.length code) placed bounds.1)
+        (subst (λ code. List.length code ≤ sb.code_len) placed fits)
+        (rw same at rip) ptr read in
+      (4, rw (same, placed) (model_wp_mono 4 entry
+         (λ final acc (safe, (u, si, cx, kept, mem)).
+           (safe, (u, si, cx, kept, mem, λ m s f fuel rest. not_taken m s f fuel depth rest c)))
+         ran))

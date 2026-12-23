@@ -13,6 +13,7 @@
 //!   4. Salted runtime-synthesized withheld modules & byte-for-byte linear memory parity.
 
 mod brick_probes;
+mod w3c_wast;
 
 use arbitrary::Unstructured;
 use serde::Serialize;
@@ -36,6 +37,8 @@ struct OracleReport {
     brick_probes_proved_core_passed: usize,
     wast_files_passed: usize,
     wast_assertions_passed: usize,
+    w3c_core20_wast_files_passed: usize,
+    w3c_core20_wast_assertions_passed: usize,
     wast_proved_core_assertions: usize,
     wast_theseus_stub_assertions: usize,
     fuzz_modules_tested: usize,
@@ -136,6 +139,29 @@ pub(crate) fn f64_bits_is_nan(b: u64) -> bool {
     (b & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000 && (b & 0x000F_FFFF_FFFF_FFFF) != 0
 }
 
+pub(crate) fn v128_matches_w3c(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    if a == b {
+        return true;
+    }
+    let f32_ok = (0..4).all(|i| {
+        let la = u32::from_le_bytes([a[i * 4], a[i * 4 + 1], a[i * 4 + 2], a[i * 4 + 3]]);
+        let lb = u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+        la == lb || (f32_bits_is_nan(la) && f32_bits_is_nan(lb))
+    });
+    if f32_ok {
+        return true;
+    }
+    (0..2).all(|i| {
+        let mut ba = [0u8; 8];
+        let mut bb = [0u8; 8];
+        ba.copy_from_slice(&a[i * 8..i * 8 + 8]);
+        bb.copy_from_slice(&b[i * 8..i * 8 + 8]);
+        let la = u64::from_le_bytes(ba);
+        let lb = u64::from_le_bytes(bb);
+        la == lb || (f64_bits_is_nan(la) && f64_bits_is_nan(lb))
+    })
+}
+
 pub(crate) fn values_match_w3c(vw: Option<Value>, wt: Option<Value>) -> bool {
     match (vw, wt) {
         (None, None) => true,
@@ -155,8 +181,23 @@ pub(crate) fn values_match_w3c(vw: Option<Value>, wt: Option<Value>) -> bool {
                 a == b
             }
         }
+        (Some(Value::V128(a)), Some(Value::V128(b))) => v128_matches_w3c(&a, &b),
+        (Some(Value::FuncRef(a)), Some(Value::FuncRef(b))) => a.is_some() == b.is_some(),
+        (Some(Value::ExternRef(a)), Some(Value::ExternRef(b))) => a.is_some() == b.is_some(),
         _ => false,
     }
+}
+
+pub(crate) fn values_slice_match_w3c(vw: &[Value], wt: &[wasmtime::Val]) -> bool {
+    if vw.len() != wt.len() {
+        return false;
+    }
+    for (a, b) in vw.iter().zip(wt.iter()) {
+        if !values_match_w3c(Some(*a), from_wt_val(b)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn module_can_loop_or_call(wasm: &[u8]) -> bool {
@@ -281,6 +322,9 @@ pub(crate) fn to_wt_val(v: Value) -> wasmtime::Val {
         Value::I64(x) => wasmtime::Val::I64(x),
         Value::F32Bits(b) => wasmtime::Val::F32(b),
         Value::F64Bits(b) => wasmtime::Val::F64(b),
+        Value::V128(bytes) => wasmtime::Val::V128(wasmtime::V128::from(u128::from_le_bytes(bytes))),
+        Value::FuncRef(_) => wasmtime::Val::FuncRef(None),
+        Value::ExternRef(_) => wasmtime::Val::ExternRef(None),
     }
 }
 
@@ -290,6 +334,9 @@ pub(crate) fn from_wt_val(v: &wasmtime::Val) -> Option<Value> {
         wasmtime::Val::I64(x) => Some(Value::I64(*x)),
         wasmtime::Val::F32(b) => Some(Value::F32Bits(*b)),
         wasmtime::Val::F64(b) => Some(Value::F64Bits(*b)),
+        wasmtime::Val::V128(x) => Some(Value::V128(x.as_u128().to_le_bytes())),
+        wasmtime::Val::FuncRef(r) => Some(Value::FuncRef(r.map(|_| 0))),
+        wasmtime::Val::ExternRef(r) => Some(Value::ExternRef(r.map(|_| 0))),
         _ => None,
     }
 }
@@ -780,11 +827,10 @@ fn verify_single_proved_receipt_against_wasmtime(
         let mut wt_res = vec![wasmtime::Val::I32(0); res_arity];
         match wf.call(&mut wt_store, &wt_args, &mut wt_res) {
             Ok(()) => {
-                let exp_val = wt_res.first().and_then(from_wt_val);
-                if rec.trap.is_some() || !values_match_w3c(rec.value, exp_val) {
+                if rec.trap.is_some() || !values_slice_match_w3c(&rec.values, &wt_res) {
                     report.mismatches += 1;
                     return Err(format!(
-                        "Wasmtime vs VerifiedWasm value mismatch on fuzz module #{generated} `{fname}`: vw={rec:?}, wt={exp_val:?}"
+                        "Wasmtime vs VerifiedWasm value mismatch on fuzz module #{generated} `{fname}`: vw={rec:?}, wt={wt_res:?}"
                     ));
                 }
                 verify_memory_against_wasmtime(
@@ -860,8 +906,8 @@ fn run_wasm_smith_wave(
         canonicalize_nans: extended_features,
         simd_enabled,
         relaxed_simd_enabled: false,
-        reference_types_enabled: false,
-        multi_value_enabled: false,
+        reference_types_enabled: extended_features,
+        multi_value_enabled: extended_features,
         bulk_memory_enabled: extended_features,
         memory64_enabled: false,
         tail_call_enabled: false,
@@ -936,7 +982,7 @@ fn run_wasm_smith_wave(
         let mut callable_exports: Vec<(String, Vec<Value>, usize)> = Vec::new();
         for exp in wt_mod.exports() {
             if let wasmtime::ExternType::Func(ft) = exp.ty() {
-                if ft.params().len() <= 4 && ft.results().len() <= 1 {
+                if ft.params().len() <= 4 && ft.results().len() <= (if extended_features { 4 } else { 1 }) {
                     let mut args = Vec::new();
                     let mut ok_sig = true;
                     for p in ft.params() {
@@ -955,13 +1001,39 @@ fn run_wasm_smith_wave(
                                 let sample = ((rng.next_u64() % 200) as f64 - 100.0) * 0.25;
                                 args.push(Value::F64Bits(sample.to_bits()));
                             }
+                            wasmtime::ValType::V128 if extended_features => {
+                                let mut vb = [0u8; 16];
+                                rng.fill_bytes(&mut vb);
+                                args.push(Value::V128(vb));
+                            }
+                            wasmtime::ValType::Ref(rt) if extended_features => {
+                                if rt.matches(&wasmtime::RefType::FUNCREF) {
+                                    args.push(Value::FuncRef(None));
+                                } else if rt.matches(&wasmtime::RefType::EXTERNREF) {
+                                    args.push(Value::ExternRef(None));
+                                } else {
+                                    ok_sig = false;
+                                }
+                            }
                             _ => ok_sig = false,
                         }
                     }
-                    if let Some(r) = ft.results().next() {
+                    for r in ft.results() {
+                        let is_ref_ok = match r {
+                            wasmtime::ValType::Ref(ref rt) => {
+                                rt.matches(&wasmtime::RefType::FUNCREF)
+                                    || rt.matches(&wasmtime::RefType::EXTERNREF)
+                            }
+                            _ => false,
+                        };
                         let allowed_res = matches!(r, wasmtime::ValType::I32 | wasmtime::ValType::I64)
                             || (extended_features
-                                && matches!(r, wasmtime::ValType::F32 | wasmtime::ValType::F64));
+                                && (matches!(
+                                    r,
+                                    wasmtime::ValType::F32
+                                        | wasmtime::ValType::F64
+                                        | wasmtime::ValType::V128
+                                ) || is_ref_ok));
                         if !allowed_res {
                             ok_sig = false;
                         }
@@ -1003,9 +1075,9 @@ fn run_wasm_smith_wave(
                     };
 
                     let ri_res =
-                        vi.call_metered_with_mode(fname, args, 100_000, ExecMode::Interpreter);
+                        vi.call_multi_metered(fname, args, 100_000, ExecMode::Interpreter);
                     let rj_res =
-                        vj.call_metered_with_mode(fname, args, 100_000, ExecMode::VerifiedJit);
+                        vj.call_multi_metered(fname, args, 100_000, ExecMode::VerifiedJit);
 
                     match (ri_res, rj_res) {
                         (Ok(ri), Ok(rj)) => {
@@ -1943,6 +2015,9 @@ fn main() {
     let mut wt_cfg = wasmtime::Config::new();
     wt_cfg.consume_fuel(true);
     wt_cfg.wasm_simd(true);
+    wt_cfg.wasm_bulk_memory(true);
+    wt_cfg.wasm_multi_value(true);
+    wt_cfg.wasm_reference_types(true);
     let wt_eng = wasmtime::Engine::new(&wt_cfg).expect("wasmtime engine");
 
     let mut wt_canon_cfg = wasmtime::Config::new();
@@ -1958,6 +2033,8 @@ fn main() {
         brick_probes_proved_core_passed: 0,
         wast_files_passed: 0,
         wast_assertions_passed: 0,
+        w3c_core20_wast_files_passed: 0,
+        w3c_core20_wast_assertions_passed: 0,
         wast_proved_core_assertions: 0,
         wast_theseus_stub_assertions: 0,
         fuzz_modules_tested: 0,
@@ -2003,6 +2080,17 @@ fn main() {
     for wp in &wast_paths {
         if let Err(err) = run_wast_file(wp, &strict_eng, &theseus_eng, &wt_eng, &mut report) {
             eprintln!("FAIL [wast]: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    match w3c_wast::run_all_w3c_core20_wast(&repo_root) {
+        Ok((w3c_files, w3c_assertions)) => {
+            report.w3c_core20_wast_files_passed = w3c_files;
+            report.w3c_core20_wast_assertions_passed = w3c_assertions;
+        }
+        Err(err) => {
+            eprintln!("FAIL [w3c-core20-wast]: {err}");
             std::process::exit(1);
         }
     }

@@ -1,0 +1,112 @@
+from X86.Init use Bool, List, Nat, Option, [], none, refl, some, suc,
+    zero, if◌then◌else◌, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Stage-2 custom-page-sizes data.drop run-time effect: in a
+-- module whose memory has page size 1 or 65536 bytes,
+-- dropping data segment x empties exactly that segment (its
+-- length becomes 0, so a later init from it copies nothing
+-- and a second drop is a no-op), while every other segment
+-- keeps its length and order. Segment lengths are modelled
+-- in declaration order; an index naming no declared segment
+-- has no result, and a page size other than 1 or 65536 has
+-- no drop result either. Carried sockets fix data.drop beside
+-- memory64 and several memories, and custom-page grow,
+-- size, load-store, copy-fill and atomic bounds; none fixes
+-- the data segment state transition on a custom-page memory.
+
+pub cps_data_drop_replace : List Nat → Nat → Option (List Nat)
+cps_data_drop_replace [] idx =
+    elim (List.get? {A = Nat} [] idx) [
+      | none ↦ none
+      | some n ↦ none
+    ]
+cps_data_drop_replace (_ ∷ rest) zero = some (zero ∷ rest)
+cps_data_drop_replace (n ∷ rest) (suc k) =
+    elim (cps_data_drop_replace rest k) [
+      | none ↦ none
+      | some r ↦ some (n ∷ r)
+    ]
+
+pub cps_data_drop_page_ok : Nat → Bool
+cps_data_drop_page_ok ps = (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+    || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+
+pub cps_data_drop_of : Nat → List Nat → Nat → Option (List Nat)
+cps_data_drop_of ps seg_lens idx =
+    if cps_data_drop_page_ok ps
+       && width_valid_for ValType.i32 MemWidth.w32
+    then cps_data_drop_replace seg_lens idx
+    else none
+
+pub record Stage2CustomPageDataDropExtSocket : Type 0 where
+  pub drop_seg : Nat → List Nat → Nat → Option (List Nat)
+  pub exact_drop_seg : (ps : Nat) → (seg_lens : List Nat) →
+      (idx : Nat) → drop_seg ps seg_lens idx ≡
+        (if cps_data_drop_page_ok ps
+            && width_valid_for ValType.i32 MemWidth.w32
+         then cps_data_drop_replace seg_lens idx
+         else none)
+
+pub socket_witness : Stage2CustomPageDataDropExtSocket
+unfolding cps_data_drop_of
+socket_witness = record {
+  drop_seg = cps_data_drop_of;
+  exact_drop_seg = λ ps seg_lens idx. refl
+}
+
+-- One-byte pages: dropping the second of three segments
+-- empties only it.
+pub cps_data_drop_second_one_byte :
+    cps_data_drop_of 1 [ 4, 2, 3 ] 1 ≡ some [ 4, 0, 3 ]
+unfolding cps_data_drop_of cps_data_drop_replace cps_data_drop_page_ok width_valid_for
+cps_data_drop_second_one_byte = refl
+
+-- Core pages: dropping the first segment empties only it.
+pub cps_data_drop_first_core_page :
+    cps_data_drop_of 65536 [ 4, 2, 3 ] 0 ≡ some [ 0, 2, 3 ]
+unfolding cps_data_drop_of cps_data_drop_replace cps_data_drop_page_ok width_valid_for
+cps_data_drop_first_core_page = refl
+
+pub cps_data_drop_third :
+    cps_data_drop_of 1 [ 4, 2, 3 ] 2 ≡ some [ 4, 2, 0 ]
+unfolding cps_data_drop_of cps_data_drop_replace cps_data_drop_page_ok width_valid_for
+cps_data_drop_third = refl
+
+-- An index naming no declared segment has no result, and
+-- with no segments declared there is nothing to drop.
+pub cps_data_drop_unknown :
+    (cps_data_drop_of 1 [ 4, 2 ] 2 ≡ none)
+    × (cps_data_drop_of 65536 [] 0 ≡ none)
+unfolding cps_data_drop_of cps_data_drop_replace cps_data_drop_page_ok width_valid_for
+cps_data_drop_unknown = (refl, refl)
+
+-- A page size of 4096 is not a custom page size: no drop.
+pub cps_data_drop_bad_page_size :
+    cps_data_drop_of 4096 [ 4, 2, 3 ] 1 ≡ none
+unfolding cps_data_drop_of cps_data_drop_page_ok
+cps_data_drop_bad_page_size = refl
+
+-- Dropping an already dropped segment is a no-op.
+pub cps_data_drop_idempotent :
+    cps_data_drop_of 1 [ 4, 0, 3 ] 1 ≡ some [ 4, 0, 3 ]
+unfolding cps_data_drop_of cps_data_drop_replace cps_data_drop_page_ok width_valid_for
+cps_data_drop_idempotent = refl
+
+-- After the drop the segment resolves with length 0, so a
+-- later init from it is bounded by an empty source, while
+-- neighbouring segments keep their full lengths.
+pub cps_data_drop_then_init_bound :
+    (List.get? {A = Nat} [ 4, 0, 3 ] 1 ≡ some 0)
+    × (List.get? {A = Nat} [ 4, 0, 3 ] 0 ≡ some 4)
+    × (List.get? {A = Nat} [ 4, 0, 3 ] 2 ≡ some 3)
+cps_data_drop_then_init_bound = (refl, refl, refl)
+
+-- A symbolic neighbour length is preserved untouched.
+pub cps_data_drop_frame : (n : Nat) →
+    cps_data_drop_of 1 [ n, 2 ] 1 ≡ some [ n, 0 ]
+unfolding cps_data_drop_of cps_data_drop_replace cps_data_drop_page_ok width_valid_for
+cps_data_drop_frame n = refl

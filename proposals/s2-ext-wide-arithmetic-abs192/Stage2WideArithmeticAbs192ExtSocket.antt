@@ -1,0 +1,128 @@
+from X86.Init use Nat, addNat, modNat, refl, subNat,
+    if◌then◌else◌, ◌&&◌, ◌%◌, ◌+◌, ◌-◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Stage-2 wide-arithmetic 192-bit absolute value: the sign
+-- of a three-limb two's-complement integer is the top bit
+-- of its high limb. A non-negative value (high limb below
+-- 2^63) is itself; a negative value is negated limb by
+-- limb, each limb complemented against 2^64 - 1 with one
+-- added at the low limb carrying through zero limbs. The
+-- most negative value (high limb exactly 2^63, lower limbs
+-- zero) negates to itself, as two's-complement overflow
+-- requires. Nat inputs are limb magnitudes, results are
+-- reduced modulo 2^64, and width_valid_for pins the i64
+-- limb width. Carried wide sockets negate three limbs
+-- unconditionally and compare them unsigned; none selects
+-- by the sign bit to take the absolute value.
+
+pub abs192_neg_lo_of : Nat → Nat
+abs192_neg_lo_of alo =
+    (18446744073709551615 - alo + 1) % 18446744073709551616
+
+pub abs192_neg_mid_of : Nat → Nat → Nat
+abs192_neg_mid_of alo amid =
+    (18446744073709551615 - amid
+     + (if alo ≤ᵇ 0 then 1 else 0)) % 18446744073709551616
+
+pub abs192_neg_hi_of : Nat → Nat → Nat → Nat
+abs192_neg_hi_of alo amid ahi =
+    (18446744073709551615 - ahi
+     + (if alo ≤ᵇ 0 then
+          if amid ≤ᵇ 0 then 1 else 0
+        else 0)) % 18446744073709551616
+
+pub abs192_lo_of : Nat → Nat → Nat
+abs192_lo_of alo ahi =
+    if width_valid_for ValType.i64 MemWidth.w64
+       && (9223372036854775808 ≤ᵇ ahi)
+    then abs192_neg_lo_of alo else alo
+
+pub abs192_mid_of : Nat → Nat → Nat → Nat
+abs192_mid_of alo amid ahi =
+    if width_valid_for ValType.i64 MemWidth.w64
+       && (9223372036854775808 ≤ᵇ ahi)
+    then abs192_neg_mid_of alo amid else amid
+
+pub abs192_hi_of : Nat → Nat → Nat → Nat
+abs192_hi_of alo amid ahi =
+    if width_valid_for ValType.i64 MemWidth.w64
+       && (9223372036854775808 ≤ᵇ ahi)
+    then abs192_neg_hi_of alo amid ahi else ahi
+
+pub record Stage2WideArithmeticAbs192ExtSocket
+    : Type 0 where
+  pub abs_lo : Nat → Nat → Nat
+  pub abs_mid : Nat → Nat → Nat → Nat
+  pub abs_hi : Nat → Nat → Nat → Nat
+  pub exact_abs_lo : (alo ahi : Nat) →
+    abs_lo alo ahi ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && (9223372036854775808 ≤ᵇ ahi)
+       then abs192_neg_lo_of alo else alo)
+  pub exact_abs_mid : (alo amid ahi : Nat) →
+    abs_mid alo amid ahi ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && (9223372036854775808 ≤ᵇ ahi)
+       then abs192_neg_mid_of alo amid else amid)
+  pub exact_abs_hi : (alo amid ahi : Nat) →
+    abs_hi alo amid ahi ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && (9223372036854775808 ≤ᵇ ahi)
+       then abs192_neg_hi_of alo amid ahi else ahi)
+
+pub socket_witness : Stage2WideArithmeticAbs192ExtSocket
+unfolding abs192_lo_of abs192_mid_of abs192_hi_of
+socket_witness = record {
+  abs_lo = abs192_lo_of;
+  abs_mid = abs192_mid_of;
+  abs_hi = abs192_hi_of;
+  exact_abs_lo = λ alo ahi. refl;
+  exact_abs_mid = λ alo amid ahi. refl;
+  exact_abs_hi = λ alo amid ahi. refl
+}
+
+-- Minus one is all-ones in every limb; its absolute value
+-- is one.
+pub abs192_minus_one :
+    (abs192_lo_of 18446744073709551615 18446744073709551615 ≡ 1)
+    × (abs192_mid_of 18446744073709551615 18446744073709551615 18446744073709551615 ≡ 0)
+    × (abs192_hi_of 18446744073709551615 18446744073709551615 18446744073709551615 ≡ 0)
+unfolding abs192_lo_of abs192_mid_of abs192_hi_of
+  abs192_neg_lo_of abs192_neg_mid_of abs192_neg_hi_of
+  width_valid_for
+abs192_minus_one = (refl, refl, refl)
+
+-- A positive value just below the sign bit is itself.
+pub abs192_positive :
+    (abs192_lo_of 5 9223372036854775807 ≡ 5)
+    × (abs192_mid_of 5 6 9223372036854775807 ≡ 6)
+    × (abs192_hi_of 5 6 9223372036854775807 ≡ 9223372036854775807)
+unfolding abs192_lo_of abs192_mid_of abs192_hi_of
+  width_valid_for
+abs192_positive = (refl, refl, refl)
+
+-- Zero is itself, and a negative value with zero lower
+-- limbs carries the negation through both seams.
+pub abs192_zero_and_carry :
+    (abs192_lo_of 0 0 ≡ 0)
+    × (abs192_hi_of 0 0 0 ≡ 0)
+    × (abs192_lo_of 0 18446744073709551615 ≡ 0)
+    × (abs192_mid_of 0 0 18446744073709551615 ≡ 0)
+    × (abs192_hi_of 0 0 18446744073709551615 ≡ 1)
+unfolding abs192_lo_of abs192_mid_of abs192_hi_of
+  abs192_neg_lo_of abs192_neg_mid_of abs192_neg_hi_of
+  width_valid_for
+abs192_zero_and_carry = (refl, refl, refl, refl, refl)
+
+-- The most negative value negates to itself.
+pub abs192_most_negative :
+    (abs192_lo_of 0 9223372036854775808 ≡ 0)
+    × (abs192_mid_of 0 0 9223372036854775808 ≡ 0)
+    × (abs192_hi_of 0 0 9223372036854775808 ≡ 9223372036854775808)
+unfolding abs192_lo_of abs192_mid_of abs192_hi_of
+  abs192_neg_lo_of abs192_neg_mid_of abs192_neg_hi_of
+  width_valid_for
+abs192_most_negative = (refl, refl, refl)

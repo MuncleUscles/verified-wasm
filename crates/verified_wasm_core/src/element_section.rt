@@ -10,7 +10,9 @@ ghost { from Rattle.verified_wasm_core.specs.ElementSection use ExactElemSection
 ghost { from Rattle.verified_wasm_core.types use element_section-WasmElemSeg as Segment };
 ghost { from X86.Base.Bits use Byte };
 ghost { from X86.Init use Option as SpecOption, none, some, ◌#◌ };
-ghost { from std.List use map };
+ghost { from std.List use foldr, map };
+ghost { from native.Bool use eqb, leb };
+ghost { from std.Bool use cond };
 
 #[derive(Clone, Drop)]
 pub struct WasmElemSeg {
@@ -178,7 +180,7 @@ fn fits_initial_table(offset: u32, count: usize, size: u32) -> bool
 }
 
 // Keep the ordered active runs as a sparse initial image. No table
-// instruction executes while the corresponding table sockets are open.
+// mutation instruction is enabled in the current scalar profile.
 pub fn elements_fit(entries: &[WasmElemSeg], tables: &[WasmTableType]) -> bool {
     let mut i: usize = 0;
     while i < entries.len() {
@@ -195,4 +197,41 @@ pub fn elements_fit(entries: &[WasmElemSeg], tables: &[WasmTableType]) -> bool {
         i += 1;
     }
     true
+}
+
+// The immutable sparse initial image is the original ordered runs after
+// elements_fit checks them. Right-biased selection applies them in order.
+// A later null reference wins just like a non-null one. Return a slice
+// and its local index, without reserving the declared table minimum.
+pub fn active_window(entries: &[WasmElemSeg], table: u32, slot: u32) -> Option<(&[Option<u32>], u32)>
+    ensures {
+        let read : (Segment → Option (List (Option ℕ) × ℕ)) = λ e.
+          let mode = e.info.flag in
+          let active = cond (cond (eqb mode 0) true (eqb mode 4)) true (cond (eqb mode 2) true (eqb mode 6)) in
+          let offset = e.info.offset in
+          let i = slot - offset in
+          cond active (cond (eqb e.info.table table) (cond (leb offset slot)
+            (cond (leb (length e.refs) i) None (Some (e.refs, i))) None) None) None in
+        let actual : Option (List (Option ℕ) × ℕ) = elim result [
+          | None ↦ None | Some (xs, i) ↦ Some (xs.now, i)
+        ] in
+        actual ≡ foldr (λ e later. elim later [ None ↦ read e | Some pair ↦ Some pair ]) None entries.now
+    }
+{
+    let n = entries.len();
+    if n == 0 { return None; }
+    if n == 1 {
+        let e = &entries[0];
+        if !active_element(e.info.flag) { return None; }
+        if e.info.table != table { return None; }
+        if slot < e.info.offset { return None; }
+        let offset = slot - e.info.offset;
+        if offset as usize >= e.refs.len() { return None; }
+        return Some((e.refs.as_slice(), offset));
+    }
+    let cut = n / 2;
+    if let Some(pair) = active_window(&entries[cut..], table, slot) {
+        return Some(pair);
+    }
+    active_window(&entries[0..cut], table, slot)
 }

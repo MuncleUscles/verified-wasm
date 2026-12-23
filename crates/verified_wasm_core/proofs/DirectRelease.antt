@@ -1,0 +1,174 @@
+-- The normal return edge spends no fuel. Its sole memory write restores
+-- the caller depth. RAX and both restored frame pointers are untouched.
+from RattleGenerated.Prelude use ThisTarget
+mod DirectRelease {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.ConstPayload {𝓁} use preserved
+from Rattle.verified_wasm_core.crate.proofs.DirectTrap {𝓁} use run_to
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemProgram use Frame, Here, Runs, one, regs_at
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use
+    charged, charged_flags, elsewhere, readback, reg_to, save_reg, store_contained, written
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use drop_prefix
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use load_slot, steps
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use frame, other, same, settle
+from Rattle.verified_wasm_core.specs.DirectUse use DirectRelease
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches
+from RattleX86Words.Proofs.Words use toNat-sub, zext_self
+from VerifiedWasmJitProofs.X86EncoderProofs use DecodesBoth, as_bytes, disp32_addr, vendor_pair_decode
+from VerifiedWasmSpec.Semantics use WasmVal
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    HasSlotVals, IsUserState64, MemoryAccess, ModelWp, ProgWp, RegTable, SandboxRegions,
+    ValidSandbox, X86MachineState, read_u64_mem
+from X86.Arith.Scalar use resultFlags, subFlags
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Size use Size
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use List, Nat, [], addBits, inl, refl, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌+◌ as add_bits
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Feed use Parser-feed, bits, length_append
+use X86.Proofs.Unfold
+from X86.State.Control use Flags
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.General use AluOp, Arithmetic, FlagEffect, Move
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Ndd, Reg, RegMemImm, RmwOperands, TwoOperands
+from std.Logic use ◌≢◌
+from std.Path use ap, ◌∙◌
+
+abbrev load : Instr
+load = Instr.move (Move.mov Size.b64
+    (TwoOperands.reg (Reg.low Gpr.rcx) (RegMemImm.mem (disp32_addr Gpr.rbx Seg.ds (32 # 64)))))
+
+abbrev dec : Instr
+dec = Instr.arithmetic (Arithmetic.alu AluOp.sub Size.b64
+    (Ndd.inPlace (RmwOperands.reg (Reg.low Gpr.rcx) (RegMemImm.imm (1 # 64)))) FlagEffect.set)
+
+abbrev store : Instr
+store = reg_to Gpr.rcx Seg.ds Gpr.rbx (32 # 64)
+
+abbrev reading : List Nat
+reading = [ 0x48, 0x8B, 0x8B, 32, 0, 0, 0 ]
+
+abbrev changing : List Nat
+changing = [ 0x48, 0x81, 0xE9, 1, 0, 0, 0 ]
+
+abbrev writing : List Nat
+writing = [ 0x48, 0x89, 0x8B, 32, 0, 0, 0 ]
+
+abbrev body : List Nat
+body = reading ++ (changing ++ writing)
+
+decoded : DecodesBoth (as_bytes reading) load × DecodesBoth (as_bytes changing) dec
+    × DecodesBoth (as_bytes writing) store
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+decoded = (refl, refl, refl)
+
+decrement : (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0) (v : U64) → get r.gpr Gpr.rcx ≡ v →
+    Post (record r { gpr = set r.gpr Gpr.rcx (charged v); flags = charged_flags v r.flags }) m [] →
+    ProgWp sb code (dispatch dec (record { cpu = cpu; start = start }) r) m Post
+unfolding ProgWp steps
+decrement sb code cpu start r m post v at_cx next =
+    rw (zext_self (get r.gpr Gpr.rcx), at_cx, zext_self (charged v)) next
+
+one_less : (v : U64) (n : Nat) → toNat v ≡ suc n → toNat (charged v) ≡ n
+unfolding BitVec.ofNat BitVec.toNat
+one_less v n h = omega only (toNat-sub v (1 # 64), BitVec.toNat_lt v, h)
+
+module _ (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (n : Nat) where
+  abbrev image : List Byte
+  image = before ++ (as_bytes body ++ after)
+
+  abbrev ctx : Nat
+  ctx = toNat (get entry.regs.gpr Gpr.rbx)
+
+  abbrev slot : Nat
+  slot = ctx + 32
+
+  abbrev value : U64
+  value = read_u64_mem entry.mem slot
+
+  abbrev stop : Nat
+  stop = List.length before + 21
+
+  abbrev Good : X86MachineState → Type 0
+  Good final = IsUserState64 final.regs × (toNat (read_u64_mem final.mem slot) ≡ n)
+    × ((r : Gpr) → r ≢ Gpr.rcx → get final.regs.gpr r ≡ get entry.regs.gpr r)
+    × ((p : Nat) → (p < slot) ⊎ (slot + 8 ≤ p) → get final.mem p ≡ get entry.mem p)
+    × ((base : Nat) (args : List WasmVal) → slot + 8 ≤ base →
+        HasSlotVals entry.mem base args → HasSlotVals final.mem base args)
+
+  room : List.length before + List.length (as_bytes body) ≤ stop
+  room = omega
+
+  inside : stop ≤ List.length image
+  inside = omega only (length_append before (as_bytes body ++ after), length_append (as_bytes body) after)
+
+  module _ (cpu : CpuModel) (valid : ValidSandbox sb) (fits : List.length image ≤ sb.code_len)
+      (usr : IsUserState64 entry.regs) where
+    abbrev C : Frame
+    C = frame sb valid cpu before (as_bytes body) after stop entry.regs usr Good fits room inside entry.mem
+
+    first : Here C 0 7 load
+    first = record { bytes = as_bytes reading; rest = as_bytes changing ++ (as_bytes writing ++ after);
+      sized = refl; filled = omega; fits = omega; found = refl; both = decoded.0 }
+
+    second : Here C 7 7 dec
+    second = record { bytes = as_bytes changing; rest = as_bytes writing ++ after;
+      sized = refl; filled = omega; fits = omega; found = refl; both = decoded.1 }
+
+    third : Here C 14 7 store
+    third = record { bytes = as_bytes writing; rest = after;
+      sized = refl; filled = omega; fits = omega; found = refl; both = decoded.2 }
+
+    run : ctx % 8 ≡ 0 → sb.scratch_base ≤ ctx → ctx + 80 ≤ sb.scratch_base + sb.scratch_cap →
+        toNat value ≡ suc n → Runs C 3 (regs_at C 0 entry.regs.gpr entry.regs.flags)
+    unfolding ModelWp subFlags resultFlags
+    run aligned lo hi old =
+        let loaded = set entry.regs.gpr Gpr.rcx value in
+        let regs = set loaded Gpr.rcx (charged value) in
+        let flags = charged_flags value entry.regs.flags in
+        let df : flags.df ≡ entry.regs.flags.df = refl in
+        let same_ctx : get regs Gpr.rbx ≡ get entry.regs.gpr Gpr.rbx = unfold get set in refl in
+        let src : toNat (add_bits (get entry.regs.gpr Gpr.rbx) (32 # 64)) ≡ slot =
+          unfold BitVec.add BitVec.ofNat BitVec.toNat in omega only (hi, valid.scratch_canonical) in
+        let dst : toNat (add_bits (add_bits (get regs Gpr.rbx) (0 # 64)) (32 # 64)) ≡ slot =
+          rw same_ctx (unfold BitVec.add BitVec.ofNat BitVec.toNat in omega only (hi, valid.scratch_canonical)) in
+        let now = written entry.mem slot (charged value) in
+        let kept = elsewhere entry.mem slot (charged value) in
+        let saved = store_contained sb slot (charged value) (omega only lo) (omega only hi) in
+        let actual = ap toNat (readback entry.mem slot (charged value)) ∙ one_less value n old in
+        let last : Runs C 1 (regs_at C 14 regs flags) =
+          one C 0 14 7 regs flags _ third
+            (save_reg Gpr.rcx Seg.ds (inl refl) sb image cpu _ _ entry.mem _ slot (charged value)
+              Gpr.rbx (32 # 64) valid (still_user entry.regs _ regs flags df usr)
+              dst (omega only aligned) (omega only lo) (omega only hi) (same loaded Gpr.rcx (charged value))
+              (settle sb valid cpu before (as_bytes body) after stop entry.regs usr Good fits room inside
+                entry.mem now 0 _ _ saved
+                (refl, (tt, (still_user entry.regs _ regs flags df usr, actual,
+                  (λ r h. other loaded Gpr.rcx r (charged value) h ∙ other entry.regs.gpr Gpr.rcx r value h),
+                  kept, λ base args apart. preserved entry.mem now slot base args apart kept))))) in
+        one C 2 0 7 _ _ _ first
+          (load_slot sb _ cpu _ _ entry.mem _ valid (still_user entry.regs _ _ _ refl usr)
+            Gpr.rbx (32 # 64) slot src (omega only aligned) (omega only lo) (omega only hi) Gpr.rcx
+            λ acc held. settle sb valid cpu before (as_bytes body) after stop entry.regs usr Good fits room inside
+              entry.mem entry.mem 2 _ acc held
+              (one C 1 7 7 loaded entry.regs.flags _ second
+                (decrement sb image cpu _ _ entry.mem _ value (same entry.regs.gpr Gpr.rcx value) last)))
+
+  execute : ctx % 8 ≡ 0 → sb.scratch_base ≤ ctx → ctx + 80 ≤ sb.scratch_base + sb.scratch_cap →
+      toNat value ≡ suc n → Reaches sb image (List.length before) stop entry Good
+  execute aligned lo hi old =
+      run_to sb before (as_bytes body) after entry stop 3 Good room inside
+        λ cpu valid fits usr. run cpu valid fits usr aligned lo hi old
+
+pub assembled : (old new : List Nat) → new ≡ old ++ body → DirectRelease old new
+assembled old new out = rw (out, drop_prefix old body) (refl, execute)

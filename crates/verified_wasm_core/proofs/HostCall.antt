@@ -1,0 +1,51 @@
+-- An imported frame's callback consumes one tick before dispatch, or
+-- traps on exhaustion. The memory postcondition is checked separately
+-- at each return by the generated goals for the live load/store calls.
+from RattleGenerated.Prelude use ThisTarget
+mod HostCall {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, ◌+◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} use past
+from Rattle.verified_wasm_core.specs.HostCall use FuelMonotonicHostCall
+from Rattle.verified_wasm_core.types use types-TrapCode as Fault
+from RattleGenerated.Prelude use Err, Ok, Result as Actual, Option
+from VerifiedWasmSpec.Semantics use step, step_rem_fuel, apply_fuel_rem, apply_fuel, exec_instr
+from std.Bool use Bool, false, true
+from std.Path use refl, ◌≡◌
+
+abbrev charged : Actual (Option ℕ) Fault → Bool
+charged answer = elim answer [
+    | Err t ↦ elim t [ Fault.OutOfFuel ↦ false | _ ↦ true ]
+    | Ok _ ↦ true
+]
+
+pub exhausted : FuelMonotonicHostCall 0 0 (Err Fault.OutOfFuel)
+unfolding step step_rem_fuel
+exhausted m s f i rest = refl
+
+pub metered : (old new : ℕ) (r : Actual (Option ℕ) Fault) → new + 1 ≡ old → charged r ≡ true →
+    FuelMonotonicHostCall old new r
+unfolding step
+metered old new r eq paid m s f i rest =
+    let was : old ≡ suc new = omega only eq in
+    let rem = apply_fuel_rem new (exec_instr m i rest s f) in
+    let done = apply_fuel new (exec_instr m i rest s f) in
+    let counted : step_rem_fuel done + 1 ≡ suc new = omega only rem in
+    rw (was, paid) (λ t. (done, rem t, counted t))
+
+pub callframe-host_word-returns-then-index-len :
+    needs.callframe-host_word-returns-then-index-len-goal
+callframe-host_word-returns-then-index-len it =
+    rw (past it.args.args.now it.args.index (omega only (it.if-index-len.is, it.len.ensures.value))) refl
+
+pub callframe-invoke_host_import-returns-then-fuel-eq0 :
+    needs.callframe-invoke_host_import-returns-then-fuel-eq0-goal
+callframe-invoke_host_import-returns-then-fuel-eq0 it =
+    rw (it.end-fuel, it.if-fuel-eq0.is) exhausted
+
+pub callframe-invoke_host_import-returns :
+    needs.callframe-invoke_host_import-returns-goal
+callframe-invoke_host_import-returns it =
+    metered it.args.fuel.old it.args.fuel.new it.run_callback.result
+      (omega only (it.end-fuel, it.if-fuel-eq0.is)) it.run_callback.ensures.paid

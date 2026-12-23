@@ -1,0 +1,152 @@
+-- Take the result before overwriting an older slot, including when those
+-- two slots coincide. Finish at the decoded target with no extra tick.
+from RattleGenerated.Prelude use ThisTarget
+mod BranchShuffle {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.BranchMachine {𝓁} use
+    add, bump, copy, land, put, reset, save_top, spill
+from Rattle.verified_wasm_core.crate.proofs.BranchTrace use Chain, Run, Span, cut
+from Rattle.verified_wasm_core.crate.proofs.ConstMov {𝓁} use push_bytes
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use written
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use le32_bytes
+from Rattle.verified_wasm_core.crate.proofs.LocalAccess {𝓁} use peek
+from Rattle.verified_wasm_core.crate.proofs.ParametricTick {𝓁} use jump
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use other, same
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use advance, pc
+from Rattle.verified_wasm_core.crate.proofs.TrapJump {𝓁} use exiting
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use IsUserState64, RegTable, X86MachineState, read_u64_mem
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get, set
+from X86.Init use ◌∷◌, Bool, List, Nat, [], false, refl, true, ◌#◌, ◌++◌, ◌≡◌
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from std.Bool use cond
+from std.Logic use ◌≢◌
+from std.Path use ap, sym, ◌∙◌
+
+abbrev pub adjust : Bool → Nat → List Nat
+adjust shift d = [ 0x48, 0x89, 0xEE ] ++ cond shift ([ 0x48, 0x81, 0xC6 ] ++ le32_bytes d) []
+
+abbrev pub stem : Bool → Bool → Nat → List Nat
+stem shift carry d = cond carry (peek ++ (adjust shift d ++ push_bytes)) (adjust shift d)
+
+abbrev pub raw : Bool → Bool → Nat → List Nat
+raw shift carry d = stem shift carry d ++ jump
+
+abbrev pub next : Bool → Nat → Nat
+next shift p = cond shift (p + 3 + 7) (p + 3)
+
+abbrev pub site : Bool → Bool → Nat → Nat
+site shift carry p = cond carry (next shift (p + 7) + 7 + 7) (next shift p)
+
+abbrev pub linked : Bool → Bool → Nat → Nat → Nat → List Byte
+linked shift carry d p dest =
+    let jmp = exiting (rel32 (site shift carry p + 1) dest) in
+    let move = as_bytes (adjust shift d) in
+    cond carry (as_bytes peek ++ (move ++ (spill ++ (bump 8 ++ jmp)))) (move ++ jmp)
+
+abbrev count : Bool → Nat → Nat
+count shift k = cond shift (suc (suc k)) (suc k)
+
+abbrev pub steps : Bool → Bool → Nat
+steps shift carry = cond carry (suc (count shift 3)) (count shift 1)
+
+size : (shift : Bool) (d p : Nat) → p + List.length (as_bytes (adjust shift d)) ≡ next shift p
+size true d p = omega only
+size false d p = omega only
+
+abbrev Kept : RegTable → RegTable → Type 0
+Kept old new = (x : Gpr) → x ≢ Gpr.rsi → get new x ≡ get old x
+
+abbrev Untouched : RegTable → RegTable → Type 0
+Untouched old new = (x : Gpr) → x ≢ Gpr.rax → x ≢ Gpr.rsi → get new x ≡ get old x
+
+module _ (C : Chain) where
+  abbrev Restore : Nat → Nat → Nat → RegTable → Contents → Type 0
+  Restore k q a g m = (r : Regs) → IsUserState64 r → r.rip ≡ pc C.sb q →
+      get r.gpr Gpr.rsi ≡ (a # 64) → Kept g r.gpr → Run C k r m
+
+  restore : (shift : Bool) (p k bp d : Nat) (r : Regs) (m : Contents) →
+      let a = bp + cond shift d 0 in
+      Span C p (next shift p) (as_bytes (adjust shift d)) →
+      IsUserState64 r → r.rip ≡ pc C.sb p → get r.gpr Gpr.rbp ≡ (bp # 64) →
+      d < 2 ^ 31 → a < 2 ^ 47 → Restore k (next shift p) a r.gpr m → Run C (count shift k) r m
+  restore false p k bp d r m h u rip base short low done =
+      let v = get r.gpr Gpr.rbp in
+      reset C p r m u rip k h λ out usr ip g.
+        done out usr ip (ap (λ t. get t Gpr.rsi) g ∙ same r.gpr Gpr.rsi v ∙ base ∙ ap (Bits.ofNat 64) omega)
+          (λ x ne. ap (λ t. get t x) g ∙ other r.gpr Gpr.rsi x v ne)
+  restore true p k bp d r m h u rip base short low done =
+      let (mov, inc) = cut C p (p + 3) (p + 3 + 7) copy (bump d) h omega in
+      let v = get r.gpr Gpr.rbp in
+      reset C p r m u rip (suc k) mov λ mid user here g.
+        let ptr = ap (λ t. get t Gpr.rsi) g ∙ same r.gpr Gpr.rsi v ∙ base in
+        let a = (bp + d) # 64 in
+        add C (p + 3) mid m user here k bp d inc short ptr low λ out usr ip f.
+          done out usr ip (ap (λ t. get t Gpr.rsi) f ∙ same mid.gpr Gpr.rsi a)
+            (λ x ne. ap (λ t. get t x) f ∙ other mid.gpr Gpr.rsi x a ne
+              ∙ ap (λ t. get t x) g ∙ other r.gpr Gpr.rsi x v ne)
+
+  abbrev pub Delivered : RegTable → Nat → Contents → Type 0
+  Delivered g end m = (r : Regs) → IsUserState64 r → get r.gpr Gpr.rsi ≡ (end # 64) →
+      Untouched g r.gpr → C.good (record { regs = record r { rip = C.stop }; mem = m })
+
+  pub execute : (shift carry : Bool) (p dest bp d top : Nat) (v : U64) (r : Regs) (m : Contents) →
+      let slot = bp + cond shift d 0 in
+      let end = cond carry (slot + 8) slot in
+      let j = site shift carry p in
+      Span C p (j + 5) (linked shift carry d p dest) →
+      IsUserState64 r → r.rip ≡ pc C.sb p → get r.gpr Gpr.rbp ≡ (bp # 64) →
+      d < 2 ^ 31 → j + 5 < 2 ^ 31 → dest < 2 ^ 31 → dest ≤ List.length C.image → C.stop ≡ pc C.sb dest →
+      C.sb.scratch_base ≤ slot → slot % 8 ≡ 0 → end ≤ C.sb.scratch_base + C.sb.scratch_cap →
+      (carry ≡ true → (slot ≤ top) × (top % 8 ≡ 0) × (top + 8 ≤ C.sb.scratch_base + C.sb.scratch_cap)
+        × (toNat (get r.gpr Gpr.rsi) ≡ top + 8) × (read_u64_mem m top ≡ v)) →
+      Delivered r.gpr end (cond carry (written m slot v) m) → Run C (steps shift carry) r m
+  execute shift false p dest bp d top v r m h u rip base short span near inside stop lo aligned hi _ done =
+      let j = next shift p in
+      let bytes = as_bytes (adjust shift d) in
+      let (mov, jmp) = cut C p j (j + 5) bytes (exiting (rel32 (j + 1) dest)) h (size shift d p) in
+      restore shift p 1 bp d r m mov u rip base short (omega only (hi, C.valid.scratch_canonical))
+        λ out usr ip ptr keep. land C j out m usr ip dest jmp span near inside stop
+          (done out usr ptr (λ x ax si. keep x si))
+  execute shift true p dest bp d top v r m h u rip base short span near inside stop lo aligned hi read done =
+      let (order, exact, bound, ptr, value) = read refl in
+      let a = bp + cond shift d 0 in
+      let low : a + 8 < 2 ^ 47 = omega only (hi, C.valid.scratch_canonical) in
+      let q = next shift (p + 7) in
+      let j = q + 7 + 7 in
+      let bytes = as_bytes (adjust shift d) in
+      let last = exiting (rel32 (j + 1) dest) in
+      let suffix = spill ++ (bump 8 ++ last) in
+      let (peek_at, tail) = cut C p (p + 7) (j + 5) (as_bytes peek) (bytes ++ suffix) h omega in
+      let (mov, more) = cut C (p + 7) q (j + 5) bytes suffix tail (size shift d (p + 7)) in
+      let (store, final) = cut C q (q + 7) (j + 5) spill (bump 8 ++ last) more omega in
+      let (inc, jmp) = cut C (q + 7) j (j + 5) (bump 8) last final omega in
+      let old = read_u64_mem m top in
+      save_top C p r m u rip (count shift 3) top peek_at ptr exact (omega only (lo, order)) bound
+        λ held user at_top g.
+          let kept : (x : Gpr) → x ≢ Gpr.rax → get held.gpr x ≡ get r.gpr x =
+              λ x ne. ap (λ t. get t x) g ∙ other r.gpr Gpr.rax x old ne in
+          let here = kept Gpr.rbp (λ e. absurd cc) ∙ base in
+          restore shift (p + 7) 3 bp d held m mov user at_top here short (omega only low)
+            λ ready usr ip at_slot saved.
+              let reg = saved Gpr.rax (λ e. absurd cc) ∙ ap (λ t. get t Gpr.rax) g
+                  ∙ same r.gpr Gpr.rax old ∙ value in
+              let mid = advance C.sb (q + 7) ready in
+              let then_user = still_user ready mid.rip ready.gpr ready.flags refl usr in
+              put C q ready m usr ip 2 a v store at_slot reg aligned lo hi
+                (add C (q + 7) mid (written m a v) then_user refl 1 a 8 inc omega at_slot low
+                  λ out ok at_jump f.
+                    let result = (a + 8) # 64 in
+                    land C j out (written m a v) ok at_jump dest jmp span near inside stop
+                      (done out ok (ap (λ t. get t Gpr.rsi) f ∙ same ready.gpr Gpr.rsi result)
+                        (λ x ax si. ap (λ t. get t x) f ∙ other ready.gpr Gpr.rsi x result si
+                          ∙ saved x si ∙ kept x ax)))

@@ -1,0 +1,175 @@
+-- Bind the six emitted tails to the two machine proofs, reusing the
+-- full linked fuel contract and preserving every earlier relocation.
+from RattleGenerated.Prelude use ThisTarget
+mod LowerBranch {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.BranchExit {𝓁} use body, returning
+from Rattle.verified_wasm_core.crate.proofs.BranchGuard {𝓁} use guard, test
+from Rattle.verified_wasm_core.crate.proofs.BranchLinked {𝓁} use shuffle
+from Rattle.verified_wasm_core.crate.proofs.BranchShuffle {𝓁} use raw, stem
+from Rattle.verified_wasm_core.crate.proofs.ConstMov {𝓁} use push_bytes
+from Rattle.verified_wasm_core.crate.proofs.CtrlPayload {𝓁} use payload
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use le32_bytes
+from Rattle.verified_wasm_core.crate.proofs.ParametricTick {𝓁} use jump
+from Rattle.verified_wasm_core.specs.FuelStep use SimulatesSpecFuelTickOnX86Model
+from Rattle.verified_wasm_core.specs.LowerBranch use EdgeBody, SimulatesBranchChunkOnX86Model
+from Rattle.verified_wasm_core.types use
+    branch_enc-JitFuncState as State, branch_enc-BranchPath as Route, jit_divrem-TrapReloc as Patch
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use step
+use X86.Base.Bits
+from X86.Init use ◌∷◌, Bool, List, Nat, [], false, refl, true, ◌#◌, ◌++◌, ◌≡◌
+from X86.Proofs.Encode.Feed use length_append
+use X86.Std.BitVec
+use X86.Std.List
+from std.Bool use cond
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+abbrev start : Bool → List Nat → List Nat → List Nat
+start c charged bytes = charged ++ cond c (test (List.length bytes)) []
+
+abbrev built : State → Route → Bool → List Nat → List Patch → List Nat → State
+built old path c charged traps bytes =
+    let prefix = start c charged bytes in
+    let pcs = old.pcs ++ [ record { patch_pos = List.length prefix + (List.length bytes - 4); target_pc = old.target_pc } ] in
+    record old { code = prefix ++ bytes; traps = traps;
+        pcs = elim path [ Route.Exit ↦ old.pcs | Route.ExitCarry ↦ old.pcs | _ ↦ pcs ] }
+
+abbrev pending : State → List Patch → List Nat → State
+pending old traps code = record old { code = code ++ jump; traps = traps;
+    pcs = old.pcs ++ [ record { patch_pos = List.length code + 1; target_pc = old.target_pc } ] }
+
+abbrev charged_at : State → List Nat → List Patch → Type 0
+charged_at old code traps = SimulatesSpecFuelTickOnX86Model (List.drop (List.length old.code) code)
+    old.traps traps old.code code
+
+abbrev guarded : List Nat → Type 0
+guarded bytes = let n = List.length bytes in as_bytes (test n) ≡ payload true (n # 32)
+
+module _ (old new : State) (c : Bool) (depth : Nat) (charged : List Nat) (traps : List Patch)
+    (tick : charged_at old charged traps) where
+
+  ready : (path : Route) (bytes : List Nat) → old.path ≡ path → guarded bytes →
+      EdgeBody path depth old.disp old.target_pc bytes →
+      new ≡ built old path c charged traps bytes →
+      SimulatesBranchChunkOnX86Model c depth (List.drop (List.length old.code) new.code) old new true
+  unfolding step
+  ready path bytes route shape run emitted =
+      let eq : new ≡ built old old.path c charged traps bytes =
+        emitted ∙ ap (λ k. built old k c charged traps bytes) (sym route) in
+      rw eq (charged, bytes, tick, (λ m s f rest n. refl),
+          (λ _. guard depth (List.length bytes) shape), rw route run)
+
+  linked : (path : Route) (front code : List Nat) → old.path ≡ path → guarded (front ++ jump) →
+      EdgeBody path depth old.disp old.target_pc (front ++ jump) →
+      new ≡ pending old traps code →
+      code ≡ start c charged (front ++ jump) ++ front →
+      pending old traps (start c charged (front ++ jump) ++ front) ≡ built old path c charged traps (front ++ jump) →
+      SimulatesBranchChunkOnX86Model c depth (List.drop (List.length old.code) new.code) old new true
+  linked path front code route shape run out encoded layout =
+      ready path (front ++ jump) route shape run (out ∙ ap (pending old traps) encoded ∙ layout)
+
+pub branch_enc-test_branch-returns-then-conditional :
+    needs.branch_enc-test_branch-returns-then-conditional-goal
+branch_enc-test_branch-returns-then-conditional it =
+    rw it.if-conditional.is it.extend_from_bytes.ensures.value
+
+pub branch_enc-test_branch-returns : needs.branch_enc-test_branch-returns-goal
+branch_enc-test_branch-returns it =
+    rw (it.end-code, it.if-conditional.is) (sym (append-nil it.args.code.old))
+
+pub branch_enc-branch_jump-returns : needs.branch_enc-branch_jump-returns-goal
+branch_enc-branch_jump-returns it =
+    let old = it.args.st.old in
+    rw (it.end-st, it.extend_from_bytes-2.ensures.value, it.push.ensures.value,
+        it.len.ensures.value, it.extend_from_bytes.ensures.value,
+        length_append old.code [ 0xE9 ], append_assoc old.code [ 0xE9 ] [ 0, 0, 0, 0 ]) refl
+
+-- PC patches always point at the first displacement byte.
+place : (old : State) (traps : List Patch) (prefix front : List Nat) →
+    pending old traps (prefix ++ front) ≡ record old { code = prefix ++ (front ++ jump); traps = traps;
+      pcs = old.pcs ++ [ record { patch_pos = List.length prefix + (List.length (front ++ jump) - 4); target_pc = old.target_pc } ] }
+place old traps prefix front =
+    let pos : List.length (prefix ++ front) + 1 ≡ List.length prefix + (List.length (front ++ jump) - 4) =
+      omega only (length_append prefix front, length_append front jump) in
+    rw (append_assoc prefix front jump, pos) refl
+
+flat : (before a b c : List Nat) → ((before ++ a) ++ b) ++ c ≡ before ++ (a ++ (b ++ c))
+flat before a b c = append_assoc (before ++ a) b c ∙ append_assoc before a (b ++ c)
+
+pub branch_enc-lower_branch-returns-in-Empty : needs.branch_enc-lower_branch-returns-in-Empty-goal
+unfolding Bits.toBytes Bits.lane BitVec.ofNat Bits.slice Bits.zext BitVec.setWidth BitVec.toNat BitVec.◌>>>◌
+branch_enc-lower_branch-returns-in-Empty it =
+    let old = it.args.st.old in
+    linked old it.args.st.new it.args.cond_only it.args.label_depth _ _ it.emit_fuel_tick.ensures.value
+      Route.Empty (stem false false old.disp) _ it.in-Empty.is refl
+      (shuffle it.args.label_depth old.target_pc old.disp false false it.requires)
+      it.branch_jump.ensures.value
+      (rw (it.extend_from_bytes.ensures.value,
+           it.test_branch.ensures.value)
+         (refl))
+      (place old _ _ (stem false false old.disp))
+
+pub branch_enc-lower_branch-returns-in-Shift : needs.branch_enc-lower_branch-returns-in-Shift-goal
+unfolding Bits.toBytes Bits.lane BitVec.ofNat Bits.slice Bits.zext BitVec.setWidth BitVec.toNat BitVec.◌>>>◌
+branch_enc-lower_branch-returns-in-Shift it =
+    let old = it.args.st.old in
+    linked old it.args.st.new it.args.cond_only it.args.label_depth _ _ it.emit_fuel_tick.ensures.value
+      Route.Shift (stem true false old.disp) _ it.in-Shift.is refl
+      (shuffle it.args.label_depth old.target_pc old.disp true false it.requires)
+      it.branch_jump-in-Shift.ensures.value
+      (rw (it.extend_from_bytes-in-Shift-2.ensures.value,
+           it.to_le_bytes.ensures.value,
+           it.extend_from_bytes-in-Shift.ensures.value,
+           it.test_branch-in-Shift.ensures.value)
+         (append_assoc _ [ 0x48, 0x89, 0xEE, 0x48, 0x81, 0xC6 ] (le32_bytes old.disp)))
+      (place old _ _ (stem true false old.disp))
+
+pub branch_enc-lower_branch-returns-in-Carry : needs.branch_enc-lower_branch-returns-in-Carry-goal
+unfolding Bits.toBytes Bits.lane BitVec.ofNat Bits.slice Bits.zext BitVec.setWidth BitVec.toNat BitVec.◌>>>◌
+branch_enc-lower_branch-returns-in-Carry it =
+    let old = it.args.st.old in
+    linked old it.args.st.new it.args.cond_only it.args.label_depth _ _ it.emit_fuel_tick.ensures.value
+      Route.Carry (stem false true old.disp) _ it.in-Carry.is refl
+      (shuffle it.args.label_depth old.target_pc old.disp false true it.requires)
+      it.branch_jump-in-Carry.ensures.value
+      (rw (it.append_scratch_push.ensures.value,
+           it.extend_from_bytes-in-Carry.ensures.value,
+           it.test_branch-in-Carry.ensures.value)
+         (append_assoc _ [ 0x48, 0x8B, 0x86, 0xF8, 0xFF, 0xFF, 0xFF, 0x48, 0x89, 0xEE ] push_bytes))
+      (place old _ _ (stem false true old.disp))
+
+pub branch_enc-lower_branch-returns-in-ShiftCarry : needs.branch_enc-lower_branch-returns-in-ShiftCarry-goal
+unfolding Bits.toBytes Bits.lane BitVec.ofNat Bits.slice Bits.zext BitVec.setWidth BitVec.toNat BitVec.◌>>>◌
+branch_enc-lower_branch-returns-in-ShiftCarry it =
+    let old = it.args.st.old in
+    linked old it.args.st.new it.args.cond_only it.args.label_depth _ _ it.emit_fuel_tick.ensures.value
+      Route.ShiftCarry (stem true true old.disp) _ it.in-ShiftCarry.is refl
+      (shuffle it.args.label_depth old.target_pc old.disp true true it.requires)
+      it.branch_jump-in-ShiftCarry.ensures.value
+      (rw (it.append_scratch_push-in-ShiftCarry.ensures.value,
+           it.extend_from_bytes-in-ShiftCarry-2.ensures.value,
+           it.to_le_bytes-in-ShiftCarry.ensures.value,
+           it.extend_from_bytes-in-ShiftCarry.ensures.value,
+           it.test_branch-in-ShiftCarry.ensures.value)
+         (flat _ [ 0x48, 0x8B, 0x86, 0xF8, 0xFF, 0xFF, 0xFF, 0x48, 0x89, 0xEE, 0x48, 0x81, 0xC6 ] (le32_bytes old.disp) push_bytes))
+      (place old _ _ (stem true true old.disp))
+
+pub branch_enc-lower_branch-returns-in-Exit : needs.branch_enc-lower_branch-returns-in-Exit-goal
+unfolding Bits.toBytes Bits.lane BitVec.ofNat Bits.slice Bits.zext BitVec.setWidth BitVec.toNat BitVec.◌>>>◌
+branch_enc-lower_branch-returns-in-Exit it =
+    let old = it.args.st.old in
+    ready old it.args.st.new it.args.cond_only it.args.label_depth _ _ it.emit_fuel_tick.ensures.value
+      Route.Exit (body false) it.in-Exit.is refl (returning it.args.label_depth false)
+      (rw (it.end-st, it.extend_from_bytes-in-Exit.ensures.value, it.test_branch-in-Exit.ensures.value) refl)
+
+pub branch_enc-lower_branch-returns-in-ExitCarry : needs.branch_enc-lower_branch-returns-in-ExitCarry-goal
+unfolding Bits.toBytes Bits.lane BitVec.ofNat Bits.slice Bits.zext BitVec.setWidth BitVec.toNat BitVec.◌>>>◌
+branch_enc-lower_branch-returns-in-ExitCarry it =
+    let old = it.args.st.old in
+    ready old it.args.st.new it.args.cond_only it.args.label_depth _ _ it.emit_fuel_tick.ensures.value
+      Route.ExitCarry (body true) it.in-ExitCarry.is refl (returning it.args.label_depth true)
+      (rw (it.end-st, it.extend_from_bytes-in-ExitCarry.ensures.value, it.test_branch-in-ExitCarry.ensures.value) refl)

@@ -1,12 +1,12 @@
 //! Baseline JIT lowering of the deterministic float instructions and scalar conversions.
-//! The scalar arithmetic and UCOMIS encodings are verified. Numerical lowering remains open.
+//! Canonical scalar arithmetic uses lower_fp_canon_binop after the two operand moves.
 //! The operands arrive in `rax` and `rcx` and the result leaves in `rax`, as for integers.
 
 use crate::types::{FloatBinKind, FloatRelKind, FloatUnKind};
 use crate::x86_enc::{emit_cmp64, emit_jmp_rel32_placeholder, emit_mov32_rr, emit_mov_imm32,
     emit_mov_imm64, emit_movsxd, emit_movzx_eax_al, emit_shr64_imm8, CondCode, Reg};
 use crate::word_convert::FloatCast;
-use crate::jit::{link_branch, reserve_jcc};
+use crate::jit::{link_branch, reserve_jcc, FloatBinOp};
 use crate::jit_divrem::{TrapPadKind, TrapReloc};
 use crate::x86_ops::{AluOp, emit_alu64, emit_mov64};
 
@@ -113,15 +113,19 @@ fn emit_to_xmm1(code: &mut Vec<u8>, double: bool) {
 
 /// Moves `xmm0` to `rax`, or the canonical quiet NaN if PF is set. No instruction before `cmovp`
 /// writes the flags.
-pub fn emit_from_xmm0(code: &mut Vec<u8>, double: bool) {
+#[total]
+pub fn emit_from_xmm0(code: &mut Vec<u8>, double: bool)
+    ensures {
+        code.new ≡ code.old ++ cond double
+          [ 0x66, 0x48, 0x0F, 0x7E, 0xC0, 0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0xF8, 0x7F, 0x48, 0x0F, 0x4A, 0xC1 ]
+          [ 0x66, 0x0F, 0x7E, 0xC0, 0xB9, 0, 0, 0xC0, 0x7F, 0x0F, 0x4A, 0xC1 ]
+    }
+{
+    // MOVD/Q into RAX, load the canonical quiet NaN into RCX, CMOVP.
     if double {
-        code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
-        emit_mov_imm64(code, Reg::Rcx, 0x7FF8_0000_0000_0000);
-        code.extend_from_slice(&[0x48, 0x0F, 0x4A, 0xC1]); // cmovp rax, rcx
+        code.extend_from_bytes(&[0x66, 0x48, 0x0F, 0x7E, 0xC0, 0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0xF8, 0x7F, 0x48, 0x0F, 0x4A, 0xC1]);
     } else {
-        code.extend_from_slice(&[0x66, 0x0F, 0x7E, 0xC0]); // movd eax, xmm0
-        emit_mov_imm32(code, Reg::Rcx, 0x7FC0_0000);
-        code.extend_from_slice(&[0x0F, 0x4A, 0xC1]); // cmovp eax, ecx
+        code.extend_from_bytes(&[0x66, 0x0F, 0x7E, 0xC0, 0xB9, 0, 0, 0xC0, 0x7F, 0x0F, 0x4A, 0xC1]);
     }
 }
 
@@ -190,7 +194,7 @@ pub fn emit_float_un(code: &mut Vec<u8>, kind: FloatUnKind) {
 
 /// Move both operands. Return a single arithmetic operation to the main
 /// emitter, or finish a comparison or signed-zero extremum here.
-pub fn prepare_float_bin(code: &mut Vec<u8>, kind: FloatBinKind) -> Option<(bool, u8)> {
+pub fn prepare_float_bin(code: &mut Vec<u8>, kind: FloatBinKind) -> Option<(bool, FloatBinOp)> {
     let double = match kind {
         FloatBinKind::F32Add | FloatBinKind::F32Sub | FloatBinKind::F32Mul | FloatBinKind::F32Div
         | FloatBinKind::F32Min | FloatBinKind::F32Max | FloatBinKind::F32Rel(_) => false,
@@ -199,10 +203,10 @@ pub fn prepare_float_bin(code: &mut Vec<u8>, kind: FloatBinKind) -> Option<(bool
     emit_to_xmm0(code, double);
     emit_to_xmm1(code, double);
     match kind {
-        FloatBinKind::F32Add | FloatBinKind::F64Add => Some((double, 0x58)),
-        FloatBinKind::F32Sub | FloatBinKind::F64Sub => Some((double, 0x5C)),
-        FloatBinKind::F32Mul | FloatBinKind::F64Mul => Some((double, 0x59)),
-        FloatBinKind::F32Div | FloatBinKind::F64Div => Some((double, 0x5E)),
+        FloatBinKind::F32Add | FloatBinKind::F64Add => Some((double, FloatBinOp::Add)),
+        FloatBinKind::F32Sub | FloatBinKind::F64Sub => Some((double, FloatBinOp::Sub)),
+        FloatBinKind::F32Mul | FloatBinKind::F64Mul => Some((double, FloatBinOp::Mul)),
+        FloatBinKind::F32Div | FloatBinKind::F64Div => Some((double, FloatBinOp::Div)),
         FloatBinKind::F32Min | FloatBinKind::F64Min => { emit_extremum(code, double, 0x5D, 0x56); None },
         FloatBinKind::F32Max | FloatBinKind::F64Max => { emit_extremum(code, double, 0x5F, 0x54); None },
         FloatBinKind::F32Rel(rel) | FloatBinKind::F64Rel(rel) => { emit_relation(code, double, rel); None },

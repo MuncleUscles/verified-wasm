@@ -1,0 +1,266 @@
+-- Linear declarative execution, balanced traversal, and a frame theorem:
+-- a successful suffix preserves every earlier instruction, so all of the
+-- checked sites refer to CALLs in the same final machine image.
+from Prim.Native.Nat use zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.CallRun use Placed, body, execute
+from Rattle.verified_wasm_core.crate.proofs.DivRemLink use patch
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.specs.CallLink use LinkedDirectCallsExecuteCalleeEntryOnX86Model, LinkedSpan
+from Rattle.verified_wasm_core.types use reloc-CallPatch as Site
+from RattleGenerated.Prelude use Option as Cursor, None, Some
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Syntax use U32
+from VerifiedWasmSpec.X86JitSpec use SandboxRegions, fetch_decode_at_rip
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, List, Nat, Option, [], eqBits, eqNat, false, refl, some, true,
+    ◌#◌, ◌++◌, ◌&&◌, ◌==◌, ◌≡◌, ◌∷◌
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from X86.State.Regs use Regs
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from native.Bool use leb, ltb
+from native.List use drop, get_elem?, take, take-append-drop
+from std.Bool use cond, not
+from std.List use foldr
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub accepts : List Nat → Site → Nat → List Byte → Bool
+accepts offsets site low image =
+    let field = site.patch_pos in
+    let target = List.getD offsets site.callee_idx 0 in
+    ltb low field && ltb (field + 4) (2 ^ 31) && leb (field + 4) (List.length image) &&
+      ltb site.callee_idx (List.length offsets) && ltb target (List.length image) && not (target == (field - 1)) &&
+      (List.getD image (field - 1) (0 # 8) == (0xE8 # 8)) && ltb target (2 ^ 31)
+
+abbrev applied : List Nat → Site → List Byte → List Byte
+applied offsets site =
+    patch site.patch_pos (rel32 site.patch_pos (List.getD offsets site.callee_idx 0))
+
+abbrev State : Type 0
+State = Cursor Nat × List Byte
+
+abbrev replay : List Nat → List Site → Nat → List Byte → State
+replay offsets sites =
+    foldr (λ site more low image.
+      cond (accepts offsets site low image)
+        (more (site.patch_pos + 4) (applied offsets site image)) (None, image))
+      (λ low image. (Some low, image)) sites
+
+abbrev view : State → Cursor Nat × List Byte × (CpuModel → SandboxRegions → Regs → Option (Instr × Nat))
+view p = (p.0, p.1, λ cpu sb r. fetch_decode_at_rip cpu sb p.1 r)
+
+extract : (before offsets : List Nat) (sites : List Site) (low : Nat) (after : List Nat) (result : Cursor Nat) →
+    LinkedSpan before offsets sites low after result →
+    (result, as_bytes after) ≡ replay offsets sites low (as_bytes before)
+extract before offsets sites low after result exact = λ i. ((exact i).0, (exact i).1)
+
+pub one_failed : (before offsets : List Nat) (site : Site) (low : Nat) →
+    accepts offsets site low (as_bytes before) ≡ false →
+    LinkedSpan before offsets [ site ] low before None
+one_failed before offsets site low rejected =
+    let same : (None, as_bytes before) ≡ replay offsets [ site ] low (as_bytes before) = rw rejected refl in
+    ap view same
+
+pub one_ok : (before offsets after : List Nat) (site : Site) (low : Nat) →
+    accepts offsets site low (as_bytes before) ≡ true →
+    as_bytes after ≡ patch site.patch_pos (rel32 site.patch_pos (List.getD offsets site.callee_idx 0)) (as_bytes before) →
+    LinkedSpan before offsets [ site ] low after (Some (site.patch_pos + 4))
+one_ok before offsets after site low accepted stored =
+    let same : (Some (site.patch_pos + 4), as_bytes after) ≡ replay offsets [ site ] low (as_bytes before) =
+      rw (accepted, stored) refl in
+    ap view same
+
+abbrev continue : List Nat → List Site → State → State
+continue offsets right p = elim p.0 [
+  | None ↦ (None, p.1)
+  | Some low ↦ replay offsets right low p.1
+]
+
+-- As for InitModel.place_append, a failing left half short-circuits the
+-- right. Unlike private memory allocation, its whole partial image matters.
+split : (offsets : List Nat) (left right : List Site) (low : Nat) (image : List Byte) →
+    continue offsets right (replay offsets left low image) ≡ replay offsets (left ++ right) low image
+split offsets [] right low image = refl
+split offsets (site ∷ sites) right low image =
+    by_cases (accepts offsets site low image)
+      (λ pass. rw pass (split offsets sites right (site.patch_pos + 4) (applied offsets site image)))
+      (λ failed. rw failed refl)
+
+cut_at : (offsets : List Nat) (sites : List Site) (cut low : Nat) (image : List Byte) →
+    continue offsets (drop cut sites) (replay offsets (take cut sites) low image) ≡ replay offsets sites low image
+cut_at offsets sites cut low image =
+    split offsets (take cut sites) (drop cut sites) low image
+      ∙ ap (λ ss. replay offsets ss low image) (take-append-drop cut sites)
+
+pub failed_left : (before mid offsets : List Nat) (sites : List Site) (cut low : Nat) →
+    LinkedSpan before offsets (take cut sites) low mid None →
+    LinkedSpan before offsets sites low mid None
+failed_left before mid offsets sites cut low left =
+    let first = extract before offsets (take cut sites) low mid None left in
+    ap view (ap (continue offsets (drop cut sites)) first ∙ cut_at offsets sites cut low (as_bytes before))
+
+pub joined : (before mid after offsets : List Nat) (sites : List Site) (cut low cursor : Nat) (result : Cursor Nat) →
+    LinkedSpan before offsets (take cut sites) low mid (Some cursor) →
+    LinkedSpan mid offsets (drop cut sites) cursor after result →
+    LinkedSpan before offsets sites low after result
+joined before mid after offsets sites cut low cursor result left right =
+    let first = extract before offsets (take cut sites) low mid (Some cursor) left in
+    let second = extract mid offsets (drop cut sites) cursor after result right in
+    ap view (second ∙ ap (continue offsets (drop cut sites)) first ∙ cut_at offsets sites cut low (as_bytes before))
+
+-- The four field bytes always replace four bytes. Neither a prefix nor
+-- a suffix of the image is fixed by the proof.
+pub same_size : (image : List Byte) (field : Nat) (d : U32) → field + 4 ≤ List.length image →
+    List.length (patch field d image) ≡ List.length image
+unfolding Bits.toBytes
+same_size [] field d room = absurd (omega only room)
+same_size (_ ∷ []) zero d room = absurd (omega only room)
+same_size (_ ∷ _ ∷ []) zero d room = absurd (omega only room)
+same_size (_ ∷ _ ∷ _ ∷ []) zero d room = absurd (omega only room)
+same_size (_ ∷ _ ∷ _ ∷ _ ∷ _) zero d room = refl
+same_size (x ∷ xs) (suc field) d room =
+    let next : suc field + 4 ≡ suc (field + 4) = omega only in
+    rw next (ap suc (same_size xs field d (omega only room)))
+
+pub untouched : (image : List Byte) (field n : Nat) (d : U32) →
+    n ≤ field → field + 4 ≤ List.length image →
+    List.take n (patch field d image) ≡ List.take n image
+untouched _ _ zero _ _ _ = refl
+untouched _ zero (suc n) d inside _ = absurd (omega only inside)
+untouched [] (suc field) (suc n) d _ room = absurd (omega only room)
+untouched (x ∷ xs) (suc field) (suc n) d inside room =
+    let next : suc field + 4 ≡ suc (field + 4) = omega only in
+    rw next (ap (λ ys. x ∷ ys) (untouched xs field n d (omega only inside) (omega only room)))
+
+-- Slice out exactly the five-byte instruction ending at the new cursor.
+window : (image : List Byte) (pc : Nat) (d : U32) →
+    List.getD image pc (0 # 8) ≡ 0xE8 # 8 →
+    List.drop pc (List.take (pc + 5) (patch (suc pc) d image)) ≡ body d
+unfolding Bits.toBytes
+window [] pc d opcode =
+    let bad : (0 # 8) ≡ (232 # 8) = opcode in
+    absurd (unfold BitVec.ofNat BitVec.toNat in omega only (ap Bits.toNat bad))
+window (x ∷ xs) zero d opcode =
+    let same : x ≡ 0xE8 # 8 = opcode in
+    rw same refl
+window (x ∷ xs) (suc pc) d opcode =
+    let a : suc pc + 5 ≡ suc (pc + 5) = omega only in
+    let b : suc (suc pc) + 4 ≡ suc (suc pc + 4) = omega only in
+    rw (a, b) (window xs pc d opcode)
+
+complete : (image : List Byte) (n : Nat) →
+    List.take n image ++ List.drop n image ≡ image
+complete _ zero = refl
+complete [] (suc n) = refl
+complete (x ∷ xs) (suc n) = ap (λ ys. x ∷ ys) (complete xs n)
+
+restore : (image : List Byte) (pc : Nat) →
+    List.drop pc (List.take (pc + 5) image) ++ List.drop (pc + 5) image ≡ List.drop pc image
+restore image zero = complete image 5
+restore [] (suc pc) =
+    let next : suc pc + 5 ≡ suc (pc + 5) = omega only in
+    rw next refl
+restore (x ∷ xs) (suc pc) =
+    let step : suc pc + 5 ≡ suc (pc + 5) = omega only in
+    rw step (restore xs pc)
+
+latest : (image final : List Byte) (field : Nat) (d : U32) → 0 < field →
+    List.getD image (field - 1) (0 # 8) ≡ 0xE8 # 8 →
+    List.take (field + 4) final ≡ List.take (field + 4) (patch field d image) →
+    List.drop (field - 1) final ≡ body d ++ List.drop (field + 4) final
+latest image final field d positive opcode stable =
+    let pc = field - 1 in
+    let pos : field ≡ suc pc = omega only positive in
+    let end : field + 4 ≡ pc + 5 = omega only positive in
+    let chunk : List.drop pc (List.take (field + 4) final) ≡ body d =
+      ap (List.drop pc) stable
+        ∙ ap (λ k. List.drop pc (List.take k (patch field d image))) end
+        ∙ ap (λ f. List.drop pc (List.take (pc + 5) (patch f d image))) pos
+        ∙ window image pc d opcode in
+    let joined : List.drop pc (List.take (field + 4) final) ++ List.drop (field + 4) final ≡ List.drop pc final =
+      rw end (restore final pc) in
+    sym joined ∙ ap (λ xs. xs ++ List.drop (field + 4) final) chunk
+
+-- Membership is tied to the actual table lookup, never its default.
+lookup : (offsets : List Nat) (index : Nat) → index < List.length offsets →
+    get_elem? offsets index ≡ some (List.getD offsets index 0)
+lookup [] index valid = absurd (omega only valid)
+lookup (x ∷ xs) zero valid = refl
+lookup (x ∷ xs) (suc index) valid = lookup xs index (omega only valid)
+
+abbrev Here : List Nat → List Byte → Site → Type 0
+Here offsets image site =
+    let target = List.getD offsets site.callee_idx 0 in
+    (get_elem? offsets site.callee_idx ≡ some target) × Placed image site.patch_pos target
+
+abbrev All : List Nat → List Site → List Byte → Type 0
+All offsets sites image =
+    (i : Nat) (site : Site) → get_elem? sites i ≡ some site → Here offsets image site
+
+cons : (offsets : List Nat) (site : Site) (sites : List Site) (image : List Byte) →
+    Here offsets image site → All offsets sites image → All offsets (site ∷ sites) image
+cons offsets site sites image head tail zero p at =
+    let same : site ≡ p = cc only at in
+    subst (Here offsets image) same head
+cons offsets site sites image head tail (suc i) p at = tail i p at
+
+passed : (ok : Bool) (out : State) (code : List Byte) (cursor : Nat) (final : List Byte) →
+    (Some cursor, final) ≡ cond ok out (None, code) →
+    (ok ≡ true) × ((Some cursor, final) ≡ out)
+passed true out code cursor final exact = (refl, exact)
+passed false out code cursor final exact =
+    let bad : Some cursor ≡ None = ap (λ p. p.0) exact in
+    absurd (cc only bad)
+
+-- Induction from the tail lets all later patches finish before proving
+-- what is fetched at the head. No original opcode premise is required.
+sites_ready : (offsets : List Nat) (sites : List Site) (low : Nat) (image : List Byte)
+    (cursor : Nat) (final : List Byte) →
+    (Some cursor, final) ≡ replay offsets sites low image →
+    (List.length final ≡ List.length image)
+      × ((n : Nat) → n ≤ low → List.take n final ≡ List.take n image)
+      × All offsets sites final
+sites_ready offsets [] low image cursor final exact =
+    let same : final ≡ image = ap (λ p. p.1) exact in
+    (ap List.length same, λ n _. ap (List.take n) same, λ i p at. absurd (cc only at))
+sites_ready offsets (site ∷ sites) low image cursor final exact =
+    let field = site.patch_pos in
+    let index = site.callee_idx in
+    let target = List.getD offsets index 0 in
+    let d = rel32 field target in
+    let next = patch field d image in
+    let (ok, rest) = passed (accepts offsets site low image) (replay offsets sites (field + 4) next)
+          image cursor final exact in
+    let above : low < field = grind_qf only ok in
+    let room : field + 4 ≤ List.length image = grind_qf only ok in
+    let valid : index < List.length offsets = grind_qf only ok in
+    let bound : target < List.length image = grind_qf only ok in
+    let tag : (List.getD image (field - 1) (0 # 8) == (0xE8 # 8)) ≡ true = grind_qf only ok in
+    let (size, frame, tail) = sites_ready offsets sites (field + 4) next cursor final rest in
+    let same = size ∙ same_size image field d room in
+    let stays = latest image final field d (omega only above)
+          (eq_of_beq _ _ tag) (frame (field + 4) omega) in
+    let first : Here offsets final site =
+      (lookup offsets index valid, (omega only above, omega only (room, same), grind_qf only ok,
+        omega only (bound, same), grind_qf only ok, grind_qf only ok, stays)) in
+    (same, λ n small. frame n (omega only (small, above)) ∙ untouched image field n d (omega only (small, above)) room,
+      cons offsets site sites final first tail)
+
+pub success : (before offsets : List Nat) (sites : List Site) (after : List Nat) (cursor : Nat) →
+    LinkedSpan before offsets sites 0 after (Some cursor) →
+    LinkedDirectCallsExecuteCalleeEntryOnX86Model before offsets sites after true
+success before offsets sites after cursor exact =
+    let (_, _, every) = sites_ready offsets sites 0 (as_bytes before) cursor (as_bytes after)
+        (extract before offsets sites 0 after (Some cursor) exact) in
+    ((cursor, exact), λ i p sb entry slot _ member.
+      let (table, placed) = every i p member in
+      execute (as_bytes after) offsets p.callee_idx p.patch_pos sb entry slot table placed)
+
+pub failure : (before offsets : List Nat) (sites : List Site) (after : List Nat) →
+    LinkedSpan before offsets sites 0 after None →
+    LinkedDirectCallsExecuteCalleeEntryOnX86Model before offsets sites after false
+failure before offsets sites after exact =
+    ((0, exact), λ _ _ _ _ _ contradiction _. absurd (cc only contradiction))

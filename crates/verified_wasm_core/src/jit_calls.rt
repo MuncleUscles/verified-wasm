@@ -9,8 +9,8 @@ pub fn uses_memory(funcs: &[VerifiedFunc]) -> bool {
     let mut i: usize = 0;
     while i < funcs.len() {
         let mut j: usize = 0;
-        while j < funcs[i].ops.len() {
-            match funcs[i].ops[j] {
+        while j < funcs[i].ops.direct.len() {
+            match funcs[i].ops.direct[j] {
                 WasmOp::MemLoad { .. } | WasmOp::MemStore { .. }
                 | WasmOp::MemorySize | WasmOp::MemoryGrow => return true,
                 _ => {}
@@ -26,9 +26,9 @@ pub fn uses_memory(funcs: &[VerifiedFunc]) -> bool {
 // owes one fuel tick at the caller's depth after a successful callee.
 pub fn tail_kind(func: &VerifiedFunc, pc: usize, results: u8) -> u8 {
     if results != func.num_results { return 0; }
-    let mut i = if pc < func.ops.len() { pc + 1 } else { return 0; };
-    while i < func.ops.len() {
-        match func.ops[i] {
+    let mut i = if pc < func.ops.direct.len() { pc + 1 } else { return 0; };
+    while i < func.ops.direct.len() {
+        match func.ops.direct[i] {
             WasmOp::Return { .. } => return 2,
             WasmOp::End => {}
             WasmOp::ElseJump { end_pc } => {
@@ -155,12 +155,12 @@ fn operand(i: u32) -> Reg {
 // A small pure i32 expression can consume the caller's operands lazily.
 // Validate before emission so unsupported operations use the normal ABI.
 fn expression(leaf: &VerifiedFunc) -> bool {
-    if leaf.num_results != 1 || leaf.total_locals > 6 || leaf.ops.len() > 32 { return false; }
+    if leaf.num_results != 1 || leaf.total_locals > 6 || leaf.ops.direct.len() > 32 { return false; }
     let mut depth: u32 = 0;
     let mut i: usize = 0;
-    while i < leaf.ops.len() {
-        match leaf.ops[i] {
-            WasmOp::End => return depth == 1 && i + 1 == leaf.ops.len(),
+    while i < leaf.ops.direct.len() {
+        match leaf.ops.direct[i] {
+            WasmOp::End => return depth == 1 && i + 1 == leaf.ops.direct.len(),
             WasmOp::LocalGet(x) => {
                 if x >= leaf.total_locals || depth >= 4 { return false; }
                 depth += 1;
@@ -170,11 +170,11 @@ fn expression(leaf: &VerifiedFunc) -> bool {
                 depth += 1;
             }
             WasmOp::I32Bin(_) => {
-                let form = immediate_form(leaf.ops[i], 0);
+                let form = immediate_form(leaf.ops.direct[i], 0);
                 if depth < 2 || form == 0 || form == 0x69 { return false; }
                 if form < 0x80 {
                     if i == 0 { return false; }
-                    match leaf.ops[i - 1] { WasmOp::I32Const(_) => {}, _ => { return false; } }
+                    match leaf.ops.direct[i - 1] { WasmOp::I32Const(_) => {}, _ => { return false; } }
                 }
                 depth -= 1;
             }
@@ -205,10 +205,10 @@ pub fn inline_expr(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize,
     let mut globals = false;
     let mut depth: u32 = 0;
     let mut i: usize = 0;
-    while i < leaf.ops.len() && i < 32 {
+    while i < leaf.ops.direct.len() && i < 32 {
         let mut a = end;
         let mut b = end;
-        let mut op = leaf.ops[i];
+        let mut op = leaf.ops.direct[i];
         match op {
             WasmOp::End => return globals,
             WasmOp::LocalGet(x) => {
@@ -229,11 +229,11 @@ pub fn inline_expr(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize,
             }
             _ => {}
         }
-        if depth > 0 && i < leaf.ops.len() && i + 1 < leaf.ops.len() && (a == b || (a < b && b - a == 1)) {
-            if let WasmOp::I32Bin(_) = leaf.ops[i + 1] {
+        if depth > 0 && i < leaf.ops.direct.len() && i + 1 < leaf.ops.direct.len() && (a == b || (a < b && b - a == 1)) {
+            if let WasmOp::I32Bin(_) = leaf.ops.direct[i + 1] {
                 let simple = match op { WasmOp::I32Const(_) | WasmOp::LocalGet(_) => true, _ => false };
                 if simple {
-                    apply_rhs(code, operand(depth - 1), immediate_form(leaf.ops[i + 1], 0), op, n);
+                    apply_rhs(code, operand(depth - 1), immediate_form(leaf.ops.direct[i + 1], 0), op, n);
                     i += 2;
                     continue;
                 }
@@ -257,8 +257,8 @@ pub fn inline_expr(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize,
 pub fn fuel_span(func: &VerifiedFunc, pc: usize) -> u8 {
     let mut count: u8 = 0;
     let mut cur = pc;
-    while count < 127 && cur < func.ops.len() {
-        match func.ops[cur] {
+    while count < 127 && cur < func.ops.direct.len() {
+        match func.ops.direct[cur] {
             WasmOp::End | WasmOp::ElseJump { .. } => return count,
             WasmOp::Nop | WasmOp::Drop | WasmOp::Select | WasmOp::LocalGet(_)
             | WasmOp::LocalSet(_) | WasmOp::LocalTee(_) | WasmOp::GlobalGet(_)
@@ -340,22 +340,22 @@ pub fn height_after(h: i32, op: WasmOp) -> i32 {
 
 // Compare untouched incoming parameters before the first conditional.
 pub fn entry_compare(func: &VerifiedFunc) -> bool {
-    if func.num_params > 3 || func.num_extra_locals != 0 || func.ops.len() < 4 { return false; }
-    match func.ops[0] { WasmOp::LocalGet(_) => {}, _ => { return false; } }
-    match func.ops[1] { WasmOp::LocalGet(_) => {}, _ => { return false; } }
-    match func.ops[2] { WasmOp::I32Rel(_) | WasmOp::I64Rel(_) => {}, _ => { return false; } }
-    match func.ops[3] { WasmOp::If { .. } => true, _ => false }
+    if func.num_params > 3 || func.num_extra_locals != 0 || func.ops.direct.len() < 4 { return false; }
+    match func.ops.direct[0] { WasmOp::LocalGet(_) => {}, _ => { return false; } }
+    match func.ops.direct[1] { WasmOp::LocalGet(_) => {}, _ => { return false; } }
+    match func.ops.direct[2] { WasmOp::I32Rel(_) | WasmOp::I64Rel(_) => {}, _ => { return false; } }
+    match func.ops.direct[3] { WasmOp::If { .. } => true, _ => false }
 }
 
 pub fn compare_args(code: &mut Vec<u8>, func: &VerifiedFunc) -> Option<CondCode> {
-    if func.ops.len() < 3 { return None; }
+    if func.ops.direct.len() < 3 { return None; }
     let n = func.num_params;
-    if let WasmOp::LocalGet(x) = func.ops[0] {
-        if let WasmOp::LocalGet(y) = func.ops[1] {
+    if let WasmOp::LocalGet(x) = func.ops.direct[0] {
+        if let WasmOp::LocalGet(y) = func.ops.direct[1] {
             if x >= n || y >= n { return None; }
             let a = operand(n - x - 1);
             let b = operand(n - y - 1);
-            match func.ops[2] {
+            match func.ops.direct[2] {
                 WasmOp::I32Rel(k) => { emit_cmp32(code, a, b); return Some(rel_cond(k)); }
                 WasmOp::I64Rel(k) => { emit_cmp64(code, a, b); return Some(rel_cond(k)); }
                 _ => {}

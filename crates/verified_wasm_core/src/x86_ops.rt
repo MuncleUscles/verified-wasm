@@ -116,3 +116,158 @@ pub fn emit_load64_disp32(buf: &mut Vec<u8>, dst: X86Reg, base: X86Reg, disp: i3
     buf.extend_from_bytes(&[REX_W, 0x8B, m]);
     buf.extend_from_bytes(&disp.to_le_bytes());
 }
+
+// Indexed, executable jump tables. The current function lays out an
+// adapter for each distinct depth, located just beyond the table. Both
+// the starts and the adapter addresses are image-relative byte offsets.
+#[derive(Clone, Copy)]
+pub struct CallWindow<'a> {
+    pub base: u32,
+    pub refs: &'a [Option<u32>],
+    pub funcs: &'a [crate::types::VerifiedFunc],
+    pub types: &'a [crate::types::FuncTypeDef],
+}
+
+pub struct JitFuncState<'a> {
+    pub code: Vec<u8>,
+    pub offsets: Vec<usize>,
+    pub sp: usize,
+    pub window: Option<CallWindow<'a>>,
+}
+
+ghost { from Rattle.verified_wasm_core.specs.JumpTable use SlotSpan, SimulatesBrTableChunkOnX86Model };
+
+// A slot is eight bytes including the three bytes of unreachable padding.
+// rel32 is measured from the end of the actual five-byte JMP.
+fn put_slot(code: &mut Vec<u8>, offsets: &[usize], depth: u32, finish: usize) -> bool
+    requires { (length code.old + 8 ≤ finish) × (finish < 2147483648) }
+    ensures { SlotSpan code.old offsets.now [ depth ] finish code.new result }
+{
+    let index = depth as usize;
+    if index >= offsets.len() { return false; }
+    let target = offsets[index];
+    if target < finish { return false; }
+    if target >= 2147483648 { return false; }
+    let next = code.len() + 5;
+    let delta = (target - next) as u32;
+    code.extend_from_bytes(&[0xE9]);
+    code.extend_from_bytes(&delta.to_le_bytes());
+    code.extend_from_bytes(&[0x90, 0x90, 0x90]);
+    true
+}
+
+// Logarithmic recursion depth, with no auxiliary allocation or call to
+// the linker. The default is emitted separately after the ordinary rows.
+fn put_slots(code: &mut Vec<u8>, offsets: &[usize], arms: &[u32], finish: usize) -> bool
+    requires { (length code.old + 8 * length arms.now ≤ finish) × (finish < 2147483648) }
+    ensures { SlotSpan code.old offsets.now arms.now finish code.new result }
+{
+    let count = arms.len();
+    if count == 0 { return true; }
+    if count == 1 { return put_slot(code, offsets, arms[0], finish); }
+    let cut = count / 2;
+    if !put_slots(code, offsets, &arms[0..cut], finish) { return false; }
+    put_slots(code, offsets, &arms[cut..], finish)
+}
+
+// ECX holds the popped i32 selector. JBE skips MOV for any selector at or above N. This selects min_u32(ECX,N).
+// RIP+6 points to slot zero. LEA never reads the executable mapping
+// as data, and the scaled address always lands on a five-byte jump.
+#[total]
+fn emit_picker(code: &mut Vec<u8>, count: u32)
+    ensures {
+        code.new ≡ code.old ++
+            [ 0xB8, count % 256, count / 256 % 256, count / 256 / 256 % 256, count / 256 / 256 / 256 % 256,
+              0x39, 0xC8, 0x76, 2, 0x89, 0xC8, 0x48, 0x8D, 0x15, 6, 0, 0, 0,
+              0x48, 0x8D, 0x04, 0xC2, 0xFF, 0xE0 ]
+    }
+{
+    code.extend_from_bytes(&[0xB8]);
+    code.extend_from_bytes(&count.to_le_bytes());
+    code.extend_from_bytes(&[0x39, 0xC8, 0x76, 2, 0x89, 0xC8, 0x48, 0x8D, 0x15, 6, 0, 0, 0,
+                             0x48, 0x8D, 0x04, 0xC2, 0xFF, 0xE0]);
+}
+
+/// The code buffer is discarded if the compiler cannot link a row.
+/// Slots are in source order, including repeated depths and the default.
+pub fn lower_br_table(st: &mut JitFuncState, targets: &[u32], def_lbl: u32) -> bool
+    requires { 1 ≤ st.old.sp }
+    ensures {
+        SimulatesBrTableChunkOnX86Model targets.now def_lbl
+            (drop (length st.old.code) st.new.code) st.old st.new result
+    }
+{
+    let start = st.code.len();
+    if start >= 2147483648 { return false; }
+    let count = targets.len();
+    if count > 268435451 { return false; }
+    let finish = start + 32 + 8 * count;
+    if finish >= 2147483648 { return false; }
+    let word = count as u32;
+    emit_picker(&mut st.code, word);
+    if !put_slots(&mut st.code, st.offsets.as_slice(), targets, finish) { return false; }
+    if !put_slot(&mut st.code, st.offsets.as_slice(), def_lbl, finish) { return false; }
+    st.sp -= 1;
+    true
+}
+
+use crate::callframe::{WasmFuncType, resolve_call_indirect};
+ghost { from Rattle.verified_wasm_core.specs.TypedDispatch use TypedRows, SelectorStart, SimulatesCallIndirectChunkOnX86Model };
+
+// A slot is immutable. Resolve it with exactly the interpreter's checks,
+// including structural equality when two type numbers differ. The fault
+// adapter follows the internal functions in the offset vector.
+fn typed_rows(refs: &[Option<u32>], sig: &WasmFuncType, fault: u32, rows: &mut Vec<u32>)
+    ensures { TypedRows refs.now sig.now fault rows.old rows.new }
+{
+    let count = refs.len();
+    if count == 0 { return; }
+    if count == 1 {
+        let label = match resolve_call_indirect(refs, 0, sig) {
+            Ok(f) => f,
+            Err(_) => fault,
+        };
+        rows.push(label);
+        return;
+    }
+    let cut = count / 2;
+    typed_rows(&refs[0..cut], sig, fault, rows);
+    typed_rows(&refs[cut..], sig, fault, rows);
+}
+
+// RSI points to the popped 64-bit slot. Ignore its high half.
+#[total]
+fn normalize_selector(code: &mut Vec<u8>, base: u32)
+    ensures { SelectorStart base code.old code.new }
+{
+    // mov ecx,[rsi] / sub ecx,imm32
+    code.extend_from_bytes(&[0x8B, 0x0E, 0x81, 0xE9]);
+    code.extend_from_bytes(&base.to_le_bytes());
+}
+
+// One active funcref run. ECX receives the relative selector. The final
+// (out-of-run) row continues the search, distinct from a typed failure,
+// which must trap even if an older segment would have succeeded.
+pub fn lower_call_indirect(st: &mut JitFuncState, type_idx: u32) -> bool
+    requires { 1 ≤ st.old.sp }
+    ensures {
+        SimulatesCallIndirectChunkOnX86Model type_idx
+            (drop (length st.old.code) st.new.code) st.old st.new result
+    }
+{
+    let Some(window) = st.window else { return false; };
+    let index = type_idx as usize;
+    if index >= window.types.len() { return false; }
+    let count = window.funcs.len();
+    if count >= 4294967295 { return false; }
+    let ft = &window.types[index];
+    let expected = WasmFuncType {
+        params: &ft.params, results: &ft.results, funcs: window.funcs, types: window.types,
+    };
+    let fault = count as u32;
+    let mut rows: Vec<u32> = Vec::new();
+    typed_rows(window.refs, &expected, fault, &mut rows);
+    let miss = fault + 1;
+    normalize_selector(&mut st.code, window.base);
+    lower_br_table(st, rows.as_slice(), miss)
+}

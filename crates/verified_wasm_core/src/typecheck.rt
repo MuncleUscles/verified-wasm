@@ -11,11 +11,12 @@ ghost {
 };
 ghost { from native.List use get_elem? };
 
-/// What an instruction's type may depend on: the types of the parameters and locals, and whether a memory exists.
+/// Locals, memory presence and label rows in control stack order.
 #[derive(Drop)]
 pub struct ValContext {
     pub locals: Vec<ValType>,
     pub has_mem: bool,
+    pub labels: Vec<Vec<ValType>>,
 }
 
 /// A decoded instruction. `align` and `float` complete a load or store and mean nothing elsewhere. `align` is the
@@ -38,6 +39,7 @@ pub struct PolyStack {
 }
 
 /// Pops an operand of type `expected`. A refused operand stays on the stack.
+#[inline]
 #[total]
 pub fn pop_type(st: &mut PolyStack, expected: ValType) -> bool
     ensures popped { Steps [ expected ] [] st.old st.new result }
@@ -64,6 +66,7 @@ pub fn pop_type(st: &mut PolyStack, expected: ValType) -> bool
     }
 }
 
+#[inline]
 #[total]
 fn push_type(st: &mut PolyStack, ty: ValType)
     ensures pushed { Steps [] [ ty ] st.old st.new true }
@@ -76,6 +79,7 @@ fn push_type(st: &mut PolyStack, ty: ValType)
 }
 
 /// The signature `[a] -> [out]`.
+#[inline]
 #[total]
 fn unary(st: &mut PolyStack, a: ValType, out: ValType) -> bool
     ensures stepped { Steps [ a ] [ out ] st.old st.new result }
@@ -88,6 +92,7 @@ fn unary(st: &mut PolyStack, a: ValType, out: ValType) -> bool
 }
 
 /// The signature `[a a] -> [out]`.
+#[inline]
 #[total]
 fn binary(st: &mut PolyStack, a: ValType, out: ValType) -> bool
     ensures stepped { Steps [ a, a ] [ out ] st.old st.new result }
@@ -110,6 +115,7 @@ fn stored(st: &mut PolyStack, value: ValType) -> bool
 }
 
 /// Types a constant, an integer operation, a conversion, or an access to a local. Refuses every other instruction.
+#[inline]
 #[total]
 pub fn check_alu_or_local(ctx: &ValContext, ins: &WasmInstr, st: &mut PolyStack) -> bool
     ensures { SoundAluLocalTyping ctx.now ins.now st.old st.new result }

@@ -1,0 +1,128 @@
+-- A straight-line fragment ending in either a backward or a forward
+-- control transfer. Adapt SysVStep.one to arbitrary dispatch continuations
+-- (including all x86 XOR flag choices), and compose contained traces.
+from Prim.Native.Nat use suc, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use drop_in
+from Rattle.verified_wasm_core.crate.proofs.DivRemSteps use feed_suffix
+from VerifiedWasmJitProofs.X86EncoderProofs use DecodesBoth, universal_decode
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    MemoryAccess, read_u64_mem, ModelWp, ProgWp, SandboxRegions, X86MachineState, fetch_decode_at_rip,
+    x86_64_user_dialect
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Config.Config use CpuModel
+from X86.Base.Table use get
+from X86.State.Regs use Gpr
+from X86.Decode.Decoder use decode
+from X86.Init use List, [], Nat, addBits, eqBits, true, false, inl, inr, refl, some,
+    ◌#◌, ◌++◌, ◌&&◌, ◌==◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌+◌ as add_bits
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Feed use bits, length_append
+from X86.State.Regs use Regs
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from std.Path use ap, ◌∙◌
+
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use Apart, Post, advance, pc, traced
+from VerifiedWasmJitProofs.LoweringProofs use accesses_contained_append, model_wp_mono
+from VerifiedWasmSpec.X86JitSpec use AllAccessesContained, ValidSandbox
+from std.List use append_assoc
+from std.Path use sym
+
+dispatch_at : (cpu : CpuModel) (sb : SandboxRegions) (code : List Byte) (r : Regs) (m : Contents)
+    (k here : Nat) (stop : U64) (chunk rest : List Byte) (ins : Instr) (Q : Post) →
+    sb.code_base + List.length code < 2 ^ 47 → DecodesBoth chunk ins →
+    0 < List.length chunk → List.drop here code ≡ chunk ++ rest →
+    Apart sb here stop → here + List.length chunk ≤ List.length code → r.rip ≡ pc sb here →
+    ProgWp sb code (dispatch ins (record { cpu = cpu; start = r })
+      (advance sb (here + List.length chunk) r)) m
+      (λ r' m' acc. ModelWp k cpu sb code stop (record { regs = r'; mem = m' }) (traced acc Q)) →
+    ModelWp (suc k) cpu sb code stop (record { regs = r; mem = m }) Q
+unfolding ModelWp fetch_decode_at_rip bits BitVec.add
+dispatch_at cpu sb code r m k here stop chunk rest ins Q low both filled at_here apart fits at_rip next =
+    let addr : Bits.toNat r.rip ≡ sb.code_base + here = ap Bits.toNat at_rip ∙ omega only (low, fits) in
+    let running : (r.rip == stop) ≡ false =
+      elim apart [
+        | inl left ↦ grind_qf only (addr, left)
+        | inr right ↦ grind_qf only (addr, right)
+      ] in
+    let in_range : ((sb.code_base ≤ᵇ Bits.toNat r.rip) && (Bits.toNat r.rip <ᵇ sb.code_base + List.length code)) ≡ true =
+      rw addr (grind_qf only (filled, fits)) in
+    let off : Bits.toNat r.rip - sb.code_base ≡ here = omega only addr in
+    let apx = r.cr4.osxsave && r.xcr0.apx in
+    let parsed = feed_suffix (decode (x86_64_user_dialect cpu apx)) chunk rest ((universal_decode chunk both cpu).out apx) in
+    let used : List.length (chunk ++ rest) - List.length rest ≡ List.length chunk = omega only (length_append chunk rest) in
+    let ahead : add_bits r.rip (Bits.ofNat 64 (List.length chunk)) ≡ pc sb (here + List.length chunk) =
+      rw at_rip (BitVec.ext _ _ (omega only (low, fits))) in
+    rw (running, in_range, off, at_here, parsed, used, ahead) next
+
+pub record Chain : Type 1 where
+  pub cpu : CpuModel
+  pub sb : SandboxRegions
+  pub image : List Byte
+  pub stop : U64
+  pub good : X86MachineState → Type 0
+  pub valid : ValidSandbox sb
+  pub fits : List.length image ≤ sb.code_len
+
+module _ (C : Chain) where
+  abbrev pub Run : Nat → Regs → Contents → Type 0
+  Run k r m = ModelWp k C.cpu C.sb C.image C.stop (record { regs = r; mem = m })
+      (λ final acc. AllAccessesContained C.sb acc × C.good final)
+
+  abbrev pub Then : Nat → Regs → Contents → List MemoryAccess → Type 0
+  Then k r m acc = ModelWp k C.cpu C.sb C.image C.stop (record { regs = r; mem = m })
+      (λ final more. AllAccessesContained C.sb (acc ++ more) × C.good final)
+
+  pub settle : (k : Nat) (r : Regs) (m : Contents) (acc : List MemoryAccess) →
+      AllAccessesContained C.sb acc → Run k r m → Then k r m acc
+  settle k r m acc safe run = model_wp_mono k _
+      (λ final more done. (accesses_contained_append C.sb acc more safe done.0, done.1)) run
+
+  pub record Span (p q : Nat) (bytes : List Byte) : Type 0 where
+    pub rest : List Byte
+    pub seen : (i : Nat) → List.drop (p + i) C.image ≡ List.drop i (bytes ++ rest)
+    pub sized : p + List.length bytes ≡ q
+    pub room : q ≤ List.length C.image
+    pub outside : (Bits.toNat C.stop < C.sb.code_base + p) ⊎ (C.sb.code_base + q ≤ Bits.toNat C.stop)
+
+  pub cut : (p mid q : Nat) (a b : List Byte) → Span p q (a ++ b) → p + List.length a ≡ mid →
+      Span p mid a × Span mid q b
+  cut p mid q a b h sized =
+      let end : mid + List.length b ≡ q = omega only (sized, h.sized, length_append a b) in
+      let join = append_assoc a b h.rest in
+      let left : Span p mid a = record {
+          rest = b ++ h.rest;
+          seen = λ i. h.seen i ∙ ap (List.drop i) join;
+          sized = sized; room = omega only (end, h.room);
+          outside = elim h.outside [
+            | inl low ↦ inl low
+            | inr high ↦ inr (omega only (end, high)) ] } in
+      let right : Span mid q b = record {
+          rest = h.rest;
+          seen = λ i. let addr : mid + i ≡ p + (List.length a + i) = omega only sized in
+            ap (λ n. List.drop n C.image) addr
+            ∙ h.seen (List.length a + i) ∙ ap (List.drop (List.length a + i)) join ∙ drop_in a (b ++ h.rest) i;
+          sized = end; room = h.room;
+          outside = elim h.outside [
+            | inl low ↦ inl (omega only (sized, low))
+            | inr high ↦ inr high ] } in
+      (left, right)
+
+  pub use_ins : (k p q : Nat) (r : Regs) (m : Contents) (bytes : List Byte) (ins : Instr) →
+      Span p q bytes → DecodesBoth bytes ins → p < q → r.rip ≡ pc C.sb p →
+      ProgWp C.sb C.image (dispatch ins (record { cpu = C.cpu; start = r }) (advance C.sb q r)) m (Then k) →
+      Run (suc k) r m
+  use_ins k p q r m bytes ins h both filled rip next =
+      let away : Apart C.sb p C.stop = elim h.outside [
+          | inl low ↦ inl low
+          | inr high ↦ inr (omega only (filled, high)) ] in
+      let seen : List.drop p C.image ≡ bytes ++ h.rest =
+          let start : p ≡ p + 0 = omega in ap (λ n. List.drop n C.image) start ∙ h.seen 0 in
+      dispatch_at C.cpu C.sb C.image r m k p C.stop bytes h.rest ins _
+        (omega only (C.valid.code_canonical, C.fits)) both (omega only (h.sized, filled))
+        seen away (omega only (h.sized, h.room)) rip (rw h.sized next)

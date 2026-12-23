@@ -1,0 +1,89 @@
+-- Validation on the scalar-label profile. A missing label or a width
+-- greater than one is refused. Every possible target, including the
+-- default, must pass the frozen br rule on the same post-selector frame.
+from Prim.Native.Nat use ℕ
+from Rattle.verified_wasm_core.specs.Typecheck use Represents
+from Rattle.verified_wasm_core.types use
+    typecheck-PolyStack as PolyStack, typecheck-ValContext as ValContext, types-ValType as LiveType,
+    types-FuncTypeDef as Sig, types-WasmTableType as Table
+from VerifiedWasmSpec.Syntax use FuncType, Instr, ValType
+from VerifiedWasmSpec.Validation use StackState, ValCtx, check_instr, poly_stack, pop_one
+from X86.Init use Bool, List, Option, false, none, some, true
+use X86.Std.List
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.List use map, reverse, foldr
+from std.Path use ◌≡◌
+
+abbrev pub AcceptsTop : PolyStack → LiveType → Bool → Type 0
+AcceptsTop st expected result =
+    (s : StackState) → Represents st s →
+    let ty : ValType = elim expected [
+      | LiveType.I32 ↦ ValType.i32 | LiveType.I64 ↦ ValType.i64
+      | LiveType.F32 ↦ ValType.f32 | LiveType.F64 ↦ ValType.f64 | LiveType.V128 ↦ ValType.v128
+    ] in
+    result ≡ elim (pop_one ty s) [ none ↦ false | some _ ↦ true ]
+
+abbrev pub TypedArm : ValContext → ℕ → PolyStack → Option ℕ → Type 0
+TypedArm ctx depth st result =
+    (C : ValCtx) (s : StackState) → C.labels ≡ reverse (map (map (elim [
+      | LiveType.I32 ↦ ValType.i32 | LiveType.I64 ↦ ValType.i64
+      | LiveType.F32 ↦ ValType.f32 | LiveType.F64 ↦ ValType.f64 | LiveType.V128 ↦ ValType.v128
+    ])) ctx.labels) → Represents st s →
+    result ≡ elim (List.get? C.labels depth) [
+      | none ↦ none
+      | some row ↦ cond (leb (length row) 1)
+          (elim (check_instr C (Instr.br depth) s) [ none ↦ none | some _ ↦ some (length row) ]) none
+    ]
+
+abbrev pub TypedArms : ValContext → List ℕ → ℕ → PolyStack → Bool → Type 0
+TypedArms ctx targets n st result =
+    (C : ValCtx) (s : StackState) → C.labels ≡ reverse (map (map (elim [
+      | LiveType.I32 ↦ ValType.i32 | LiveType.I64 ↦ ValType.i64
+      | LiveType.F32 ↦ ValType.f32 | LiveType.F64 ↦ ValType.f64 | LiveType.V128 ↦ ValType.v128
+    ])) ctx.labels) → Represents st s →
+    let arm : (ℕ → Option ℕ) = λ d. elim (List.get? C.labels d) [
+      | none ↦ none
+      | some row ↦ cond (leb (length row) 1)
+          (elim (check_instr C (Instr.br d) s) [ none ↦ none | some _ ↦ some (length row) ]) none
+    ] in
+    foldr (λ d ok. elim (arm d) [ none ↦ false | some k ↦ cond (eqb k n) ok false ]) true targets ≡ result
+
+abbrev pub SoundBrTableTyping : ValContext → List ℕ → ℕ → PolyStack → PolyStack → Bool → Type 0
+SoundBrTableTyping ctx targets default_lbl old new result =
+    (C : ValCtx) (before after : StackState) → C.labels ≡ reverse (map (map (elim [
+      | LiveType.I32 ↦ ValType.i32 | LiveType.I64 ↦ ValType.i64
+      | LiveType.F32 ↦ ValType.f32 | LiveType.F64 ↦ ValType.f64 | LiveType.V128 ↦ ValType.v128
+    ])) ctx.labels)
+    → Represents old before → Represents new after →
+    let arm : (StackState → ℕ → Option ℕ) = λ s d. elim (List.get? C.labels d) [
+      | none ↦ none
+      | some row ↦ cond (leb (length row) 1)
+          (elim (check_instr C (Instr.br d) s) [ none ↦ none | some _ ↦ some (length row) ]) none
+    ] in
+    let all : (StackState → ℕ → Bool) = λ s n.
+      foldr (λ d ok. elim (arm s d) [ none ↦ false | some k ↦ cond (eqb k n) ok false ]) true targets in
+    elim (pop_one ValType.i32 before) [
+      | none ↦ none
+      | some s ↦ elim (arm s default_lbl) [
+          | none ↦ none
+          | some n ↦ cond (all s n) (some poly_stack) none
+        ]
+    ] ≡ cond result (some after) none
+
+-- Project the chosen table into the frozen single-table observation.
+-- The live tag and table index jointly decide whether this table exists.
+abbrev pub ChecksIndirect : List Sig → List Table → ℕ → ℕ → PolyStack → PolyStack → Bool → Type 0
+ChecksIndirect types tables ty table old new result =
+    let view : (LiveType → ValType) = elim [
+      | LiveType.I32 ↦ ValType.i32 | LiveType.I64 ↦ ValType.i64
+      | LiveType.F32 ↦ ValType.f32 | LiveType.F64 ↦ ValType.f64 | LiveType.V128 ↦ ValType.v128
+    ] in
+    let project : (Sig → FuncType) = λ ft. record { params = map view ft.params; results = map view ft.results } in
+    let valid : Bool = elim (get_elem? tables table) [ none ↦ false | some row ↦ eqb row.tag 112 ] in
+    (C : ValCtx) (before after : StackState) →
+    List.isEmpty C.tables ≡ cond valid false true →
+    List.get? C.types ty ≡ elim (get_elem? types ty) [ none ↦ none | some ft ↦ some (project ft) ] →
+    Represents old before → Represents new after →
+    check_instr C (Instr.call_indirect ty) before ≡ cond result (some after) none

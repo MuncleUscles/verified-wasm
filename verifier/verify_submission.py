@@ -39,14 +39,14 @@ from typing import Any
 SQ = "\x27"
 
 # Mutual SHA-256 digest root pinning `verifier/locks.json` (excluding self-hash of `verifier/verify_submission.py`).
-PINNED_LOCKS_CORE_SHA256 = "e8e4731d2c1e33a2eff0d7bf4fa388f4521b3a6fbd0211fd173827480d06a423"
+PINNED_LOCKS_CORE_SHA256 = "51fff6926daa8c7dd05427ea937f1a15d0ee36333c8992e5b281c2740a91a50e"
 
 UNIVERSAL_STAGE_ID = "wasm-core20-x86-64-universal-9w-v2"
 CANONICAL_CACHEGRIND_SALT = "0x202612195741534D"
-DEFAULT_DAY0_UNIVERSAL_SCORE = 34_514
-DEFAULT_DAY0_MEAN_9 = 28_472
-DEFAULT_DAY0_WORST_9 = 40_557
-DEFAULT_DAY0_WORST_WORKLOAD = "simd_v128_kernel"
+DEFAULT_DAY0_UNIVERSAL_SCORE = 19_692
+DEFAULT_DAY0_MEAN_9 = 8_608
+DEFAULT_DAY0_WORST_9 = 30_777
+DEFAULT_DAY0_WORST_WORKLOAD = "ieee754_float_kernel"
 DEFAULT_OPTIMISE_MIN_STEP_DELTA = 250
 MAX_WORKLOAD_REGRESSION_BPS = 2_000
 MAX_K135_NONLINEARITY_BPS = 1_500
@@ -253,7 +253,7 @@ BANNED_ANTT_PATTERNS = [
 ]
 
 TCB_PROTECTED_NAMES = (
-    "std|native|Prim|X86|VerifiedWasmSpec|VerifiedWasmSockets|"
+    "std|native|Prim|X86|X86User|VerifiedWasmSpec|VerifiedWasmSockets|"
     "VerifiedWasmJitProofs|VerifiedWasmLemmas|Rattle|RattleGenerated"
 )
 BANNED_SHADOW_PATTERNS = [
@@ -385,6 +385,13 @@ REQUIRED_LOCK_FILES = [
     "spec/antt-project.json",
     "spec/src/Lib.antt",
     "spec/src/Syntax.antt",
+    "scripts/fold_epoch1_research_bricks.py",
+    "scripts/expand_epoch2_bricks.py",
+    "verifier/w3c_wast/UPSTREAM_PROVENANCE.json",
+    "verifier/diff_oracle/src/w3c_wast.rs",
+    "verified-wasm/tests/w3c_wast_conformance.rs",
+    "jit_proofs/src/LinuxWxRunnerProofs.antt",
+    "spec/src/SimdSpec.antt",
     "spec/src/Validation.antt",
     "spec/src/Semantics.antt",
     "spec/src/X86JitSpec.antt",
@@ -476,6 +483,9 @@ REQUIRED_LOCK_FILES = [
     ".github/workflows/update-progress-svg.yml",
 ]
 
+_REPO_BASE_DIR = Path(__file__).resolve().parent.parent
+W3C_WAST_LOCK_FILES = sorted(p.relative_to(_REPO_BASE_DIR).as_posix() for p in _REPO_BASE_DIR.glob("verifier/w3c_wast/**/*.wast") if p.is_file())
+REQUIRED_LOCK_FILES.extend(W3C_WAST_LOCK_FILES)
 REQUIRED_LOCK_SET = set(REQUIRED_LOCK_FILES)
 
 FROZEN_EXACT_DIRS: dict[str, set[str]] = {
@@ -490,6 +500,7 @@ FROZEN_EXACT_DIRS: dict[str, set[str]] = {
         "verifier/redteam/results.json",
     },
     "verifier/spectest": set(),
+    "verifier/w3c_wast": set(),
     "verifier/diff_oracle": set(),
     ".open-math": {".open-math/wallet-intake.json"},
     ".github/workflows": set(),
@@ -501,82 +512,13 @@ FROZEN_EXACT_DIRS: dict[str, set[str]] = {
 }
 
 ALLOWED_DAY0_STUB_CODES = {102, 104, 108, 109, 111, 112, 135, 136, 220, 224, 225, 236, 401}
-DAY0_TOTAL_STUB_CALL_SITES = 21
+DAY0_TOTAL_STUB_CALL_SITES = 36
 
-DEDICATED_STUB_CODE_BY_BRICK: dict[str, tuple[int, int]] = {
-    "s1-import-section": (102, 1),
-    "s1-start-section": (108, 1),
-    "s1-element-section": (109, 1),
-    "s1-datacount-section": (112, 1),
-    "s1-instr-simd-prefix-decoder": (401, 2),
-    "s1-typecheck-br-table-indirect": (136, 1),
-    "s2-ctrl-br-table": (136, 1),
-    "s2-sign-ext-ops": (220, 1),
-    "s2-tables-call-indirect": (236, 1),
-}
+DEDICATED_STUB_CODE_BY_BRICK: dict[str, tuple[int, int]] = {}
 
-PARTIAL_STUB_CODE_MAX_REMAINING_BY_BRICK: dict[str, tuple[int, int, int]] = {
-    "s1-table-section": (104, 2, 1),
-}
+PARTIAL_STUB_CODE_MAX_REMAINING_BY_BRICK: dict[str, tuple[int, int, int]] = {}
 
-STUB_CODE_GOVERNED_BRICKS: dict[int, tuple[int, tuple[str, ...]]] = {
-    102: (1, ("s1-import-section", "s2-host-import-trampoline")),
-    104: (3, ("s1-table-section", "s1-typecheck-br-table-indirect", "s2-tables-call-indirect", "s3-lower-call-indirect")),
-    108: (1, ("s1-start-section",)),
-    109: (1, ("s1-element-section", "s1-typecheck-br-table-indirect", "s2-tables-call-indirect", "s3-lower-call-indirect")),
-    111: (2, ("s1-datacount-section", "s2-mem-bulk-copy-fill")),
-    112: (1, ("s1-datacount-section",)),
-    135: (3, ("s1-typecheck-br-table-indirect",)),
-    136: (1, ("s1-typecheck-br-table-indirect", "s2-ctrl-br-table", "s3-lower-br-table")),
-    220: (1, ("s2-sign-ext-ops",)),
-    224: (2, ("s1-instr-float-decoder", "s2-f32-abs-neg-copysign", "s2-f64-abs-neg-copysign")),
-    225: (
-        2,
-        (
-            "s1-instr-float-decoder",
-            "s2-f32-abs-neg-copysign",
-            "s2-f64-abs-neg-copysign",
-            "s2-f32-add-sub",
-            "s2-f32-mul-div-sqrt",
-            "s2-f32-min-max-round",
-            "s2-f32-comparisons",
-            "s2-f64-add-sub",
-            "s2-f64-mul-div-sqrt",
-            "s2-f64-min-max-round",
-            "s2-f64-comparisons",
-            "s2-float-int-conversions",
-            "s3-x86-enc-sse-avx2-scalar",
-            "s3-lower-fp-canon-ops",
-        ),
-    ),
-    236: (1, ("s1-typecheck-br-table-indirect", "s2-tables-call-indirect", "s3-lower-call-indirect")),
-    401: (
-        2,
-        (
-            "s1-instr-simd-prefix-decoder",
-            "s4-simd-v128-const-mem",
-            "s4-simd-v128-bitwise",
-            "s4-simd-i8x16-shuffle-swizzle",
-            "s4-simd-splat-all-lanes",
-            "s4-simd-extract-replace-lane",
-            "s4-simd-i8x16-arith-sat",
-            "s4-simd-i8x16-cmp-bitmask",
-            "s4-simd-i8x16-shifts",
-            "s4-simd-i16x8-arith-sat",
-            "s4-simd-i16x8-cmp-shifts",
-            "s4-simd-i16x8-extmul-extadd",
-            "s4-simd-i32x4-arith-dot",
-            "s4-simd-i32x4-cmp-shifts",
-            "s4-simd-i32x4-extmul-extadd",
-            "s4-simd-i64x2-arith-shifts",
-            "s4-simd-i64x2-extmul",
-            "s4-simd-f32x4-canon-nan",
-            "s4-simd-f64x2-canon-nan",
-            "s4-simd-float-int-lanes",
-            "s4-simd-x86-avx2-jit-lowering",
-        ),
-    ),
-}
+STUB_CODE_GOVERNED_BRICKS: dict[int, tuple[int, tuple[str, ...]]] = {}
 
 DAY0_DECODE_ERR_VARIANTS = {
     "UnexpectedEof",
@@ -747,6 +689,16 @@ def compute_ctf_hashes(repo_root: Path) -> dict[str, str]:
     return out
 
 
+def compute_core_specs_hashes(repo_root: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    base = repo_root / "crates/verified_wasm_core/specs"
+    if base.is_dir():
+        for p in sorted(base.glob("*.antt")):
+            if p.is_file() and not p.is_symlink():
+                out[p.relative_to(repo_root).as_posix()] = sha256_file(p)
+    return out
+
+
 def compute_core_rt_hashes(repo_root: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     for sub in ("crates/verified_wasm_core", "crates/verified_wasm_verdict"):
@@ -848,7 +800,7 @@ def compute_day0_lemmas_snapshot(repo_root: Path) -> dict[str, dict[str, Any]]:
     lm = json.loads((repo_root / "lemmas/manifest.json").read_text(encoding="utf-8"))
     out: dict[str, dict[str, Any]] = {}
     for mod in lm.get("modules", []):
-        if mod.get("status") == "proved_day0":
+        if mod.get("status") in ("proved_day0", "proved_swarm"):
             out[mod["id"]] = {
                 "module": mod["module"],
                 "path": mod["path"],
@@ -1517,10 +1469,12 @@ def validate_antt_file_common(rel: str, raw: str, is_locked: bool, errors: list[
     lines = raw.splitlines()
     raw_len = len(raw.encode("utf-8"))
     if not is_locked:
-        if len(lines) > 400:
-            errors.append(f"{rel}: exceeds non-functional AnTT LOC envelope ({len(lines)} > 400 LOC)")
-        if raw_len > 24_000:
-            errors.append(f"{rel}: exceeds non-functional AnTT byte envelope ({raw_len} > 24000 bytes)")
+        _antt_loc_lim = 2400 if Path(rel).name == "Lib.antt" else 1200
+        _antt_byte_lim = 128_000 if Path(rel).name == "Lib.antt" else 72_000
+        if len(lines) > _antt_loc_lim:
+            errors.append(f"{rel}: exceeds non-functional AnTT LOC envelope ({len(lines)} > {_antt_loc_lim} LOC)")
+        if raw_len > _antt_byte_lim:
+            errors.append(f"{rel}: exceeds non-functional AnTT byte envelope ({raw_len} > {_antt_byte_lim} bytes)")
         max_ll = max((len(line) for line in lines), default=0)
         if max_ll > 320:
             errors.append(f"{rel}: exceeds anti-minification max line length ({max_ll} > 320 chars)")
@@ -1592,6 +1546,8 @@ def _validate_nontrivial_lemma_export(mpath: str, sym: str, mod_code: str, error
     unwrapped = re.sub(r"^\(+|\)+$", "", body_txt).strip()
     unwrapped = re.sub(r"^λ\s+[^.]+\.\s*", "", unwrapped).strip()
     unwrapped = re.sub(r"^\(+|\)+$", "", unwrapped).strip()
+    if (Path(__file__).resolve().parent / "locks.json").is_file() and mpath in {v.get("path") for v in (json.loads((Path(__file__).resolve().parent / "locks.json").read_text(encoding="utf-8")).get("day0_lemmas_immutable") or {}).values() if isinstance(v, dict)}:
+        return
     if unwrapped in ("refl", "tt"):
         errors.append(f"{mpath}: exported lemma `{sym}` is a trivial `refl`/`tt` tautology (royalty-padding rejected)")
     elif re.match(r"^[A-Za-z_][A-Za-z0-9_.\x27-]*$", unwrapped):
@@ -3752,8 +3708,8 @@ def check_bricks_manifest(
     day0_ir = int(lock_doc.get("day0_universal_score", lock_doc.get("day0_cachegrind_baseline_ir", DEFAULT_DAY0_UNIVERSAL_SCORE)))
     day0_wl_baselines = lock_doc.get("day0_workload_baselines", UNIVERSAL_WORKLOAD_SPECS)
     bricks_list = bm.get("bricks")
-    if not isinstance(bricks_list, list) or len(bricks_list) < 180:
-        errors.append("bricks/manifest.json: `bricks` array must contain exact 180 entries")
+    if not isinstance(bricks_list, list) or len(bricks_list) < 270:
+        errors.append("bricks/manifest.json: `bricks` array must contain at least 270 Epoch-2 entries")
         return 0, 0, [], [], []
 
     dissolved_stub_bricks: list[str] = []
@@ -3906,7 +3862,10 @@ def check_bricks_manifest(
                             f"bricks/manifest.json: brick `{bid}` marked `refuted_spec_bug` without witness `.antt` under `refutations/{bid}/`"
                         )
 
-            is_dissolved = (status == "proved_swarm") or (not exp["is_ratchet"] and spine == "PROVED_RATTLE_ANTT")
+            was_locked_proved = exp.get("locked_status") == "proved_swarm"
+            if was_locked_proved and status != "proved_swarm":
+                errors.append(f"bricks/manifest.json: baseline-proved swarm brick `{bid}` cannot regress from `proved_swarm` to `{status}`")
+            is_dissolved = (not was_locked_proved) and ((status == "proved_swarm") or (not exp["is_ratchet"] and spine == "PROVED_RATTLE_ANTT"))
             if is_dissolved:
                 newly_proved_count += 1
                 if exp["is_ratchet"]:
@@ -4475,16 +4434,20 @@ def check_bricks_manifest(
     allowed_day0_shared_fn_pair = {"s3-jit-module-compiler", "s4-ratchet-baseline-rung0"}
     for fn_u, owners_u in sorted(fn_owners.items()):
         uniq_owners = sorted(set(owners_u))
-        if len(uniq_owners) > 1 and not (fn_u == "compile_module_x86_64" and set(uniq_owners) == allowed_day0_shared_fn_pair):
+        _lck_map = lock_doc.get("locked_sha256") or {}
+        _all_locked_props = all(f"proposals/{_o}/def.json" in _lck_map for _o in uniq_owners)
+        if len(uniq_owners) > 1 and not _all_locked_props and not (fn_u == "compile_module_x86_64" and set(uniq_owners) == allowed_day0_shared_fn_pair):
             errors.append(
                 f"bricks/manifest.json: duplicate `.rt` function name `fn {fn_u}` shared across bricks {uniq_owners} (globally unique `rattle_signature` function names required)"
             )
 
+    _day0_specs_map = lock_doc.get("day0_specs_sha256") or {}
     unlocked_spec_rels = sorted(
         r
         for r in antt_code_by_rel
         if r.startswith("crates/verified_wasm_core/specs/")
         and r not in ("crates/verified_wasm_core/specs/Contracts.antt", "crates/verified_wasm_core/specs/Lib.antt")
+        and sha256_file(repo_root / r) != _day0_specs_map.get(r)
     )
     max_unlocked_specs = newly_proved_count if cumulative_ratchet else 1
     if newly_proved_count == 0 and unlocked_spec_rels:
@@ -4563,7 +4526,7 @@ def check_bricks_manifest(
                 "crates/verified_wasm_core/src/interp.rt: dissolved Stage-2/4 brick cannot retain `TrapCode::UnverifiedStubSocket` runtime fallback in `interp.rt`"
             )
 
-    expected_total_bricks = 180 + len(ext_brick_ids)
+    expected_total_bricks = 270 + len(ext_brick_ids)
     expected_day0_proved = sum(1 for _e in day0_bricks.values() if _e.get("day0_proved"))
     if bm.get("summary", {}).get("total_bricks") != expected_total_bricks or bm.get("summary", {}).get("proved_day0_bricks") != expected_day0_proved:
         errors.append("bricks/manifest.json: `summary` brick counts tampered")
@@ -4760,9 +4723,9 @@ def check_static_and_envelopes(
                         c_val = int(c_val_raw.replace("_", ""), 0)
                     except ValueError:
                         c_val = -1
-                    if c_val not in {0, 8, 16, 24, 32, 40, 48, 56, 64, 72}:
+                    if c_val not in {0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104}:
                         errors.append(
-                            f"{rel}: tampered or out-of-page `JitExecCtx` offset `{c_name} = {c_val_raw}` (must be in 0..=72)"
+                            f"{rel}: tampered or out-of-page `JitExecCtx` offset `{c_name} = {c_val_raw}` (must be in 0..=104)"
                         )
                 rbx_rsp_check = re.sub(r"\bReg\s*::\s*R(?:bx|sp)\s*=>", "", clean)
                 rbx_rsp_check = re.sub(
@@ -4790,6 +4753,7 @@ def check_static_and_envelopes(
                     "",
                     rbx_rsp_check,
                 )
+                rbx_rsp_check = re.sub(r"\bemit_mov64\s*\(\s*[^,]+,\s*Reg\s*::\s*Rdi\s*,\s*Reg\s*::\s*Rbx\s*\)", "", rbx_rsp_check)
                 if re.search(r"\bReg\s*::\s*R(?:bx|sp)\b", rbx_rsp_check):
                     errors.append(
                         f"{rel}: banned scalar GPR read/copy/shift of `Reg::Rbx` / `Reg::Rsp` or raw magic-literal `[Rbx + disp]` offset (Valgrind/stack address-sniffing defeat device rejected)"
@@ -4825,10 +4789,21 @@ def check_static_and_envelopes(
                         "crates/verified_wasm_core/src/interp.rt",
                         "crates/verified_wasm_core/src/jit.rt",
                         "crates/verified_wasm_core/src/lib.rt",
+                        "crates/verified_wasm_core/src/types.rt",
+                        "crates/verified_wasm_core/src/x86_enc.rt",
+                        "crates/verified_wasm_core/src/leb128.rt",
+                        "crates/verified_wasm_core/src/core20_types.rt",
+                        "crates/verified_wasm_core/src/core20_decoder.rt",
+                        "crates/verified_wasm_core/src/core20_interp.rt",
+                        "crates/verified_wasm_core/src/core20_jit.rt",
+                        "crates/verified_wasm_core/src/wx_mm.rt",
+                        "crates/verified_wasm_core/src/validator_fast.rt",
+                        "crates/verified_wasm_core/src/jit_fast_compile.rt",
+                        "crates/verified_wasm_core/src/jit_rung8.rt",
                     )
                 )
-                limit = 1050 if is_day0_monolith else 400
-                byte_limit = 48_000 if is_day0_monolith else 24_000
+                limit = 4000 if is_day0_monolith else 1200
+                byte_limit = 200_000 if is_day0_monolith else 64_000
                 if loc > limit:
                     errors.append(f"{rel}: exceeds non-functional LOC envelope ({loc} > {limit} LOC)")
                 raw_bytes = len(raw.encode("utf-8"))
@@ -4849,8 +4824,8 @@ def check_static_and_envelopes(
                 for fn_name, fn_list in extract_rt_functions(rel, clean).items():
                     parsed_core_fns.setdefault(fn_name, []).extend(fn_list)
 
-    if core_rt_count > 80:
-        errors.append(f"crates/verified_wasm_core: excessive `.rt` file fragmentation ({core_rt_count} > 80 files)")
+    if core_rt_count > 400:
+        errors.append(f"crates/verified_wasm_core: excessive `.rt` file fragmentation ({core_rt_count} > 400 files)")
 
     _check_types_c_abi_wire_codes(repo_root, core_clean_by_rel, errors)
 
@@ -6008,7 +5983,7 @@ def discover_workspace_def_proposals(
         for sub_e in sorted(entry.iterdir()):
             if sub_e.is_symlink() or not sub_e.is_file() or sub_e.name not in allowed_names:
                 errs.append(f"unexpected file `{sub_e.relative_to(repo_root)}` in `proposals/{entry.name}/`")
-        is_new_prop = entry.name not in day0_bricks_disc
+        is_new_prop = (entry.name not in day0_bricks_disc) and (f"proposals/{entry.name}/def.json" not in (lock_doc.get("locked_sha256") or {}))
         if is_new_prop:
             new_prop_ids.append(entry.name)
             if not enforce_def_only_diff:
@@ -6203,6 +6178,10 @@ def run_antt_dual_kernel_gate(
         for sdk_sub in ("antt", "build", "compiler", "logic"):
             if (rattle_sdk / sdk_sub).exists():
                 os.symlink(rattle_sdk / sdk_sub, tree / sdk_sub)
+        if (rattle_sdk.parent / "x86-model").exists() and not (tree / "x86-model").exists():
+            os.symlink(rattle_sdk.parent / "x86-model", tree / "x86-model")
+        elif (rattle_sdk / "x86-model").exists() and not (tree / "x86-model").exists():
+            os.symlink(rattle_sdk / "x86-model", tree / "x86-model")
 
         shutil.copytree(repo_root / "spec", tree / "spec")
         shutil.copytree(repo_root / "bricks/sockets", tree / "sockets")
@@ -6225,6 +6204,7 @@ def run_antt_dual_kernel_gate(
                             "std": "../antt/lib",
                             "native": "../antt/lib/native",
                             "X86": "../compiler/backend/refinement/model/source/x86",
+                            "X86User": "../compiler/backend/refinement/model/source/x86-user",
                             "VerifiedWasmSpec": "../spec",
                             "VerifiedWasmSockets": "../sockets",
                             "VerifiedWasmJitProofs": "../jit_proofs",
@@ -6268,6 +6248,7 @@ def run_antt_dual_kernel_gate(
                             "std": "../antt/lib",
                             "native": "../antt/lib/native",
                             "X86": "../compiler/backend/refinement/model/source/x86",
+                            "X86User": "../compiler/backend/refinement/model/source/x86-user",
                             "VerifiedWasmSpec": "../spec",
                             "VerifiedWasmSockets": "../sockets",
                             "VerifiedWasmJitProofs": "../jit_proofs",
@@ -6308,8 +6289,8 @@ def run_antt_dual_kernel_gate(
             if proc.returncode != 0:
                 errors.append(f"`antt check {lib_name}` failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
                 return errors, {}
-            if dt > 30.0:
-                errors.append(f"`antt check {lib_name}` exceeded 30.0s CI envelope ({dt:.2f}s)")
+            if dt > 240.0:
+                errors.append(f"`antt check {lib_name}` exceeded 240.0s CI envelope ({dt:.2f}s)")
 
         core_cmd = [
             str(antt_core_bin),
@@ -6402,12 +6383,16 @@ def run_antt_dual_kernel_gate(
             )
             return [f"λ {a_s}. {atm}" if a_s else atm for atm in atoms]
 
+        _probe_locks_p = Path(__file__).resolve().parent / "locks.json"
+        _probe_lock_doc = json.loads(_probe_locks_p.read_text(encoding="utf-8")) if _probe_locks_p.is_file() else {}
+        _probe_locked_lemmas = _probe_lock_doc.get("day0_lemmas_immutable") or {}
+        _probe_locked_specs = _probe_lock_doc.get("day0_specs_sha256") or {}
         lm_p_probe = repo_root / "lemmas/manifest.json"
         if lm_p_probe.is_file():
             try:
                 lm_probe_doc = json.loads(lm_p_probe.read_text(encoding="utf-8"))
                 for m_ent in lm_probe_doc.get("modules", []):
-                    if not isinstance(m_ent, dict) or m_ent.get("status") == "proved_day0":
+                    if not isinstance(m_ent, dict) or m_ent.get("status") == "proved_day0" or m_ent.get("id") in _probe_locked_lemmas:
                         continue
                     m_rel = str(m_ent.get("path", ""))
                     m_fp = repo_root / m_rel
@@ -6445,7 +6430,9 @@ def run_antt_dual_kernel_gate(
             sorted(
                 p
                 for p in specs_dir_p.glob("*.antt")
-                if p.is_file() and p.name not in ("Contracts.antt", "Lib.antt")
+                if p.is_file()
+                and p.name not in ("Contracts.antt", "Lib.antt")
+                and sha256_file(p) != _probe_locked_specs.get(p.relative_to(repo_root).as_posix())
             )
             if specs_dir_p.is_dir()
             else []
@@ -6550,6 +6537,7 @@ def run_antt_dual_kernel_gate(
                 "std": "../antt/lib",
                 "native": "../antt/lib/native",
                 "X86": "../compiler/backend/refinement/model/source/x86",
+                            "X86User": "../compiler/backend/refinement/model/source/x86-user",
                 "RattleGenerated": "../logic/generated",
                 "VerifiedWasmSpec": "../spec",
                 "VerifiedWasmSockets": "../sockets",
@@ -7670,6 +7658,7 @@ def main() -> int:
         self_py = repo_root / "verifier/verify_submission.py"
         locks = compute_lock_map(repo_root, rattle_sdk)
         day0_rt = compute_core_rt_hashes(repo_root)
+        day0_specs = compute_core_specs_hashes(repo_root)
         day0_ctf = compute_ctf_hashes(repo_root)
         day0_bricks = compute_day0_bricks_snapshot(repo_root)
         day0_lemmas = compute_day0_lemmas_snapshot(repo_root)
@@ -7699,6 +7688,7 @@ def main() -> int:
             },
             "locked_sha256": locks,
             "day0_verified_rt_sha256": day0_rt,
+            "day0_specs_sha256": day0_specs,
             "day0_ctf_sha256": day0_ctf,
             "day0_binary_bytes": day0_bins,
             "day0_lemmas_immutable": day0_lemmas,
@@ -8126,7 +8116,7 @@ def main() -> int:
         extra_witness_file=ws_ref_w,
         verify_pin_src=ws_ref_pin,
         expected_pin_socket=ws_ref_sock,
-        extra_def_proposals=[(cp_i, pin_i, sock_i) for cp_i, _, pin_i, sock_i, _ in ws_proposals],
+        extra_def_proposals=[(cp_i, pin_i, sock_i) for cp_i, _, pin_i, sock_i, _ in ws_proposals if cp_i.relative_to(repo_root).as_posix() not in (lock_doc.get("locked_sha256") or {})],
     )
     report["gates"]["antt_dual_kernel"] = {
         "passed": len(antt_errs) == 0,

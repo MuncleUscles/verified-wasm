@@ -1,0 +1,77 @@
+-- Executable PC-relative rows. ECX holds the popped selector and
+-- offsets[d] is the compiler's entry point for restoring label depth d.
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from VerifiedWasmSpec.Semantics use Frame, StepResult, Store, step
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from Rattle.verified_wasm_core.specs.TableSelect use MatchesSpecBrTableSelect
+from Rattle.verified_wasm_core.types use x86_ops-JitFuncState as State
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.X86JitSpec use IsUserState64, SandboxRegions, SimulatesChunkOnModel, X86MachineState
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get
+from X86.Init use Bool, List, Nat, [], none, some, true, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.State.Regs use Gpr
+use X86.Std.List
+from native.List use get_elem?, length
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from std.Bool use cond
+from std.Logic use ◌≢◌
+
+abbrev pub SlotSpan : List Nat → List Nat → List Nat → Nat → List Nat → Bool → Type 0
+SlotSpan before offsets labels finish after ok =
+    (((i d : Nat) → get_elem? labels i ≡ some d →
+      (d < length offsets) × (finish ≤ List.getD offsets d 0) × (List.getD offsets d 0 < 2 ^ 31)) → ok ≡ true)
+    × (ok ≡ true → (length after ≡ length before + 8 * length labels)
+      × ((i d : Nat) → get_elem? labels i ≡ some d →
+      (d < length offsets) × (finish ≤ List.getD offsets d 0) × (List.getD offsets d 0 < 2 ^ 31))
+      × ((rows : List Nat) × (after ≡ before ++ rows) × ((List.length (as_bytes rows) ≡ 8 * length labels)
+    × ((i d : Nat) → get_elem? labels i ≡ some d →
+        let off = Bits.ofNat 32 (List.getD offsets d 0 + 2 ^ 32 - (length before + 8 * i + 5)) in
+        (tail : List Byte) → ((rest : List Byte) ×
+           (List.drop (8 * i) (as_bytes rows ++ tail) ≡
+             (0xE9 # 8 ∷ Bits.toBytes off) ++ (as_bytes [ 0x90, 0x90, 0x90 ] ++ rest)))))))
+
+
+-- The frozen syntax has no br_table constructor. Its indexed branch
+-- is the ordinary br at the original fuel after popping the selector.
+-- The executable table includes the default at index length(arms).
+abbrev pub SimulatesBrTableChunkOnX86Model :
+    List Nat → Nat → List Nat → State → State → Bool → Type 0
+SimulatesBrTableChunkOnX86Model arms fallback chunk old new ok =
+    ((i fuel : Nat) (m : WasmModule) (s : Store) (f : Frame) (rest : InstrSeq) →
+      let n = length arms in
+      let finish = length old.code + 32 + 8 * n in
+      let picked = List.getD (arms ++ [ fallback ]) (cond (i <ᵇ n) i n) 0 in
+      let chosen : Nat = elim (List.get? arms i) [ none ↦ fallback | some d ↦ d ] in
+      let actual : (Bool × Nat × StepResult) =
+        (ok, picked, step m fuel s f (InstrSeq.scons (Instr.br picked) rest)) in
+      finish < 2 ^ 31 →
+      ((j d : Nat) → get_elem? (arms ++ [ fallback ]) j ≡ some d →
+        (d < length old.offsets) × (finish ≤ List.getD old.offsets d 0) × (List.getD old.offsets d 0 < 2 ^ 31)) →
+      actual ≡ (true, chosen, step m fuel s f (InstrSeq.scons (Instr.br chosen) rest)))
+    × ((i fuel : Nat) (m : WasmModule) (s : Store) (f : Frame) (rest : InstrSeq) → ok ≡ true →
+      let n = length arms in
+      let finish = length old.code + 32 + 8 * n in
+      let picked = List.getD (arms ++ [ fallback ]) (cond (i <ᵇ n) i n) 0 in
+      let chosen : Nat = elim (List.get? arms i) [ none ↦ fallback | some d ↦ d ] in
+      let dest = List.getD old.offsets picked 0 in
+      let actual : (State × Nat × Bool × Bool × Bool × Nat × StepResult) =
+        (new, length new.code, picked <ᵇ length old.offsets, finish ≤ᵇ dest, dest <ᵇ 2 ^ 31, picked,
+          step m fuel s f (InstrSeq.scons (Instr.br picked) rest)) in
+      actual ≡ (record old { code = old.code ++ chunk; sp = old.sp - 1 }, finish, true, true, true, chosen,
+        step m fuel s f (InstrSeq.scons (Instr.br chosen) rest)))
+    × ((sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) →
+      let input = toNat (Bits.zext 32 (get entry.regs.gpr Gpr.rcx)) in
+      let chosen = List.getD arms input fallback in
+      let dest = List.getD old.offsets chosen 0 in
+      let image = before ++ (as_bytes chunk ++ after) in
+      ok ≡ true → List.length before ≡ length old.code → dest < List.length (before ++ (as_bytes chunk ++ after)) →
+      SimulatesChunkOnModel sb image
+        (λ st. (st ≡ entry) × (st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + List.length before)))
+        (Bits.ofNat 64 (sb.code_base + dest)) (λ final.
+          (final.mem ≡ entry.mem) × IsUserState64 final.regs
+          × (final.regs.rip ≡ Bits.ofNat 64 (sb.code_base + dest))
+          × ((r : Gpr) → r ≢ Gpr.rax → r ≢ Gpr.rdx →
+             get final.regs.gpr r ≡ get entry.regs.gpr r)
+          × MatchesSpecBrTableSelect input arms fallback chosen))

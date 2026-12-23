@@ -1,0 +1,87 @@
+-- The common tick is linked independently of the payload. Every byte
+-- in the remainder of the emitted image belongs to the modeled body.
+from RattleGenerated.Prelude use ThisTarget
+mod GlobalPages {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.verified_wasm_core.crate.proofs.ConstMov {𝓁} use push_bytes
+from Rattle.verified_wasm_core.crate.proofs.GlobalRun {𝓁} use global_get, global_set
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use le32_bytes
+from Rattle.verified_wasm_core.crate.proofs.PageCode {𝓁} use get_code, set_code, grow_code, size_code
+from Rattle.verified_wasm_core.crate.proofs.PageSize {𝓁} use size
+from Rattle.verified_wasm_core.crate.proofs.PageGrow {𝓁} use grow
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.X86JitSpec use fetch_decode_at_rip
+use X86.Base.Bits
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Init use List, Nat, [], refl, true, ◌++◌, ◌∷◌, ◌≡◌
+from std.List use append_assoc, map-append
+from std.Path use ap, ◌∙◌
+
+abbrev head : List Nat
+head = [ 0x48, 0x8B, 0x93, 56, 0, 0, 0, 0x48, 0x8B, 0x82 ]
+
+abbrev update : List Nat
+update = [ 0x48, 0x81, 0xEE, 8, 0, 0, 0, 0x48, 0x8B, 0x86, 0, 0, 0, 0,
+            0x48, 0x8B, 0x93, 56, 0, 0, 0, 0x48, 0x89, 0x82 ]
+
+get_bytes : (paid : List Nat) (i : Nat) →
+    (((paid ++ head) ++ le32_bytes (8 * i)) ++ push_bytes) ≡ paid ++ get_code i
+get_bytes paid i =
+    let d = le32_bytes (8 * i) in
+    rw (append_assoc (paid ++ head) d push_bytes, append_assoc paid head (d ++ push_bytes)) refl
+
+pub jit_sfi-lower_global_or_mem_op-returns-in-Get :
+    needs.jit_sfi-lower_global_or_mem_op-returns-in-Get-goal
+jit_sfi-lower_global_or_mem_op-returns-in-Get it =
+    let i = it.in-Get.field-0 in
+    let paid = it.borrow-emit_fuel_tick.new in
+    let short : (i <ᵇ 268435456) ≡ true = grind_qf only it.if-index-ge268435456.is in
+    let exact : it.borrow-append_scratch_push.new ≡ paid ++ get_code i =
+      rw (it.append_scratch_push.ensures.value, it.extend_from_bytes-in-Get.ensures.value,
+          it.to_le_bytes.ensures.value, it.d.is, it.extend_from_bytes.ensures.value) (get_bytes paid i) in
+    let eq = ap as_bytes exact ∙ map-append (Bits.ofNat 8) paid (get_code i) in
+    rw (it.in-Get.is, it.end-st, short)
+      (refl, λ _. (paid, as_bytes (get_code i), it.emit_fuel_tick.ensures.value,
+        (λ j. (eq j, λ cpu sb r. fetch_decode_at_rip cpu sb (eq j) r)),
+        global_get i it.if-index-ge268435456.is))
+
+pub jit_sfi-lower_global_or_mem_op-returns-in-Set :
+    needs.jit_sfi-lower_global_or_mem_op-returns-in-Set-goal
+jit_sfi-lower_global_or_mem_op-returns-in-Set it =
+    let i = it.in-Set.field-0 in
+    let paid = it.borrow-emit_fuel_tick-in-Set.new in
+    let short : (i <ᵇ 268435456) ≡ true = grind_qf only it.if-index-ge268435456-in-Set.is in
+    let exact : it.borrow-extend_from_bytes-in-Set-2.new ≡ paid ++ set_code i =
+      rw (it.extend_from_bytes-in-Set-2.ensures.value, it.to_le_bytes-in-Set.ensures.value,
+          it.d.is, it.extend_from_bytes-in-Set.ensures.value) (append_assoc paid update (le32_bytes (8 * i))) in
+    let eq = ap as_bytes exact ∙ map-append (Bits.ofNat 8) paid (set_code i) in
+    rw (it.in-Set.is, it.end-st, short)
+      (refl, λ _. (paid, as_bytes (set_code i), it.emit_fuel_tick-in-Set.ensures.value,
+        (λ j. (eq j, λ cpu sb r. fetch_decode_at_rip cpu sb (eq j) r)),
+        global_set i it.if-index-ge268435456-in-Set.is))
+
+pub jit_sfi-lower_global_or_mem_op-returns-in-Size :
+    needs.jit_sfi-lower_global_or_mem_op-returns-in-Size-goal
+jit_sfi-lower_global_or_mem_op-returns-in-Size it =
+    let paid = it.borrow-emit_fuel_tick-in-Size.new in
+    let pre : List Nat = [ 0x48, 0x8B, 0x83, 8, 0, 0, 0, 0x48, 0xC1, 0xE8, 16 ] in
+    let exact : it.borrow-append_scratch_push-in-Size.new ≡ paid ++ size_code =
+      rw (it.append_scratch_push-in-Size.ensures.value, it.extend_from_bytes-in-Size.ensures.value)
+        (append_assoc paid pre push_bytes) in
+    let eq = ap as_bytes exact ∙ map-append (Bits.ofNat 8) paid size_code in
+    rw (it.in-Size.is, it.end-st)
+      (refl, λ _. (paid, as_bytes size_code, it.emit_fuel_tick-in-Size.ensures.value,
+        (λ j. (eq j, λ cpu sb r. fetch_decode_at_rip cpu sb (eq j) r)), size))
+
+pub jit_sfi-lower_global_or_mem_op-returns-in-Grow :
+    needs.jit_sfi-lower_global_or_mem_op-returns-in-Grow-goal
+jit_sfi-lower_global_or_mem_op-returns-in-Grow it =
+    let paid = it.borrow-emit_fuel_tick-in-Grow.new in
+    let exact : it.borrow-extend_from_bytes-in-Grow.new ≡ paid ++ grow_code =
+      it.extend_from_bytes-in-Grow.ensures.value in
+    let eq = ap as_bytes exact ∙ map-append (Bits.ofNat 8) paid grow_code in
+    rw (it.in-Grow.is, it.end-st)
+      (refl, λ _. (paid, as_bytes grow_code, it.emit_fuel_tick-in-Grow.ensures.value,
+        (λ j. (eq j, λ cpu sb r. fetch_decode_at_rip cpu sb (eq j) r)), grow))

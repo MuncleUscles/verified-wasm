@@ -1,0 +1,81 @@
+-- Excess arguments live below the first 4096 bytes covered by the guard.
+-- Execute the additional SUB strictly on the guard's success edge.
+from RattleGenerated.Prelude use ThisTarget
+mod DirectWidth {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.DepthMachine use decode_sub, move_base, shifting, sub
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemSteps use step
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use drop_prefix, le32_bytes, le32_is_toBytes
+from Rattle.verified_wasm_core.crate.proofs.SysVStep use Post, at_offset, pc
+from Rattle.verified_wasm_core.specs.CallDepth use SimulatesCallDepthGuardOnX86Model
+from Rattle.verified_wasm_core.specs.DirectUse use ArgumentWindow
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches
+from Rattle.verified_wasm_core.types use jit_divrem-TrapReloc as Patch
+from VerifiedWasmJitProofs.LoweringProofs use prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Syntax use U32
+from VerifiedWasmSpec.X86JitSpec use AllAccessesContained, IsUserState64, ModelWp, SandboxRegions, X86MachineState
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get, set
+from X86.Init use List, Nat, [], refl, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+abbrev pub extra : Nat → List Nat
+extra n = [ 0x48, 0x81, 0xEE ] ++ le32_bytes n
+
+width : (w : U32) → List.length (shifting w) ≡ 7
+unfolding Bits.toBytes
+width _ = refl
+
+immediate : (n : Nat) → n ≤ 32768 → toNat (Bits.sext 64 (n # 32)) ≡ n
+unfolding Bits.sext BitVec.signExtend BitVec.ofInt BitVec.toInt BitVec.ofNat BitVec.toNat
+immediate n bound = grind_qf only bound
+
+run : (n : Nat) → n ≤ 32768 →
+    (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) (base : Nat) →
+    toNat (get entry.regs.gpr Gpr.rsi) ≡ base + n →
+    Reaches sb (before ++ (shifting (n # 32) ++ after)) (List.length before) (List.length before + 7) entry
+      (λ final. IsUserState64 final.regs × (final.mem ≡ entry.mem)
+        × (final.regs.gpr ≡ set entry.regs.gpr Gpr.rsi (Bits.ofNat 64 base)))
+unfolding ModelWp
+run n bound sb before after entry base ptr =
+    let w = n # 32 in
+    let ip = List.length before in
+    let image = before ++ (shifting w ++ after) in
+    let moved = set entry.regs.gpr Gpr.rsi (Bits.ofNat 64 base) in
+    let post : Post = λ final acc. AllAccessesContained sb acc ×
+      (IsUserState64 final.regs × (final.mem ≡ entry.mem) × (final.regs.gpr ≡ moved)) in
+    let room : ip + 7 ≤ List.length image =
+      omega only (length_append before (shifting w ++ after), length_append (shifting w) after, width w) in
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip).
+      let value : toNat (get st.regs.gpr Gpr.rsi) ≡ base + toNat (Bits.sext 64 w) =
+        rw (same, immediate n bound) ptr in
+      let done : pc sb (ip + List.length (shifting w)) ≡ pc sb (ip + 7) = rw (width w) refl in
+      (1, step cpu sb image st.regs st.mem 0 ip (ip + 7) (shifting w) after (sub (Bits.sext 64 w))
+        post (omega only (valid.code_canonical, fits)) (decode_sub w) (omega only (width w))
+        (at_offset before (shifting w ++ after) ip 0 omega) omega room (omega only (room, width w)) rip
+        (move_base sb image cpu _ _ st.mem _ (Bits.sext 64 w) base value λ f df.
+          (done, (tt, (still_user st.regs _ _ f df usr, ap (λ s. s.mem) same,
+            ap (λ s. set s.regs.gpr Gpr.rsi (Bits.ofNat 64 base)) same)))))
+
+pub extra_window : (n : Nat) (old mid new : List Nat) (traps next : List Patch) →
+    4096 < n → n ≤ 32768 →
+    SimulatesCallDepthGuardOnX86Model 4096 (List.drop (List.length old) mid) traps next old mid →
+    new ≡ mid ++ extra (n - 4096) → ArgumentWindow n old new traps next
+extra_window n old mid new traps next wide bound guard out =
+    let k = n - 4096 in
+    let encoded : as_bytes (extra k) ≡ shifting (k # 32) =
+      ap (λ tail. as_bytes [ 0x48, 0x81, 0xEE ] ++ tail) (le32_is_toBytes k) in
+    let suffix = ap (List.drop (List.length mid)) out ∙ drop_prefix mid (extra k) in
+    let actual : as_bytes (List.drop (List.length mid) new) ≡ shifting (k # 32) =
+      ap as_bytes suffix ∙ encoded in
+    ((λ small. absurd (omega only (wide, small))), λ heavy.
+      (mid, guard, (rw out refl, rw actual (run k (omega only bound)))))

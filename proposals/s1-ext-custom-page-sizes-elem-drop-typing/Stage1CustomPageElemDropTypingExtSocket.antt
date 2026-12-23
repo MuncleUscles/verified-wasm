@@ -1,0 +1,88 @@
+from X86.Init use Bool, List, Nat, [], false, none, refl,
+    some, true, if◌then◌else◌, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, poly_stack, pop_list, pop_one,
+    push_list, step_sig
+
+-- Stage-1 custom-page-sizes elem.drop typing: on a memory
+-- whose page size is 1 or 65536 bytes, elem.drop is well
+-- typed exactly when the segment index resolves in
+-- declaration order; it consumes and produces no stack
+-- operands, so frozen step_sig [] [] accepts every stack,
+-- including polymorphic. Unknown index or page size other
+-- than 1/65536 rejects for every stack. Carried typing
+-- fixes elem.drop beside several memories and custom-page
+-- scalar/bulk/atomic accesses; none types elem.drop index
+-- resolution gated by custom page size.
+
+pub cps_elem_drop_ty_page_ok : Nat → Bool
+cps_elem_drop_ty_page_ok ps = (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+    || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+
+pub cps_elem_drop_ty_of : Nat → List Nat → Nat → StackState → Bool
+cps_elem_drop_ty_of ps seg_lens idx st =
+    if cps_elem_drop_ty_page_ok ps
+    then elim (List.get? seg_lens idx) [
+      | none ↦ false
+      | some _ ↦ elim (step_sig [] [] st) [
+          | none ↦ false
+          | some _ ↦ true
+        ]
+    ]
+    else false
+
+pub record Stage1CustomPageElemDropTypingExtSocket : Type 0 where
+  pub drop_typing : Nat → List Nat → Nat → StackState
+    → Bool
+  pub exact_drop_typing : (ps : Nat) →
+      (seg_lens : List Nat) → (idx : Nat) →
+      (st : StackState) →
+      drop_typing ps seg_lens idx st ≡
+        (if cps_elem_drop_ty_page_ok ps
+         then elim (List.get? seg_lens idx) [
+           | none ↦ false
+           | some _ ↦ elim (step_sig [] [] st) [
+               | none ↦ false
+               | some _ ↦ true
+             ]
+         ]
+         else false)
+
+pub socket_witness : Stage1CustomPageElemDropTypingExtSocket
+unfolding cps_elem_drop_ty_of
+socket_witness = record {
+  drop_typing = cps_elem_drop_ty_of;
+  exact_drop_typing = λ ps seg_lens idx st. refl
+}
+
+pub cps_elem_drop_ty_second_one_byte :
+    cps_elem_drop_ty_of 1 [ 4, 2 ] 1 empty_stack ≡ true
+unfolding cps_elem_drop_ty_of cps_elem_drop_ty_page_ok step_sig pop_list pop_one
+  push_list
+cps_elem_drop_ty_second_one_byte = refl
+
+pub cps_elem_drop_ty_first_core_page_extra_stack :
+    cps_elem_drop_ty_of 65536 [ 4 ] 0
+      (push_list [ ValType.f64 ] empty_stack) ≡ true
+unfolding cps_elem_drop_ty_of cps_elem_drop_ty_page_ok step_sig pop_list pop_one
+  push_list
+cps_elem_drop_ty_first_core_page_extra_stack = refl
+
+pub cps_elem_drop_ty_poly_accepted :
+    cps_elem_drop_ty_of 1 [ 4, 2, 3 ] 2 poly_stack ≡ true
+unfolding cps_elem_drop_ty_of cps_elem_drop_ty_page_ok step_sig pop_list pop_one
+  push_list poly_stack
+cps_elem_drop_ty_poly_accepted = refl
+
+pub cps_elem_drop_ty_unknown_rejected : (st : StackState) →
+    cps_elem_drop_ty_of 1 [] 0 st ≡ false
+unfolding cps_elem_drop_ty_of cps_elem_drop_ty_page_ok
+cps_elem_drop_ty_unknown_rejected st = refl
+
+pub cps_elem_drop_ty_bad_page_size_rejected : (st : StackState) →
+    cps_elem_drop_ty_of 4096 [ 4, 2 ] 1 st ≡ false
+unfolding cps_elem_drop_ty_of cps_elem_drop_ty_page_ok
+cps_elem_drop_ty_bad_page_size_rejected st = refl

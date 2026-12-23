@@ -1,0 +1,254 @@
+-- Multi-memory atomic load/store: i32.atomic.load and
+-- i32.atomic.store naming memory index idx among several
+-- declared memories. The carried multi-memory sockets state
+-- validation, typing, grow, fill and cross-memory copy, and
+-- the carried atomic sockets name only the default memory;
+-- this socket states the indexed atomic cell judgment. The
+-- access succeeds exactly when idx names a declared slot,
+-- that slot is shared, its limits are valid at the
+-- 65536-page bound, the effective address addr + offset is
+-- naturally aligned for the 4-byte cell, and the whole cell
+-- lies inside the slot's current byte size (pages * 65536):
+-- the load then returns the cell's old i32 value and the
+-- store leaves the cell holding the new i32 value, whatever
+-- it held before. An unaligned, out-of-bounds, undeclared
+-- or unshared access traps and returns none. A different
+-- memory slot is never touched: its cell at the same address
+-- reads exactly as before, whether the atomic store on idx
+-- succeeded or trapped; naming idx itself reads the stored
+-- value. Cell values are unsigned i32 magnitudes.
+from X86.Init use Bool, Nat, Option, addNat, eqNat, false,
+    modNat, mulNat, none, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌+◌, ◌*◌, ◌%◌, ◌≡◌, ◌==◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Path use ◌∙◌
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+
+pub mmat_cond : MemType → Nat → Nat → Bool → Nat → Nat → Nat → Bool
+mmat_cond mt count idx shared pages addr offset =
+    limits_valid 65536 mt.limits
+    && ((idx + 1) ≤ᵇ count) && shared
+    && (((addr + offset) % 4) == 0)
+    && ((addr + offset + 4) ≤ᵇ (pages * 65536))
+
+pub mmat_load_of : MemType → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Option Nat
+mmat_load_of mt count idx shared pages addr offset old_cell =
+    if mmat_cond mt count idx shared pages addr offset
+        && (old_cell ≤ᵇ 4294967295)
+    then some old_cell else none
+
+pub mmat_store_of : MemType → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Option Nat
+mmat_store_of mt count idx shared pages addr offset new_val =
+    if mmat_cond mt count idx shared pages addr offset
+        && (new_val ≤ᵇ 4294967295)
+    then some new_val else none
+
+pub mmat_other_of : MemType → Nat → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Nat → Option Nat
+mmat_other_of mt count idx other shared pages other_pages addr
+    offset new_val other_val =
+    if idx == other
+    then mmat_store_of mt count idx shared pages addr offset
+           new_val
+    else if limits_valid 65536 mt.limits
+            && ((other + 1) ≤ᵇ count) && shared
+            && (((addr + offset) % 4) == 0)
+            && ((addr + offset + 4) ≤ᵇ (other_pages * 65536))
+         then some other_val else none
+
+pub record Stage2MultiMemoryAtomicLoadStoreExtSocket : Type 0 where
+  pub atomic_load : MemType → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Option Nat
+  pub atomic_store : MemType → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Option Nat
+  pub atomic_other : MemType → Nat → Nat → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Nat → Option Nat
+  pub exact_load : (mt : MemType) → (count idx : Nat) → (shared : Bool) → (pages addr offset old_cell : Nat) →
+    atomic_load mt count idx shared pages addr offset old_cell ≡
+      (if (limits_valid 65536 mt.limits
+           && ((idx + 1) ≤ᵇ count) && shared
+           && (((addr + offset) % 4) == 0)
+           && ((addr + offset + 4) ≤ᵇ (pages * 65536)))
+          && (old_cell ≤ᵇ 4294967295)
+       then some old_cell else none)
+  pub exact_store : (mt : MemType) → (count idx : Nat) → (shared : Bool) → (pages addr offset new_val : Nat) →
+    atomic_store mt count idx shared pages addr offset
+        new_val ≡
+      (if (limits_valid 65536 mt.limits
+           && ((idx + 1) ≤ᵇ count) && shared
+           && (((addr + offset) % 4) == 0)
+           && ((addr + offset + 4) ≤ᵇ (pages * 65536)))
+          && (new_val ≤ᵇ 4294967295)
+       then some new_val else none)
+  pub exact_other : (mt : MemType) → (count idx other : Nat) → (shared : Bool) → (pages other_pages addr offset new_val other_val : Nat) →
+    atomic_other mt count idx other shared pages other_pages
+        addr offset new_val other_val ≡
+      (if idx == other
+       then (if (limits_valid 65536 mt.limits
+           && ((idx + 1) ≤ᵇ count) && shared
+           && (((addr + offset) % 4) == 0)
+           && ((addr + offset + 4) ≤ᵇ (pages * 65536)))
+          && (new_val ≤ᵇ 4294967295)
+       then some new_val else none)
+       else if limits_valid 65536 mt.limits
+               && ((other + 1) ≤ᵇ count) && shared
+               && (((addr + offset) % 4) == 0)
+               && ((addr + offset + 4)
+                   ≤ᵇ (other_pages * 65536))
+            then some other_val else none)
+
+pub socket_witness : Stage2MultiMemoryAtomicLoadStoreExtSocket
+unfolding mmat_load_of mmat_store_of mmat_other_of mmat_cond
+socket_witness = record {
+  atomic_load = mmat_load_of;
+  atomic_store = mmat_store_of;
+  atomic_other = mmat_other_of;
+  exact_load = λ mt count idx shared pages addr offset
+    old_cell. refl;
+  exact_store = λ mt count idx shared pages addr offset
+    new_val. refl;
+  exact_other = λ mt count idx other shared pages other_pages
+    addr offset new_val other_val. refl
+}
+
+pub mmat_mt : MemType
+mmat_mt = record { limits = record { min = 1; max = some 2 } }
+
+-- The store overwrites the cell whatever it held before, at
+-- every old value, in the second of two shared slots.
+pub mmat_store_overwrites_any_old :
+    (s : Stage2MultiMemoryAtomicLoadStoreExtSocket)
+    (old_cell : Nat) →
+    s.atomic_store mmat_mt 2 1 true 1 0 0 41
+      ≡ some 41
+unfolding mmat_mt limits_valid
+mmat_store_overwrites_any_old s old_cell =
+    s.exact_store mmat_mt 2 1 true 1 0 0 41 ∙ refl
+
+-- The other slot's cell reads exactly as before the atomic
+-- store, at every value it might hold.
+pub mmat_other_slot_unchanged :
+    (s : Stage2MultiMemoryAtomicLoadStoreExtSocket)
+    (other_val : Nat) →
+    s.atomic_other mmat_mt 2 1 0 true 1 1 0 0 41 other_val
+      ≡ some other_val
+unfolding mmat_mt limits_valid
+mmat_other_slot_unchanged s other_val =
+    s.exact_other mmat_mt 2 1 0 true 1 1 0 0 41 other_val
+      ∙ refl
+
+-- Even when the store traps out of bounds on the selected
+-- slot, the other, larger slot keeps its cell readable.
+pub mmat_other_slot_kept_on_trap :
+    (s : Stage2MultiMemoryAtomicLoadStoreExtSocket)
+    (other_val : Nat) →
+    s.atomic_other mmat_mt 2 1 0 true 1 2 65536 0 41
+        other_val
+      ≡ some other_val
+unfolding mmat_mt limits_valid
+mmat_other_slot_kept_on_trap s other_val =
+    s.exact_other mmat_mt 2 1 0 true 1 2 65536 0 41
+        other_val
+      ∙ refl
+
+-- An unshared slot traps both accesses at every cell value:
+-- atomic operations require a shared memory.
+pub mmat_unshared_traps :
+    (s : Stage2MultiMemoryAtomicLoadStoreExtSocket)
+    (old_cell new_val : Nat) →
+    (s.atomic_load mmat_mt 2 1 false 1 0 0 old_cell ≡ none)
+    × (s.atomic_store mmat_mt 2 1 false 1 0 0 new_val
+        ≡ none)
+unfolding mmat_mt limits_valid
+mmat_unshared_traps s old_cell new_val =
+    (s.exact_load mmat_mt 2 1 false 1 0 0 old_cell ∙ refl,
+     s.exact_store mmat_mt 2 1 false 1 0 0 new_val
+       ∙ refl)
+
+-- An undeclared index traps both accesses at every cell
+-- value, however many slots are declared.
+pub mmat_undeclared_traps :
+    (s : Stage2MultiMemoryAtomicLoadStoreExtSocket)
+    (old_cell new_val : Nat) →
+    (s.atomic_load mmat_mt 2 2 true 1 0 0 old_cell ≡ none)
+    × (s.atomic_store mmat_mt 2 2 true 1 0 0 new_val
+        ≡ none)
+    × (s.atomic_load mmat_mt 0 0 true 1 0 0 old_cell ≡ none)
+unfolding mmat_mt limits_valid
+mmat_undeclared_traps s old_cell new_val =
+    (s.exact_load mmat_mt 2 2 true 1 0 0 old_cell ∙ refl,
+     s.exact_store mmat_mt 2 2 true 1 0 0 new_val
+       ∙ refl,
+     s.exact_load mmat_mt 0 0 true 1 0 0 old_cell ∙ refl)
+
+-- A cell flush with the end of the selected slot loads its
+-- old value and stores the new one; the static offset can
+-- carry the effective address to that flush cell.
+pub mmat_flush_cell_accepted :
+    (s : Stage2MultiMemoryAtomicLoadStoreExtSocket) →
+    (s.atomic_load mmat_mt 2 1 true 1 65532 0 41 ≡ some 41)
+    × (s.atomic_store mmat_mt 2 1 true 1 65532 0 42
+        ≡ some 42)
+    × (s.atomic_load mmat_mt 2 1 true 1 65528 4 41
+        ≡ some 41)
+unfolding mmat_mt limits_valid
+mmat_flush_cell_accepted s =
+    (s.exact_load mmat_mt 2 1 true 1 65532 0 41 ∙ refl,
+     s.exact_store mmat_mt 2 1 true 1 65532 0 42 ∙ refl,
+     s.exact_load mmat_mt 2 1 true 1 65528 4 41 ∙ refl)
+
+-- One cell past the end, an offset pushing the cell past
+-- the end, and an unaligned effective address all trap.
+pub mmat_bounds_and_alignment_trap :
+    (s : Stage2MultiMemoryAtomicLoadStoreExtSocket) →
+    (s.atomic_load mmat_mt 2 1 true 1 65536 0 41 ≡ none)
+    × (s.atomic_store mmat_mt 2 1 true 1 65536 0 42
+        ≡ none)
+    × (s.atomic_load mmat_mt 2 1 true 1 65532 4 41 ≡ none)
+    × (s.atomic_load mmat_mt 2 1 true 1 2 0 41 ≡ none)
+    × (s.atomic_store mmat_mt 2 1 true 1 0 2 42 ≡ none)
+unfolding mmat_mt limits_valid
+mmat_bounds_and_alignment_trap s =
+    (s.exact_load mmat_mt 2 1 true 1 65536 0 41 ∙ refl,
+     s.exact_store mmat_mt 2 1 true 1 65536 0 42 ∙ refl,
+     s.exact_load mmat_mt 2 1 true 1 65532 4 41 ∙ refl,
+     s.exact_load mmat_mt 2 1 true 1 2 0 41 ∙ refl,
+     s.exact_store mmat_mt 2 1 true 1 0 2 42 ∙ refl)
+
+-- Naming the selected slot itself in the frame judgment
+-- reads the stored value; the largest i32 magnitude is a
+-- legal cell value and one past it is not.
+pub mmat_same_slot_and_cell_bound :
+    (s : Stage2MultiMemoryAtomicLoadStoreExtSocket) →
+    (s.atomic_other mmat_mt 2 1 1 true 1 1 0 0 41 99
+        ≡ some 41)
+    × (s.atomic_load mmat_mt 2 1 true 1 0 0 4294967295
+        ≡ some 4294967295)
+    × (s.atomic_load mmat_mt 2 1 true 1 0 0 4294967296
+        ≡ none)
+    × (s.atomic_store mmat_mt 2 1 true 1 0 0 4294967296
+        ≡ none)
+unfolding mmat_mt limits_valid
+mmat_same_slot_and_cell_bound s =
+    (s.exact_other mmat_mt 2 1 1 true 1 1 0 0 41 99 ∙ refl,
+     s.exact_load mmat_mt 2 1 true 1 0 0 4294967295 ∙ refl,
+     s.exact_load mmat_mt 2 1 true 1 0 0 4294967296 ∙ refl,
+     s.exact_store mmat_mt 2 1 true 1 0 0 4294967296
+       ∙ refl)
+
+-- Invalid limits trap even an otherwise well-formed access
+-- on a declared shared slot.
+pub mmat_invalid_limits_trap :
+    (s : Stage2MultiMemoryAtomicLoadStoreExtSocket)
+    (old_cell new_val : Nat) →
+    (s.atomic_load
+        (record { limits = record { min = 5; max = some 4 } })
+        2 1 true 5 0 0 old_cell ≡ none)
+    × (s.atomic_store
+        (record { limits = record { min = 5; max = some 4 } })
+        2 1 true 5 0 0 new_val ≡ none)
+unfolding limits_valid
+mmat_invalid_limits_trap s old_cell new_val =
+    (s.exact_load
+        (record { limits = record { min = 5; max = some 4 } })
+        2 1 true 5 0 0 old_cell ∙ refl,
+     s.exact_store
+        (record { limits = record { min = 5; max = some 4 } })
+        2 1 true 5 0 0 new_val ∙ refl)

@@ -1,0 +1,179 @@
+-- Fetch and execute all eight bytes of the run prefix. The load uses
+-- the popped scratch slot. The subtraction is 32-bit modular arithmetic.
+from RattleGenerated.Prelude use ThisTarget
+mod SelectorStart {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.CtrlLoad use load_low_slot
+from Rattle.verified_wasm_core.crate.proofs.DirectTrap {𝓁} use run_to
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemProgram use Frame, Here, Runs, one, regs_at
+from Rattle.verified_wasm_core.crate.proofs.IndexMachine use narrow
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use le32_bytes, le32_is_toBytes
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use right_zero, steps
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use frame, other, same, settle
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches
+from Rattle.verified_wasm_core.specs.TypedDispatch use SelectorStart
+from RattleX86Words.Proofs.Bits use msb-eq-leb
+from RattleX86Words.Proofs.Signed use toNat-sext
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt, toNat-sub, toNat-zext
+from VerifiedWasmJitProofs.X86EncoderProofs use DecodesBoth, as_bytes, disp32_addr, vendor_pair_decode
+from VerifiedWasmSpec.Syntax use U32
+from VerifiedWasmSpec.X86JitSpec use
+    IsUserState64, MemoryAccess, ModelWp, ProgWp, SandboxRegions, ValidSandbox, X86MachineState
+from X86.Arith.Scalar use resultFlags, subFlags
+from X86.Base.Address use Contents, Contents-read
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Size use Size
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use List, Nat, [], subBits, refl, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌, ◌-◌ as sub_bits
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Address use ofBytes_toBytes, zext_self
+from X86.Proofs.Encode.Feed use Parser-feed, bits, length_append
+use X86.Proofs.Unfold
+from X86.State.Control use Flags
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.General use AluOp, Arithmetic, FlagEffect, Move
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Ndd, Reg, RegMemImm, RmwOperands, TwoOperands
+from native.List use drop_left, length, length-append
+from std.List use append_assoc
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, ◌∙◌
+
+abbrev load : Instr
+load = Instr.move (Move.mov Size.b32
+    (TwoOperands.reg (Reg.low Gpr.rcx) (RegMemImm.mem (disp32_addr Gpr.rsi Seg.ds (0 # 64)))))
+
+abbrev minus : U32 → Instr
+minus w = Instr.arithmetic (Arithmetic.alu AluOp.sub Size.b32
+    (Ndd.inPlace (RmwOperands.reg (Reg.low Gpr.rcx) (RegMemImm.imm w))) FlagEffect.set)
+
+abbrev reading : List Nat
+reading = [ 0x8B, 0x0E ]
+
+abbrev changing : Nat → List Nat
+changing n = 0x81 ∷ 0xE9 ∷ le32_bytes n
+
+abbrev body : Nat → List Nat
+body n = reading ++ changing n
+
+read_ok : DecodesBoth (as_bytes reading) load
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+read_ok = refl
+
+-- The decoder sign extends imm32 to 64 and immediately narrows to the
+-- operation width. The high bit of the table offset survives both steps.
+low_signed : (x : U32) → Bits.zext 32 (Bits.sext 64 x) ≡ x
+low_signed x =
+    BitVec.ext _ _ (rw (toNat-zext, toNat-sext 64 x omega, msb-eq-leb)
+       (grind_qf only (BitVec.toNat_lt x)))
+
+decode : (v : U32) → DecodesBoth (0x81 # 8 ∷ 0xE9 # 8 ∷ Bits.toBytes v) (minus v)
+unfolding Bits.toBytes vendor_pair_decode Unfold.all Parser-feed bits
+decode v =
+    let field = Bits.ofBytes 32 (Bits.toBytes v) in
+    subst (λ word. DecodesBoth (0x81 # 8 ∷ 0xE9 # 8 ∷ Bits.toBytes v) (minus word))
+      (low_signed field ∙ ofBytes_toBytes 32 refl 32 v ∙ zext_self 32 v) refl
+
+subtract_ok : (n : Nat) → DecodesBoth (as_bytes (changing n)) (minus (n # 32))
+subtract_ok n =
+    let bytes = ap (λ bs. 0x81 # 8 ∷ 0xE9 # 8 ∷ bs) (le32_is_toBytes n) in
+    rw bytes (decode (n # 32))
+
+subtract : (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (start r : Regs) (m : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0) (v w : U32) →
+    Bits.zext 32 (get r.gpr Gpr.rcx) ≡ v →
+    ((f : Flags) → f.df ≡ r.flags.df →
+      Post (record r { gpr = set r.gpr Gpr.rcx (Bits.zext 64 (sub_bits v w)); flags = f }) m []) →
+    ProgWp sb code (dispatch (minus w) (record { cpu = cpu; start = start }) r) m Post
+unfolding ProgWp steps
+subtract sb code cpu start r m post v w input done = rw input (done _ refl)
+
+module _ (n : Nat) (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) where
+  abbrev image : List Byte
+  image = before ++ (as_bytes (body n) ++ after)
+
+  abbrev a : Nat
+  a = toNat (get entry.regs.gpr Gpr.rsi)
+
+  abbrev value : U32
+  value = Contents-read entry.mem 32 (List.range' a 4)
+
+  abbrev stop : Nat
+  stop = List.length before + 8
+
+  abbrev Good : X86MachineState → Type 0
+  Good final = IsUserState64 final.regs × (final.mem ≡ entry.mem)
+    × (toNat (Bits.zext 32 (get final.regs.gpr Gpr.rcx)) ≡ (toNat value + 2 ^ 32 - n) % 2 ^ 32)
+    × ((r : Gpr) → r ≢ Gpr.rcx → get final.regs.gpr r ≡ get entry.regs.gpr r)
+
+  room : List.length before + List.length (as_bytes (body n)) ≤ stop
+  room = omega
+
+  inside : stop ≤ List.length image
+  inside = omega only (length_append before (as_bytes (body n) ++ after), length_append (as_bytes (body n)) after)
+
+  module _ (cpu : CpuModel) (valid : ValidSandbox sb) (fits : List.length image ≤ sb.code_len)
+      (usr : IsUserState64 entry.regs) where
+    abbrev C : Frame
+    C = frame sb valid cpu before (as_bytes (body n)) after stop entry.regs usr Good fits room inside entry.mem
+
+    first : Here C 0 2 load
+    first = record { bytes = as_bytes reading; rest = as_bytes (changing n) ++ after;
+      sized = refl; filled = omega; fits = omega; found = refl; both = read_ok }
+
+    second : Here C 2 6 (minus (n # 32))
+    second = record { bytes = as_bytes (changing n); rest = after;
+      sized = refl; filled = omega; fits = omega; found = refl; both = subtract_ok n }
+
+    run : n < 2 ^ 32 → a % 8 ≡ 0 → sb.scratch_base ≤ a → a + 8 ≤ sb.scratch_base + sb.scratch_cap →
+        Runs C 2 (regs_at C 0 entry.regs.gpr entry.regs.flags)
+    unfolding ModelWp
+    run small aligned lo hi =
+        let g = entry.regs.gpr in
+        let word = Bits.zext 64 value in
+        let loaded = set g Gpr.rcx word in
+        let input = ap (Bits.zext 32) (same g Gpr.rcx word) ∙ narrow value in
+        let difference = sub_bits value (n # 32) in
+        let result = Bits.zext 64 difference in
+        let regs = set loaded Gpr.rcx result in
+        let exact = ap (Bits.zext 32) (same loaded Gpr.rcx result) ∙ narrow difference in
+        let offset : toNat (Bits.zext 32 (get regs Gpr.rcx)) ≡ (toNat value + 2 ^ 32 - n) % 2 ^ 32 =
+          rw (exact, toNat-sub value (n # 32), toNat-ofNat_of_lt 32 n small) refl in
+        one C 1 0 2 g entry.regs.flags load first
+          (load_low_slot sb _ cpu _ _ entry.mem _ valid (still_user entry.regs _ _ _ refl usr)
+            Gpr.rsi (0 # 64) a (ap toNat (right_zero (get g Gpr.rsi))) aligned lo hi Gpr.rcx
+            λ acc held. settle sb valid cpu before (as_bytes (body n)) after stop entry.regs usr Good fits room inside
+              entry.mem entry.mem 1 _ acc held
+              (one C 0 2 6 loaded entry.regs.flags _ second
+                (subtract sb image cpu _ _ entry.mem _ value (n # 32) input λ flags df.
+                  (refl, (tt, (still_user entry.regs _ regs flags df usr, refl, offset,
+                    λ r h. other loaded Gpr.rcx r result h ∙ other g Gpr.rcx r word h))))))
+
+  execute : n < 2 ^ 32 → a % 8 ≡ 0 → sb.scratch_base ≤ a → a + 8 ≤ sb.scratch_base + sb.scratch_cap →
+      Reaches sb image (List.length before) stop entry Good
+  execute small aligned lo hi =
+      run_to sb before (as_bytes (body n)) after entry stop 2 Good room inside
+        λ cpu valid fits usr. run cpu valid fits usr small aligned lo hi
+
+pub width : (n : Nat) (old mid : List Nat) → SelectorStart n old mid → length mid ≡ length old + 8
+width n old mid checked =
+    let exact : mid ≡ old ++ body n = ap (λ p. p.0) checked.0 in
+    ap length exact ∙ length-append old (body n)
+
+assembled : (n : Nat) (old new : List Nat) → new ≡ old ++ body n → SelectorStart n old new
+assembled n old new out = rw (out, drop_left old (body n)) (refl, execute n)
+
+pub x86_ops-normalize_selector-returns : needs.x86_ops-normalize_selector-returns-goal
+x86_ops-normalize_selector-returns it =
+    let n = it.args.base in
+    let old = it.args.code.old in
+    assembled n old it.args.code.new
+      (rw (it.extend_from_bytes-2.ensures.value, it.to_le_bytes.ensures.value, it.extend_from_bytes.ensures.value)
+        (append_assoc old [ 0x8B, 0x0E, 0x81, 0xE9 ] (le32_bytes n)))

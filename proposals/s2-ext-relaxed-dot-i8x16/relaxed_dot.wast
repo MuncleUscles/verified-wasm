@@ -1,30 +1,17 @@
 ;; i7x16 operand lanes kept inside -64..63, where every permitted
 ;; relaxed choice agrees with the exact signed dot product.
+;; The i32x4 form exists only as _add_s, so the plain dot lanes
+;; use a zero accumulator.
 (module
-  (func (export "d0") (result i32)
-    (i32x4.extract_lane 0
-      (i32x4.relaxed_dot_i8x16_i7x16_add_s
-        (v128.const i8x16 1 2 3 4 -1 0 0 0 10 -10 10 -10 63 -64 63 -64)
-        (v128.const i8x16 5 6 7 8 2 0 0 0 3 3 3 3 2 2 2 2)
-        (v128.const i32x4 0 0 0 0))))
-  (func (export "d1") (result i32)
-    (i32x4.extract_lane 1
-      (i32x4.relaxed_dot_i8x16_i7x16_add_s
-        (v128.const i8x16 1 2 3 4 -1 0 0 0 10 -10 10 -10 63 -64 63 -64)
-        (v128.const i8x16 5 6 7 8 2 0 0 0 3 3 3 3 2 2 2 2)
-        (v128.const i32x4 0 0 0 0))))
-  (func (export "d2") (result i32)
-    (i32x4.extract_lane 2
-      (i32x4.relaxed_dot_i8x16_i7x16_add_s
-        (v128.const i8x16 1 2 3 4 -1 0 0 0 10 -10 10 -10 63 -64 63 -64)
-        (v128.const i8x16 5 6 7 8 2 0 0 0 3 3 3 3 2 2 2 2)
-        (v128.const i32x4 0 0 0 0))))
-  (func (export "d3") (result i32)
-    (i32x4.extract_lane 3
-      (i32x4.relaxed_dot_i8x16_i7x16_add_s
-        (v128.const i8x16 1 2 3 4 -1 0 0 0 10 -10 10 -10 63 -64 63 -64)
-        (v128.const i8x16 5 6 7 8 2 0 0 0 3 3 3 3 2 2 2 2)
-        (v128.const i32x4 0 0 0 0))))
+  (func $d (result v128)
+    (i32x4.relaxed_dot_i8x16_i7x16_add_s
+      (v128.const i8x16 1 2 3 4 -1 0 0 0 10 -10 10 -10 63 -64 63 -64)
+      (v128.const i8x16 5 6 7 8 2 0 0 0 3 3 3 3 2 2 2 2)
+      (v128.const i32x4 0 0 0 0)))
+  (func (export "d0") (result i32) (i32x4.extract_lane 0 (call $d)))
+  (func (export "d1") (result i32) (i32x4.extract_lane 1 (call $d)))
+  (func (export "d2") (result i32) (i32x4.extract_lane 2 (call $d)))
+  (func (export "d3") (result i32) (i32x4.extract_lane 3 (call $d)))
   (func (export "a0") (result i32)
     (i32x4.extract_lane 0
       (i32x4.relaxed_dot_i8x16_i7x16_add_s

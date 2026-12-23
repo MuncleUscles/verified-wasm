@@ -1,0 +1,175 @@
+-- The typed row compiler splits a run without changing its order.
+-- The reserved fault number cannot equal a successful function index.
+from RattleGenerated.Prelude use ThisTarget
+mod TypedRows {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use empty
+from Rattle.verified_wasm_core.crate.proofs.StartSection {𝓁} use past
+from Rattle.verified_wasm_core.specs.Indirect use MatchesSpecCallIndirect
+from Rattle.verified_wasm_core.specs.TypedDispatch use TypedRows
+from Rattle.verified_wasm_core.types use
+    callframe-WasmFuncType as Signature, types-ValType as Value, types-TrapCode as Trap,
+    types-VerifiedFunc as Body, types-FuncTypeDef as Decl
+from RattleGenerated.Prelude use Option, Some, None, Err, Ok, Result as Actual
+from VerifiedWasmSpec.Syntax use InstrSeq, ValType, WasmModule
+from VerifiedWasmSpec.Semantics use Frame, Store
+from VerifiedWasmSpec.Validation use finish_frame
+from X86.Init use Bool, List, Nat, [], false, inl, inr, none, some, true, ◌++◌, ◌∷◌
+use X86.Std.List
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take, take-append-drop
+from std.Bool use cond
+from std.List use map, reverse, map-append, append_assoc, append-nil
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev view : Value → ValType
+view = elim [
+  | Value.I32 ↦ ValType.i32 | Value.I64 ↦ ValType.i64
+  | Value.F32 ↦ ValType.f32 | Value.F64 ↦ ValType.f64 | Value.V128 ↦ ValType.v128
+]
+
+abbrev matches : List Value → List Value → Bool
+matches xs ys = finish_frame (reverse (map view xs)) (record { poly = false; stack = map view ys })
+
+abbrev bad : Actual Nat Trap
+bad = Err Trap.IndirectCallFault
+
+abbrev by_type : Signature → Nat → Option Decl → Actual Nat Trap
+by_type sig i = elim [
+    | None ↦ bad
+    | Some ft ↦ cond (matches sig.params.now ft.params) (cond (matches sig.results.now ft.results) (Ok i) bad) bad
+]
+
+abbrev by_func : Signature → Nat → Option Body → Actual Nat Trap
+by_func sig i = elim [
+    | None ↦ bad
+    | Some body ↦ by_type sig i (get_elem? sig.types.now body.type_idx)
+]
+
+abbrev resolve : Signature → Option Nat → Actual Nat Trap
+resolve sig = elim [
+    | Some i ↦ by_func sig i (get_elem? sig.funcs.now i)
+    | None ↦ bad
+]
+
+abbrev label : Nat → Actual Nat Trap → Nat
+label fault = elim [ Ok i ↦ i | Err _ ↦ fault ]
+
+abbrev pub number : Signature → Nat → Option Nat → Nat
+number sig fault row = label fault (resolve sig row)
+
+abbrev decode : Nat → Nat → Actual Nat Trap
+decode fault k = cond (eqb k fault) bad (Ok k)
+
+abbrev Exact : Nat → Actual Nat Trap → Type 0
+Exact fault result = decode fault (label fault result) ≡ result
+
+fault_exact : (n : Nat) → Exact n bad
+fault_exact n =
+    let same : eqb n n ≡ true = grind_qf only in
+    rw same refl
+
+accepted : (n i : Nat) → i < n → Exact n (Ok i)
+accepted n i below =
+    let less : eqb i n ≡ false = grind_qf only below in
+    rw less refl
+
+guard : (n : Nat) (b : Bool) (x : Actual Nat Trap) → Exact n x → Exact n (cond b x bad)
+guard n true x good = good
+guard n false x good = fault_exact n
+
+signature : (sig : Signature) (i : Nat) (ft : Option Decl) → i < length sig.funcs.now →
+    Exact (length sig.funcs.now) (by_type sig i ft)
+signature sig i None below = fault_exact (length sig.funcs.now)
+signature sig i (Some ft) below =
+    let n = length sig.funcs.now in
+    let params = matches sig.params.now ft.params in
+    let results = matches sig.results.now ft.results in
+    guard n params (cond results (Ok i) bad) (guard n results (Ok i) (accepted n i below))
+
+found : {A : Type 0} (xs : List A) (i : Nat) (x : A) → get_elem? xs i ≡ some x → i < length xs
+found [] i x h = absurd (cc only h)
+found (y ∷ ys) zero x h = omega
+found (y ∷ ys) (suc i) x h = omega only (found ys i x h)
+
+function : (sig : Signature) (i : Nat) (body : Option Body) → get_elem? sig.funcs.now i ≡ body →
+    Exact (length sig.funcs.now) (by_func sig i body)
+function sig i None read = fault_exact (length sig.funcs.now)
+function sig i (Some body) read =
+    signature sig i (get_elem? sig.types.now body.type_idx) (found sig.funcs.now i body read)
+
+slot : (sig : Signature) (r : Option Nat) → Exact (length sig.funcs.now) (resolve sig r)
+slot sig None = fault_exact (length sig.funcs.now)
+slot sig (Some i) = function sig i (get_elem? sig.funcs.now i) refl
+
+inside : (refs : List (Option Nat)) (sig : Signature) (i : Nat) → i < length refs →
+    MatchesSpecCallIndirect refs i sig
+        (decode (length sig.funcs.now)
+          (List.getD (map (number sig (length sig.funcs.now)) refs) i (length sig.funcs.now + 1)))
+inside [] sig i h = absurd (omega only h)
+inside (r ∷ rs) sig zero h = λ m s f fuel idx rest.
+    let same = slot sig r in
+    rw same refl
+inside (r ∷ rs) sig (suc i) h = inside rs sig i (omega only h)
+
+pub recovered : (refs : List (Option Nat)) (sig : Signature) (labels : List Nat) →
+    TypedRows refs sig (length sig.funcs.now) [] labels →
+    (i : Nat) → i < length refs →
+    MatchesSpecCallIndirect refs i sig
+        (decode (length sig.funcs.now) (List.getD labels i (length sig.funcs.now + 1)))
+recovered refs sig labels emitted i h =
+    let exact : labels ≡ map (number sig (length sig.funcs.now)) refs = emitted in
+    rw exact (inside refs sig i h)
+
+-- Use the resolver's context-independent result projection. The full
+-- operational projection for every context is proved above in recovered.
+one : (refs : List (Option Nat)) (sig : Signature) (fault : Nat) (before after : List Nat)
+    (answer : Actual Nat Trap) → length refs ≡ 1 →
+    MatchesSpecCallIndirect refs 0 sig answer → after ≡ before ++ [ label fault answer ] →
+    TypedRows refs sig fault before after
+one [] sig fault before after answer size observed pushed = absurd (omega only size)
+one (r ∷ rs) sig fault before after answer size observed pushed =
+    let m : WasmModule = record { custom_sections = []; types = []; imports = []; funcs = []; tables = []; mems = [];
+        globals = []; global_inits = []; exports = []; start = none; elems = []; data_count = none; datas = []; data_modes = [] } in
+    let s : Store = record { mem = []; max_pages = 0; globals = []; tables = []; elems = []; datas = [] } in
+    let f : Frame = record { locals = []; stack = []; ctrls = []; call_depth = 0 } in
+    let decoded : answer ≡ resolve sig r = ap (λ p. p.0) (observed m s f 1 0 InstrSeq.snil) in
+    let nil = empty rs (omega only size) in
+    rw nil (pushed ∙ ap (λ a. before ++ [ label fault a ]) decoded)
+
+both : (left right : List (Option Nat)) (sig : Signature) (fault : Nat)
+    (start middle finish : List Nat) →
+    TypedRows left sig fault start middle → TypedRows right sig fault middle finish →
+    TypedRows (left ++ right) sig fault start finish
+both left right sig fault start middle finish a b =
+    let make = number sig fault in
+    b ∙ ap (λ xs. xs ++ map make right) a ∙ append_assoc start (map make left) (map make right)
+      ∙ ap (λ xs. start ++ xs) (sym (map-append make left right))
+
+pub x86_ops-typed_rows-returns-then-count-eq0 : needs.x86_ops-typed_rows-returns-then-count-eq0-goal
+x86_ops-typed_rows-returns-then-count-eq0 it =
+    rw (it.end-rows, empty it.args.refs.now (sym it.len-count.ensures.value ∙ it.if-count-eq0.is))
+      (sym (append-nil it.args.rows.old))
+
+pub x86_ops-typed_rows-returns-then-count-eq1 : needs.x86_ops-typed_rows-returns-then-count-eq1-goal
+x86_ops-typed_rows-returns-then-count-eq1 it =
+    let selected : it.match-resolve_call_indirect.label ≡ label it.args.fault it.resolve_call_indirect.result =
+      elim it.match-resolve_call_indirect.branch [
+        | inl way ↦ rw (way.label-is, way.in-Ok.is) refl
+        | inr way ↦ rw (way.label-is, way.in-Err.is) refl
+      ] in
+    one it.args.refs.now it.args.sig.now it.args.fault it.args.rows.old it.args.rows.new
+      it.resolve_call_indirect.result (sym it.len-count.ensures.value ∙ it.if-count-eq1.is)
+      it.resolve_call_indirect.ensures.value (rw selected at it.push.ensures.value)
+
+pub x86_ops-typed_rows-returns : needs.x86_ops-typed_rows-returns-goal
+x86_ops-typed_rows-returns it =
+    let refs = it.args.refs.now in
+    let cut = it.cut.result in
+    rw (← take-append-drop cut refs)
+      (both (take cut refs) (drop cut refs) it.args.sig.now it.args.fault
+        it.args.rows.old it.borrow-typed_rows.new it.args.rows.new
+        (rw it.index.ensures.value at it.typed_rows.ensures.value)
+        (rw it.index-2.ensures.value at it.typed_rows-2.ensures.value))

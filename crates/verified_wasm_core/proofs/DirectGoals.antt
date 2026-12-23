@@ -1,0 +1,134 @@
+-- Join the contiguous buffers from the live emitter. Each cutpoint uses
+-- the precise code at the preceding cut and the same relocation streams.
+from RattleGenerated.Prelude use ThisTarget
+mod DirectGoals {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.ConstMov {𝓁} use push_bytes
+from Rattle.verified_wasm_core.crate.proofs.CtrlSkip {𝓁} use stay
+from Rattle.verified_wasm_core.crate.proofs.DirectEnter {𝓁} use assembled as enter, stem as entering
+from Rattle.verified_wasm_core.crate.proofs.DirectRelease {𝓁} use assembled as release
+from Rattle.verified_wasm_core.crate.proofs.DirectRestore {𝓁} use assembled as restore
+from Rattle.verified_wasm_core.crate.proofs.DirectTrap {𝓁} use assembled as test, stem as testing
+from Rattle.verified_wasm_core.crate.proofs.DirectWidth {𝓁} use extra_window
+from Rattle.verified_wasm_core.crate.proofs.LeImmProofs {𝓁} use drop_prefix, le32_bytes
+from Rattle.verified_wasm_core.crate.proofs.VStack {𝓁} use push
+from Rattle.verified_wasm_core.specs.DirectUse use
+    ArgumentWindow, DirectTransfer, DirectRestore, DirectTrap, DirectRelease, DirectResult, DirectSource,
+    SimulatesDirectCallChunkOnX86Model
+from Rattle.verified_wasm_core.specs.FuelStep use SimulatesSpecFuelTickOnX86Model
+from Rattle.verified_wasm_core.types use
+    vmctx-JitFuncState as State, reloc-CallPatch as Site, jit_divrem-TrapReloc as Patch
+from VerifiedWasmSpec.Semantics use MAX_CALL_DEPTH, CtrlKind, Frame, InstrOutcome, StepResult, default_val, exec_instr, step
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use Bool, List, Nat, [], false, refl, true, if◌then◌else◌, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use length_append
+use X86.Std.List
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+source : (index params : Nat) (one : Bool) → DirectSource index params one
+unfolding exec_instr step
+source index params one m s f rest callee ft n out locals values lookup typed argc arity depth =
+    let ok : (MAX_CALL_DEPTH ≤ᵇ f.call_depth) ≡ false = grind_qf only depth in
+    let back : suc f.call_depth - 1 ≡ f.call_depth = omega in
+    let stack = List.drop params f.stack in
+    let count = if one then 1 else 0 in
+    let opened : Frame = record {
+      locals = List.reverse (List.take params f.stack) ++ List.map default_val callee.locals; stack = [];
+      ctrls = record { kind = CtrlKind.func_k count f.locals; saved_stack = stack; rest_code = rest } ∷ f.ctrls;
+      call_depth = suc f.call_depth } in
+    rw (ok, lookup, typed, argc, arity)
+      (λ i. (InstrOutcome.Next s opened callee.body, StepResult.Running n out
+        (record f { stack = List.take count values ++ stack; call_depth = back i }) rest))
+
+pub jit-direct_adjust-returns-then-width-le4096 : needs.jit-direct_adjust-returns-then-width-le4096-goal
+jit-direct_adjust-returns-then-width-le4096 it =
+    ((λ small. it.emit_call_depth_enter.ensures.value),
+     λ wide. absurd (omega only (wide, it.if-width-le4096.is)))
+
+pub jit-direct_adjust-returns : needs.jit-direct_adjust-returns-goal
+jit-direct_adjust-returns it =
+    extra_window it.args.width it.args.code.old _ it.args.code.new it.args.traps.old it.args.traps.new
+      (omega only it.if-width-le4096.is) it.requires it.emit_call_depth_enter-2.ensures.value
+      (rw (it.extend_from_bytes-2.ensures.value, it.to_le_bytes.ensures.value, it.extra.is,
+          it.extend_from_bytes.ensures.value)
+        (append_assoc _ [ 0x48, 0x81, 0xEE ] (le32_bytes (it.args.width - 4096))))
+
+pub vmctx-direct_transfer-returns : needs.vmctx-direct_transfer-returns-goal
+vmctx-direct_transfer-returns it =
+    enter it.args.idx it.args.code.old it.args.code.new it.args.calls.old it.args.calls.new
+      (rw (it.extend_from_bytes-2.ensures.value, it.extend_from_bytes.ensures.value)
+        (append_assoc it.args.code.old entering [ 0, 0, 0, 0 ]))
+      (rw (it.push.ensures.value, it.len.ensures.value, it.extend_from_bytes.ensures.value,
+         length_append it.args.code.old entering) refl)
+
+pub vmctx-direct_restore-returns : needs.vmctx-direct_restore-returns-goal
+vmctx-direct_restore-returns it = restore it.args.code.old it.args.code.new it.extend_from_bytes.ensures.value
+
+pub vmctx-direct_trap-returns : needs.vmctx-direct_trap-returns-goal
+vmctx-direct_trap-returns it =
+    test it.args.code.old it.args.code.new it.args.traps.old it.args.traps.new
+      (rw (it.extend_from_bytes-2.ensures.value, it.extend_from_bytes.ensures.value)
+        (append_assoc it.args.code.old testing [ 0, 0, 0, 0 ]))
+      (rw (it.push.ensures.value, it.len.ensures.value, it.extend_from_bytes.ensures.value,
+         length_append it.args.code.old testing) refl)
+
+pub vmctx-direct_release-returns : needs.vmctx-direct_release-returns-goal
+vmctx-direct_release-returns it = release it.args.code.old it.args.code.new it.extend_from_bytes.ensures.value
+
+empty : (prefix : List Nat) → List.drop (List.length prefix) prefix ≡ []
+empty prefix = ap (List.drop (List.length prefix)) (sym (append-nil prefix)) ∙ drop_prefix prefix []
+
+pub vmctx-direct_result-returns-then-one : needs.vmctx-direct_result-returns-then-one-goal
+vmctx-direct_result-returns-then-one it =
+    rw (it.if-one.is, it.append_scratch_push.ensures.value,
+      drop_prefix it.args.code.old push_bytes)
+      (refl, (λ ok. push 0), λ sb before after entry bad. absurd cc)
+
+pub vmctx-direct_result-returns : needs.vmctx-direct_result-returns-goal
+vmctx-direct_result-returns it =
+    rw (it.if-one.is, it.end-code, empty it.args.code.old)
+      (refl, (λ bad. absurd cc), λ sb before after entry ok. stay sb before after entry)
+
+rejected : (index : Nat) (old : State) → 4096 < old.params →
+    SimulatesDirectCallChunkOnX86Model index (List.drop (List.length old.code) old.code) old old false
+rejected index old over =
+    let bad : (old.params ≤ᵇ 4096) ≡ false = grind_qf only over in
+    rw (empty old.code, bad) (refl, source index old.params old.returns_one,
+      (λ wrong. absurd cc), λ sb before after entry failed. stay sb before after entry)
+
+accepted : (index : Nat) (old new : State) →
+    old.params ≤ 4096 →
+    (paid arg transfer restored tested released result : List Nat) (charged guarded final : List Patch)
+    (calls : List Site) →
+    new ≡ record old { code = result; traps = final; calls = calls } →
+    SimulatesSpecFuelTickOnX86Model (List.drop (List.length old.code) paid) old.traps charged old.code paid →
+    ArgumentWindow (old.params * 8) paid arg charged guarded →
+    DirectTransfer index arg transfer old.calls calls →
+    DirectRestore transfer restored → DirectTrap restored tested guarded final →
+    DirectRelease tested released → DirectResult old.returns_one released result →
+    SimulatesDirectCallChunkOnX86Model index (List.drop (List.length old.code) new.code) old new true
+accepted index old new bound paid arg transfer restored tested released result charged guarded final calls
+    built fuel guard handoff popped checked reduced top =
+    let ok : (old.params ≤ᵇ 4096) ≡ true = grind_qf only bound in
+    rw (built, ok) (refl, source index old.params old.returns_one,
+      (λ success. (paid, arg, transfer, restored, tested, released, charged, guarded,
+        fuel, guard, handoff, popped, checked, reduced, top)),
+      λ sb before after entry bad. absurd cc)
+
+pub vmctx-lower_direct_call-returns-then-params-gt4096 :
+    needs.vmctx-lower_direct_call-returns-then-params-gt4096-goal
+vmctx-lower_direct_call-returns-then-params-gt4096 it =
+    rw it.end-st (rejected it.args.callee_idx it.args.st.old
+      (omega only it.if-params-gt4096.is))
+
+pub vmctx-lower_direct_call-returns : needs.vmctx-lower_direct_call-returns-goal
+vmctx-lower_direct_call-returns it =
+    accepted it.args.callee_idx it.args.st.old it.args.st.new
+      (omega only it.if-params-gt4096.is)
+      _ _ _ _ _ _ _ _ _ _ _ it.end-st it.emit_fuel_tick.ensures.value
+      (rw it.width.is at it.direct_adjust.ensures.value)
+      it.direct_transfer.ensures.value it.direct_restore.ensures.value it.direct_trap.ensures.value
+      it.direct_release.ensures.value it.direct_result.ensures.value

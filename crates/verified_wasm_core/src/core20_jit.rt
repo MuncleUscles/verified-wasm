@@ -16,7 +16,6 @@
 //!   - `socket::s3-core20-tables-refs-lowering`
 //!   - `socket::s3-core20-simd-all-236`
 
-use crate::branch_enc::lower_br_table;
 use crate::core20_types::*;
 use crate::int_conv::{IntConvKind, lower_int_conv};
 use crate::jit::{
@@ -30,7 +29,7 @@ use crate::jit_divrem::{
 };
 use crate::jit_float::{emit_cast, emit_float_un, emit_from_xmm0, emit_sse_float_op, prepare_float_bin};
 use crate::jit_fuel::{
-    emit_call_depth_enter, emit_fuel_tick, lower_drop, lower_nop, lower_select, lower_unreachable,
+    emit_fuel_tick, lower_drop, lower_nop, lower_select, lower_unreachable,
 };
 use crate::jit_sfi::{
     emit_sfi_check, lower_i32_load, lower_i32_load8_u, lower_i32_load16, lower_i32_store,
@@ -916,17 +915,7 @@ fn compile_c20_internal_func(
                     return false;
                 }
                 emit_vpop32(code, Reg::Rax);
-                let mut st = JitFuncState {
-                    code: core::mem::take(code),
-                    traps: Vec::new(),
-                    sp: 1,
-                };
-                let lowered = lower_br_table(
-                    &mut st,
-                    &func.br_targets[(first as usize)..last],
-                    func.br_targets[last],
-                );
-                *code = st.code;
+                let lowered = c20_emit_br_table_5byte_slots(code, count);
                 let slots = (count as usize) + 1;
                 if !lowered || code.len() < 5 * slots {
                     return false;
@@ -968,9 +957,9 @@ fn compile_c20_internal_func(
                     }
                     let arg_bytes = callee_p_slots * 8;
                     if arg_bytes <= 4096 {
-                        emit_call_depth_enter(code, arg_bytes, &mut trap_relocs);
+                        emit_c20_call_depth_enter(code, arg_bytes, &mut trap_relocs);
                     } else {
-                        emit_call_depth_enter(code, 4096, &mut trap_relocs);
+                        emit_c20_call_depth_enter(code, 4096, &mut trap_relocs);
                         emit_sub64_imm32(code, Reg::Rsi, (arg_bytes - 4096) as i32);
                     }
                     emit_push(code, Reg::Rbp);
@@ -1079,10 +1068,18 @@ fn compile_c20_internal_func(
                 emit_fuel_tick(code, &mut trap_relocs);
                 emit_vpop_reg(code, Reg::Rcx);
                 emit_load64_disp32(code, Reg::Rax, Reg::Rsi, -8);
-                if let Some((wide, opcode)) = prepare_float_bin(code, kind) {
-                    emit_sse_float_op(code, wide, opcode, 0, 1);
-                    emit_sse_float_op(code, wide, 0x2E, 0, 0);
-                    emit_from_xmm0(code, wide);
+                if let Some((wide, fop)) = prepare_float_bin(code, kind) {
+                    let mut st = JitFuncState {
+                        code: core::mem::take(code),
+                        traps: core::mem::take(&mut trap_relocs),
+                        sp: 2,
+                    };
+                    let lowered = crate::jit::lower_fp_canon_binop(&mut st, wide, fop);
+                    *code = st.code;
+                    trap_relocs = st.traps;
+                    if lowered.is_err() {
+                        return false;
+                    }
                 }
                 emit_store64_disp32(code, Reg::Rsi, -8, Reg::Rax);
             }
@@ -1183,13 +1180,23 @@ fn compile_c20_internal_func(
     true
 }
 
+
+fn emit_c20_call_depth_enter(buf: &mut Vec<u8>, frame_bytes: u32, patches: &mut Vec<TrapReloc>) {
+    // mov rax, [rbx+32]; cmp rax, 512; jae rel32
+    buf.extend_from_bytes(&[0x48, 0x8B, 0x83, 32, 0, 0, 0, 0x48, 0x3D, 0x00, 0x02, 0x00, 0x00, 0x0F, 0x83]);
+    patches.push(TrapReloc { patch_pos: buf.len(), kind: TrapPadKind::CallDepth });
+    buf.extend_from_bytes(&[0, 0, 0, 0, 0x48, 0x81, 0xEE]);
+    buf.extend_from_bytes(&frame_bytes.to_le_bytes());
+    buf.extend_from_bytes(&[0x48, 0x83, 0xC0, 1, 0x48, 0x89, 0x83, 32, 0, 0, 0]);
+}
+
 pub fn compile_c20_module_x86_64(
     module: &C20Module,
     func_addrs: &[u32],
     global_addrs: &[u32],
 ) -> Option<CompiledJitImage> {
     let mut code: Vec<u8> = Vec::with_capacity(1024);
-    let mut internal_offsets: Vec<u32> = Vec::with_capacity(module.defined_funcs.len());
+    let mut internal_offsets: Vec<usize> = Vec::with_capacity(module.defined_funcs.len());
     let mut call_relocs: Vec<C20CallReloc> = Vec::new();
 
     let mut dfi: usize = 0;
@@ -1197,7 +1204,7 @@ pub fn compile_c20_module_x86_64(
         if code.len() >= 0x7FFF_0000 {
             return None;
         }
-        internal_offsets.push(code.len() as u32);
+        internal_offsets.push(code.len());
         if !compile_c20_internal_func(
             &mut code,
             &module.defined_funcs[dfi],
@@ -1258,4 +1265,27 @@ pub fn compile_c20_module_x86_64(
         internal_func_offsets: internal_offsets,
         trampoline_offsets,
     })
+}
+
+fn c20_emit_br_table_5byte_slots(code: &mut Vec<u8>, count: u32) -> bool {
+    if (count as usize) >= 0x0100_0000 {
+        return false;
+    }
+    let [a, b, c, d] = count.to_le_bytes();
+    code.extend_from_bytes(&[
+        0x48, 0x81, 0xF8, a, b, c, d, // cmp rax, count
+        0x0F, 0x82, 5, 0, 0, 0,       // jb +5
+        0xB8, a, b, c, d,             // mov eax, count
+        0x48, 0x8D, 0x04, 0x80,       // lea rax, [rax + 4*rax]
+        0x48, 0x8D, 0x0D, 5, 0, 0, 0, // lea rcx, [rip + 5]
+        0x48, 0x01, 0xC8,             // add rax, rcx
+        0xFF, 0xE0,                   // jmp rax
+    ]);
+    let slots = (count as usize) + 1;
+    let mut k: usize = 0;
+    while k < slots {
+        code.extend_from_bytes(&[0xE9, 0, 0, 0, 0]);
+        k += 1;
+    }
+    true
 }

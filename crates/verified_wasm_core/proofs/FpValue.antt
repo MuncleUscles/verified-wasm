@@ -1,0 +1,158 @@
+-- Relate the sticky flag semantics of the real instruction to the
+-- initial-controls operations in the frozen evaluator. Reuse the
+-- existing X86Float comparison and result bridges for both precisions.
+from Rattle.verified_wasm_core.crate.proofs.FpDecode use wasm, x86
+from Rattle.verified_wasm_core.crate.proofs.FpEnvironment use
+    committed, flagged, low, normal, operation32, operation64, put, ready, tested32, tested64
+from Rattle.verified_wasm_core.crate.proofs.FloatNanBridge use is_nan_f32-bits, is_nan_f64-bits
+from Rattle.verified_wasm_core.crate.proofs.X86FloatCompare use FloatOrder-flags-compared
+from Rattle.verified_wasm_core.crate.proofs.X86FloatFormats use compared, default_controls
+from Rattle.verified_wasm_core.crate.proofs.X86FloatOperations use toNat-FloatOp-apply
+from Rattle.verified_wasm_core.types use jit-FloatBinOp as Kind
+from RattleIeee.Float use binary32, binary64
+from RattleX86Words.Proofs.Bits use toNat-splice_low
+from RattleX86Words.Proofs.Words use zext_self
+from VerifiedWasmSpec.Semantics use
+    canonicalize_f32, canonicalize_f64, eval_f32_binop, eval_f64_binop, is_nan_f32, is_nan_f64
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use IsUserState64
+from X86.Arith.FloatArith use FloatOp-apply
+from X86.Arith.FloatCompare use FloatOrder-flags, Precision-format
+from X86.Arith.Ieee use compare, unpack
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Init use Bool, Nat, eqBits, false, true, refl, ◌#◌, ◌||◌, ◌≡◌
+use X86.State.Mxcsr
+from X86.State.Mxcsr use Mxcsr
+from X86.State.Regs use Regs
+use X86.Std.BitVec
+from X86.Syntax.Simd use FloatOp, Precision
+from std.Bool use cond
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub output : Bool → Kind → Bits.Bits 512 → Bits.Bits 512 → U64
+output wide op a b =
+    cond wide (eval_f64_binop (wasm op) (Bits.zext 64 a) (Bits.zext 64 b))
+      (Bits.zext 64 (eval_f32_binop (wasm op) (Bits.zext 32 a) (Bits.zext 32 b)))
+
+same : (x : Bool) → x || x ≡ x
+same true = refl
+same false = refl
+
+-- One physical lane assignment performs three low splices: scalar,
+-- legacy 128-bit register and the OS-enabled part of the 512-bit bank.
+abbrev stored : {w : Nat} → Bits.Bits 512 → Bits.Bits w → Bool → Bits.Bits 512
+stored old x hi =
+    let lane = Bits.splice (Bits.zext 128 old) 0 x in
+    let ymm = Bits.splice (Bits.zext 512 old) 0 lane in
+    Bits.splice old 0 (Bits.zext (cond hi 512 256) ymm)
+
+read32 : (old : Bits.Bits 512) (x : U32) (hi : Bool) → Bits.zext 32 (stored old x hi) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+read32 old x false =
+    let y = Bits.zext 128 old in
+    let i = Bits.splice y 0 x in
+    let z = Bits.zext 512 old in
+    let j = Bits.splice z 0 i in
+    BitVec.ext _ _ (omega only (BitVec.toNat_lt x, toNat-splice_low y x omega,
+        toNat-splice_low z i omega, toNat-splice_low old (Bits.zext 256 j) omega))
+read32 old x true =
+    let y = Bits.zext 128 old in
+    let i = Bits.splice y 0 x in
+    let z = Bits.zext 512 old in
+    let j = Bits.splice z 0 i in
+    BitVec.ext _ _ (omega only (BitVec.toNat_lt x, toNat-splice_low y x omega,
+        toNat-splice_low z i omega, toNat-splice_low old (Bits.zext 512 j) omega))
+
+pub put32 : (r : Regs) (x : U32) → low 32 0 (put r x) ≡ x
+unfolding Table.set Table.get BitVec.toNat Bits.splice BitVec.ofNat BitVec.◌^^^◌
+put32 r x = read32 (Table.get r.vec (0 # 5)) x r.xcr0.zmmHi256
+
+default32 : (op : FloatOp) (m : Mxcsr) (a b : U32) →
+    (FloatOp-apply Precision.single op (default_controls m) a a (Bits.zext 32 b)).value ≡
+      (FloatOp-apply Precision.single op Mxcsr.initial (0 # 32) a b).value
+unfolding Mxcsr.initial
+default32 op m a b = rw (zext_self b)
+    (BitVec.ext _ _ (toNat-FloatOp-apply binary32 m op a a b ∙
+      sym (toNat-FloatOp-apply binary32 Mxcsr.initial op (0 # 32) a b)))
+
+eval32 : (k : Kind) (a b : U32) →
+    canonicalize_f32 (FloatOp-apply Precision.single (x86 k) Mxcsr.initial (0 # 32) a b).value
+      ≡ eval_f32_binop (wasm k) a b
+unfolding eval_f32_binop
+eval32 Kind.Add _ _ = refl
+eval32 Kind.Sub _ _ = refl
+eval32 Kind.Mul _ _ = refl
+eval32 Kind.Div _ _ = refl
+
+pub arithmetic32 : (r : Regs) (k : Kind) → IsUserState64 r →
+    canonicalize_f32 (operation32 (x86 k) r).value ≡ eval_f32_binop (wasm k) (low 32 0 r) (low 32 1 r)
+arithmetic32 r k user =
+    ap (λ s. canonicalize_f32 (operation32 (x86 k) s).value) (normal r user)
+    ∙ ap canonicalize_f32 (default32 (x86 k) r.mxcsr (low 32 0 r) (low 32 1 r))
+    ∙ eval32 k (low 32 0 r) (low 32 1 r)
+
+pub parity32 : (r : Regs) → IsUserState64 r →
+    ((tested32 r).flags.pf ≡ is_nan_f32 (low 32 0 r)) × ((tested32 r).flags.df ≡ r.flags.df)
+parity32 r user =
+    let x = low 32 0 r in
+    let read = unpack (Precision-format Precision.single) (default_controls r.mxcsr) in
+    let same_x = ap (λ y. FloatOrder-flags (compare (read x) (read y)) r.flags) (zext_self x) in
+    let flags = ap (λ s. (tested32 s).flags) (normal r user)
+          ∙ same_x ∙ FloatOrder-flags-compared binary32 r.mxcsr x x r.flags in
+    (ap (λ f. f.pf) flags ∙ same _ ∙ sym (is_nan_f32-bits x), ap (λ f. f.df) flags)
+
+read64 : (old : Bits.Bits 512) (x : U64) (hi : Bool) → Bits.zext 64 (stored old x hi) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+read64 old x false =
+    let y = Bits.zext 128 old in
+    let i = Bits.splice y 0 x in
+    let z = Bits.zext 512 old in
+    let j = Bits.splice z 0 i in
+    BitVec.ext _ _ (omega only (BitVec.toNat_lt x, toNat-splice_low y x omega,
+        toNat-splice_low z i omega, toNat-splice_low old (Bits.zext 256 j) omega))
+read64 old x true =
+    let y = Bits.zext 128 old in
+    let i = Bits.splice y 0 x in
+    let z = Bits.zext 512 old in
+    let j = Bits.splice z 0 i in
+    BitVec.ext _ _ (omega only (BitVec.toNat_lt x, toNat-splice_low y x omega,
+        toNat-splice_low z i omega, toNat-splice_low old (Bits.zext 512 j) omega))
+
+pub put64 : (r : Regs) (x : U64) → low 64 0 (put r x) ≡ x
+unfolding Table.set Table.get BitVec.toNat Bits.splice BitVec.ofNat BitVec.◌^^^◌
+put64 r x = read64 (Table.get r.vec (0 # 5)) x r.xcr0.zmmHi256
+
+default64 : (op : FloatOp) (m : Mxcsr) (a b : U64) →
+    (FloatOp-apply Precision.double op (default_controls m) a a (Bits.zext 64 b)).value ≡
+      (FloatOp-apply Precision.double op Mxcsr.initial (0 # 64) a b).value
+unfolding Mxcsr.initial
+default64 op m a b = rw (zext_self b)
+    (BitVec.ext _ _ (toNat-FloatOp-apply binary64 m op a a b ∙
+      sym (toNat-FloatOp-apply binary64 Mxcsr.initial op (0 # 64) a b)))
+
+eval64 : (k : Kind) (a b : U64) →
+    canonicalize_f64 (FloatOp-apply Precision.double (x86 k) Mxcsr.initial (0 # 64) a b).value
+      ≡ eval_f64_binop (wasm k) a b
+unfolding eval_f64_binop
+eval64 Kind.Add _ _ = refl
+eval64 Kind.Sub _ _ = refl
+eval64 Kind.Mul _ _ = refl
+eval64 Kind.Div _ _ = refl
+
+pub arithmetic64 : (r : Regs) (k : Kind) → IsUserState64 r →
+    canonicalize_f64 (operation64 (x86 k) r).value ≡ eval_f64_binop (wasm k) (low 64 0 r) (low 64 1 r)
+arithmetic64 r k user =
+    ap (λ s. canonicalize_f64 (operation64 (x86 k) s).value) (normal r user)
+    ∙ ap canonicalize_f64 (default64 (x86 k) r.mxcsr (low 64 0 r) (low 64 1 r))
+    ∙ eval64 k (low 64 0 r) (low 64 1 r)
+
+pub parity64 : (r : Regs) → IsUserState64 r →
+    ((tested64 r).flags.pf ≡ is_nan_f64 (low 64 0 r)) × ((tested64 r).flags.df ≡ r.flags.df)
+parity64 r user =
+    let x = low 64 0 r in
+    let read = unpack (Precision-format Precision.double) (default_controls r.mxcsr) in
+    let same_x = ap (λ y. FloatOrder-flags (compare (read x) (read y)) r.flags) (zext_self x) in
+    let flags = ap (λ s. (tested64 s).flags) (normal r user)
+          ∙ same_x ∙ FloatOrder-flags-compared binary64 r.mxcsr x x r.flags in
+    (ap (λ f. f.pf) flags ∙ same _ ∙ sym (is_nan_f64-bits x), ap (λ f. f.df) flags)

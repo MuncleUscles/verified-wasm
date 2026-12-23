@@ -1,0 +1,108 @@
+-- DivRemSteps.step assumes a stopping offset in the code. A host RET
+-- goes outside the image, so use a concrete stop address instead.
+from Prim.Native.Nat use suc, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use drop_in
+from Rattle.verified_wasm_core.crate.proofs.DivRemSteps use feed_suffix
+from VerifiedWasmJitProofs.X86EncoderProofs use DecodesBoth, universal_decode
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    MemoryAccess, read_u64_mem, ModelWp, ProgWp, SandboxRegions, X86MachineState, fetch_decode_at_rip,
+    x86_64_user_dialect
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Config.Config use CpuModel
+from X86.Base.Table use get
+from X86.State.Regs use Gpr
+from X86.Decode.Decoder use decode
+from X86.Init use List, [], Nat, addBits, eqBits, true, false, inl, inr, refl, some,
+    ◌#◌, ◌++◌, ◌&&◌, ◌==◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌+◌ as add_bits
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Feed use bits, length_append
+from X86.State.Regs use Regs
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from std.Path use ap, ◌∙◌
+
+abbrev pub pc : SandboxRegions → Nat → U64
+pc sb pos = Bits.ofNat 64 (sb.code_base + pos)
+
+abbrev pub advance : SandboxRegions → Nat → Regs → Regs
+advance sb pos r = record r { rip = pc sb pos }
+
+abbrev pub Apart : SandboxRegions → Nat → U64 → Type 0
+Apart sb here stop = (Bits.toNat stop < sb.code_base + here) ⊎ (sb.code_base + here < Bits.toNat stop)
+
+pub separated : (sb : SandboxRegions) (here : Nat) (stop : U64) → here < sb.code_len →
+    (Bits.toNat stop < sb.code_base) ⊎ (sb.code_base + sb.code_len ≤ Bits.toNat stop) →
+    Apart sb here stop
+separated _ _ _ _ (inl left) = inl (omega only left)
+separated _ _ _ room (inr right) = inr (omega only (room, right))
+
+pub at_offset : (prefix rest : List Byte) (here offset : Nat) → here ≡ List.length prefix + offset →
+    List.drop here (prefix ++ rest) ≡ List.drop offset rest
+at_offset prefix rest here offset eq = ap (λ k. List.drop k (prefix ++ rest)) eq ∙ drop_in prefix rest offset
+
+abbrev pub Post : Type 1
+Post = X86MachineState → List MemoryAccess → Type 0
+
+abbrev pub traced : List MemoryAccess → Post → Post
+traced trace post = λ final more. post final (trace ++ more)
+
+-- Some instructions have several possible flags. Accept the full continuation.
+pub dispatch_at : (cpu : CpuModel) (sb : SandboxRegions) (code : List Byte) (r : Regs) (m : Contents)
+    (k here : Nat) (stop : U64) (chunk rest : List Byte) (ins : Instr) (Q : Post) →
+    sb.code_base + List.length code < 2 ^ 47 → DecodesBoth chunk ins →
+    0 < List.length chunk → List.drop here code ≡ chunk ++ rest →
+    Apart sb here stop → here + List.length chunk ≤ List.length code → r.rip ≡ pc sb here →
+    ProgWp sb code (dispatch ins (record { cpu = cpu; start = r })
+      (advance sb (here + List.length chunk) r)) m
+      (λ r' m' acc. ModelWp k cpu sb code stop (record { regs = r'; mem = m' }) (traced acc Q)) →
+    ModelWp (suc k) cpu sb code stop (record { regs = r; mem = m }) Q
+unfolding ModelWp fetch_decode_at_rip bits BitVec.add
+dispatch_at cpu sb code r m k here stop chunk rest ins Q low both filled at_here apart fits at_rip run =
+    let addr : Bits.toNat r.rip ≡ sb.code_base + here = ap Bits.toNat at_rip ∙ omega only (low, fits) in
+    let running : (r.rip == stop) ≡ false =
+      elim apart [
+        | inl left ↦ grind_qf only (addr, left)
+        | inr right ↦ grind_qf only (addr, right)
+      ] in
+    let in_range : ((sb.code_base ≤ᵇ Bits.toNat r.rip) && (Bits.toNat r.rip <ᵇ sb.code_base + List.length code)) ≡ true =
+      rw addr (grind_qf only (filled, fits)) in
+    let off : Bits.toNat r.rip - sb.code_base ≡ here = omega only addr in
+    let apx = r.cr4.osxsave && r.xcr0.apx in
+    let parsed = feed_suffix (decode (x86_64_user_dialect cpu apx)) chunk rest ((universal_decode chunk both cpu).out apx) in
+    let used : List.length (chunk ++ rest) - List.length rest ≡ List.length chunk = omega only (length_append chunk rest) in
+    let ahead : add_bits r.rip (Bits.ofNat 64 (List.length chunk)) ≡ pc sb (here + List.length chunk) =
+      rw at_rip (BitVec.ext _ _ (omega only (low, fits))) in
+    rw (running, in_range, off, at_here, parsed, used, ahead) run
+
+pub one : (cpu : CpuModel) (sb : SandboxRegions) (code : List Byte) (r : Regs) (m : Contents)
+    (k here : Nat) (stop : U64) (chunk rest : List Byte) (ins : Instr) (Q : Post)
+    (out : Regs) (mem : Contents) (trace : List MemoryAccess) →
+    sb.code_base + List.length code < 2 ^ 47 → DecodesBoth chunk ins →
+    0 < List.length chunk → List.drop here code ≡ chunk ++ rest →
+    Apart sb here stop → here + List.length chunk ≤ List.length code → r.rip ≡ pc sb here →
+    ((P : Regs → Contents → List MemoryAccess → Type 0) → P out mem trace →
+      ProgWp sb code (dispatch ins (record { cpu = cpu; start = r })
+        (advance sb (here + List.length chunk) r)) m P) →
+    ModelWp k cpu sb code stop (record { regs = out; mem = mem }) (traced trace Q) →
+    ModelWp (suc k) cpu sb code stop (record { regs = r; mem = m }) Q
+one cpu sb code r m k here stop chunk rest ins Q out mem trace low both filled at_here apart fits at_rip run next =
+    dispatch_at cpu sb code r m k here stop chunk rest ins Q low both filled at_here apart fits at_rip
+      (run (λ r' m' acc. ModelWp k cpu sb code stop (record { regs = r'; mem = m' }) (traced acc Q)) next)
+
+-- Saved words and all untouched callee-saved registers.
+abbrev pub Saved : X86MachineState → Nat → U64 → X86MachineState → Type 0
+Saved caller a target st =
+    ((get caller.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (a + 8 + 8))
+      × (get st.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 a)
+      × (read_u64_mem st.mem a ≡ get caller.regs.gpr Gpr.rbp)
+      × (read_u64_mem st.mem (a + 8) ≡ get caller.regs.gpr Gpr.rbx)
+      × (read_u64_mem st.mem (a + 8 + 8) ≡ target)
+      × (get st.regs.gpr Gpr.r12 ≡ get caller.regs.gpr Gpr.r12)
+      × (get st.regs.gpr Gpr.r13 ≡ get caller.regs.gpr Gpr.r13)
+      × (get st.regs.gpr Gpr.r14 ≡ get caller.regs.gpr Gpr.r14)
+      × (get st.regs.gpr Gpr.r15 ≡ get caller.regs.gpr Gpr.r15))

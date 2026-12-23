@@ -1,11 +1,9 @@
-from X86.Init use Bool, List, Nat, Option, [], addNat, false, none, refl,
-    some, true,
-    if◌then◌else◌, ◌&&◌, ◌+◌, ◌∷◌, ◌≡◌
+from X86.Init use Bool, List, Nat, Option, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
 use X86.Std.List
 from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
-from VerifiedWasmSpec.Syntax use FuncType, ValType
-from VerifiedWasmSpec.Syntax use Limits
-from VerifiedWasmSpec.Validation use ValCtx, limits_valid
+from VerifiedWasmSpec.Syntax use FuncType, MemWidth, ValType
+from VerifiedWasmSpec.Validation use ValCtx, width_valid_for
 
 -- Stage-2 tail-call return values: a return_call is well-typed
 -- exactly when the callee's result list equals the caller's
@@ -23,8 +21,15 @@ valtype_index ty = elim ty [
 ]
 
 pub results_match : List ValType → List ValType → Bool
-results_match [] ys = List.length ys ≤ᵇ 0
-results_match (x ∷ xs) [] = List.length (x ∷ xs) ≤ᵇ 0
+results_match [] [] = width_valid_for ValType.i32 MemWidth.w32
+results_match [] (y ∷ ys) =
+    width_valid_for ValType.i32 MemWidth.w64
+    && (valtype_index y ≤ᵇ valtype_index y)
+    && results_match [] ys
+results_match (x ∷ xs) [] =
+    width_valid_for ValType.i64 MemWidth.w32
+    && (valtype_index x ≤ᵇ valtype_index x)
+    && results_match xs []
 results_match (x ∷ xs) (y ∷ ys) =
     (valtype_index x ≤ᵇ valtype_index y)
     && (valtype_index y ≤ᵇ valtype_index x)
@@ -32,7 +37,8 @@ results_match (x ∷ xs) (y ∷ ys) =
 
 pub return_call_ok_of : ValCtx → Nat → List ValType → Bool
 return_call_ok_of ctx funcidx caller_results =
-    elim (List.get? ctx.funcs funcidx) [
+    width_valid_for ValType.i32 MemWidth.w32
+    && elim (List.get? ctx.funcs funcidx) [
       | none ↦ false
       | some ft ↦ results_match ft.results caller_results
     ]
@@ -42,18 +48,17 @@ pub record Stage2TailCallReturnValueExtSocket : Type 0 where
   pub exact_return_call_ok : (ctx : ValCtx) → (funcidx : Nat) →
     (caller_results : List ValType) →
     return_call_ok ctx funcidx caller_results ≡
-      ((elim (List.get? ctx.funcs funcidx) [
+      (width_valid_for ValType.i32 MemWidth.w32
+       && elim (List.get? ctx.funcs funcidx) [
         | none ↦ false
         | some ft ↦ results_match ft.results caller_results
-      ]) && limits_valid (funcidx + 1)
-             (record { min = funcidx + 1;
-                       max = some (funcidx + 1) }))
+      ])
 
 pub socket_witness : Stage2TailCallReturnValueExtSocket
-unfolding return_call_ok_of limits_valid
+unfolding return_call_ok_of
 socket_witness = record {
   return_call_ok = return_call_ok_of;
-  exact_return_call_ok = λ ctx funcidx caller_results. grind_qf
+  exact_return_call_ok = λ ctx funcidx caller_results. refl
 }
 
 pub tail_ctx : ValCtx
@@ -67,15 +72,15 @@ tail_ctx = record {
 
 pub return_call_matching_results :
     return_call_ok_of tail_ctx 0 [ ValType.i64 ] ≡ true
-unfolding return_call_ok_of tail_ctx results_match valtype_index
+unfolding return_call_ok_of tail_ctx results_match valtype_index width_valid_for
 return_call_matching_results = refl
 
 pub return_call_mismatched_results :
     return_call_ok_of tail_ctx 0 [ ValType.i32 ] ≡ false
-unfolding return_call_ok_of tail_ctx results_match valtype_index
+unfolding return_call_ok_of tail_ctx results_match valtype_index width_valid_for
 return_call_mismatched_results = refl
 
 pub return_call_unknown_callee :
     return_call_ok_of tail_ctx 1 [ ValType.i64 ] ≡ false
-unfolding return_call_ok_of tail_ctx
+unfolding return_call_ok_of tail_ctx width_valid_for
 return_call_unknown_callee = refl

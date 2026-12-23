@@ -1,0 +1,216 @@
+-- Adapt LinkSpan's cursor discipline to the seven trap destinations.
+-- The four bytes precede base. Every later patch preserves them and
+-- every earlier patch preserves the entire pad suffix.
+from RattleGenerated.Prelude use ThisTarget
+mod TrapSpan {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use reaches
+from Rattle.verified_wasm_core.crate.proofs.DivRemLink use patch
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.LinkSpan use same_size, untouched
+from Rattle.verified_wasm_core.crate.proofs.StateModel use mem_length
+from Rattle.verified_wasm_core.crate.proofs.TrapRet use advance_drop
+from Rattle.verified_wasm_core.crate.proofs.TrapRun {𝓁} use bound, installed, layout, offset
+from Rattle.verified_wasm_core.specs.TrapPads use TrapSpan, TrapField, SimulatesTrapLandingPadsOnX86Model
+from Rattle.verified_wasm_core.types use jit_divrem-TrapReloc as Site
+from RattleGenerated.Prelude use Option as Cursor, None, Some
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Syntax use U32
+from VerifiedWasmSpec.X86JitSpec use SandboxRegions, fetch_decode_at_rip
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, List, Nat, Option, [], false, refl, some, true, ◌++◌, ◌&&◌, ◌≡◌, ◌∷◌
+from X86.Proofs.Basics use by_cases
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Regs use Regs
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from native.Bool use leb, ltb
+from native.List use drop, get_elem?, length, take, take-append-drop
+from std.Bool use cond
+from std.List use foldr, map-append
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub accepts : Nat → Site → Nat → Bool
+accepts base site low =
+    let field = site.patch_pos in
+    let target = base + offset site.kind in
+    leb low field && ltb (field + 4) (2 ^ 31) && leb (field + 4) base && ltb target (2 ^ 31)
+
+abbrev applied : Nat → Site → List Byte → List Byte
+applied base site = patch site.patch_pos (rel32 site.patch_pos (base + offset site.kind))
+
+abbrev State : Type 0
+State = Cursor Nat × List Byte
+
+abbrev replay : Nat → List Site → Nat → List Byte → State
+replay base sites =
+    foldr (λ site more low image.
+      cond (accepts base site low)
+        (more (site.patch_pos + 4) (applied base site image)) (None, image))
+      (λ low image. (Some low, image)) sites
+
+abbrev view : State → Cursor Nat × List Byte × (CpuModel → SandboxRegions → Regs → Option (Instr × Nat))
+view p = (p.0, p.1, λ cpu sb r. fetch_decode_at_rip cpu sb p.1 r)
+
+extract : (before : List Nat) (sites : List Site) (base low : Nat) (after : List Nat) (result : Cursor Nat) →
+    TrapSpan before sites base low after result →
+    (result, as_bytes after) ≡ replay base sites low (as_bytes before)
+extract before sites base low after result exact = λ i. ((exact i).0, (exact i).1)
+
+pub one_failed : (before : List Nat) (site : Site) (base low : Nat) →
+    accepts base site low ≡ false → TrapSpan before [ site ] base low before None
+one_failed before site base low rejected =
+    let same : (None, as_bytes before) ≡ replay base [ site ] low (as_bytes before) = rw rejected refl in
+    ap view same
+
+pub one_ok : (before after : List Nat) (site : Site) (base low : Nat) →
+    accepts base site low ≡ true → as_bytes after ≡ applied base site (as_bytes before) →
+    TrapSpan before [ site ] base low after (Some (site.patch_pos + 4))
+one_ok before after site base low accepted stored =
+    let same : (Some (site.patch_pos + 4), as_bytes after) ≡ replay base [ site ] low (as_bytes before) =
+      rw (accepted, stored) refl in
+    ap view same
+
+abbrev continue : Nat → List Site → State → State
+continue base right p = elim p.0 [
+  | None ↦ (None, p.1)
+  | Some low ↦ replay base right low p.1
+]
+
+split : (base : Nat) (left right : List Site) (low : Nat) (image : List Byte) →
+    continue base right (replay base left low image) ≡ replay base (left ++ right) low image
+split base [] right low image = refl
+split base (site ∷ sites) right low image =
+    by_cases (accepts base site low)
+      (λ pass. rw pass (split base sites right (site.patch_pos + 4) (applied base site image)))
+      (λ failed. rw failed refl)
+
+cut_at : (base : Nat) (sites : List Site) (cut low : Nat) (image : List Byte) →
+    continue base (drop cut sites) (replay base (take cut sites) low image) ≡ replay base sites low image
+cut_at base sites cut low image =
+    split base (take cut sites) (drop cut sites) low image
+      ∙ ap (λ ss. replay base ss low image) (take-append-drop cut sites)
+
+pub failed_left : (before mid : List Nat) (sites : List Site) (base cut low : Nat) →
+    TrapSpan before (take cut sites) base low mid None → TrapSpan before sites base low mid None
+failed_left before mid sites base cut low left =
+    let first = extract before (take cut sites) base low mid None left in
+    ap view (ap (continue base (drop cut sites)) first ∙ cut_at base sites cut low (as_bytes before))
+
+pub joined : (before mid after : List Nat) (sites : List Site) (base cut low cursor : Nat) (result : Cursor Nat) →
+    TrapSpan before (take cut sites) base low mid (Some cursor) →
+    TrapSpan mid (drop cut sites) base cursor after result →
+    TrapSpan before sites base low after result
+joined before mid after sites base cut low cursor result left right =
+    let first = extract before (take cut sites) base low mid (Some cursor) left in
+    let second = extract mid (drop cut sites) base cursor after result right in
+    ap view (second ∙ ap (continue base (drop cut sites)) first ∙ cut_at base sites cut low (as_bytes before))
+
+-- Earlier fields leave the complete pad suffix untouched.
+suffix : (image : List Byte) (field base : Nat) (d : U32) →
+    field + 4 ≤ base → base ≤ List.length image →
+    List.drop base (patch field d image) ≡ List.drop base image
+unfolding Bits.toBytes
+suffix image zero base d fits room =
+    let n = base - 4 in
+    let sum : base ≡ 4 + n = omega only fits in
+    rw sum (advance_drop (patch 0 d image) 4 n ∙ sym (advance_drop image 4 n))
+suffix _ (suc _) zero _ fits _ = absurd (omega only fits)
+suffix [] (suc _) (suc _) _ _ room = absurd (omega only room)
+suffix (_ ∷ rest) (suc field) (suc base) d fits room =
+    let next : suc field + 4 ≡ suc (field + 4) = omega only in
+    rw next (suffix rest field base d (omega only fits) (omega only room))
+
+-- The four bytes observed after all later writes in this pass.
+window : (image : List Byte) (field : Nat) (d : U32) → field + 4 ≤ List.length image →
+    List.drop field (List.take (field + 4) (patch field d image)) ≡ Bits.toBytes d
+unfolding Bits.toBytes
+window _ zero d _ = refl
+window [] (suc _) _ room = absurd (omega only room)
+window (_ ∷ rest) (suc field) d room =
+    let next : suc field + 4 ≡ suc (field + 4) = omega only in
+    rw next (window rest field d (omega only room))
+
+abbrev Ready : Nat → List Byte → Site → Type 0
+Ready base image site =
+    (sb : SandboxRegions) → sb.code_base + base + 90 < 2 ^ 47 → TrapField image base site sb
+
+abbrev All : Nat → List Site → List Byte → Type 0
+All base sites image = (i : Nat) (site : Site) → get_elem? sites i ≡ some site → Ready base image site
+
+cons : (base : Nat) (site : Site) (sites : List Site) (image : List Byte) →
+    Ready base image site → All base sites image → All base (site ∷ sites) image
+cons base site sites image head tail zero p at =
+    let same : site ≡ p = cc only at in subst (Ready base image) same head
+cons base site sites image head tail (suc i) p at = tail i p at
+
+passed : (ok : Bool) (out : State) (code : List Byte) (cursor : Nat) (final : List Byte) →
+    (Some cursor, final) ≡ cond ok out (None, code) →
+    (ok ≡ true) × ((Some cursor, final) ≡ out)
+passed true out code cursor final exact = (refl, exact)
+passed false out code cursor final exact =
+    let bad : Some cursor ≡ None = ap (λ p. p.0) exact in absurd (cc only bad)
+
+sites_ready : (base : Nat) (sites : List Site) (low : Nat) (image : List Byte)
+    (cursor : Nat) (final : List Byte) → List.length image ≡ base + 93 →
+    (Some cursor, final) ≡ replay base sites low image →
+    (List.length final ≡ List.length image)
+      × ((n : Nat) → n ≤ low → List.take n final ≡ List.take n image)
+      × (List.drop base final ≡ List.drop base image) × All base sites final
+sites_ready base [] low image cursor final sized exact =
+    let same : final ≡ image = ap (λ p. p.1) exact in
+    (ap List.length same, λ n _. ap (List.take n) same, ap (List.drop base) same, λ i p at. absurd (cc only at))
+sites_ready base (site ∷ sites) low image cursor final sized exact =
+    let field = site.patch_pos in
+    let target = base + offset site.kind in
+    let d = rel32 field target in
+    let next = patch field d image in
+    let (ok, rest) = passed (accepts base site low) (replay base sites (field + 4) next)
+          image cursor final exact in
+    let above : low ≤ field = grind_qf only ok in
+    let inside : field + 4 ≤ base = grind_qf only ok in
+    let room : field + 4 ≤ List.length image = omega only (inside, sized) in
+    let short : field + 4 < 2 ^ 31 = grind_qf only ok in
+    let near : target < 2 ^ 31 = grind_qf only ok in
+    let length_ok = same_size image field d room in
+    let (size, frame, stays, tail) = sites_ready base sites (field + 4) next cursor final (length_ok ∙ sized) rest in
+    let exact_size = size ∙ length_ok in
+    let disp = ap (List.drop field) (frame (field + 4) omega) ∙ window image field d room in
+    let good : leb (field + 4) base ≡ true = grind_qf only inside in
+    let exists : ltb target (List.length final) ≡ true = grind_qf only (exact_size, sized, bound site.kind) in
+    let first : Ready base final site = λ sb canonical.
+      let points = reaches sb.code_base field target short near (omega only (bound site.kind, canonical)) in
+      rw (good, exists, disp, points) refl in
+    (exact_size, λ n small. frame n (omega only (small, above)) ∙ untouched image field n d (omega only (small, above)) room,
+      stays ∙ suffix image field base d inside (omega only sized), cons base site sites final first tail)
+
+cut_image : (xs ys : List Byte) → List.drop (List.length xs) (xs ++ ys) ≡ ys
+cut_image [] ys = refl
+cut_image (_ ∷ xs) ys = cut_image xs ys
+
+pub success : (before after : List Nat) (sites : List Site) (cursor : Nat) →
+    TrapSpan (before ++ layout) sites (length before) 0 after (Some cursor) →
+    SimulatesTrapLandingPadsOnX86Model before sites after true
+success before after sites cursor exact =
+    let image = as_bytes (before ++ layout) in
+    let appended = map-append (Bits.ofNat 8) before layout in
+    let sized : List.length image ≡ length before + 93 =
+      ap List.length appended ∙ length_append (as_bytes before) (as_bytes layout)
+        ∙ ap (λ n. n + 93) (mem_length before) in
+    let suffix_bytes : List.drop (length before) image ≡ as_bytes layout =
+      rw (appended, ← mem_length before) (cut_image (as_bytes before) (as_bytes layout)) in
+    let (size, _, stays, every) = sites_ready (length before) sites 0 image cursor (as_bytes after) sized
+        (extract (before ++ layout) sites (length before) 0 after (Some cursor) exact) in
+    ((cursor, exact), λ i p sb _ member. every i p member sb,
+      λ kind tail sb entry a target _. installed (as_bytes after) (length before)
+        (size ∙ sized) (stays ∙ suffix_bytes) kind tail sb entry a target)
+
+pub failure : (before after : List Nat) (sites : List Site) →
+    TrapSpan (before ++ layout) sites (length before) 0 after None →
+    SimulatesTrapLandingPadsOnX86Model before sites after false
+failure before after sites exact =
+    ((0, exact), λ _ _ _ contradiction. absurd (cc only contradiction),
+      λ _ _ _ _ _ _ contradiction. absurd (cc only contradiction))

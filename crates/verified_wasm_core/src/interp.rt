@@ -1,8 +1,9 @@
 //! Stage 2 Bricks `s2-fuel-meter` .. `s2-interp-step-engine`:
 //! Fuel-metered interpreter for the supported Wasm subset.
 
-use crate::callframe::{RuntimeCtrl, unwind_br, enter_block, if_pc, leave_label};
-use crate::label_arity::dispatch_br_table;
+use crate::label_arity::Instruction;
+use crate::element_section::active_window;
+use crate::callframe::{WasmFuncType, append_host_args, branch_to, resolve_call_indirect, RuntimeCtrl, dispatch_br_table, unwind_br, enter_block, if_pc, leave_label};
 use crate::arith32::i32_add_sub_mul;
 use crate::arith64::i64_add_sub_mul;
 use crate::bitcounts::{bitcount_selector, i32_unop, i64_unop};
@@ -303,7 +304,9 @@ fn mem_store(
 }
 
 pub fn instantiate_verified_module(module: VerifiedModule) -> Result<VerifiedInstance, TrapCode> {
-    if !module.imports.items.is_empty() { return Err(TrapCode::InvalidModule); }
+    if !module.imports.items.is_empty() || module.imports.functions != module.imports.host_ids.len() {
+        return Err(TrapCode::InvalidModule);
+    }
     let mut max_pages = module.config.max_memory_pages;
     if let Some(lim) = module.memory {
         if let Some(hi) = lim.max_pages {
@@ -330,12 +333,7 @@ pub fn instantiate_verified_module(module: VerifiedModule) -> Result<VerifiedIns
     }
 
     let start = module.start;
-    let mut inst = VerifiedInstance {
-        module,
-        memory: mem,
-        max_pages,
-        globals,
-    };
+    let mut inst = VerifiedInstance { module, memory: mem, max_pages, globals };
     if let Some(func_idx) = start {
         let Some(bound) = crate::export_section::start_binding(&inst.module, func_idx) else {
             return Err(TrapCode::InvalidModule);
@@ -550,6 +548,7 @@ pub fn simd_proved(op: u16, index: u8, a: Vec128, b: Vec128, x: u32) -> Option<V
         220 => from_signed_longs(eval_i64x2_extmul_low_s(to_signed_words(a), to_signed_words(b))),
         228 => from_words(eval_f32x4_add_canon(to_words(a), to_words(b))),
         240 => from_longs(eval_f64x2_add_canon([a.lo, a.hi], [b.lo, b.hi])),
+        248 => from_signed_words(eval_i32x4_trunc_sat_f32x4_s(to_words(a))),
         _ => return None,
     })
 }
@@ -608,47 +607,36 @@ pub fn exec_func_metered(
     let mut ctrls: Vec<RuntimeCtrl> = Vec::with_capacity(16);
     let mut callers: Vec<(ActiveFrame, usize)> = Vec::new();
     let mut ctrl_base: usize = 0;
-    ctrls.push(RuntimeCtrl::Function(root_num_results as usize, 0, inst.module.func_ops(func_idx).len()));
+    ctrls.push(RuntimeCtrl::Function(root_num_results as usize, 0, inst.module.funcs[func_idx].ops.len()));
 
     let root_total_locals = inst.module.funcs[func_idx].total_locals as usize;
-    let mut ai: usize = 0;
-    while ai < args.len() {
-        let raw_arg = args[ai];
-        let norm_arg = if root_tidx < inst.module.types.len() && ai < inst.module.types[root_tidx].params.len() {
-            match inst.module.types[root_tidx].params[ai] {
-                ValType::I32 | ValType::F32 => low32(raw_arg) as u64,
-                _ => raw_arg,
-            }
-        } else {
-            raw_arg
-        };
-        locals_arena.push(norm_arg);
-        ai += 1;
-    }
+    append_host_args(&inst.module.types, root_tidx, args, &mut locals_arena);
     zero_locals(&mut locals_arena, root_total_locals.saturating_sub(args.len()));
 
-    let mut current = ActiveFrame {
-        func_idx,
-        pc: 0,
-        locals_base: 0,
-        stack_base: 0,
-        num_results: root_num_results,
-    };
+    let mut current = ActiveFrame { func_idx, pc: 0, locals_base: 0, stack_base: 0, num_results: root_num_results };
 
     while true {
         let fr = current;
         if fr.func_idx >= inst.module.funcs.len() {
             return ExecReceipt { trap: TrapCode::InvalidModule, has_value: false, value_bits: 0, result_type: root_res_ty, fuel_remaining: fuel, fuel_consumed: initial_fuel.wrapping_sub(fuel) };
         }
-        let ops_len = inst.module.func_ops(fr.func_idx).len();
+        let ops_len = inst.module.funcs[fr.func_idx].ops.len();
 
         if fr.pc >= ops_len {
-            let ret_val = if fr.num_results == 1 {
+            // A linked function has no guest body and only parameter locals.
+            // End the memory borrow before returning to the suspended caller.
+            let ret_val = if fr.func_idx < inst.module.imports.host_ids.len() {
+                let id = inst.module.imports.host_ids[fr.func_idx];
+                if fr.locals_base > locals_arena.len() { return stopped(TrapCode::InvalidModule, root_res_ty, initial_fuel, fuel); }
+                let argv = &locals_arena[fr.locals_base..];
+                match crate::callframe::invoke_host_import(id, argv, &mut inst.memory, &mut fuel) {
+                    Ok(v) => v,
+                    Err(t) => return stopped(t, root_res_ty, initial_fuel, fuel),
+                }
+            } else if fr.num_results == 1 {
                 match pop_u64(&mut vstack, fr.stack_base) {
                     Ok(v) => Some(v),
-                    Err(t) => {
-                        return stopped(t, root_res_ty, initial_fuel, fuel);
-                    }
+                    Err(t) => return stopped(t, root_res_ty, initial_fuel, fuel),
                 }
             } else {
                 None
@@ -681,15 +669,12 @@ pub fn exec_func_metered(
             continue;
         }
 
-        let fops_cur = inst.module.func_ops(fr.func_idx);
-        if fr.pc >= fops_cur.len() {
-            return stopped(TrapCode::InvalidModule, root_res_ty, initial_fuel, fuel);
-        }
-        let op = fops_cur[fr.pc];
+        let program = &inst.module.funcs[fr.func_idx].ops;
+        let Ok(instruction) = program.get(fr.pc) else { return stopped(TrapCode::InvalidModule, root_res_ty, initial_fuel, fuel); };
 
         // Structural 0-fuel markers (`End` and `ElseJump`) match `InstrSeq.snil` in `VerifiedWasmSpec`.
-        match op {
-            WasmOp::End => {
+        match instruction {
+            Instruction::Direct(WasmOp::End) => {
                 let next = fr.pc + 1;
                 if next == ops_len {
                     current.pc = next;
@@ -701,14 +686,14 @@ pub fn exec_func_metered(
                 }
                 continue;
             }
-            WasmOp::ElseJump { end_pc } => {
+            Instruction::Direct(WasmOp::ElseJump { end_pc }) => {
                 current.pc = match leave_label(&mut ctrls, &mut vstack, end_pc as usize + 1) {
                     Ok(pc) => pc,
                     Err(t) => return stopped(t, root_res_ty, initial_fuel, fuel),
                 };
                 continue;
             }
-            WasmOp::Simd(SimdOp::Half(bits)) => {
+            Instruction::Direct(WasmOp::Simd(SimdOp::Half(bits))) => {
                 vstack.push(bits);
                 current.pc = fr.pc + 1;
                 continue;
@@ -718,12 +703,44 @@ pub fn exec_func_metered(
 
         // Strict monotonic fuel decrement on every real instruction (`fuel == 0` -> `OutOfFuel`).
         let (ok_fuel, next_fuel) = fuel_tick(fuel);
-        if !ok_fuel {
-            return stopped(TrapCode::OutOfFuel, root_res_ty, initial_fuel, 0);
-        }
+        if !ok_fuel { return stopped(TrapCode::OutOfFuel, root_res_ty, initial_fuel, fuel); }
         fuel = next_fuel;
         current.pc = fr.pc + 1;
-
+        let op = match instruction {
+            Instruction::Direct(op) => op,
+            Instruction::Indirect(ty, table) => {
+                let idx = match pop_u64(&mut vstack, fr.stack_base) {
+                    Ok(v) => low32(v),
+                    Err(t) => return stopped(t, root_res_ty, initial_fuel, fuel),
+                };
+                let Some((refs, local)) = active_window(&inst.module.elements, table, idx) else {
+                    return stopped(TrapCode::IndirectCallFault, root_res_ty, initial_fuel, fuel);
+                };
+                let t = ty as usize;
+                if t >= inst.module.types.len() { return stopped(TrapCode::InvalidModule, root_res_ty, initial_fuel, fuel); }
+                let ft = &inst.module.types[t];
+                let expected = WasmFuncType {
+                    params: &ft.params, results: &ft.results, funcs: &inst.module.funcs, types: &inst.module.types,
+                };
+                match resolve_call_indirect(refs, local, &expected) {
+                    Ok(func_idx) => WasmOp::Call { func_idx },
+                    Err(t) => return stopped(t, root_res_ty, initial_fuel, fuel),
+                }
+            }
+            Instruction::Table(first, end, d) => {
+                let idx = match pop_u64(&mut vstack, fr.stack_base) {
+                    Ok(v) => low32(v),
+                    Err(t) => return stopped(t, root_res_ty, initial_fuel, fuel),
+                };
+                if first > end || end > program.depths.len() { return stopped(TrapCode::InvalidModule, root_res_ty, initial_fuel, fuel); }
+                let depth = dispatch_br_table(idx, &program.depths[first..end], d);
+                current.pc = match unwind_br(depth, &mut vstack, &mut ctrls) {
+                    Some(pc) => pc,
+                    None => return stopped(TrapCode::InvalidModule, root_res_ty, initial_fuel, fuel),
+                };
+                continue;
+            }
+        };
         let step_err: Option<TrapCode> = match op {
             WasmOp::Unreachable => step_unreachable(),
             WasmOp::Nop => step_nop(),
@@ -990,25 +1007,6 @@ pub fn exec_func_metered(
             },
             // Both forms of function exit restore the saved caller before
             // the next fuel tick. Explicit return can skip open labels.
-            WasmOp::BrTable { first, count } => match pop_u64(&mut vstack, fr.stack_base) {
-                Err(t) => Some(t),
-                Ok(idx) => {
-                    let pool = &inst.module.funcs[fr.func_idx].br_targets;
-                    let start = first as usize;
-                    let last = start.saturating_add(count as usize);
-                    if last >= pool.len() {
-                        return stopped(TrapCode::InvalidModule, root_res_ty, initial_fuel, fuel);
-                    }
-                    let label = dispatch_br_table(low32(idx), &pool[start..last], pool[last]);
-                    match unwind_br(label, &mut vstack, &mut ctrls) {
-                        Some(target) => {
-                            current.pc = target;
-                            None
-                        }
-                        None => Some(TrapCode::InvalidModule),
-                    }
-                }
-            },
             WasmOp::Return { arity } => {
                 current.pc = ops_len;
                 current.num_results = arity;
@@ -1028,7 +1026,7 @@ pub fn exec_func_metered(
                             Some(callee) => {
                                 callers.push((current, ctrl_base));
                                 ctrl_base = ctrls.len();
-                                let end = inst.module.func_ops(callee_idx).len();
+                                let end = inst.module.funcs[callee_idx].ops.len();
                                 ctrls.push(RuntimeCtrl::Function(c_res as usize, callee.stack_base, end));
                                 current = callee;
                                 None
@@ -1047,27 +1045,4 @@ pub fn exec_func_metered(
     }
 
     stopped(TrapCode::None, root_res_ty, initial_fuel, fuel)
-}
-
-// Keep the validator's patched addresses, heights and arities as a
-// separate consistency check. They remain the JIT's direct inputs.
-fn branch_to(
-    depth: u32, ctrls: &mut Vec<RuntimeCtrl>, stack: &mut Vec<u64>, frame: &ActiveFrame,
-    target_pc: u32, target_base_sp: u32, arity: u8,
-) -> Result<usize, TrapCode> {
-    let bad = TrapCode::InvalidModule;
-    if depth as usize >= ctrls.len() { return Err(bad); }
-    let slot = ctrls.len() - 1 - depth as usize;
-    let (results, floor) = match ctrls[slot] {
-        RuntimeCtrl::Block(nr, base, _) => (nr, base),
-        RuntimeCtrl::Function(nr, base, _) => (nr, base),
-        RuntimeCtrl::Loop(base, _) => (0, base),
-    };
-    if results != arity as usize || floor != frame.stack_base.saturating_add(target_base_sp as usize) {
-        return Err(bad);
-    }
-    match unwind_br(depth, stack, ctrls) {
-        Some(pc) if pc == target_pc as usize => Ok(pc),
-        _ => Err(bad),
-    }
 }

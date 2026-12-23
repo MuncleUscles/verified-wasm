@@ -1,0 +1,375 @@
+-- Extended-const multiplication trees: nested i32.mul chains
+-- and mixed mul/add trees in a constant expression, evaluated
+-- inside-out with wraparound modulo 2^32 at every node
+-- through the frozen eval_i32_binop. The carried tree socket
+-- states single add/sub/mul nodes and a generic nested node,
+-- and the sub-tree socket states subtraction shapes; this
+-- socket states the multiplication shapes themselves: a
+-- left-associated mul chain (a * b) * c, a mixed tree
+-- (a * (b + c)) * d whose inner add wraps before the outer
+-- multiplications, and a mul tree whose left leaf is an
+-- immutable i32 global.get, (g * c) * d. It also states the
+-- typing face of such a tree as an instruction sequence: the
+-- frozen check_seq judgment from an empty stack must finish
+-- with exactly one i32 on the stack. Multiplication never
+-- traps, so every well-formed tree has a value; a mutable,
+-- mistyped or out-of-range global leaf has none.
+from X86.Init use
+    Bool, List, Nat, Option, [], false, none, refl, some,
+    suc, true, zero,
+    if◌then◌else◌, ◌#◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from VerifiedWasmSpec.Semantics use
+    Result, WasmVal, eval_i32_binop
+from VerifiedWasmSpec.Syntax use
+    GlobalType, I32BinOp, Instr, InstrSeq, U32, ValType
+from VerifiedWasmSpec.Validation use
+    ValCtx, check_instr, check_seq, empty_stack, finish_frame,
+    pop_list, pop_one, push_list, step_sig
+
+pub ecmt_mul_chain_of :
+    U32 → U32 → U32 → Option U32
+ecmt_mul_chain_of a b c =
+    elim (eval_i32_binop I32BinOp.mul a b) [
+      | Result.ok x ↦
+          elim (eval_i32_binop I32BinOp.mul x c) [
+            | Result.ok y ↦ some y
+            | Result.trap _ ↦ none
+          ]
+      | Result.trap _ ↦ none
+    ]
+
+pub ecmt_mixed_tree_of :
+    U32 → U32 → U32 → U32 → Option U32
+ecmt_mixed_tree_of a b c d =
+    elim (eval_i32_binop I32BinOp.add b c) [
+      | Result.ok s ↦
+          elim (eval_i32_binop I32BinOp.mul a s) [
+            | Result.ok t ↦
+                elim (eval_i32_binop I32BinOp.mul t d) [
+                  | Result.ok y ↦ some y
+                  | Result.trap _ ↦ none
+                ]
+            | Result.trap _ ↦ none
+          ]
+      | Result.trap _ ↦ none
+    ]
+
+pub ecmt_global_mul_of :
+    List GlobalType → List WasmVal → Nat → U32 → U32
+    → Option U32
+ecmt_global_mul_of tys vals idx c d =
+    elim (List.get? tys idx) [
+      | none ↦ none
+      | some gt ↦
+          if gt.mutable then none
+          else elim gt.val_type [
+            | ValType.i32 ↦ elim (List.get? vals idx) [
+                | none ↦ none
+                | some v ↦ elim v [
+                    | WasmVal.v32 x ↦
+                        elim (eval_i32_binop I32BinOp.mul
+                                x c) [
+                          | Result.ok y ↦
+                              elim (eval_i32_binop
+                                      I32BinOp.mul y d) [
+                                | Result.ok z ↦ some z
+                                | Result.trap _ ↦ none
+                              ]
+                          | Result.trap _ ↦ none
+                        ]
+                    | _ ↦ none
+                  ]
+              ]
+            | _ ↦ none
+          ]
+    ]
+
+pub ecmt_seq_ok_of :
+    ValCtx → InstrSeq → Bool
+ecmt_seq_ok_of ctx code =
+    elim (check_seq ctx code empty_stack) [
+      | none ↦ false
+      | some out ↦ finish_frame [ ValType.i32 ] out
+    ]
+
+pub record Stage2ExtendedConstMulTreeExtSocket
+    : Type 0 where
+  pub eval_mul_chain :
+    U32 → U32 → U32 → Option U32
+  pub eval_mixed_tree :
+    U32 → U32 → U32 → U32 → Option U32
+  pub eval_global_mul :
+    List GlobalType → List WasmVal → Nat → U32 → U32
+    → Option U32
+  pub mul_tree_seq_ok :
+    ValCtx → InstrSeq → Bool
+  pub exact_mul_chain :
+    (a b c : U32)
+    → eval_mul_chain a b c ≡
+        (elim (eval_i32_binop I32BinOp.mul a b) [
+          | Result.ok x ↦
+              elim (eval_i32_binop I32BinOp.mul x c) [
+                | Result.ok y ↦ some y
+                | Result.trap _ ↦ none
+              ]
+          | Result.trap _ ↦ none
+        ])
+  pub exact_mixed_tree :
+    (a b c d : U32)
+    → eval_mixed_tree a b c d ≡
+        (elim (eval_i32_binop I32BinOp.add b c) [
+          | Result.ok s ↦
+              elim (eval_i32_binop I32BinOp.mul a s) [
+                | Result.ok t ↦
+                    elim (eval_i32_binop I32BinOp.mul t d) [
+                      | Result.ok y ↦ some y
+                      | Result.trap _ ↦ none
+                    ]
+                | Result.trap _ ↦ none
+              ]
+          | Result.trap _ ↦ none
+        ])
+  pub exact_global_mul :
+    (tys : List GlobalType) → (vals : List WasmVal)
+    → (idx : Nat) → (c d : U32)
+    → eval_global_mul tys vals idx c d ≡
+        (elim (List.get? tys idx) [
+          | none ↦ none
+          | some gt ↦
+              if gt.mutable then none
+              else elim gt.val_type [
+                | ValType.i32 ↦ elim (List.get? vals idx) [
+                    | none ↦ none
+                    | some v ↦ elim v [
+                        | WasmVal.v32 x ↦
+                            elim (eval_i32_binop
+                                    I32BinOp.mul x c) [
+                              | Result.ok y ↦
+                                  elim (eval_i32_binop
+                                          I32BinOp.mul
+                                          y d) [
+                                    | Result.ok z ↦ some z
+                                    | Result.trap _ ↦ none
+                                  ]
+                              | Result.trap _ ↦ none
+                            ]
+                        | _ ↦ none
+                      ]
+                  ]
+                | _ ↦ none
+              ]
+        ])
+  pub exact_seq_ok :
+    (ctx : ValCtx) → (code : InstrSeq)
+    → mul_tree_seq_ok ctx code ≡
+        (elim (check_seq ctx code empty_stack) [
+          | none ↦ false
+          | some out ↦ finish_frame [ ValType.i32 ] out
+        ])
+
+pub socket_witness : Stage2ExtendedConstMulTreeExtSocket
+unfolding ecmt_mul_chain_of ecmt_mixed_tree_of
+  ecmt_global_mul_of ecmt_seq_ok_of
+socket_witness = record {
+  eval_mul_chain = ecmt_mul_chain_of;
+  eval_mixed_tree = ecmt_mixed_tree_of;
+  eval_global_mul = ecmt_global_mul_of;
+  mul_tree_seq_ok = ecmt_seq_ok_of;
+  exact_mul_chain = λ a b c. refl;
+  exact_mixed_tree = λ a b c d. refl;
+  exact_global_mul = λ tys vals idx c d. refl;
+  exact_seq_ok = λ ctx code. refl
+}
+
+-- A mutable global leaf has no value, whatever the stored
+-- values and the constant factors are.
+pub ecmt_global_mul_mutable_any :
+    (vals : List WasmVal) → (c d : U32)
+    → ecmt_global_mul_of
+          [ record { val_type = ValType.i32; mutable = true } ]
+          vals 0 c d
+        ≡ none
+unfolding ecmt_global_mul_of
+ecmt_global_mul_mutable_any vals c d = refl
+
+-- With no globals declared, every index is out of range and
+-- the tree has no value, for any stored values and factors.
+pub ecmt_global_mul_no_globals_any :
+    (vals : List WasmVal) → (idx : Nat) → (c d : U32)
+    → ecmt_global_mul_of [] vals idx c d ≡ none
+unfolding ecmt_global_mul_of
+ecmt_global_mul_no_globals_any vals idx c d =
+    elim idx [
+      | zero ↦ refl
+      | suc n ↦ refl
+    ]
+
+pub ecmt_mul_chain_plain :
+    ecmt_mul_chain_of (6 # 32) (7 # 32) (2 # 32)
+      ≡ some (84 # 32)
+unfolding ecmt_mul_chain_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.mul
+  X86.Std.BitVec.toNat
+ecmt_mul_chain_plain = refl
+
+-- Wraparound at the inner node: (2^16 * 2^16) wraps to 0
+-- before the outer multiplication by 5.
+pub ecmt_mul_chain_inner_wraps :
+    ecmt_mul_chain_of (65536 # 32) (65536 # 32) (5 # 32)
+      ≡ some (0 # 32)
+unfolding ecmt_mul_chain_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.mul
+  X86.Std.BitVec.toNat
+ecmt_mul_chain_inner_wraps = refl
+
+-- Wraparound only at the outer node: (2^16 * 3) * 2^16
+-- is 3 * 2^32, which wraps to 0.
+pub ecmt_mul_chain_outer_wraps :
+    ecmt_mul_chain_of (65536 # 32) (3 # 32) (65536 # 32)
+      ≡ some (0 # 32)
+unfolding ecmt_mul_chain_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.mul
+  X86.Std.BitVec.toNat
+ecmt_mul_chain_outer_wraps = refl
+
+-- The all-ones leaf is -1: ((-1) * (-1)) * (-1) = -1.
+pub ecmt_mul_chain_all_ones :
+    ecmt_mul_chain_of (4294967295 # 32) (4294967295 # 32)
+        (4294967295 # 32)
+      ≡ some (4294967295 # 32)
+unfolding ecmt_mul_chain_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.mul
+  X86.Std.BitVec.toNat
+ecmt_mul_chain_all_ones = refl
+
+pub ecmt_mixed_tree_plain :
+    ecmt_mixed_tree_of (3 # 32) (10 # 32) (5 # 32) (2 # 32)
+      ≡ some (90 # 32)
+unfolding ecmt_mixed_tree_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.add
+  X86.Std.BitVec.mul X86.Std.BitVec.toNat
+ecmt_mixed_tree_plain = refl
+
+-- The inner add wraps to zero before the multiplications:
+-- (7 * (2^32 - 1 + 1)) * 9 = 0.
+pub ecmt_mixed_tree_inner_add_wraps :
+    ecmt_mixed_tree_of (7 # 32) (4294967295 # 32) (1 # 32)
+        (9 # 32)
+      ≡ some (0 # 32)
+unfolding ecmt_mixed_tree_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.add
+  X86.Std.BitVec.mul X86.Std.BitVec.toNat
+ecmt_mixed_tree_inner_add_wraps = refl
+
+-- The inner add does not wrap but the first multiplication
+-- does: (2^16 * (2^16 + 0)) * 3 = 0.
+pub ecmt_mixed_tree_mul_wraps :
+    ecmt_mixed_tree_of (65536 # 32) (65536 # 32) (0 # 32)
+        (3 # 32)
+      ≡ some (0 # 32)
+unfolding ecmt_mixed_tree_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.add
+  X86.Std.BitVec.mul X86.Std.BitVec.toNat
+ecmt_mixed_tree_mul_wraps = refl
+
+pub ecmt_global_mul_plain :
+    ecmt_global_mul_of
+        [ record { val_type = ValType.i32; mutable = false } ]
+        [ WasmVal.v32 (6 # 32) ] 0 (7 # 32) (2 # 32)
+      ≡ some (84 # 32)
+unfolding ecmt_global_mul_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.mul
+  X86.Std.BitVec.toNat
+ecmt_global_mul_plain = refl
+
+pub ecmt_global_mul_wraps :
+    ecmt_global_mul_of
+        [ record { val_type = ValType.i32; mutable = false } ]
+        [ WasmVal.v32 (65536 # 32) ] 0 (65536 # 32) (5 # 32)
+      ≡ some (0 # 32)
+unfolding ecmt_global_mul_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.mul
+  X86.Std.BitVec.toNat
+ecmt_global_mul_wraps = refl
+
+pub ecmt_global_mul_wrong_declared_type :
+    ecmt_global_mul_of
+        [ record { val_type = ValType.i64; mutable = false } ]
+        [ WasmVal.v32 (6 # 32) ] 0 (7 # 32) (2 # 32)
+      ≡ none
+unfolding ecmt_global_mul_of
+ecmt_global_mul_wrong_declared_type = refl
+
+pub ecmt_global_mul_out_of_range :
+    ecmt_global_mul_of
+        [ record { val_type = ValType.i32; mutable = false } ]
+        [ WasmVal.v32 (6 # 32) ] 1 (7 # 32) (2 # 32)
+      ≡ none
+unfolding ecmt_global_mul_of
+ecmt_global_mul_out_of_range = refl
+
+pub ecmt_empty_ctx :
+    ValCtx
+ecmt_empty_ctx = record {
+  types = []; funcs = []; tables = []; mems = [];
+  globals = []; locals = []; labels = []; return_ty = none
+}
+
+-- The mul-chain sequence (6 * 7) * 2 finishes with one i32.
+pub ecmt_seq_mul_chain_ok :
+    ecmt_seq_ok_of ecmt_empty_ctx
+        (InstrSeq.scons (Instr.i32_const (6 # 32))
+          (InstrSeq.scons (Instr.i32_const (7 # 32))
+            (InstrSeq.scons (Instr.i32_binop I32BinOp.mul)
+              (InstrSeq.scons (Instr.i32_const (2 # 32))
+                (InstrSeq.scons (Instr.i32_binop I32BinOp.mul)
+                  InstrSeq.snil)))))
+      ≡ true
+unfolding ecmt_seq_ok_of ecmt_empty_ctx check_seq check_instr
+  step_sig pop_list pop_one push_list finish_frame
+ecmt_seq_mul_chain_ok = refl
+
+-- The mixed-tree sequence 3 * (10 + 5) * 2 also finishes
+-- with exactly one i32.
+pub ecmt_seq_mixed_tree_ok :
+    ecmt_seq_ok_of ecmt_empty_ctx
+        (InstrSeq.scons (Instr.i32_const (10 # 32))
+          (InstrSeq.scons (Instr.i32_const (5 # 32))
+            (InstrSeq.scons (Instr.i32_binop I32BinOp.add)
+              (InstrSeq.scons (Instr.i32_const (3 # 32))
+                (InstrSeq.scons (Instr.i32_binop I32BinOp.mul)
+                  (InstrSeq.scons (Instr.i32_const (2 # 32))
+                    (InstrSeq.scons
+                      (Instr.i32_binop I32BinOp.mul)
+                      InstrSeq.snil)))))))
+      ≡ true
+unfolding ecmt_seq_ok_of ecmt_empty_ctx check_seq check_instr
+  step_sig pop_list pop_one push_list finish_frame
+ecmt_seq_mixed_tree_ok = refl
+
+pub ecmt_seq_empty_rejected :
+    ecmt_seq_ok_of ecmt_empty_ctx InstrSeq.snil ≡ false
+unfolding ecmt_seq_ok_of ecmt_empty_ctx check_seq
+  finish_frame pop_list pop_one
+ecmt_seq_empty_rejected = refl
+
+-- Two i32 leaves with no operator leave two values, not one.
+pub ecmt_seq_two_leaves_rejected :
+    ecmt_seq_ok_of ecmt_empty_ctx
+        (InstrSeq.scons (Instr.i32_const (6 # 32))
+          (InstrSeq.scons (Instr.i32_const (7 # 32))
+            InstrSeq.snil))
+      ≡ false
+unfolding ecmt_seq_ok_of ecmt_empty_ctx check_seq check_instr
+  push_list finish_frame pop_list pop_one
+ecmt_seq_two_leaves_rejected = refl
+
+pub ecmt_seq_i64_result_rejected :
+    ecmt_seq_ok_of ecmt_empty_ctx
+        (InstrSeq.scons (Instr.i64_const (1 # 64))
+          InstrSeq.snil)
+      ≡ false
+unfolding ecmt_seq_ok_of ecmt_empty_ctx check_seq check_instr
+  push_list finish_frame pop_list pop_one
+ecmt_seq_i64_result_rejected = refl

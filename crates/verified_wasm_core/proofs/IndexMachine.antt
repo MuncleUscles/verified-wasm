@@ -1,0 +1,125 @@
+-- Register-only dispatch. LEA, unlike a MOV through a pointer into the
+-- table, needs no sandbox data-read permission for the code segment.
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use still_user
+from Rattle.verified_wasm_core.crate.proofs.SfiMachine use left_zero, right_zero, steps, wrap_same
+from RattleX86Words.Proofs.Addresses use canonical_of_low
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt, toNat-zext, zext_self
+from VerifiedWasmJitProofs.X86EncoderProofs use DecodesBoth, as_bytes, vendor_pair_decode, x86_cmp32, x86_jcc_rel32, x86_mov32
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use IsUserState64, MemoryAccess, ProgWp, SandboxRegions
+from X86.Arith.Scalar use Cond-holds, compareFlags
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Base.Size use Size16Up
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Init use
+    Bool, List, Nat, [], addBits, eqBits, false, refl, some, true, ◌#◌, ◌!=◌, ◌<<<◌, ◌∷◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Insn.Instr use dispatch
+use X86.Insn.General.Branch as BranchSem
+use X86.Insn.ReadWrite
+from X86.Proofs.Basics use by_cases
+from X86.Proofs.Encode.Feed use Parser-feed, bits
+use X86.Proofs.Unfold
+use X86.Sem.ControlFlow
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+from X86.State.Cet use Tracker, eqTracker
+from X86.State.Mode use Regs-cetControl, Regs-tracking
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+use X86.Std.BitVec
+from X86.Syntax.General use Branch, Move, Tracking
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use AddrOrigin, Cond, Ndd, Reg, RegMem, Scale, Scale-shift
+from std.Bool use cond
+from std.Path use ap, ◌∙◌
+
+abbrev pub pick : Instr
+pick = x86_jcc_rel32 Cond.belowOrEqual (2 # 64)
+
+abbrev pub relative : Instr
+relative = Instr.move (Move.lea Size16Up.b64 Gpr.rdx (record {
+    addressSize = Size16Up.b64; seg = Seg.ds; origin = AddrOrigin.rip; disp = 6 # 64 }))
+
+abbrev pub scaled : Instr
+scaled = Instr.move (Move.lea Size16Up.b64 Gpr.rax (record {
+    addressSize = Size16Up.b64; seg = Seg.ds; disp = 0 # 64;
+    origin = AddrOrigin.regs (some Gpr.rdx) (some (record { reg = Gpr.rax; scale = Scale.x8 })) }))
+
+abbrev pub indirect : Instr
+indirect = Instr.branch (Branch.jmpIndirect Tracking.tracked Size16Up.b64 (RegMem.reg (Reg.low Gpr.rax)))
+
+pub pick_bytes : DecodesBoth (as_bytes [ 0x76, 2 ]) pick
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+pick_bytes = refl
+
+pub relative_bytes : DecodesBoth (as_bytes [ 0x48, 0x8D, 0x15, 6, 0, 0, 0 ]) relative
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+relative_bytes = refl
+
+pub scaled_bytes : DecodesBoth (as_bytes [ 0x48, 0x8D, 0x04, 0xC2 ]) scaled
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+scaled_bytes = refl
+
+pub indirect_bytes : DecodesBoth (as_bytes [ 0xFF, 0xE0 ]) indirect
+unfolding vendor_pair_decode Unfold.all Parser-feed bits
+indirect_bytes = refl
+
+abbrev pub clamped : Nat → Nat → Nat
+clamped i n = cond (i <ᵇ n) i n
+
+pub narrow : (w : U32) → Bits.zext 32 (Bits.zext 64 w) ≡ w
+unfolding bits
+narrow w = BitVec.ext _ _ (omega only (BitVec.toNat_lt w))
+
+pub show_value : (w : U32) → Bits.zext 64 w ≡ Bits.ofNat 64 (toNat w)
+unfolding bits
+show_value w = BitVec.ext _ _ (omega only (BitVec.toNat_lt w))
+
+pub address : (base i : Nat) → base + 8 * i < 2 ^ 47 →
+    add_bits (base # 64) ((i # 64) <<< 3) ≡ (base + 8 * i) # 64
+unfolding BitVec.add BitVec.◌<<<◌ BitVec.toNat BitVec.ofNat
+address base i near = BitVec.ext _ _ (omega only near)
+
+module _ (sb : SandboxRegions) (code : List Byte) (cpu : CpuModel) (s r : Regs) (m : Contents)
+    (Q : Regs → Contents → List MemoryAccess → Type 0) where
+  abbrev Runs : Instr → Type 0
+  Runs ins = ProgWp sb code (dispatch ins (record { cpu = cpu; start = s }) r) m Q
+
+  pub compare : (a b : U32) →
+      Bits.zext 32 (get r.gpr Gpr.rax) ≡ a → Bits.zext 32 (get r.gpr Gpr.rcx) ≡ b →
+      Q (record r { flags = compareFlags a b r.flags }) m [] → Runs (x86_cmp32 Gpr.rax Gpr.rcx)
+  unfolding ProgWp Unfold.all
+  compare a b ax cx done = rw (← ax, ← cx) at done
+
+  pub copy : (w : U32) → Bits.zext 32 (get r.gpr Gpr.rcx) ≡ w →
+      Q (record r { gpr = set r.gpr Gpr.rax (Bits.ofNat 64 (toNat w)) }) m [] → Runs (x86_mov32 Gpr.rax Gpr.rcx)
+  unfolding ProgWp steps
+  copy w same done = rw (same, show_value w) done
+
+  pub locate : (target : U64) → add_bits r.rip (6 # 64) ≡ target →
+      Q (record r { gpr = set r.gpr Gpr.rdx target }) m [] → Runs relative
+  unfolding ProgWp steps
+  locate target eq done = rw (eq, wrap_same target, wrap_same target) done
+
+  pub select : (target : U64) →
+      add_bits (get r.gpr Gpr.rdx) ((get r.gpr Gpr.rax) <<< 3) ≡ target →
+      Q (record r { gpr = set r.gpr Gpr.rax target }) m [] → Runs scaled
+  unfolding ProgWp steps Scale-shift
+  select target eq done = rw (eq, right_zero target, wrap_same target, wrap_same target) done
+
+  pub enter : (target : U64) → IsUserState64 r → get r.gpr Gpr.rax ≡ target → toNat target < 2 ^ 47 →
+      Q (record r { rip = target }) m [] → Runs indirect
+  unfolding ProgWp steps BranchSem.Tracking-apply ControlFlow.waitUnlessSuppressed ControlFlow.setTracker
+  enter target user exact near done =
+      let z = zext_self target in
+      let last : Segmentation.lastByte target 1 ≡ target = right_zero target in
+      let next = record r { rip = target } in
+      let idle : Regs-tracking next ≡ false = (still_user r target r.gpr r.flags refl user).no_tracking in
+      rw (exact, z, z, user.long_mode, left_zero target, wrap_same target, last, canonical_of_low target near r)
+        (by_cases ((Regs-cetControl next).tracker != Tracker.suppressed)
+           (λ h. rw (h, idle) done)
+           (λ h. rw h done))

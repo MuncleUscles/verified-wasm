@@ -297,8 +297,6 @@ pub enum WasmOp {
     Br { depth: u32, target_pc: u32, target_base_sp: u32, arity: u8 },
     /// Conditional branch with depth and pre-resolved JIT target (1 fuel).
     BrIf { depth: u32, target_pc: u32, target_base_sp: u32, arity: u8 },
-    /// Goes to one of `count + 1` labels of `br_targets`. For the JIT, a `Br` to each of them comes next (1 fuel).
-    BrTable { first: u32, count: u32 },
     /// Early function return (1 fuel).
     Return { arity: u8 },
     /// Direct function call (1 fuel).
@@ -372,10 +370,7 @@ pub struct VerifiedFunc {
     pub num_results: u8,
     pub max_stack: u32,
     pub local_types: Vec<ValType>,
-    pub ops: Vec<WasmOp>,
-    pub br_targets: Vec<u32>,
-    pub ops_start: usize,
-    pub ops_end: usize,
+    pub ops: crate::label_arity::Program,
 }
 
 #[derive(Clone, Drop)]
@@ -392,20 +387,6 @@ pub struct VerifiedModule {
     pub datas: Vec<DataSegmentDef>,
     /// Section 8: a function of type `[] -> []` that instantiation runs once.
     pub start: Option<u32>,
-    pub ops_arena: Vec<WasmOp>,
-}
-
-impl VerifiedModule {
-    #[inline]
-    pub fn func_ops(&self, fi: usize) -> &[WasmOp] {
-        if fi >= self.funcs.len() { return &[]; }
-        let f = &self.funcs[fi];
-        if f.ops_end > f.ops_start && f.ops_end <= self.ops_arena.len() {
-            &self.ops_arena[f.ops_start..f.ops_end]
-        } else {
-            &f.ops
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

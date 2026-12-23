@@ -1,0 +1,79 @@
+-- Loading a guest prefix is insensitive to writes in scratch, on
+-- either side of the guest region. Successful growth makes a suffix
+-- visible only when the reserved bytes have already been zeroed.
+from Prim.Native.Nat use suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use elsewhere, written
+from VerifiedWasmLemmas.MemByteCompose use zero_bytes_length
+from VerifiedWasmSpec.Semantics use zero_bytes
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use SandboxRegions, ValidSandbox, read_bytes_mem, read_u64_mem
+from X86.Base.Address use Contents
+from X86.Base.Bits use Byte
+from X86.Base.Table use get
+from X86.Init use List, Nat, [], inl, inr, refl, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.Proofs.Bytes use Contents-read_congr
+from X86.Proofs.Encode.Feed use length_append
+use X86.Std.List
+from std.Path use ap, ◌∙◌
+
+pub kept_length : (m : Contents) (a top : Nat) (v : U64) → a + 8 ≤ top →
+    read_u64_mem (written m top v) a ≡ read_u64_mem m a
+unfolding read_u64_mem
+kept_length m a top v gap =
+    Contents-read_congr _ _ (List.range' a 8) 64
+      (λ p hit. elsewhere m top v p (inl (grind_qf only (hit, gap))))
+
+-- Pointwise agreement on a half-open interval suffices.
+coincide : (m m' : Contents) (a n : Nat) →
+    ((p : Nat) → a ≤ p → p < a + n → get m p ≡ get m' p) →
+    read_bytes_mem m a n ≡ read_bytes_mem m' a n
+unfolding read_bytes_mem
+coincide m m' a zero _ = refl
+coincide m m' a (suc n) same =
+    λ i. same a omega omega i ∷ coincide m m' (suc a) n
+      (λ p lo hi. same p (omega only lo) (omega only hi)) i
+
+pub kept_bytes : (sb : SandboxRegions) → ValidSandbox sb →
+    (m : Contents) (a n : Nat) (v : U64) → sb.scratch_base ≤ a →
+    a + 8 ≤ sb.scratch_base + sb.scratch_cap → n ≤ sb.mem_cap →
+    read_bytes_mem (written m a v) sb.mem_base n ≡ read_bytes_mem m sb.mem_base n
+kept_bytes sb valid m a n v start end fits =
+    coincide (written m a v) m sb.mem_base n λ p lo hi.
+      elsewhere m a v p (elim valid.mem_scratch_disjoint [
+        | inl below ↦ inl (omega only (below, start, fits, hi))
+        | inr above ↦ inr (omega only (above, end, lo))
+      ])
+
+blank : (m : Contents) (a n : Nat) →
+    ((p : Nat) → a ≤ p → p < a + n → get m p ≡ (0 # 8)) →
+    read_bytes_mem m a n ≡ zero_bytes n
+unfolding read_bytes_mem zero_bytes
+blank m a zero _ = refl
+blank m a (suc n) clean =
+    λ i. clean a omega omega i ∷ blank m (suc a) n
+      (λ p lo hi. clean p (omega only lo) (omega only hi)) i
+
+split : (m : Contents) (a n k : Nat) →
+    read_bytes_mem m a (n + k) ≡ read_bytes_mem m a n ++ read_bytes_mem m (a + n) k
+unfolding read_bytes_mem
+split m a zero k =
+    let first : zero + k ≡ k = omega in
+    let at : a ≡ a + zero = omega in
+    ap (read_bytes_mem m a) first ∙ ap (λ p. read_bytes_mem m p k) at
+split m a (suc n) k =
+    let first : suc n + k ≡ suc (n + k) = omega in
+    let at : suc a + n ≡ a + suc n = omega in
+    ap (read_bytes_mem m a) first
+      ∙ ap (get m a ∷◌) (split m (suc a) n k)
+      ∙ ap (λ p. read_bytes_mem m a (suc n) ++ read_bytes_mem m p k) at
+
+pub extended : (m : Contents) (a k : Nat) (xs : List Byte) →
+    read_bytes_mem m a (List.length xs) ≡ xs →
+    ((p : Nat) → a + List.length xs ≤ p → p < a + List.length xs + k → get m p ≡ (0 # 8)) →
+    read_bytes_mem m a (List.length xs + k) ≡ xs ++ zero_bytes k
+extended m a k xs before clean =
+    split m a (List.length xs) k ∙ (λ i. before i ++ blank m (a + List.length xs) k clean i)
+
+pub size_after : (xs : List Byte) (k : Nat) →
+    List.length (xs ++ zero_bytes k) ≡ List.length xs + k
+size_after xs k = length_append xs (zero_bytes k) ∙ ap (List.length xs +◌) (zero_bytes_length k)

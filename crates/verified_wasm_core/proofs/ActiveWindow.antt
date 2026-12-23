@@ -1,0 +1,68 @@
+-- In a sparse initial image slot lookup returns the last active segment
+-- containing that slot, including when that entry is a null reference.
+from RattleGenerated.Prelude use ThisTarget
+mod ActiveWindow {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.types use element_section-WasmElemSeg as Segment
+from RattleGenerated.Prelude use Option, Some, None
+from X86.Init use Bool, List, [], false, true, ◌++◌, ◌∷◌
+from native.Bool use eqb, leb
+from native.List use take, drop, length, take-append-drop
+from std.Bool use cond
+from std.List use foldr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev Window : Type 0
+Window = Option (List (Option ℕ) × ℕ)
+
+abbrev enabled : ℕ → Bool
+enabled mode = cond (cond (eqb mode 0) true (eqb mode 4)) true (cond (eqb mode 2) true (eqb mode 6))
+
+abbrev one : ℕ → ℕ → Segment → Window
+one table slot e =
+    let i = slot - e.info.offset in
+    cond (enabled e.info.flag)
+      (cond (eqb e.info.table table)
+        (cond (leb e.info.offset slot)
+          (cond (leb (length e.refs) i) None (Some (e.refs, i))) None)
+        None)
+      None
+
+abbrev prefer : Window → Window → Window
+prefer earlier later = elim later [ None ↦ earlier | Some pair ↦ Some pair ]
+
+abbrev image : ℕ → ℕ → List Segment → Window
+image table slot = foldr (λ e later. prefer (one table slot e) later) None
+
+assoc : (a b c : Window) → prefer a (prefer b c) ≡ prefer (prefer a b) c
+assoc a b None = refl
+assoc a b (Some _) = refl
+
+identity : (a : Window) → a ≡ prefer None a
+identity None = refl
+identity (Some _) = refl
+
+append : (t i : ℕ) (xs ys : List Segment)
+    → image t i (xs ++ ys) ≡ prefer (image t i xs) (image t i ys)
+append t i [] ys = identity (image t i ys)
+append t i (e ∷ xs) ys =
+    ap (prefer (one t i e)) (append t i xs ys) ∙ assoc (one t i e) (image t i xs) (image t i ys)
+
+split : (t i : ℕ) (xs : List Segment) (k : ℕ) →
+    image t i xs ≡ prefer (image t i (take k xs)) (image t i (drop k xs))
+split t i xs k = ap (image t i) (sym (take-append-drop k xs)) ∙ append t i (take k xs) (drop k xs)
+
+pub element_section-active_window-returns-in-Some :
+    needs.element_section-active_window-returns-in-Some-goal
+element_section-active_window-returns-in-Some it =
+    let later = rw (it.index.ensures.value, it.in-Some.is) at it.active_window.ensures.value in
+    rw (split it.args.table it.args.slot it.args.entries.now it.cut.result, sym later) refl
+
+pub element_section-active_window-returns :
+    needs.element_section-active_window-returns-goal
+element_section-active_window-returns it =
+    let later = rw (it.index.ensures.value, it.in-None.is) at it.active_window.ensures.value in
+    rw (split it.args.table it.args.slot it.args.entries.now it.cut.result, sym later)
+      (rw it.index-2.ensures.value at it.active_window-2.ensures.value)

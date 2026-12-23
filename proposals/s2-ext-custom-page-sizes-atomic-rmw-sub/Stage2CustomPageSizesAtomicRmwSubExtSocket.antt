@@ -1,0 +1,270 @@
+-- Custom-page-sizes atomic read-modify-write add:
+-- i32.atomic.rmw.sub on a shared memory whose page size is
+-- 1 byte or the Core 65536 bytes. The carried custom-page
+-- sockets state load/store typing and execution at those page
+-- sizes, and the carried atomic sockets assume 64KiB pages;
+-- this socket states the atomic cell judgment with the byte
+-- size scaled by the page size. The operation succeeds
+-- exactly when the page size is 1 or 65536 (any other size is
+-- refused), the memory is shared, its limits are valid at
+-- the page-count bound for that page size (2^32 pages of
+-- 1 byte, 65536 pages of 65536 bytes, so the byte size never
+-- passes 2^32), the effective address addr + offset is
+-- naturally aligned for the 4-byte cell, the whole cell lies
+-- inside pages * page_size, and the old cell and the delta
+-- are i32 magnitudes: it then returns the old cell value and
+-- leaves (old - delta) modulo 2^32. An unaligned,
+-- out-of-bounds or unshared access, or a bad page size,
+-- traps and returns none for both results.
+from X86.Init use Bool, Nat, Option, addNat, eqNat, false,
+    modNat, mulNat, none, subNat, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌||◌, ◌+◌, ◌*◌, ◌%◌, ◌-◌, ◌≤◌, ◌≡◌,
+    ◌==◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Path use ◌∙◌
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+
+pub cpss_cond : MemType → Nat → Bool → Nat → Nat → Nat → Bool
+cpss_cond mt ps shared pages addr offset =
+    ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+     || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+    && limits_valid
+         (if (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+          then 4294967296 else 65536) mt.limits
+    && shared
+    && (((addr + offset) % 4) == 0)
+    && ((addr + offset + 4) ≤ᵇ (pages * ps))
+
+pub cpss_rmw_of : MemType → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+cpss_rmw_of mt ps shared pages addr offset old_cell delta =
+    if cpss_cond mt ps shared pages addr offset
+        && (old_cell ≤ᵇ 4294967295) && (delta ≤ᵇ 4294967295)
+    then some old_cell else none
+
+pub cpss_new_of : MemType → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+cpss_new_of mt ps shared pages addr offset old_cell delta =
+    if cpss_cond mt ps shared pages addr offset
+        && (old_cell ≤ᵇ 4294967295) && (delta ≤ᵇ 4294967295)
+    then some ((old_cell + 4294967296 - delta) % 4294967296) else none
+
+pub record Stage2CustomPageSizesAtomicRmwSubExtSocket : Type 0 where
+  pub atomic_rmw_sub : MemType → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+  pub atomic_rmw_new : MemType → Nat → Bool → Nat → Nat → Nat → Nat → Nat → Option Nat
+  pub exact_rmw : (mt : MemType) → (ps : Nat) → (shared : Bool) → (pages addr offset old_cell delta : Nat) →
+    atomic_rmw_sub mt ps shared pages addr offset old_cell delta ≡
+      (if (((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+             || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+           && limits_valid
+                (if (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+                 then 4294967296 else 65536) mt.limits
+           && shared
+           && (((addr + offset) % 4) == 0)
+           && ((addr + offset + 4) ≤ᵇ (pages * ps)))
+          && (old_cell ≤ᵇ 4294967295)
+          && (delta ≤ᵇ 4294967295)
+       then some old_cell else none)
+  pub exact_new : (mt : MemType) → (ps : Nat) → (shared : Bool) → (pages addr offset old_cell delta : Nat) →
+    atomic_rmw_new mt ps shared pages addr offset old_cell delta ≡
+      (if (((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+             || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+           && limits_valid
+                (if (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+                 then 4294967296 else 65536) mt.limits
+           && shared
+           && (((addr + offset) % 4) == 0)
+           && ((addr + offset + 4) ≤ᵇ (pages * ps)))
+          && (old_cell ≤ᵇ 4294967295)
+          && (delta ≤ᵇ 4294967295)
+       then some ((old_cell + 4294967296 - delta) % 4294967296) else none)
+
+pub socket_witness : Stage2CustomPageSizesAtomicRmwSubExtSocket
+unfolding cpss_rmw_of cpss_new_of cpss_cond
+socket_witness = record {
+  atomic_rmw_sub = cpss_rmw_of;
+  atomic_rmw_new = cpss_new_of;
+  exact_rmw = λ mt ps shared pages addr offset old_cell delta. refl;
+  exact_new = λ mt ps shared pages addr offset old_cell delta. refl
+}
+
+pub cpss_mt16 : MemType
+cpss_mt16 = record { limits = record { min = 16; max = some 16 } }
+
+pub cpss_mt_core : MemType
+cpss_mt_core = record { limits = record { min = 1; max = some 2 } }
+
+-- On a 1-byte-page memory the rmw returns the old cell at
+-- every i32 old value and delta.
+pub cpss_returns_old_one_byte_page :
+    (s : Stage2CustomPageSizesAtomicRmwSubExtSocket)
+    (old_cell delta : Nat)
+    → old_cell ≤ 4294967295 → delta ≤ 4294967295
+    → s.atomic_rmw_sub cpss_mt16 1 true 16 0 0 old_cell delta
+        ≡ some old_cell
+unfolding cpss_mt16 limits_valid
+cpss_returns_old_one_byte_page s old_cell delta ho hd =
+    s.exact_rmw cpss_mt16 1 true 16 0 0 old_cell delta
+      ∙ grind
+
+-- Without wraparound the new cell is the plain sum, on
+-- either page size.
+pub cpss_new_no_wrap :
+    (s : Stage2CustomPageSizesAtomicRmwSubExtSocket)
+    (old_cell delta : Nat)
+    → old_cell ≤ 4294967295 → delta ≤ 4294967295
+    → delta ≤ old_cell
+    → (s.atomic_rmw_new cpss_mt16 1 true 16 0 0 old_cell delta
+        ≡ some (old_cell - delta))
+    × (s.atomic_rmw_new cpss_mt_core 65536 true 1 0 0
+        old_cell delta
+        ≡ some (old_cell - delta))
+unfolding cpss_mt16 cpss_mt_core limits_valid
+cpss_new_no_wrap s old_cell delta ho hd hsum =
+    (s.exact_new cpss_mt16 1 true 16 0 0 old_cell delta
+       ∙ grind,
+     s.exact_new cpss_mt_core 65536 true 1 0 0 old_cell delta
+       ∙ grind)
+
+-- Past the largest i32 magnitude the new cell wraps modulo
+-- 2^32, on a 1-byte-page memory too.
+pub cpss_new_wraps :
+    (s : Stage2CustomPageSizesAtomicRmwSubExtSocket)
+    (old_cell delta : Nat)
+    → old_cell ≤ 4294967295 → delta ≤ 4294967295
+    → old_cell + 1 ≤ delta
+    → s.atomic_rmw_new cpss_mt16 1 true 16 0 0 old_cell delta
+        ≡ some (old_cell + 4294967296 - delta)
+unfolding cpss_mt16 limits_valid
+cpss_new_wraps s old_cell delta ho hd hsum =
+    s.exact_new cpss_mt16 1 true 16 0 0 old_cell delta
+      ∙ grind
+
+-- Subtracting zero returns and leaves the old cell.
+pub cpss_zero_delta :
+    (s : Stage2CustomPageSizesAtomicRmwSubExtSocket)
+    (old_cell : Nat) → old_cell ≤ 4294967295
+    → (s.atomic_rmw_sub cpss_mt16 1 true 16 0 0 old_cell 0
+        ≡ some old_cell)
+    × (s.atomic_rmw_new cpss_mt16 1 true 16 0 0 old_cell 0
+        ≡ some old_cell)
+unfolding cpss_mt16 limits_valid
+cpss_zero_delta s old_cell ho =
+    (s.exact_rmw cpss_mt16 1 true 16 0 0 old_cell 0
+       ∙ grind,
+     s.exact_new cpss_mt16 1 true 16 0 0 old_cell 0
+       ∙ grind)
+
+-- A bad page size traps at every cell value, however
+-- well-formed the access would otherwise be.
+pub cpss_bad_page_size_traps :
+    (s : Stage2CustomPageSizesAtomicRmwSubExtSocket)
+    (old_cell delta : Nat) →
+    (s.atomic_rmw_sub cpss_mt16 4096 true 16 0 0 old_cell delta
+        ≡ none)
+    × (s.atomic_rmw_new cpss_mt16 2 true 16 0 0 old_cell delta
+        ≡ none)
+    × (s.atomic_rmw_sub cpss_mt16 0 true 16 0 0 old_cell delta
+        ≡ none)
+unfolding cpss_mt16 limits_valid
+cpss_bad_page_size_traps s old_cell delta =
+    (s.exact_rmw cpss_mt16 4096 true 16 0 0 old_cell delta
+      ∙ refl,
+     s.exact_new cpss_mt16 2 true 16 0 0 old_cell delta ∙ refl,
+     s.exact_rmw cpss_mt16 0 true 16 0 0 old_cell delta
+      ∙ refl)
+
+-- An unshared memory traps the rmw at every cell value, on
+-- either page size.
+pub cpss_unshared_traps :
+    (s : Stage2CustomPageSizesAtomicRmwSubExtSocket)
+    (old_cell delta : Nat) →
+    (s.atomic_rmw_sub cpss_mt16 1 false 16 0 0 old_cell delta
+        ≡ none)
+    × (s.atomic_rmw_new cpss_mt_core 65536 false 1 0 0
+        old_cell delta
+        ≡ none)
+unfolding cpss_mt16 cpss_mt_core limits_valid
+cpss_unshared_traps s old_cell delta =
+    (s.exact_rmw cpss_mt16 1 false 16 0 0 old_cell delta
+      ∙ refl,
+     s.exact_new cpss_mt_core 65536 false 1 0 0 old_cell delta
+      ∙ refl)
+
+-- A cell flush with the byte end is rmw'd: at 12 on a
+-- 16-byte memory of 1-byte pages, at 65532 on one Core
+-- page; the offset can carry the address to the flush cell.
+pub cpss_flush_cell_accepted :
+    (s : Stage2CustomPageSizesAtomicRmwSubExtSocket) →
+    (s.atomic_rmw_new cpss_mt16 1 true 16 12 0 41 1
+        ≡ some 40)
+    × (s.atomic_rmw_new cpss_mt16 1 true 16 8 4 41 1
+        ≡ some 40)
+    × (s.atomic_rmw_new cpss_mt_core 65536 true 1 65532 0 41 1
+        ≡ some 40)
+unfolding cpss_mt16 cpss_mt_core limits_valid
+cpss_flush_cell_accepted s =
+    (s.exact_new cpss_mt16 1 true 16 12 0 41 1 ∙ refl,
+     s.exact_new cpss_mt16 1 true 16 8 4 41 1 ∙ refl,
+     s.exact_new cpss_mt_core 65536 true 1 65532 0 41 1
+      ∙ refl)
+
+-- One cell past the scaled byte end and an unaligned
+-- effective address trap on both page sizes.
+pub cpss_bounds_and_alignment_trap :
+    (s : Stage2CustomPageSizesAtomicRmwSubExtSocket) →
+    (s.atomic_rmw_sub cpss_mt16 1 true 16 16 0 41 1 ≡ none)
+    × (s.atomic_rmw_new cpss_mt16 1 true 16 12 4 41 1
+        ≡ none)
+    × (s.atomic_rmw_sub cpss_mt16 1 true 16 2 0 41 1 ≡ none)
+    × (s.atomic_rmw_new cpss_mt_core 65536 true 1 65536 0 41 1
+        ≡ none)
+unfolding cpss_mt16 cpss_mt_core limits_valid
+cpss_bounds_and_alignment_trap s =
+    (s.exact_rmw cpss_mt16 1 true 16 16 0 41 1 ∙ refl,
+     s.exact_new cpss_mt16 1 true 16 12 4 41 1 ∙ refl,
+     s.exact_rmw cpss_mt16 1 true 16 2 0 41 1 ∙ refl,
+     s.exact_new cpss_mt_core 65536 true 1 65536 0 41 1
+      ∙ refl)
+
+-- The limits bound scales with the page size: a declared
+-- maximum of 65537 pages is invalid at 65536-byte pages but
+-- the same page count is an ordinary 1-byte-page memory.
+pub cpss_limits_bound_scales :
+    (s : Stage2CustomPageSizesAtomicRmwSubExtSocket) →
+    (s.atomic_rmw_sub
+        (record
+          { limits = record { min = 1; max = some 65537 } })
+        65536 true 1 0 0 41 1 ≡ none)
+    × (s.atomic_rmw_new
+        (record
+          { limits = record { min = 1; max = some 65537 } })
+        1 true 65537 65532 0 41 1 ≡ some 40)
+unfolding limits_valid
+cpss_limits_bound_scales s =
+    (s.exact_rmw
+        (record
+          { limits = record { min = 1; max = some 65537 } })
+        65536 true 1 0 0 41 1 ∙ refl,
+     s.exact_new
+        (record
+          { limits = record { min = 1; max = some 65537 } })
+        1 true 65537 65532 0 41 1 ∙ refl)
+
+-- Invalid limits trap even an otherwise well-formed rmw.
+pub cpss_invalid_limits_trap :
+    (s : Stage2CustomPageSizesAtomicRmwSubExtSocket)
+    (old_cell delta : Nat) →
+    (s.atomic_rmw_sub
+        (record { limits = record { min = 5; max = some 4 } })
+        1 true 16 0 0 old_cell delta ≡ none)
+    × (s.atomic_rmw_new
+        (record { limits = record { min = 5; max = some 4 } })
+        65536 true 5 0 0 old_cell delta ≡ none)
+unfolding limits_valid
+cpss_invalid_limits_trap s old_cell delta =
+    (s.exact_rmw
+        (record { limits = record { min = 5; max = some 4 } })
+        1 true 16 0 0 old_cell delta ∙ refl,
+     s.exact_new
+        (record { limits = record { min = 5; max = some 4 } })
+        65536 true 5 0 0 old_cell delta ∙ refl)

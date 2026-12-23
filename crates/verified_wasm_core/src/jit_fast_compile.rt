@@ -1,3 +1,4 @@
+use crate::validator_fast::FastVerifiedModule;
 use crate::jit::CompiledJitImage;
 //! Stage 3 Bricks `s3-abi-vmctx-layout` .. `s3-jit-module-compiler`:
 //! Verified Single-Pass W3C WebAssembly -> x86-64 Baseline JIT Compiler.
@@ -686,13 +687,14 @@ fn compile_internal_func(
     Some(code)
 }
 
-pub fn compile_module_x86_64(module: &VerifiedModule) -> Option<CompiledJitImage> {
-    if module.globals.len() > 0x1000_0000 { return None; }
-    let total_ops = module.ops_arena.len();
+pub fn compile_fast_module_x86_64(fast: &FastVerifiedModule) -> Option<CompiledJitImage> {
+    let module = &fast.module;
+    if module.globals.len() > 0x1000_0000 || fast.spans.len() != module.funcs.len() { return None; }
+    let total_ops = fast.ops_arena.len();
     let overhead = module.funcs.len().checked_mul(128)?.checked_add(128)?;
     let capacity = total_ops.checked_mul(14)?.checked_add(overhead)?;
     let mut code: Vec<u8> = Vec::with_capacity(capacity);
-    let mut internal_offsets: Vec<u32> = Vec::with_capacity(module.funcs.len());
+    let mut internal_offsets: Vec<usize> = Vec::with_capacity(module.funcs.len());
     let mut call_relocs: Vec<CallReloc> = Vec::new();
     let mut pc_relocs = Vec::new();
     let mut labels = Vec::new();
@@ -701,10 +703,11 @@ pub fn compile_module_x86_64(module: &VerifiedModule) -> Option<CompiledJitImage
     let mut fi: usize = 0;
     while fi < module.funcs.len() {
         if code.len() >= 0x7FFF_0000 { return None; }
-        internal_offsets.push(code.len() as u32);
+        internal_offsets.push(code.len());
         let func = &module.funcs[fi];
-        if func.ops_start > func.ops_end || func.ops_end > module.ops_arena.len() { return None; }
-        let ops = &module.ops_arena[func.ops_start..func.ops_end];
+        let (s_lo, s_hi) = fast.spans[fi];
+        if s_lo > s_hi || s_hi > fast.ops_arena.len() { return None; }
+        let ops = &fast.ops_arena[s_lo..s_hi];
         code = compile_internal_func(code, func, ops, &module.funcs, &mut call_relocs, &mut pc_relocs, &mut labels, &pads)?;
         fi += 1;
     }
@@ -713,9 +716,9 @@ pub fn compile_module_x86_64(module: &VerifiedModule) -> Option<CompiledJitImage
     let mut trampoline_offsets: Vec<u32> = Vec::with_capacity(module.funcs.len());
     let mut ti: usize = 0;
     while ti < internal_offsets.len() {
-        if code.len() >= 0x7FFF_0000 { return None; }
+        if code.len() >= 0x7FFF_0000 || internal_offsets[ti] >= 0x7FFF_0000 { return None; }
         // The call ends 17 bytes into this trampoline. Both offsets fit i32.
-        let dest = internal_offsets[ti].cast_signed();
+        let dest = internal_offsets[ti] as i32;
         let rel = dest.wrapping_sub((code.len() + 17) as i32).to_le_bytes();
         trampoline_offsets.push(code.len() as u32);
         // Save frame, load scratch base, call the already compiled body, return trap status.

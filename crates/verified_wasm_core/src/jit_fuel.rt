@@ -103,3 +103,86 @@ pub fn emit_call_depth_enter(buf: &mut Vec<u8>, frame_bytes: u32, patches: &mut 
     // add rax,1, mov [rbx+32],rax
     buf.extend_from_bytes(&[0x48, 0x83, 0xC0, 1, 0x48, 0x89, 0x83, 32, 0, 0, 0]);
 }
+
+
+// s3-trap-landing-pads. All offsets are relative to the first pad.
+// There are six 15-byte entries followed by one 3-byte propagation exit.
+ghost { from Rattle.verified_wasm_core.types use jit_divrem-TrapPadKind as Exit };
+ghost { from Rattle.verified_wasm_core.specs.TrapPads use TrapSpan, SimulatesTrapLandingPadsOnX86Model };
+
+#[total]
+fn pad_offset(kind: TrapPadKind) -> usize
+    ensures exact {
+        result ≡ elim kind [
+          | Exit.Unreachable ↦ 0
+          | Exit.OutOfFuel ↦ 15
+          | Exit.OutOfBounds ↦ 30
+          | Exit.DivByZero ↦ 45
+          | Exit.IntOverflow ↦ 60
+          | Exit.CallDepth ↦ 75
+          | Exit.AbortPropagate ↦ 90
+        ]
+    }
+    ensures bound { result ≤ 90 }
+{
+    match kind {
+        TrapPadKind::Unreachable => 0,
+        TrapPadKind::OutOfFuel => 15,
+        TrapPadKind::OutOfBounds => 30,
+        TrapPadKind::DivByZero => 45,
+        TrapPadKind::IntOverflow => 60,
+        TrapPadKind::CallDepth => 75,
+        TrapPadKind::AbortPropagate => 90,
+    }
+}
+
+fn patch_pad(code: &mut [u8], site: TrapPatch, base: usize, low: usize) -> Option<usize>
+    requires { base + 93 ≡ length code.old }
+    ensures { TrapSpan code.old [ site ] base low code.new result }
+{
+    let field = site.patch_pos;
+    if field < low { return None; }
+    if field > 2147483643 { return None; }
+    let next = field + 4;
+    if next > base { return None; }
+    let pad_pos = base + pad_offset(site.kind);
+    if !crate::reloc::patch_rel32(code, field, pad_pos) { return None; }
+    Some(next)
+}
+
+// One in-place pass, logarithmic call stack. Slots arrive in emission
+// order. Never overwrite an earlier field or any part of the pads.
+fn patch_span(code: &mut [u8], sites: &[TrapPatch], base: usize, low: usize) -> Option<usize>
+    requires { base + 93 ≡ length code.old }
+    ensures { TrapSpan code.old sites.now base low code.new result }
+{
+    let count = sites.len();
+    if count == 0 { return Some(low); }
+    if count == 1 { return patch_pad(code, sites[0], base, low); }
+    let cut = count / 2;
+    let Some(mid) = patch_span(code, &sites[0..cut], base, low) else {
+        return None;
+    };
+    patch_span(code, &sites[cut..], base, mid)
+}
+
+/// Install the six ABI status codes in order, followed by propagation.
+/// On a failed patch, compilation discards the partially linked buffer.
+pub fn emit_trap_epilogues(buf: &mut Vec<u8>, patches: &[TrapPatch]) -> bool
+    ensures { SimulatesTrapLandingPadsOnX86Model buf.old patches.now buf.new result }
+{
+    let base = buf.len();
+    // mov eax,status; mov [rbx+48],rax; xor eax,eax; ret
+    // A caller propagating a callee fault uses only xor eax,eax; ret.
+    buf.extend_from_bytes(&[
+        0xB8, 1, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 2, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 3, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 4, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 5, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0xB8, 6, 0, 0, 0, 0x48, 0x89, 0x83, 48, 0, 0, 0, 0x31, 0xC0, 0xC3,
+        0x31, 0xC0, 0xC3
+    ]);
+    let Some(_) = patch_span(buf, patches, base, 0) else { return false; };
+    true
+}

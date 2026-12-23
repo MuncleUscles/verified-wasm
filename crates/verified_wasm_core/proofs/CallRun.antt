@@ -1,0 +1,110 @@
+-- CALL is allowed to jump backward, including to the start of the caller.
+-- Adapt the fetch argument of DivRemSteps.step to distinct PCs rather
+-- than the forward order required when executing inside an arithmetic chunk.
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.CallMachine use call
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use reaches, still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemChunks use small
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.DivRemSteps use feed_suffix
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use store_contained, written
+from VerifiedWasmJitProofs.LoweringProofs use prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use DecodesBoth, decode_call_rel32, universal_decode, x86_call_rel32
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, MemoryAccess, ModelWp, SandboxRegions, SimulatesChunkOnModel,
+    X86MachineState, bytes_to_accesses, fetch_decode_at_rip, x86_64_user_dialect
+from X86.Base.Address use Loc-place
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Base.Table use get, set
+from X86.Decode.Decoder use decode
+from X86.Init use List, [], Nat, addBits, eqBits, eqNat, true, false, refl, some,
+    ◌#◌, ◌++◌, ◌&&◌, ◌==◌, ◌∷◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Proofs.Encode.Address use ofBytes_toBytes, zext_self
+from X86.Proofs.Encode.Feed use bits, length_append
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from native.List use get_elem?
+from std.List use append-nil
+from std.Path use ap, subst, ◌∙◌
+
+abbrev pub body : U32 → List Byte
+body d = 0xE8 # 8 ∷ Bits.toBytes d
+
+pub decodes : (d : U32) → DecodesBoth (body d) (x86_call_rel32 (Bits.sext 64 d))
+unfolding Bits.toBytes
+decodes d =
+    let same = ofBytes_toBytes 32 refl 32 d ∙ zext_self 32 d in
+    subst (λ v. DecodesBoth (body d) (x86_call_rel32 (Bits.sext 64 v))) same
+      (decode_call_rel32 _ _ _ _)
+
+pub sized : (d : U32) → List.length (body d) ≡ 5
+unfolding Bits.toBytes
+sized d = refl
+
+abbrev pub Placed : List Byte → Nat → Nat → Type 0
+Placed code field target =
+    (0 < field) × (field + 4 ≤ List.length code) × (field + 4 < 2 ^ 31)
+    × (target < List.length code) × (target < 2 ^ 31) × ((target == (field - 1)) ≡ false)
+    × (List.drop (field - 1) code ≡ body (rel32 field target) ++ List.drop (field + 4) code)
+
+-- RIP read by CALL has already advanced over the five instruction bytes.
+-- The decoder inspects a suffix of the final image, including other sites.
+pub execute : (code : List Byte) (offsets : List Nat) (index field : Nat)
+    (sb : SandboxRegions) (entry : X86MachineState) (slot : Nat) →
+    let target = List.getD offsets index 0 in
+    get_elem? offsets index ≡ some target → Placed code field target →
+    SimulatesChunkOnModel sb code
+      (λ st. (st ≡ entry) × (st.regs.rip ≡ Bits.ofNat 64 (sb.code_base + (field - 1)))
+        × (get st.regs.gpr Gpr.rsp ≡ Bits.ofNat 64 (slot + 8)) × (slot % 8 ≡ 0)
+        × (sb.scratch_base ≤ slot) × (slot + 8 ≤ sb.scratch_base + sb.scratch_cap))
+      (Bits.ofNat 64 (sb.code_base + target))
+      (λ final. (get_elem? offsets index ≡ some target)
+        × (final.regs ≡ record entry.regs {
+              rip = Bits.ofNat 64 (sb.code_base + target); gpr = set entry.regs.gpr Gpr.rsp (Bits.ofNat 64 slot) })
+        × (final.mem ≡ written entry.mem slot (Bits.ofNat 64 (sb.code_base + (field + 4)))))
+unfolding ModelWp fetch_decode_at_rip bits BitVec.add
+execute code offsets index field sb entry slot table (positive, room, short, inside, near, distinct, linked) =
+    prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip, rsp, aligned, lo, hi).
+      let target = List.getD offsets index 0 in
+      let pc = field - 1 in
+      let ret = Bits.ofNat 64 (sb.code_base + (field + 4)) in
+      let stop = Bits.ofNat 64 (sb.code_base + target) in
+      let d = rel32 field target in
+      let rest = List.drop (field + 4) code in
+      let low : sb.code_base + List.length code < 2 ^ 47 = omega only (valid.code_canonical, fits) in
+      let dest : sb.code_base + target < 2 ^ 47 = omega only (low, inside) in
+      let addr : Bits.toNat st.regs.rip ≡ sb.code_base + pc =
+        ap Bits.toNat rip ∙ omega only (room, low) in
+      let running : (st.regs.rip == stop) ≡ false =
+        rw rip (grind_qf only (distinct, room, inside, low)) in
+      let in_range : ((sb.code_base ≤ᵇ Bits.toNat st.regs.rip) &&
+          (Bits.toNat st.regs.rip <ᵇ sb.code_base + List.length code)) ≡ true =
+        rw addr (grind_qf only room) in
+      let offset : Bits.toNat st.regs.rip - sb.code_base ≡ pc = omega only addr in
+      let apx = st.regs.cr4.osxsave && st.regs.xcr0.apx in
+      let parsed = feed_suffix (decode (x86_64_user_dialect cpu apx)) (body d) rest
+          ((universal_decode (body d) (decodes d) cpu).out apx) in
+      let used : List.length (body d ++ rest) - List.length rest ≡ 5 =
+        omega only (length_append (body d) rest, sized d) in
+      let ahead : add_bits st.regs.rip (Bits.ofNat 64 5) ≡ ret =
+        rw rip (BitVec.ext _ _ (omega only (low, positive, room))) in
+      let r = record st.regs { rip = ret } in
+      let trace = bytes_to_accesses (Loc-place (List.range' slot 8) ret) in
+      let post : X86MachineState → List MemoryAccess → Type 0 =
+        λ final acc. AllAccessesContained sb acc × ((get_elem? offsets index ≡ some target)
+          × (final.regs ≡ record entry.regs { rip = stop; gpr = set entry.regs.gpr Gpr.rsp (Bits.ofNat 64 slot) })
+          × (final.mem ≡ written entry.mem slot ret)) in
+      (1, rw (running, in_range, offset, linked, parsed, used, ahead)
+        (call sb code cpu st.regs r st.mem
+          (λ r' m' acc. ModelWp 0 cpu sb code stop (record { regs = r'; mem = m' })
+            (λ final more. post final (acc ++ more)))
+          slot (Bits.sext 64 d) stop valid (still_user st.regs ret st.regs.gpr st.regs.flags refl usr)
+          rsp aligned lo hi (reaches sb.code_base field target short near dest) (rw (small dest) dest)
+          (refl, rw (append-nil trace)
+            (store_contained sb slot ret lo hi, (table,
+             ap (λ s. record s.regs { rip = stop; gpr = set s.regs.gpr Gpr.rsp (Bits.ofNat 64 slot) }) same,
+             ap (λ s. written s.mem slot ret) same)))))

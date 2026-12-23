@@ -1,0 +1,136 @@
+-- Both continuations end with the same exact write to the former
+-- delta slot. Only the successful path writes the logical byte length.
+from RattleGenerated.Prelude use ThisTarget
+mod PageGrow {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.ConstMov {𝓁} use writes32
+from Rattle.verified_wasm_core.crate.proofs.ContextSteps {𝓁} use
+    C, Keep, arrive, env, fetch, launch, slot, word, write
+from Rattle.verified_wasm_core.crate.proofs.DivRemProgram use Frame, hops, one, pos
+from Rattle.verified_wasm_core.crate.proofs.DivRemSteps use jump_not_taken, jump_taken
+from Rattle.verified_wasm_core.crate.proofs.FuelMachine use readback, written
+from Rattle.verified_wasm_core.crate.proofs.LocalAccess {𝓁} use at_stack, back
+from Rattle.verified_wasm_core.crate.proofs.PageBranch {𝓁} use checked
+from Rattle.verified_wasm_core.crate.proofs.PageBytes use extended, kept_bytes, kept_length, size_after
+from Rattle.verified_wasm_core.crate.proofs.PageCode {𝓁} use
+    answer, answer_ok, commit, commit_ok, grow_code, left, left_ok, minus, minus_ok, reject, reject_ok, skip, skip_ok
+from Rattle.verified_wasm_core.crate.proofs.PageMath {𝓁} use as_result, scale
+from Rattle.verified_wasm_core.crate.proofs.SfiRun use other, same
+from Rattle.verified_wasm_core.specs.GlobalPages use Arrived, PageGrow as Grows
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Semantics use exec_instr, zero_bytes
+from VerifiedWasmSpec.X86JitSpec use ModelWp, X86MachineState, encode_wasm_val64, read_bytes_mem, read_u64_mem
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Base.Table use get, set
+from X86.Init use List, Nat, addBits, false, refl, true, ◌#◌, ◌++◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Proofs.Basics use by_cases
+from X86.State.Mode use Regs-mode
+from X86.State.Regs use Gpr, eqGpr
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Syntax.Operand use Cond
+from std.Path use ap, sym, ◌∙◌
+
+target : (c : Frame) (o d : Nat) → o + d ≤ c.size →
+    (add_bits (pos c o) (Bits.ofNat 64 d) ≡ pos c (o + d)) × (toNat (pos c (o + d)) < 2 ^ 47)
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+target c o d here =
+    (BitVec.ext _ _ (omega only (here, c.room, c.inside, c.near)),
+     omega only (here, c.room, c.inside, c.near))
+
+pub grow : Grows (as_bytes grow_code)
+unfolding exec_instr ModelWp Regs-mode
+grow module_arg s f rest d sb before after entry top (al, lo, gap) exact hi sp input held max aligned cur_ok bound room image clean =
+    let mem = entry.mem in
+    let ctx = toNat (get entry.regs.gpr Gpr.rbx) in
+    let base = sb.mem_base in
+    let n = List.length s.mem in
+    let cur = n / 65536 in
+    let count = cur + toNat d in
+    let cap = s.max_pages in
+    let addr = ctx + 8 in
+    let code = as_bytes grow_code in
+    let source = entry.regs.gpr in
+    let start : sb.scratch_base ≤ top = omega only (lo, gap) in
+    by_cases (count ≤ᵇ cap)
+      (λ yes.
+        let small : count ≤ cap = grind_qf only yes in
+        let test : (cap <ᵇ count) ≡ false = grind_qf only yes in
+        let extra = toNat d * 65536 in
+        let total = count * 65536 in
+        let bytes = s.mem ++ zero_bytes extra in
+        let size : List.length bytes ≡ total = size_after s.mem extra ∙ omega only aligned in
+        let within : total ≤ sb.mem_cap = omega only (small, room) in
+        let extended_image : read_bytes_mem mem base total ≡ bytes =
+          let amount : total ≡ n + extra = omega only aligned in
+          rw amount (extended mem base extra s.mem image
+            (λ p low high. clean p low (omega only (high, aligned, small)))) in
+        let v = Bits.ofNat 64 cur in
+        let newlen = Bits.ofNat 64 total in
+        let committed = written mem addr newlen in
+        let good : X86MachineState → Type 0 = λ final.
+          Arrived entry (top + 8) top v committed final
+          × (toNat (read_u64_mem final.mem addr) ≡ List.length bytes)
+          × (read_bytes_mem final.mem base (List.length bytes) ≡ bytes) in
+        let newsize = ap toNat (kept_length committed addr top v (omega only gap) ∙ readback mem addr newlen)
+          ∙ word total (omega only (small, bound)) ∙ sym size in
+        rw yes (refl, rw (sym (as_result cur (omega only (cur_ok, bound))))
+          (launch sb before code after entry good 12 λ cpu valid fits usr.
+            let w = env sb before code after entry good cpu valid fits usr in
+            let bytes_eq = kept_bytes sb valid committed top total v start hi within
+              ∙ kept_bytes sb valid mem addr total newlen (omega only lo) (omega only (gap, hi)) within
+              ∙ extended_image in
+            let result : read_bytes_mem (written committed top v) base (List.length bytes) ≡ bytes =
+              rw size bytes_eq in
+            let (to_answer, low) = target (C w committed) 55 5 omega in
+            checked sb before after entry good cpu valid fits usr 5 top n cap d al lo gap exact hi sp input held max cur_ok bound
+              λ g fl df rb rs old sum keep flag.
+                let out = set g Gpr.rdi newlen in
+                let full : Keep source out = λ r a c x p j.
+                  other g Gpr.rdi r newlen j ∙ keep r a c x p j in
+                one (C w mem) 4 33 6 g fl _ (fetch w mem 33 6 reject reject_ok refl omega omega refl)
+                  (jump_not_taken sb _ cpu _ _ mem _ Cond.above (16 # 64) (flag ∙ test)
+                    (one (C w mem) 3 39 4 g fl _ (fetch w mem 39 4 left left_ok refl omega omega refl)
+                      (scale sb _ cpu _ _ mem _ count sum λ fl' kept.
+                        write w mem 2 43 out fl' Gpr.rdi Gpr.rbx (8 # 64) addr newlen
+                          (fetch w mem 43 7 commit commit_ok refl omega omega refl) (kept ∙ df)
+                          (slot _ ctx 8 (unfold get set in rb) (omega only (gap, hi, valid.scratch_canonical)))
+                          (omega only al) (omega only lo) (omega only (gap, hi)) (same g Gpr.rdi newlen)
+                          (hops (C w committed) 1 50 out fl' (5 # 64) (pos (C w committed) 60)
+                            (fetch w committed 50 5 skip skip_ok refl omega omega refl) to_answer low
+                            (write w committed 0 60 out fl' Gpr.rax Gpr.rsi back top v
+                              (fetch w committed 60 7 answer answer_ok refl omega omega refl) (kept ∙ df)
+                              (at_stack _ top (unfold get set in rs)) exact start hi (unfold get set in old)
+                              (refl, (tt, (arrive w (top + 8) top v committed out fl'
+                                (kept ∙ df) (unfold get set in rs) full, newsize, result)))))))))))
+      (λ no.
+        let test : (cap <ᵇ count) ≡ true = grind_qf only no in
+        let v = Bits.zext 64 (0xFFFFFFFF # 32) in
+        let good : X86MachineState → Type 0 = λ final.
+          Arrived entry (top + 8) top v mem final
+          × (toNat (read_u64_mem final.mem addr) ≡ n)
+          × (read_bytes_mem final.mem base n ≡ s.mem) in
+        let unchanged = ap toNat (kept_length mem addr top v (omega only gap)) ∙ held in
+        rw no (refl, unfold encode_wasm_val64 in
+          launch sb before code after entry good 10 λ cpu valid fits usr.
+            let w = env sb before code after entry good cpu valid fits usr in
+            let result = kept_bytes sb valid mem top n v start hi (omega only (aligned, cur_ok, room)) ∙ image in
+            let (to_minus, low) = target (C w mem) 39 16 omega in
+            checked sb before after entry good cpu valid fits usr 3 top n cap d al lo gap exact hi sp input held max cur_ok bound
+              λ g fl df rb rs old sum keep flag.
+                let out = set g Gpr.rax v in
+                let full : Keep source out = λ r a c x p j.
+                  other g Gpr.rax r v a ∙ keep r a c x p j in
+                one (C w mem) 2 33 6 g fl _ (fetch w mem 33 6 reject reject_ok refl omega omega refl)
+                  (jump_taken sb _ cpu _ _ mem _ Cond.above (16 # 64) (pos (C w mem) 55)
+                    (flag ∙ test) usr.long_mode to_minus low
+                    (one (C w mem) 1 55 5 g fl _ (fetch w mem 55 5 minus minus_ok refl omega omega refl)
+                      (writes32 (0xFFFFFFFF # 32) sb _ cpu _ _ mem _
+                        (write w mem 0 60 out fl Gpr.rax Gpr.rsi back top v
+                          (fetch w mem 60 7 answer answer_ok refl omega omega refl) df
+                          (at_stack _ top (unfold get set in rs)) exact start hi (same g Gpr.rax v)
+                          (refl, (tt, (arrive w (top + 8) top v mem out fl df
+                            (unfold get set in rs) full, unchanged, result)))))))))

@@ -1,0 +1,97 @@
+-- The completed then-arm jumps over the other arm, without a second
+-- charge, a memory access, or a clobber. An End has zero machine steps.
+from RattleGenerated.Prelude use ThisTarget
+mod CtrlSkip {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.DivRemArrive use reaches, still_user
+from Rattle.verified_wasm_core.crate.proofs.DivRemChunks use small
+from Rattle.verified_wasm_core.crate.proofs.DivRemLink use patch, patch_in
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.DivRemSteps use jump, step as step_x86
+from Rattle.verified_wasm_core.crate.proofs.ParametricTick {𝓁} use jump as skip_code
+from Rattle.verified_wasm_core.crate.proofs.TrapJump {𝓁} use decoded, exiting, width
+from Rattle.verified_wasm_core.specs.CtrlFrame use SkipElse
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches
+from Rattle.verified_wasm_core.types use reloc-JitFuncState as State
+from VerifiedWasmJitProofs.LoweringProofs use prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes, x86_jmp_rel32
+from VerifiedWasmSpec.Syntax use U32
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, IsUserState64, MemoryAccess, ModelWp, SandboxRegions, X86MachineState
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Init use List, Nat, [], addBits, refl, ◌++◌, ◌∷◌, ◌≡◌, ◌+◌ as add_bits
+from X86.Proofs.Encode.Feed use length_append
+from X86.State.Mode use Regs-mode
+use X86.Std.List
+from std.Path use ap, ◌∙◌
+
+fetch : (before rest : List Byte) → List.drop (List.length before) (before ++ rest) ≡ rest
+fetch [] rest = refl
+fetch (x ∷ xs) rest = fetch xs rest
+
+linked : (before after : List Byte) (d : U32) →
+    patch (List.length before + 1) d (before ++ (as_bytes skip_code ++ after))
+      ≡ before ++ (exiting d ++ after)
+unfolding Bits.toBytes
+linked before after d = patch_in before (as_bytes skip_code ++ after) 1 d
+
+module _ (sb : SandboxRegions) (before after : List Byte) (dest : Nat) (entry : X86MachineState) where
+  abbrev start : Nat
+  start = List.length before
+
+  abbrev d : U32
+  d = rel32 (start + 1) dest
+
+  abbrev image : List Byte
+  image = before ++ (exiting d ++ after)
+
+  abbrev Good : X86MachineState → Type 0
+  Good final = IsUserState64 final.regs × (final.mem ≡ entry.mem) × (final.regs.gpr ≡ entry.regs.gpr)
+      × (final.regs.flags ≡ entry.regs.flags)
+
+  run : start + 5 ≤ dest → dest ≤ List.length image → dest < 2 ^ 31 →
+      Reaches sb image start dest entry Good
+  unfolding ModelWp Regs-mode
+  run room inside short =
+      let target = Bits.ofNat 64 (sb.code_base + dest) in
+      let next = Bits.ofNat 64 (sb.code_base + (start + List.length (exiting d))) in
+      let off = Bits.sext 64 d in
+      let len = width d in
+      let post : X86MachineState → List MemoryAccess → Type 0 =
+        λ final acc. AllAccessesContained sb acc × Good final in
+      prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip).
+        let low : sb.code_base + dest < 2 ^ 47 = omega only (valid.code_canonical, fits, inside) in
+        let origin : next ≡ Bits.ofNat 64 (sb.code_base + (start + 1 + 4)) =
+          ap (λ k. Bits.ofNat 64 (sb.code_base + k)) (omega only len) in
+        let lands : add_bits next off ≡ target =
+          ap (λ p. add_bits p off) origin ∙ reaches sb.code_base (start + 1) dest
+            (omega only (short, room)) short low in
+        (1, step_x86 cpu sb image st.regs st.mem 0 start dest (exiting d) after
+          (x86_jmp_rel32 off) post (omega only (valid.code_canonical, fits))
+          (decoded d) (omega only len) (fetch before (exiting d ++ after)) (omega only room) inside
+          (omega only (room, inside, len)) rip
+          (jump sb image cpu st.regs (record st.regs { rip = next }) st.mem
+            (λ r mem trace. ModelWp 0 cpu sb image target (record { regs = r; mem = mem })
+              (λ final more. post final (trace ++ more))) off target usr.long_mode lands
+            (rw (small low) low)
+            (refl, (tt, (still_user st.regs target st.regs.gpr st.regs.flags refl usr,
+              ap (λ s. s.mem) same, ap (λ s. s.regs.gpr) same, ap (λ s. s.regs.flags) same)))))
+
+pub skip : (old : State) → SkipElse old skip_code
+skip old sb before after offsets entry same room inside short =
+    let dest = offsets old.target_pc in
+    let field = rel32 (List.length before + 1) dest in
+    let size : List.length (before ++ (as_bytes skip_code ++ after))
+        ≡ List.length (before ++ (exiting field ++ after)) =
+      rw (length_append before (as_bytes skip_code ++ after),
+          length_append (as_bytes skip_code) after, length_append before (exiting field ++ after),
+          length_append (exiting field) after, width field) refl in
+    rw (linked before after field) (run sb before after dest entry room (rw size at inside) short)
+
+pub stay : (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) →
+    Reaches sb (before ++ (as_bytes [] ++ after)) (List.length before) (List.length before) entry
+      (λ final. final ≡ entry)
+unfolding ModelWp
+stay sb before after entry = prove_chunk_sim_via_wp λ cpu st valid fits usr (same, rip). (0, (rip, (tt, same)))

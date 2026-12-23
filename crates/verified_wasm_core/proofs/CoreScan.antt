@@ -1,0 +1,254 @@
+-- From the successful flat scan to an ordered partition of the wire
+-- bytes and a balanced frozen syntax tree with exactly those operands.
+from RattleGenerated.Prelude use ThisTarget
+mod CoreScan {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use empty
+from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last
+from Rattle.verified_wasm_core.specs.CoreSequence use DecodesToSpecInstrSeq, ParsesWire
+from Rattle.verified_wasm_core.types use
+    byte_cursor-CoreField as Field, byte_cursor-WasmInstr as Token, block_type-WasmBlockType as Block,
+    types-ValType as Value
+from Rattle.verified_wasm_core.crate.proofs.Prefix {𝓁} use bytes_of
+from RattleGenerated.Prelude use Some
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Widths use of_ℤ, to_ℤ, w32, w64
+from VerifiedWasmLemmas.SignedImmediate use signed_stream, signed_cut, magnitude
+from VerifiedWasmLemmas.StructuredCore use
+    Shape, Event, Tracks, Continues, continue_one, balanced_program, complete, bare, slot, indexed
+from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, ValType
+from X86.Base.Bits use Byte
+from X86.Init use Bool, List, Option as Maybe, [], true, false, some, none, ◌++◌, ◌#◌, ◌∷◌
+use X86.Std.List
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, take
+from std.Bool use beq, cond
+from std.Logic use inl, inr
+from std.List use map, reverse, reverse-append, reverse-cons
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev header : Block → BlockType
+header bt = elim bt [
+    | Block.Empty ↦ BlockType.empty
+    | Block.Value t ↦ BlockType.val (elim t [
+        | Value.I32 ↦ ValType.i32 | Value.I64 ↦ ValType.i64
+        | Value.F32 ↦ ValType.f32 | Value.F64 ↦ ValType.f64 | Value.V128 ↦ ValType.v128
+      ])
+    | Block.TypeIndex i ↦ BlockType.type_idx i
+]
+
+abbrev project : Token → Event
+project t =
+    let op = t.opcode in
+    let bt : BlockType = elim t.field [ Field.Header b ↦ header b | _ ↦ BlockType.empty ] in
+    let atom : Instr = elim t.field [
+      | Field.Header _ ↦ Instr.nop
+      | Field.Index n ↦ indexed op n
+      | Field.Mem a ↦ slot op (record { align = a.align; offset = a.offset })
+      | Field.Word z ↦ Instr.i32_const (of_ℤ w32 z # 32)
+      | Field.Double z ↦ Instr.i64_const (of_ℤ w64 z # 64)
+      | Field.Reserved ↦ cond (eqb op 63) Instr.memory_size Instr.memory_grow
+      | Field.Plain ↦ bare op
+    ] in (op, bt, atom)
+
+abbrev endpoint : ℕ → List Token → ℕ
+endpoint p rev = elim rev [ [] ↦ p | prev ∷ _ ↦ prev.next ]
+
+abbrev past : ℕ → List Token → ℕ
+past p xs = endpoint p (reverse xs)
+
+shift : (p : ℕ) (x : Token) (rev : List Token) →
+    endpoint p (rev ++ [ x ]) ≡ endpoint x.next rev
+shift _ _ [] = refl
+shift _ _ (_ ∷ _) = refl
+
+past_cons : (p : ℕ) (x : Token) (xs : List Token) → past p (x ∷ xs) ≡ past x.next xs
+past_cons p x xs = ap (endpoint p) (reverse-cons x xs) ∙ shift p x (reverse xs)
+
+wire_next : (signs : Bool → List Byte → List Byte) (raw : List ℕ) (p q : ℕ) (t : Token)
+    → ParsesWire signs raw p t q → t.next ≡ q
+wire_next _ _ _ _ _ wire = λ i. (wire.0 i).1
+
+last : (signs : Bool → List Byte → List Byte) (raw : List ℕ) (p q : ℕ) (xs : List Token) →
+    Tracks (ParsesWire signs raw) p xs q → past p xs ≡ q
+last signs raw p q [] eq = eq
+last signs raw p q (x ∷ xs) path_ok =
+    let (m, one, tail) = path_ok in
+    past_cons p x xs ∙ ap (λ i. past i xs) (wire_next signs raw p m x one) ∙ last signs raw m q xs tail
+
+field_at : (signs : Bool → List Byte → List Byte) (raw : List ℕ) (p q : ℕ)
+    (before : List Token) (item : Token) (after : List Token) →
+    Tracks (ParsesWire signs raw) p (before ++ (item ∷ after)) q →
+    ParsesWire signs raw (past p before) item item.next
+field_at signs raw p q [] item after path_ok =
+    let (m, row, _) = path_ok in
+    rw (sym (wire_next signs raw p m item row)) at row
+field_at signs raw p q (x ∷ xs) item after path_ok =
+    let (m, one, tail) = path_ok in
+    rw (past_cons p x xs, wire_next signs raw p m x one) (field_at signs raw m q xs item after tail)
+
+accepted : (signs : Bool → List Byte → List Byte) (raw : List ℕ) (p end : ℕ)
+    (rows : List Token) → p < end → get_elem? raw (end - 1) ≡ some 11 →
+    Continues (ParsesWire signs (take (end - 1) raw)) (λ t. t.opcode) p (end - 1) [] [] rows [] →
+    DecodesToSpecInstrSeq signs complete bare indexed slot raw p end (Some (rows, end))
+accepted signs raw p end rows lt terminator run tokens next eq =
+    let scanned = run project (λ t. refl) p (refl, refl) in
+    let (tree, tree_eq) = balanced_program (map project rows) scanned.1 in
+    let source = take (end - 1) raw in
+    let done = last signs source p (end - 1) rows scanned.0 in
+    let enough : ltb p end ≡ true = grind_qf only lt in
+    let equal_rows : tokens ≡ rows = cc only eq in
+    let equal_end : next ≡ end = cc only eq in
+    (rw (equal_rows, equal_end, tree_eq, enough, done, terminator) refl,
+     λ before item after split.
+       field_at signs source p (end - 1) before item after (rw (sym equal_rows ∙ split) at scanned.0))
+
+-- Turning the run invariant into a certificate for every client
+-- projection needs only preservation of the opcode tag.
+snoc : (one : ℕ → Token → ℕ → Type 0) (p q : ℕ)
+    (old : List Token) (before after : List Bool) (x : Token) →
+    one p x q → Shape x.opcode before after →
+    Continues one (λ t. t.opcode) p q old before (old ++ [ x ]) after
+snoc one p q old before after x row shape view tag =
+    continue_one one view p q old before after x row (rw (tag x) shape)
+
+-- Runtime stacks grow on the right, but the syntax zipper keeps the
+-- innermost region first. A pop therefore witnesses the final flag.
+positive : (old : List Bool) (x : Bool) →
+    get_elem? old (length old - 1) ≡ some x → 0 < length old
+positive [] _ eq = absurd (cc only eq)
+positive (_ ∷ _) _ _ = omega
+
+popped : (old rest : List Bool) (x : Bool) →
+    get_elem? old (length old - 1) ≡ some x → rest ≡ take (length old - 1) old →
+    reverse old ≡ x ∷ reverse rest
+popped old rest x got rest_eq =
+    let size = positive old x got in
+    let eq = with_last old (length old - 1) (omega only size) got ∙ ap (λ l. l ++ [ x ]) (sym rest_eq) in
+    ap reverse eq ∙ reverse-append rest [ x ]
+
+pushed : (old new : List Bool) (x : Bool) → new ≡ old ++ [ x ] →
+    reverse new ≡ x ∷ reverse old
+pushed old new x added = ap reverse added ∙ reverse-append old [ x ]
+
+when_true : (b : Bool) → beq b true ≡ true → b ≡ true
+when_true true _ = refl
+when_true false h = absurd (cc only h)
+
+-- Exact token span for i32.const. Replacing the next instruction,
+-- even by a continuing LEB byte, cannot change the decoded value.
+abbrev sign_result : Maybe (ℕ × List Byte) → Maybe (ℕ × List Byte) → Maybe (ℤ × List Byte)
+sign_result pos neg = elim pos [
+   | some (n, rest) ↦ some (to_ℤ w32 n, rest)
+   | none ↦ elim neg [
+       | none ↦ none
+       | some (k, rest) ↦ some (to_ℤ w32 (4294967295 - k), rest)
+     ]
+]
+
+abbrev as_i32 : List Byte → Maybe (ℤ × List Byte)
+as_i32 input = sign_result (magnitude false 5 31 input) (magnitude true 5 31 input)
+
+abbrev Replay : List Byte → ℤ → List Byte → Type 0
+Replay input value suffix =
+    (word : List Byte) × (input ≡ word ++ suffix)
+    × (0 < length word) × (length word ≤ 5)
+    × ((tail : List Byte) → as_i32 (word ++ tail) ≡ some (value, tail))
+
+extract_word : (input : List Byte) (value : ℤ) (suffix : List Byte)
+    (pos neg : Maybe (ℕ × List Byte)) →
+    magnitude false 5 31 input ≡ pos → magnitude true 5 31 input ≡ neg →
+    some (value, suffix) ≡ sign_result pos neg → Replay input value suffix
+extract_word input value suffix (some (n, rest)) _ ok _ matches =
+    let same : suffix ≡ rest = cc only matches in
+    let numeral : value ≡ to_ℤ w32 n = cc only matches in
+    let (word, cut, lo, hi, keep) = signed_cut false 5 31 input n rest ok in
+    (word, (rw same cut), lo, hi, λ tail. rw ((keep tail).0, numeral) refl)
+extract_word input value suffix none (some (k, rest)) _ ok matches =
+    let same : suffix ≡ rest = cc only matches in
+    let numeral : value ≡ to_ℤ w32 (4294967295 - k) = cc only matches in
+    let (word, cut, lo, hi, keep) = signed_cut true 5 31 input k rest ok in
+    (word, (rw same cut), lo, hi, λ tail. rw ((keep tail).1, (keep tail).0, numeral) refl)
+extract_word input value suffix none none _ _ matches = absurd (cc only matches)
+
+pub replay_i32 : (raw : List ℕ) (p q : ℕ) (t : Token) (value : ℤ) →
+    ParsesWire signed_stream raw p t q → t.field ≡ Field.Word value →
+    Replay (bytes_of raw (p + 1) (length raw)) value (bytes_of raw q (length raw))
+replay_i32 raw p q t value wire shape =
+    let input = bytes_of raw (p + 1) (length raw) in
+    extract_word input value (bytes_of raw q (length raw))
+        (magnitude false 5 31 input) (magnitude true 5 31 input) refl refl (wire.3 value shape)
+
+-- Generated Rattle goals
+
+pub byte_cursor-nest_core-returns-then-op-eq3 :
+    needs.byte_cursor-nest_core-returns-then-op-eq3-goal
+byte_cursor-nest_core-returns-then-op-eq3 it _ =
+    let added = pushed it.args.stack.old it.args.stack.new false it.push.ensures.value in
+    elim it.after-if-op-eq2-2.branch [
+      | inl way ↦ rw (way.if-op-eq2.is, added) refl
+      | inr way ↦ rw (way.if-op-eq3.is, added) refl
+    ]
+
+pub byte_cursor-nest_core-returns-then-op-eq4 :
+    needs.byte_cursor-nest_core-returns-then-op-eq4-goal
+byte_cursor-nest_core-returns-then-op-eq4 it _ =
+    let added = pushed it.args.stack.old it.args.stack.new true it.push-then-op-eq4.ensures.value in
+    rw (it.if-op-eq4.is, added) refl
+
+pub byte_cursor-nest_core-returns-then-pop-eq :
+    needs.byte_cursor-nest_core-returns-then-pop-eq-goal
+byte_cursor-nest_core-returns-then-pop-eq it _ =
+    let top = when_true it.in-Some.field-0 it.if-pop-eq.is in
+    let removed = popped it.args.stack.old it.borrow-pop.new true
+      (cc only (it.pop.ensures.last, it.in-Some.is, top)) it.pop.ensures.rest in
+    let added = pushed it.borrow-pop.new it.args.stack.new false it.push-then-pop-eq.ensures.value in
+    rw (it.if-op-eq5.is, removed, added) refl
+
+pub byte_cursor-nest_core-returns-in-Some :
+    needs.byte_cursor-nest_core-returns-in-Some-goal
+byte_cursor-nest_core-returns-in-Some it _ =
+    let removed = popped it.args.stack.old it.args.stack.new it.in-Some-pop.field-0
+      (cc only (it.pop-then-op-eq11.ensures.last, it.in-Some-pop.is)) it.pop-then-op-eq11.ensures.rest in
+    rw (it.if-op-eq11.is, removed) refl
+
+pub byte_cursor-core_step-returns-clause-appends :
+    needs.byte_cursor-core_step-returns-clause-appends-goal
+byte_cursor-core_step-returns-clause-appends it next eq =
+    let tok = it.in-Some.field-0 in
+    let parsed = it.core_wire.ensures.read tok it.in-Some.is in
+    let success : next ≡ tok.next = cc only eq in
+    let shape = it.nest_core.ensures.value it.if-not-nest_core.is in
+    rw (success, it.push.ensures.value) (snoc _ it.args.pos tok.next it.args.out.old it.args.stack.old it.args.stack.new tok parsed shape)
+
+pub byte_cursor-core_strip-returns-clause-appends :
+    needs.byte_cursor-core_strip-returns-clause-appends-goal
+byte_cursor-core_strip-returns-clause-appends it next eq =
+    let middle = it.in-Some.field-0 in
+    let first = it.core_step.ensures.appends middle it.in-Some.is in
+    let second = it.core_strip.ensures.appends next eq in
+    λ view keep start prefix. second view keep start (first view keep start prefix)
+
+pub byte_cursor-core_run-returns-clause-appends :
+    needs.byte_cursor-core_run-returns-clause-appends-goal
+byte_cursor-core_run-returns-clause-appends it next eq =
+    let middle = it.in-Some.field-0 in
+    let first = it.core_run.ensures.appends middle it.in-Some.is in
+    let second = it.core_run-2.ensures.appends next eq in
+    λ view keep start prefix. second view keep start (first view keep start prefix)
+
+pub byte_cursor-decode_instr_seq-returns :
+    needs.byte_cursor-decode_instr_seq-returns-goal
+byte_cursor-decode_instr_seq-returns it =
+    let cursor = it.in-Some.field-0 in
+    let live = it.core_run.ensures.appends cursor it.in-Some.is in
+    let closed = empty it.borrow-core_run-2.new (grind_qf only (it.is_empty.ensures.value, it.if-not-is_empty.is)) in
+    let done = it.if-next-stop.is ∙ it.stop.is in
+    let raw = it.args.bytes.now in
+    let tail : get_elem? raw (it.args.end - 1) ≡ some 11 =
+        cc only (it.element-bytes.is, it.if-bytes-ne11.is, it.stop.is) in
+    accepted signed_stream raw it.args.pos it.args.end it.borrow-core_run.new
+      (omega only (it.requires.0, it.if-pos-end.is)) tail
+      (rw (it.index.ensures.value, it.stop.is, done, it.token_storage-out.ensures.value, it.new-stack.ensures.value, closed) at live)

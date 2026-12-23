@@ -1,7 +1,7 @@
 //! A block type is a single literal tag or a nonnegative s33 type index.
 //! In particular an overlong negative spelling cannot stand for a tag.
 use crate::magnitude::magnitude;
-use crate::types::{DecodeErr, ValType};
+use crate::types::{DecodeErr, FuncTypeDef, ValType};
 use crate::value_type::decode_valtype;
 
 ghost { from VerifiedWasmLemmas.SignedImmediate use signed_stream };
@@ -52,4 +52,280 @@ pub fn block_type_error(bytes: &[u8], pos: usize) -> DecodeErr {
         return DecodeErr::UnexpectedEof;
     }
     DecodeErr::OverlongLeb128
+}
+
+// The control checker consumes a flat tree. Stop closes each arm.
+// Span and split are slicing hints only. The proof reconstructs the
+// tree from the opening, operation and Stop tokens alone.
+use crate::typecheck::{PolyStack, check_alu_or_local, check_mem_instr, stack_step_sig, pop_type};
+use crate::value_type::WasmValType;
+use crate::label_arity::resolve_label_arity;
+
+#[derive(Drop)]
+pub struct ValContext<'a> {
+    pub plain: &'a crate::typecheck::ValContext,
+    pub types: &'a [FuncTypeDef],
+    pub indices: &'a [u32],
+    pub returns: &'a [ValType],
+}
+
+#[derive(Clone, Copy)]
+pub enum Leaf {
+    Alu(crate::typecheck::WasmInstr),
+    Memory(crate::typecheck::WasmInstr),
+    Nop, Unreachable, Drop, Return,
+    Branch(u32), Conditional(u32), Call(u32),
+}
+
+#[derive(Clone, Copy)]
+pub enum WasmInstr {
+    Op(Leaf),
+    Block(Option<ValType>, usize),
+    Loop(Option<ValType>, usize),
+    If(Option<ValType>, usize, usize),
+    Stop,
+}
+
+ghost { from VerifiedWasmLemmas.InstrSeqAppend use append_seq };
+ghost {
+    from Rattle.verified_wasm_core.specs.FunctionBody use
+        AtomRule, DirectRule, DiscardRule, FrameRule, SpanRule, SoundFunction, CloseRule
+};
+
+fn discard(st: &mut PolyStack) -> bool
+    ensures { DiscardRule st.old st.new result }
+{
+    let n = st.stack.len();
+    if n <= st.base { return st.poly; }
+    match st.stack[n - 1] {
+        Some(_) => st.stack.truncate(n - 1),
+        None => {
+            if !st.poly { return false; }
+            st.stack.truncate(st.base);
+        }
+    }
+    true
+}
+
+fn direct(ctx: &ValContext, idx: u32, st: &mut PolyStack) -> bool
+    ensures { DirectRule ctx.now idx st.old st.new result }
+{
+    let i = idx as usize;
+    if i >= ctx.indices.len() { return false; }
+    let ty = ctx.indices[i] as usize;
+    if ty >= ctx.types.len() { return false; }
+    let sig = &ctx.types[ty];
+    stack_step_sig(st, &sig.params, &sig.results)
+}
+
+fn atom(ctx: &ValContext, rows: &[Vec<ValType>], op: Leaf, st: &mut PolyStack) -> bool
+    ensures { AtomRule ctx.now rows.now op st.old st.new result }
+{
+    match op {
+        Leaf::Nop => return true,
+        Leaf::Alu(ins) => return check_alu_or_local(ctx.plain, &ins, st),
+        Leaf::Memory(ins) => return check_mem_instr(ctx.plain, &ins, st),
+        Leaf::Drop => return discard(st),
+        Leaf::Call(i) => return direct(ctx, i, st),
+        Leaf::Conditional(d) => {
+            if !pop_type(st, ValType::I32) { return false; }
+            let Some(row) = resolve_label_arity(rows, d) else { return false; };
+            return stack_step_sig(st, row, row);
+        }
+        Leaf::Branch(d) => {
+            let Some(row) = resolve_label_arity(rows, d) else { return false; };
+            if !stack_step_sig(st, row, &row[0..0]) { return false; }
+        }
+        Leaf::Return => {
+            if !stack_step_sig(st, ctx.returns, &ctx.returns[0..0]) { return false; }
+        }
+        Leaf::Unreachable => (),
+    }
+    st.stack.truncate(0);
+    st.poly = true;
+    true
+}
+
+fn close(st: &mut PolyStack, out: &[ValType]) -> bool
+    ensures { CloseRule st.old out.now result }
+{
+    if !stack_step_sig(st, out, &out[0..0]) { return false; }
+    st.stack.is_empty()
+}
+
+fn result_row(ty: Option<ValType>) -> Vec<ValType>
+    ensures { result ≡ elim ty [ None ↦ [] | Some t ↦ [ t ] ] }
+{
+    let mut out = Vec::new();
+    if let Some(t) = ty { out.push(t); }
+    out
+}
+
+// Keep the labels of older frames unchanged. The loop entry label
+// has no parameters even when its exit produces a value.
+fn frame(
+    ctx: &ValContext, rows: &mut Vec<Vec<ValType>>, body: &[WasmInstr],
+    row: Vec<ValType>, out: &[ValType], depth: usize,
+) -> bool
+    ensures { FrameRule append_seq ctx.now rows.old body.now row out.now result }
+    ensures restored { result ≡ true → rows.new ≡ rows.old }
+{
+    let n = rows.len();
+    rows.push(row);
+    let mut inner = PolyStack { stack: Vec::new(), base: 0, poly: false };
+    if !span(ctx, rows, body, &mut inner, depth) { return false; }
+    rows.truncate(n);
+    close(&mut inner, out)
+}
+
+// Select a boundary between complete trees near the midpoint. For an
+// oversized first child isolate it. Every split is checked independently
+// and its recombination is justified by check_seq_append_some.
+fn boundary(body: &[WasmInstr]) -> usize {
+    let n = body.len();
+    let mut p = 0;
+    while p < n / 2 {
+        let size = match body[p] {
+            WasmInstr::Block(_, k) | WasmInstr::Loop(_, k) | WasmInstr::If(_, k, _) => k,
+            _ => 1,
+        };
+        if size == 0 || size > n - p { return 0; }
+        if size == n - p { return p; }
+        p += size;
+    }
+    p
+}
+
+fn span(
+    ctx: &ValContext, rows: &mut Vec<Vec<ValType>>, body: &[WasmInstr],
+    st: &mut PolyStack, depth: usize,
+) -> bool
+    ensures { SpanRule append_seq ctx.now rows.old body.now st.old st.new result }
+    ensures restored { result ≡ true → rows.new ≡ rows.old }
+{
+    let n = body.len();
+    if n == 0 { return true; }
+    if depth == 0 { return false; }
+    let cut = boundary(body);
+    if cut > 0 {
+        if cut >= n { return false; }
+        if !span(ctx, rows, &body[0..cut], st, depth - 1) { return false; }
+        return span(ctx, rows, &body[cut..], st, depth - 1);
+    }
+    if n == 1 {
+        let WasmInstr::Op(op) = body[0] else { return false; };
+        return atom(ctx, rows, op, st);
+    }
+    let end = n - 1;
+    let WasmInstr::Stop = body[end] else { return false; };
+    match body[0] {
+        WasmInstr::Block(t, _) => {
+            let out = result_row(t);
+            if !frame(ctx, rows, &body[1..end], result_row(t), &out, depth - 1) { return false; }
+            stack_step_sig(st, &out[0..0], &out)
+        }
+        WasmInstr::Loop(t, _) => {
+            let out = result_row(t);
+            if !frame(ctx, rows, &body[1..end], Vec::new(), &out, depth - 1) { return false; }
+            stack_step_sig(st, &out[0..0], &out)
+        }
+        WasmInstr::If(t, _, mid) => {
+            if mid == 0 || mid >= end { return false; }
+            let WasmInstr::Stop = body[mid] else { return false; };
+            if !pop_type(st, ValType::I32) { return false; }
+            let out = result_row(t);
+            if !frame(ctx, rows, &body[1..mid], result_row(t), &out, depth - 1) { return false; }
+            if !frame(ctx, rows, &body[mid + 1..end], result_row(t), &out, depth - 1) { return false; }
+            stack_step_sig(st, &out[0..0], &out)
+        }
+        _ => false,
+    }
+}
+
+pub fn check_func_body(ctx: &ValContext, body: &[WasmInstr], ret: &[WasmValType]) -> bool
+    ensures { SoundFunction ctx.now body.now ret.now result }
+{
+    let mut function = Vec::new();
+    function.extend_from_slice(ctx.returns);
+    let mut rows = Vec::new();
+    frame(ctx, &mut rows, body, function, ret, 256)
+}
+
+// Capture the resolved signatures, targets and raw memargs before
+// erasing them for execution. The original validator remains responsible
+// for instructions absent from this profile and for extreme nesting.
+#[derive(Drop)]
+pub struct BodyTrace {
+    tokens: Vec<WasmInstr>,
+    starts: Vec<usize>,
+    supported: bool,
+}
+
+impl BodyTrace {
+    pub fn begin_trace() -> BodyTrace {
+        BodyTrace { tokens: Vec::new(), starts: Vec::new(), supported: true }
+    }
+
+    #[inline]
+    pub fn leaf(&mut self, op: Leaf) {
+        if self.supported { self.tokens.push(WasmInstr::Op(op)); }
+    }
+
+    pub fn open(&mut self, op: WasmInstr) {
+        if self.starts.len() >= 48 { self.supported = false; }
+        if self.supported {
+            self.starts.push(self.tokens.len());
+            self.tokens.push(op);
+        }
+    }
+
+    pub fn alternative(&mut self) -> Result<(), DecodeErr> {
+        if !self.supported { return Ok(()); }
+        if self.starts.is_empty() { return Err(DecodeErr::ControlMismatch); }
+        let first = self.starts[self.starts.len() - 1];
+        if first >= self.tokens.len() { return Err(DecodeErr::ControlMismatch); }
+        let WasmInstr::If(t, _, _) = self.tokens[first] else { return Err(DecodeErr::ControlMismatch); };
+        let split = self.tokens.len() - first;
+        self.tokens[first] = WasmInstr::If(t, 0, split);
+        self.tokens.push(WasmInstr::Stop);
+        Ok(())
+    }
+
+    pub fn end_trace(&mut self) -> Result<(), DecodeErr> {
+        if !self.supported { return Ok(()); }
+        let Some(first) = self.starts.pop() else { return Ok(()); };
+        if first >= self.tokens.len() { return Err(DecodeErr::ControlMismatch); }
+        let op = self.tokens[first];
+        let size = self.tokens.len() - first + 1;
+        let head = match op {
+            WasmInstr::Block(t, _) => WasmInstr::Block(t, size),
+            WasmInstr::Loop(t, _) => WasmInstr::Loop(t, size),
+            WasmInstr::If(t, _, 0) => {
+                // Implicit else is an empty arm with its own terminator.
+                self.tokens.push(WasmInstr::Stop);
+                WasmInstr::If(t, size + 1, size - 1)
+            }
+            WasmInstr::If(t, _, mid) => WasmInstr::If(t, size, mid),
+            _ => return Err(DecodeErr::ControlMismatch),
+        };
+        if first >= self.tokens.len() { return Err(DecodeErr::ControlMismatch); }
+        self.tokens[first] = head;
+        self.tokens.push(WasmInstr::Stop);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn observe(&mut self, opcode: u8) {
+        // Once the profile is exceeded the trace remains unavailable.
+        if !self.supported { return; }
+        match opcode {
+            0x00..=0x05 | 0x0B..=0x0D | 0x0F | 0x10 | 0x1A | 0x20..=0x22 |
+            0x28..=0x5A | 0x67..=0x8A | 0xA7 | 0xAC | 0xAD => (),
+            _ => self.supported = false,
+        }
+    }
+
+    pub fn body(&self) -> Option<&[WasmInstr]> {
+        if self.supported { Some(self.tokens.as_slice()) } else { None }
+    }
 }

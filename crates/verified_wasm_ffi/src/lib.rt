@@ -32,7 +32,7 @@ use verified_wasm_core::{
 #[global_allocator]
 static HEAP: Heap = Heap;
 
-const C20_SHARED_SCRATCH_BYTES: usize = 4352 * 68 * 8;
+const C20_SHARED_SCRATCH_BYTES: usize = 4352 * 520 * 8;
 
 use std::io::Read;
 use verified_wasm_core::wx_mm::{
@@ -582,40 +582,35 @@ impl LiveStore {
             Err(e) => return Err(e.to_code()),
         };
         self.sync_all_to_interp();
-        let inst_id = match instantiate_c20_in_store(&mut self.store, module) {
-            Ok(id) => id,
-            Err(C20LinkErr::UnknownImport) => return Err(-200),
-            Err(C20LinkErr::IncompatibleImportType) => return Err(-201),
-            Err(C20LinkErr::Trap(t)) => return Err(-(100 + (t.to_u32() as i32))),
-        };
+        let res = instantiate_c20_in_store(&mut self.store, module);
         self.mark_all_interp_dirty();
-
-        let jit_opt = compile_c20_module_x86_64(
-            &self.store.instances[inst_id].module,
-            &self.store.instances[inst_id].func_addrs,
-            &self.store.instances[inst_id].global_addrs,
-        );
-        let mut rx_addr: usize = 0;
-        let mut rx_map_len: usize = 0;
-        if let Some(ref jit_img) = jit_opt {
-            rx_addr = vw_wx_map_rx(jit_img.code.as_ptr(), jit_img.code.len(), &mut rx_map_len);
-            if rx_addr == 0 {
-                return Err(-51);
+        while self.inst_jits.len() < self.store.instances.len() {
+            let jid = self.inst_jits.len();
+            let jit_opt = compile_c20_module_x86_64(
+                &self.store.instances[jid].module,
+                &self.store.instances[jid].func_addrs,
+                &self.store.instances[jid].global_addrs,
+            );
+            let mut rx_addr: usize = 0;
+            let mut rx_map_len: usize = 0;
+            if let Some(ref jit_img) = jit_opt {
+                rx_addr = vw_wx_map_rx(jit_img.code.as_ptr(), jit_img.code.len(), &mut rx_map_len);
+                if rx_addr == 0 {
+                    return Err(-51);
+                }
             }
-        }
-        while self.inst_jits.len() <= inst_id {
             self.inst_jits.push(C20InstJit {
-                jit: None,
-                rx_addr: 0,
-                rx_map_len: 0,
+                jit: jit_opt,
+                rx_addr,
+                rx_map_len,
             });
         }
-        self.inst_jits[inst_id] = C20InstJit {
-            jit: jit_opt,
-            rx_addr,
-            rx_map_len,
-        };
-        Ok(inst_id)
+        match res {
+            Ok(inst_id) => Ok(inst_id),
+            Err(C20LinkErr::UnknownImport) => Err(-200),
+            Err(C20LinkErr::IncompatibleImportType) => Err(-201),
+            Err(C20LinkErr::Trap(t)) => Err(-(100 + (t.to_u32() as i32))),
+        }
     }
 
     fn mem_len_of_inst(&self, inst_id: usize) -> usize {
@@ -989,7 +984,7 @@ pub extern "C" fn verified_wasm_c20_jit_hostcall(
             let faddr: usize;
 
             if op_id == C20_HOSTCALL_IMPORTED_CALL {
-                if cur_depth >= 64 {
+                if cur_depth >= 512 {
                     put_active_jit_slot(active_slot, ls);
                     return fail_hostcall(ctx_addr, TrapCode::CallStackExhausted);
                 }
@@ -1024,7 +1019,7 @@ pub extern "C" fn verified_wasm_c20_jit_hostcall(
                     put_active_jit_slot(active_slot, ls);
                     return fail_hostcall(ctx_addr, TrapCode::IndirectCallFault);
                 }
-                if cur_depth >= 64 {
+                if cur_depth >= 512 {
                     put_active_jit_slot(active_slot, ls);
                     return fail_hostcall(ctx_addr, TrapCode::CallStackExhausted);
                 }
@@ -1788,7 +1783,9 @@ fn try_instantiate_tier0(wasm_buf: &[u8], cfg: EngineConfig) -> Option<Tier0Hand
     {
         return None;
     }
-    let jit_img = match compile_module_x86_64(&module) {
+    let jit_img = match verified_wasm_core::jit_rung8::compile_module_x86_64(&module)
+        .or_else(|| compile_module_x86_64(&module))
+    {
         Some(img) => img,
         None => return None,
     };

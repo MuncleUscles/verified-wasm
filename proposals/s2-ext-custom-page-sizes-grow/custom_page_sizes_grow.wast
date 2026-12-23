@@ -13,4 +13,4 @@
 (assert_return (invoke "size") (i32.const 15))
 (assert_invalid
   (module (memory 1 2 (pagesize 4096)))
-  "invalid page size")
+  "invalid custom page size")

@@ -1,0 +1,61 @@
+-- An imported call has one callback tick. The enclosing guest Call or
+-- CallIndirect instruction has already consumed its own instruction tick.
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.verified_wasm_core.types use types-TrapCode as Fault, import_context-HostCallback as Callback
+from RattleGenerated.Prelude use Err, Ok, Result as Actual, Option, Some, None
+from VerifiedWasmSpec.Semantics use
+    Frame, Result, StepResult, Store, Trap, WasmVal, apply_fuel, encode_store_val,
+    exec_instr, mem_load_bytes, mem_store_bytes, step, step_rem_fuel
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, MemArg, MemWidth, WasmModule
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Init use Bool, List, false, true, ◌#◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond
+from std.List use map
+from std.Path use ◌≡◌
+
+-- Match the frozen fuel transition on every nonempty guest instruction
+-- stream. A fault after dispatch is charged, just like a successful call.
+abbrev pub FuelMonotonicHostCall : ℕ → ℕ → Actual (Option ℕ) Fault → Type 0
+FuelMonotonicHostCall old new reply =
+    (m : WasmModule) (s : Store) (f : Frame) (i : Instr) (rest : InstrSeq) →
+    let charged : Bool = elim reply [
+        | Err t ↦ elim t [ Fault.OutOfFuel ↦ false | _ ↦ true ]
+        | Ok _ ↦ true
+    ] in
+    let actual = step m old s f (InstrSeq.scons i rest) in
+    let metering : (StepResult × ℕ × ℕ) =
+      (actual, step_rem_fuel actual, step_rem_fuel actual + cond charged 1 0) in
+    metering ≡ (cond charged (apply_fuel new (exec_instr m i rest s f))
+      (StepResult.Trapped new s Trap.OutOfFuel), new, old)
+
+-- A failed write leaves every byte unchanged. The low 32 bits of the
+-- incoming slots have already been selected by the caller's contract.
+abbrev pub HostEffects :
+    ℕ → Option Callback → ℕ → ℕ → List ℕ → List ℕ → Actual (Option ℕ) Fault → Type 0
+HostEffects fuel slot address value before after reply =
+    let mem = map (λ b. b # 8) before in
+    let arg : MemArg = record { align = 0; offset = 0 } in
+    let read : Result ℕ = elim (mem_load_bytes mem (address # 32) arg 4) [
+      | Result.ok bs ↦ Result.ok (Bits.toNat (Bits.ofBytes 32 bs))
+      | Result.trap t ↦ Result.trap t
+    ] in
+    let payload = encode_store_val MemWidth.w32 (WasmVal.v32 (value # 32)) in
+    let out : (List Byte × Actual (Option ℕ) Fault) = elim slot [
+      | None ↦ (mem, Err Fault.InvalidModule)
+      | Some k ↦ elim k [
+          | Callback.ReadWord ↦ elim read [
+              | Result.ok w ↦ (mem, Ok (Some w))
+              | Result.trap _ ↦ (mem, Err Fault.OutOfBoundsMemory)
+            ]
+          | Callback.WriteWord ↦ elim (mem_store_bytes mem (address # 32) arg payload) [
+              | Result.ok bs ↦ (bs, Ok None)
+              | Result.trap _ ↦ (mem, Err Fault.OutOfBoundsMemory)
+            ]
+          | Callback.ByteLength ↦ (mem, Ok (Some (length before)))
+        ]
+    ] in
+    let observed : (List Byte × Actual (Option ℕ) Fault) = (map (λ b. b # 8) after, reply) in
+    observed ≡ cond (eqb fuel 0) (mem, Err Fault.OutOfFuel) out

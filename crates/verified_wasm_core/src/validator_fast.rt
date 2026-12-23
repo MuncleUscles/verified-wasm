@@ -199,7 +199,7 @@ fn validate_one_func(
     local_types: &mut Vec<u8>,
     same_signature: bool,
     ops: &mut Vec<WasmOp>,
-) -> Result<VerifiedFunc, DecodeErr> {
+) -> Result<(VerifiedFunc, usize, usize), DecodeErr> {
     let tidx_usize = func_type_idx as usize;
     if tidx_usize >= types.len() {
         return Err(DecodeErr::UnknownIndex);
@@ -508,13 +508,13 @@ fn validate_one_func(
                         ops.push(WasmOp::BrIf {
                             depth, target_pc: loop_start,
                             target_base_sp,
-                            arity: 0,
+                            arity,
                         });
                     } else {
                         ops.push(WasmOp::Br {
                             depth, target_pc: loop_start,
                             target_base_sp,
-                            arity: 0,
+                            arity,
                         });
                     }
                 } else {
@@ -758,7 +758,7 @@ fn validate_one_func(
         }
     }
     if pos != expr.len() { return Err(DecodeErr::ControlMismatch); }
-    Ok(VerifiedFunc {
+    Ok((VerifiedFunc {
         type_idx: func_type_idx,
         num_params: sat_u32(sig.params.len())?,
         num_extra_locals: sat_u32(extra_locals.len())?,
@@ -766,16 +766,20 @@ fn validate_one_func(
         num_results: (sig.results.len() & 1) as u8,
         max_stack: max_stack.checked_add(4).ok_or(DecodeErr::TooManyLocals)?,
         local_types: Vec::new(),
-        ops: Vec::new(),
-        br_targets: Vec::new(),
-        ops_start: base,
-        ops_end: ops.len(),
-    })
+        ops: crate::label_arity::Program::with_direct_capacity(0),
+    }, base, ops.len()))
 }
+#[derive(Clone, Drop)]
+pub struct FastVerifiedModule {
+    pub module: VerifiedModule,
+    pub ops_arena: Vec<WasmOp>,
+    pub spans: Vec<(usize, usize)>,
+}
+
 pub fn decode_and_validate_module_fast(
     bytes: &[u8],
     cfg: EngineConfig,
-) -> Result<VerifiedModule, DecodeErr> {
+) -> Result<FastVerifiedModule, DecodeErr> {
     let raw: RawModule = decode_raw_module(bytes, cfg)?;
     // Validate all export target indices per W3C Core §3.2.10
     let mut ei: usize = 0;
@@ -808,6 +812,7 @@ pub fn decode_and_validate_module_fast(
     }
     let has_mem = raw.memory.is_some();
     let mut funcs = Vec::with_capacity(raw.codes.len());
+    let mut spans = Vec::with_capacity(raw.codes.len());
     let mut val_stack = Vec::with_capacity(16);
     let mut ctrl_stack = Vec::with_capacity(4);
     let mut patches = Vec::new();
@@ -821,7 +826,7 @@ pub fn decode_and_validate_module_fast(
         let tidx = raw.func_type_indices[fi];
         let end = raw.codes[fi].locals_end;
         if locals_start > end || end > raw.locals.len() { return Err(DecodeErr::TooManyLocals); }
-        let vf = validate_one_func(
+        let (vf, f_start, f_end) = validate_one_func(
             tidx,
             &raw.locals[locals_start..end],
             raw.codes[fi].expr_bytes,
@@ -836,20 +841,24 @@ pub fn decode_and_validate_module_fast(
         previous = Some(tidx);
         locals_start = end;
         funcs.push(vf);
+        spans.push((f_start, f_end));
         fi += 1;
     }
-    Ok(VerifiedModule {
-        imports: crate::import_context::empty_imports(),
-        config: cfg,
-        types: raw.types,
-        funcs,
-        tables: Vec::new(),
-        elements: Vec::new(),
-        memory: raw.memory,
-        globals: raw.globals,
-        exports: raw.exports,
-        datas: raw.datas,
-        start: None,
+    Ok(FastVerifiedModule {
+        module: VerifiedModule {
+            imports: crate::import_context::empty_imports(),
+            config: cfg,
+            types: raw.types,
+            funcs,
+            tables: Vec::new(),
+            elements: Vec::new(),
+            memory: raw.memory,
+            globals: raw.globals,
+            exports: raw.exports,
+            datas: raw.datas,
+            start: None,
+        },
         ops_arena: ops,
+        spans,
     })
 }

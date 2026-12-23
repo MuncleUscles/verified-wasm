@@ -105,14 +105,25 @@ pub fn modrm_disp32(reg: Reg, base: Reg) -> u8 {
     modrm_checked(2, reg.code() & 7, base.code() & 7)
 }
 
-/// System V AMD64 Prologue: `push rbx; push rbp; mov rbx, rdi` (`LoweringProofs.prologue_bytes`).
-pub fn emit_sysv_prologue(code: &mut Vec<u8>) {
-    code.extend_from_slice(&[0x53, 0x55, 0x48, 0x89, 0xFB]);
+ghost {
+    from Rattle.verified_wasm_core.specs.SysV use
+        SimulatesSysVPrologueEpilogueOnX86Model, RestoresSysVOnX86Model
+};
+
+/// Save RBX and RBP, then take the VM context from RDI.
+#[total]
+pub fn emit_entry_prologue(buf: &mut Vec<u8>)
+    ensures { SimulatesSysVPrologueEpilogueOnX86Model (drop (length buf.old) buf.new) }
+{
+    buf.extend_from_bytes(&[0x53, 0x55, 0x48, 0x89, 0xFB]);
 }
 
-/// System V AMD64 Epilogue: `pop rbp; pop rbx; ret` (`LoweringProofs.epilogue_bytes`).
-pub fn emit_sysv_epilogue(code: &mut Vec<u8>) {
-    code.extend_from_slice(&[0x5D, 0x5B, 0xC3]);
+/// Restore RBP and RBX on either exit and consume the host return address.
+#[total]
+pub fn emit_sysv_epilogue(buf: &mut Vec<u8>)
+    ensures { RestoresSysVOnX86Model (drop (length buf.old) buf.new) }
+{
+    buf.extend_from_bytes(&[0x5D, 0x5B, 0xC3]);
 }
 
 pub fn emit_push(code: &mut Vec<u8>, r: Reg) {

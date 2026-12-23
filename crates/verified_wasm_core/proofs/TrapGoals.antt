@@ -1,0 +1,104 @@
+-- Bind the emitter, the order checks and every generated exit to the
+-- replay relation. The only writer of rel32 bytes is patch_rel32.
+from RattleGenerated.Prelude use ThisTarget
+mod TrapGoals {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.DivRemLink use patch
+from Rattle.verified_wasm_core.crate.proofs.DivRemLower use rel32
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use empty, singleton
+from Rattle.verified_wasm_core.crate.proofs.TrapRun {𝓁} use offset
+from Rattle.verified_wasm_core.crate.proofs.TrapSpan {𝓁} use accepts, failed_left, failure, joined, one_failed, one_ok, success
+from Rattle.verified_wasm_core.specs.TrapPads use TrapSpan
+from Rattle.verified_wasm_core.specs.Reloc use PatchedBranchExecutesToTargetOnX86Model
+from Rattle.verified_wasm_core.types use jit_divrem-TrapReloc as Site
+from RattleGenerated.Prelude use None, Some
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from X86.Init use List, Nat, [], ◌∷◌, false, refl, true, ◌≡◌
+from native.Bool use ltb
+from std.Bool use cond
+from std.Path use sym, ◌∙◌
+
+rejected : (before after : List Nat) (p : Site) (base low : Nat) →
+    PatchedBranchExecutesToTargetOnX86Model before p.patch_pos (base + offset p.kind) after false →
+    TrapSpan before [ p ] base low after None
+rejected before after p base low linked =
+    let flag : false ≡ cond (ltb (p.patch_pos + 4) (2 ^ 31)) (ltb (base + offset p.kind) (2 ^ 31)) false =
+      λ i. (linked.0 i).0 in
+    let same : after ≡ before = λ i. (linked.0 i).2 in
+    rw same (one_failed before p base low (grind_qf only flag))
+
+accepted : (before after : List Nat) (p : Site) (base low : Nat) →
+    low ≤ p.patch_pos → p.patch_pos + 4 ≤ base →
+    PatchedBranchExecutesToTargetOnX86Model before p.patch_pos (base + offset p.kind) after true →
+    TrapSpan before [ p ] base low after (Some (p.patch_pos + 4))
+accepted before after p base low ordered room linked =
+    let field = p.patch_pos in
+    let target = base + offset p.kind in
+    let flag : true ≡ cond (ltb (field + 4) (2 ^ 31)) (ltb target (2 ^ 31)) false =
+      λ i. (linked.0 i).0 in
+    let bytes : as_bytes after ≡ cond (cond (ltb (field + 4) (2 ^ 31)) (ltb target (2 ^ 31)) false)
+        (patch field (rel32 field target) (as_bytes before)) (as_bytes before) = λ i. (linked.0 i).3 in
+    one_ok before after p base low (grind_qf only (ordered, room, flag)) (rw (← flag) at bytes)
+
+pub jit_fuel-patch_pad-returns-then-field-low : needs.jit_fuel-patch_pad-returns-then-field-low-goal
+jit_fuel-patch_pad-returns-then-field-low it =
+    rw it.end-code (one_failed it.args.code.old it.args.site it.args.base it.args.low
+      (grind_qf only it.if-field-low.is))
+
+pub jit_fuel-patch_pad-returns-then-field-gt2147483643 : needs.jit_fuel-patch_pad-returns-then-field-gt2147483643-goal
+jit_fuel-patch_pad-returns-then-field-gt2147483643 it =
+    rw it.end-code (one_failed it.args.code.old it.args.site it.args.base it.args.low
+      (grind_qf only it.if-field-gt2147483643.is))
+
+pub jit_fuel-patch_pad-returns-then-next-base : needs.jit_fuel-patch_pad-returns-then-next-base-goal
+jit_fuel-patch_pad-returns-then-next-base it =
+    rw it.end-code (one_failed it.args.code.old it.args.site it.args.base it.args.low
+      (grind_qf only (it.next.is, it.if-next-base.is)))
+
+pub jit_fuel-patch_pad-returns-then-not-patch_rel32 : needs.jit_fuel-patch_pad-returns-then-not-patch_rel32-goal
+jit_fuel-patch_pad-returns-then-not-patch_rel32 it =
+    rw it.end-code (rejected it.args.code.old it.borrow-patch_rel32.new it.args.site it.args.base it.args.low
+      (rw (it.pad_pos.is, it.pad_offset.ensures.exact, it.if-not-patch_rel32.is) at it.patch_rel32.ensures.value))
+
+pub jit_fuel-patch_pad-returns : needs.jit_fuel-patch_pad-returns-goal
+jit_fuel-patch_pad-returns it =
+    rw (it.end-code, it.next.is)
+      (accepted it.args.code.old it.borrow-patch_rel32.new it.args.site it.args.base it.args.low
+        (omega only it.if-field-low.is) (omega only (it.next.is, it.if-next-base.is))
+        (rw (it.pad_pos.is, it.pad_offset.ensures.exact, it.if-not-patch_rel32.is) at it.patch_rel32.ensures.value))
+
+pub jit_fuel-patch_span-returns-then-count-eq0 : needs.jit_fuel-patch_span-returns-then-count-eq0-goal
+jit_fuel-patch_span-returns-then-count-eq0 it =
+    rw (it.end-code, empty it.args.sites.now (sym it.len-count.ensures.value ∙ it.if-count-eq0.is)) refl
+
+pub jit_fuel-patch_span-returns-then-count-eq1 : needs.jit_fuel-patch_span-returns-then-count-eq1-goal
+jit_fuel-patch_span-returns-then-count-eq1 it =
+    rw (it.end-code, singleton it.args.sites.now it.element-sites.value
+      (sym it.len-count.ensures.value ∙ it.if-count-eq1.is) it.element-sites.is)
+        it.patch_pad.ensures.value
+
+pub jit_fuel-patch_span-returns-else-patch_span : needs.jit_fuel-patch_span-returns-else-patch_span-goal
+jit_fuel-patch_span-returns-else-patch_span it =
+    rw it.end-code (failed_left it.args.code.old it.borrow-patch_span.new it.args.sites.now it.args.base
+       it.cut.result it.args.low (rw (it.index.ensures.value, it.in-None.is) at it.patch_span-mid.ensures.value))
+
+pub jit_fuel-patch_span-returns : needs.jit_fuel-patch_span-returns-goal
+jit_fuel-patch_span-returns it =
+    rw it.end-code (joined it.args.code.old it.borrow-patch_span.new it.borrow-patch_span-2.new it.args.sites.now
+      it.args.base it.cut.result it.args.low it.in-Some.field-0 it.patch_span.result
+      (rw (it.index.ensures.value, it.in-Some.is) at it.patch_span-mid.ensures.value)
+      (rw it.index-2.ensures.value at it.patch_span.ensures.value))
+
+pub jit_fuel-emit_trap_epilogues-returns-else-patch_span : needs.jit_fuel-emit_trap_epilogues-returns-else-patch_span-goal
+jit_fuel-emit_trap_epilogues-returns-else-patch_span it =
+    failure it.args.buf.old it.args.buf.new it.args.patches.now
+      (rw (it.deref_mut.ensures.before, it.deref_mut.ensures.after, it.extend_from_bytes.ensures.value,
+           it.len-base.ensures.value, it.in-None.is) at it.patch_span.ensures.value)
+
+pub jit_fuel-emit_trap_epilogues-returns : needs.jit_fuel-emit_trap_epilogues-returns-goal
+jit_fuel-emit_trap_epilogues-returns it =
+    success it.args.buf.old it.args.buf.new it.args.patches.now it.in-Some.field-0
+      (rw (it.deref_mut.ensures.before, it.deref_mut.ensures.after, it.extend_from_bytes.ensures.value,
+           it.len-base.ensures.value, it.in-Some.is) at it.patch_span.ensures.value)

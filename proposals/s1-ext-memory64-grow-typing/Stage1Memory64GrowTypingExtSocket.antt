@@ -1,0 +1,230 @@
+-- Stage-1 memory64 grow/size stack typing: the operand-stack
+-- shape of memory.grow and memory.size on a 64-bit memory,
+-- where both the page-count operand and the result are i64
+-- (Core memory32 grow/size are i32). The typing is stated
+-- directly through the frozen validation vocabulary the way
+-- check_instr states every other instruction: the frozen
+-- step_sig judgment consuming one i64 delta and producing one
+-- i64 result for grow, and consuming nothing and producing
+-- one i64 page count for size, with every extra caller value
+-- below preserved, and frame forms that additionally require
+-- the resulting stack to finish the caller frame at the
+-- caller return type through the frozen finish_frame. A
+-- missing or mistyped (i32) grow operand, or a frame the
+-- i64 result does not exactly finish, has no typing.
+from X86.Init use
+    Bool, List, Option, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌∷◌, ◌≡◌
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, finish_frame, pop_list, pop_one,
+    poly_stack, push_list, step_sig
+
+pub m64gt_grow_step :
+    StackState → Option StackState
+m64gt_grow_step st =
+    step_sig [ ValType.i64 ] [ ValType.i64 ] st
+
+pub m64gt_size_step :
+    StackState → Option StackState
+m64gt_size_step st =
+    step_sig [] [ ValType.i64 ] st
+
+pub m64gt_grow_frame :
+    List ValType → StackState → Option StackState
+m64gt_grow_frame rtys st =
+    elim (step_sig [ ValType.i64 ] [ ValType.i64 ] st) [
+      | none ↦ none
+      | some out ↦
+          if finish_frame rtys out then some out else none
+    ]
+
+pub m64gt_size_frame :
+    List ValType → StackState → Option StackState
+m64gt_size_frame rtys st =
+    elim (step_sig [] [ ValType.i64 ] st) [
+      | none ↦ none
+      | some out ↦
+          if finish_frame rtys out then some out else none
+    ]
+
+pub record Stage1Memory64GrowTypingExtSocket
+    : Type 0 where
+  pub grow_step :
+    StackState → Option StackState
+  pub size_step :
+    StackState → Option StackState
+  pub grow_frame :
+    List ValType → StackState → Option StackState
+  pub size_frame :
+    List ValType → StackState → Option StackState
+  pub exact_grow_step :
+    (st : StackState)
+    → grow_step st ≡
+        step_sig [ ValType.i64 ] [ ValType.i64 ] st
+  pub exact_size_step :
+    (st : StackState)
+    → size_step st ≡
+        step_sig [] [ ValType.i64 ] st
+  pub exact_grow_frame :
+    (rtys : List ValType) → (st : StackState)
+    → grow_frame rtys st ≡
+        (elim (step_sig [ ValType.i64 ] [ ValType.i64 ] st) [
+          | none ↦ none
+          | some out ↦
+              if finish_frame rtys out
+              then some out else none
+        ])
+  pub exact_size_frame :
+    (rtys : List ValType) → (st : StackState)
+    → size_frame rtys st ≡
+        (elim (step_sig [] [ ValType.i64 ] st) [
+          | none ↦ none
+          | some out ↦
+              if finish_frame rtys out
+              then some out else none
+        ])
+
+pub socket_witness :
+    Stage1Memory64GrowTypingExtSocket
+unfolding m64gt_grow_step m64gt_size_step
+  m64gt_grow_frame m64gt_size_frame
+socket_witness = record {
+  grow_step = m64gt_grow_step;
+  size_step = m64gt_size_step;
+  grow_frame = m64gt_grow_frame;
+  size_frame = m64gt_size_frame;
+  exact_grow_step = λ st. refl;
+  exact_size_step = λ st. refl;
+  exact_grow_frame = λ rtys st. refl;
+  exact_size_frame = λ rtys st. refl
+}
+
+-- Any extra caller value below the grow operand is
+-- preserved under the i64 result, whatever its type.
+pub m64gt_grow_extra_preserved :
+    (t : ValType)
+    → m64gt_grow_step
+          (push_list [ t, ValType.i64 ] empty_stack)
+        ≡ some (push_list [ t, ValType.i64 ] empty_stack)
+unfolding m64gt_grow_step step_sig pop_list pop_one
+  push_list
+m64gt_grow_extra_preserved t = refl
+
+-- Size consumes nothing: any extra caller value stays
+-- below the i64 page count, whatever its type.
+pub m64gt_size_extra_preserved :
+    (t : ValType)
+    → m64gt_size_step (push_list [ t ] empty_stack)
+        ≡ some (push_list [ t, ValType.i64 ] empty_stack)
+unfolding m64gt_size_step step_sig pop_list pop_one
+  push_list
+m64gt_size_extra_preserved t = refl
+
+-- An extra value below the operand means the i64 result
+-- alone does not finish a one-i64 frame, whatever the
+-- extra value's type.
+pub m64gt_grow_frame_extra_rejected :
+    (t : ValType)
+    → m64gt_grow_frame [ ValType.i64 ]
+          (push_list [ t, ValType.i64 ] empty_stack)
+        ≡ none
+unfolding m64gt_grow_frame step_sig pop_list pop_one
+  push_list finish_frame
+m64gt_grow_frame_extra_rejected t = refl
+
+-- Size finishes a frame whose top is the i64 page count
+-- over a caller value below.
+pub m64gt_size_frame_extra_preserved :
+    m64gt_size_frame [ ValType.f64, ValType.i64 ]
+        (push_list [ ValType.f64 ] empty_stack)
+      ≡ some (push_list [ ValType.f64, ValType.i64 ]
+                empty_stack)
+unfolding m64gt_size_frame step_sig pop_list pop_one
+  push_list finish_frame
+m64gt_size_frame_extra_preserved = refl
+
+pub m64gt_grow_matching :
+    m64gt_grow_step
+        (push_list [ ValType.i64 ] empty_stack)
+      ≡ some (push_list [ ValType.i64 ] empty_stack)
+unfolding m64gt_grow_step step_sig pop_list pop_one
+  push_list
+m64gt_grow_matching = refl
+
+pub m64gt_size_matching :
+    m64gt_size_step empty_stack
+      ≡ some (push_list [ ValType.i64 ] empty_stack)
+unfolding m64gt_size_step step_sig pop_list pop_one
+  push_list
+m64gt_size_matching = refl
+
+-- Grow needs its i64 delta; the empty stack has no typing.
+pub m64gt_grow_missing :
+    m64gt_grow_step empty_stack ≡ none
+unfolding m64gt_grow_step step_sig pop_list pop_one
+  push_list
+m64gt_grow_missing = refl
+
+-- The memory32 i32 delta does not type a memory64 grow.
+pub m64gt_grow_wrong_operand :
+    m64gt_grow_step
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ none
+unfolding m64gt_grow_step step_sig pop_list pop_one
+  push_list
+m64gt_grow_wrong_operand = refl
+
+pub m64gt_grow_poly_stack :
+    m64gt_grow_step poly_stack
+      ≡ some (push_list [ ValType.i64 ] poly_stack)
+unfolding m64gt_grow_step step_sig pop_list pop_one
+  push_list
+m64gt_grow_poly_stack = refl
+
+pub m64gt_size_poly_stack :
+    m64gt_size_step poly_stack
+      ≡ some (push_list [ ValType.i64 ] poly_stack)
+unfolding m64gt_size_step step_sig pop_list pop_one
+  push_list
+m64gt_size_poly_stack = refl
+
+-- The i64 result exactly finishes a one-i64 frame, for
+-- both grow and size.
+pub m64gt_grow_frame_matching :
+    m64gt_grow_frame [ ValType.i64 ]
+        (push_list [ ValType.i64 ] empty_stack)
+      ≡ some (push_list [ ValType.i64 ] empty_stack)
+unfolding m64gt_grow_frame step_sig pop_list pop_one
+  push_list finish_frame
+m64gt_grow_frame_matching = refl
+
+pub m64gt_size_frame_matching :
+    m64gt_size_frame [ ValType.i64 ] empty_stack
+      ≡ some (push_list [ ValType.i64 ] empty_stack)
+unfolding m64gt_size_frame step_sig pop_list pop_one
+  push_list finish_frame
+m64gt_size_frame_matching = refl
+
+-- An i32 frame cannot absorb the i64 result of either
+-- instruction, and an empty frame cannot either.
+pub m64gt_frame_wrong_return :
+    (m64gt_grow_frame [ ValType.i32 ]
+        (push_list [ ValType.i64 ] empty_stack)
+      ≡ none)
+    × (m64gt_size_frame [ ValType.i32 ] empty_stack
+        ≡ none)
+    × (m64gt_size_frame [] empty_stack ≡ none)
+unfolding m64gt_grow_frame m64gt_size_frame step_sig
+  pop_list pop_one push_list finish_frame
+m64gt_frame_wrong_return = (refl, refl, refl)
+
+-- A mistyped grow operand has no frame typing at the
+-- return type the result would otherwise finish.
+pub m64gt_grow_frame_wrong_operand :
+    m64gt_grow_frame [ ValType.i64 ]
+        (push_list [ ValType.f64 ] empty_stack)
+      ≡ none
+unfolding m64gt_grow_frame step_sig pop_list pop_one
+  push_list finish_frame
+m64gt_grow_frame_wrong_operand = refl

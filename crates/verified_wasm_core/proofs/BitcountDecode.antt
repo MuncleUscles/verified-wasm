@@ -61,10 +61,10 @@ unfolding CpuModel-has
 same_cpu f cpu has =
     λ i. record cpu { features = λ g. pick f cpu.features has g (g == f) refl i }
 
-abbrev pair : Feature → List Byte → CpuModel → Bool → Option (Instr × List Byte) × Option (Instr × List Byte)
+abbrev pub pair : Feature → List Byte → CpuModel → Bool → Option (Instr × List Byte) × Option (Instr × List Byte)
 pair f body cpu = vendor_pair_decode body (enabled f cpu)
 
-abbrev Both : Feature → List Byte → Instr → Type 0
+abbrev pub Both : Feature → List Byte → Instr → Type 0
 Both f body ins = pair f body ≡ λ _ _. (some (ins, []), some (ins, []))
 
 both : (wide : Bool) (op : Kind) → Both (need op) (as_bytes (bytes wide op)) (machine wide op)
@@ -84,6 +84,12 @@ at_vendor f body ins dec cpu =
       | Vendor.intel ↦ record { out = λ has_apx. ap (λ it. (it cpu has_apx).0) dec }
       | Vendor.amd ↦ record { out = λ has_apx. ap (λ it. (it cpu has_apx).1) dec }
     ]
+
+-- A reusable closed decoding lemma for one required CPUID bit.
+pub at_feature : (f : Feature) (body : List Byte) (ins : Instr) → Both f body ins →
+    (cpu : CpuModel) → CpuModel-has cpu f ≡ true → DecodesX86 cpu body ins
+at_feature f body ins dec cpu has =
+    rw (same_cpu f cpu has) at (at_vendor f body ins dec cpu)
 
 pub decode_count : (wide : Bool) (op : Kind) (cpu : CpuModel) → CpuModel-has cpu (need op) ≡ true →
     DecodesX86 cpu (as_bytes (bytes wide op)) (machine wide op)

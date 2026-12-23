@@ -1,0 +1,121 @@
+-- Installed tables are sparse and immutable. One typed block consumes
+-- an ECX selector relative to its segment base. A miss continues at the
+-- previous segment, whereas a covered but invalid entry ends the search.
+from Prim.Native.Nat use ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.verified_wasm_core.specs.FuelStep use Reaches
+from Rattle.verified_wasm_core.specs.DirectUse use DirectImage
+from VerifiedWasmSpec.X86JitSpec use IsUserState64, X86MachineState
+from X86.Base.Address use Contents-read
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Table use get
+from X86.State.Regs use Gpr
+from std.Logic use ◌≢◌
+from Rattle.verified_wasm_core.specs.Indirect use MatchesSpecCallIndirect
+from Rattle.verified_wasm_core.specs.JumpTable use SimulatesBrTableChunkOnX86Model
+from Rattle.verified_wasm_core.types use
+    x86_ops-JitFuncState as State, x86_ops-CallWindow as Window,
+    callframe-WasmFuncType as Signature, types-FuncTypeDef as Decl, types-ValType as Value, types-TrapCode as Trap
+from RattleGenerated.Prelude use Option, Some, None, Err, Ok, Result as Actual
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use finish_frame
+from VerifiedWasmSpec.X86JitSpec use SandboxRegions, fetch_decode_at_rip
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, List, Nat, [], false, true, some, none, ◌∷◌, ◌++◌, ◌≡◌
+from X86.State.Regs use Regs
+use X86.Std.List
+from X86.Syntax.Instr use Instr as MachineOp
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length
+from std.Bool use cond
+from std.List use map, reverse
+
+-- Compare both value lists. No equality of type indices is assumed.
+abbrev pub TypedRows : List (Option Nat) → Signature → Nat → List Nat → List Nat → Type 0
+TypedRows refs sig fault before after =
+    let view : (Value → ValType) = elim [
+      | Value.I32 ↦ ValType.i32 | Value.I64 ↦ ValType.i64
+      | Value.F32 ↦ ValType.f32 | Value.F64 ↦ ValType.f64 | Value.V128 ↦ ValType.v128
+    ] in
+    let matches = λ (xs ys : List Value).
+        finish_frame (reverse (map view xs)) (record { poly = false; stack = map view ys }) in
+    let bad : Actual Nat Trap = Err Trap.IndirectCallFault in
+    let row : (Option Nat → Actual Nat Trap) = elim [
+      | Some i ↦ elim (get_elem? sig.funcs.now i) [
+          | None ↦ bad
+          | Some body ↦ elim (get_elem? sig.types.now body.type_idx) [
+              | None ↦ bad
+              | Some ft ↦ cond (matches sig.params.now ft.params)
+                  (cond (matches sig.results.now ft.results) (Ok i) bad) bad
+            ]
+        ]
+      | None ↦ bad
+    ] in
+    after ≡ before ++ map (λ r. elim (row r) [ Ok i ↦ i | Err _ ↦ fault ]) refs
+
+abbrev pub RejectsWindow : State → State → Bool → Type 0
+RejectsWindow old new ok =
+    let observe : (State → Bool → State × Bool ×
+        (CpuModel → SandboxRegions → Regs → Option (MachineOp × Nat))) =
+      λ st success. (st, success, λ cpu sb r. fetch_decode_at_rip cpu sb (as_bytes st.code) r) in
+    observe new ok ≡ observe old false
+
+-- MOV ECX,[RSI] and SUB ECX,imm32. Only these four bytes of
+-- the scratch slot influence the normalized index. No writes occur.
+abbrev pub SelectorStart : Nat → List Nat → List Nat → Type 0
+SelectorStart base old mid =
+    DirectImage mid (old ++ [ 0x8B, 0x0E, 0x81, 0xE9, base % 256, base / 256 % 256,
+      base / 256 / 256 % 256, base / 256 / 256 / 256 % 256 ]) [] [] [] []
+    × ((sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) →
+      let a = toNat (get entry.regs.gpr Gpr.rsi) in
+      let x = toNat (Contents-read entry.mem 32 (List.range' a 4)) in
+      base < 2 ^ 32 → toNat (get entry.regs.gpr Gpr.rsi) % 8 ≡ 0 → sb.scratch_base ≤ a → a + 8 ≤ sb.scratch_base + sb.scratch_cap →
+      Reaches sb (before ++ (as_bytes (drop (length old) mid) ++ after))
+        (List.length before) (List.length before + 8) entry (λ final.
+          IsUserState64 final.regs × (final.mem ≡ entry.mem)
+          × (toNat (Bits.zext 32 (get final.regs.gpr Gpr.rcx)) ≡ (x + 2 ^ 32 - base) % 2 ^ 32)
+          × ((r : Gpr) → r ≢ Gpr.rcx → get final.regs.gpr r ≡ get entry.regs.gpr r)))
+
+-- Compute RIP from the original absolute index. Below the base and at or
+-- above the exclusive end both transfer to the older window, even across
+-- bit 31. In-window labels are the independently checked typed outcomes.
+abbrev pub SelectorRange : Nat → Nat → Nat → List Nat → List Nat → State → Bool → Type 0
+SelectorRange base count miss labels block start ok =
+    (x size : Nat) (sb : SandboxRegions) (before after : List Byte) (entry : X86MachineState) →
+    let wanted = cond (leb base x) (cond (leb (base + count) x) miss (List.getD labels (x - base) miss)) miss in
+    let dest = List.getD start.offsets wanted 0 in
+    let image = before ++ (as_bytes block ++ after) in
+    ok ≡ true → base + count ≤ size → size < 2 ^ 32 → x < 2 ^ 32 →
+    toNat (Bits.zext 32 (get entry.regs.gpr Gpr.rcx)) ≡ (x + 2 ^ 32 - base) % 2 ^ 32 →
+    List.length before ≡ length start.code → dest < List.length (before ++ (as_bytes block ++ after)) →
+    Reaches sb image (List.length before) dest entry (λ final.
+      (final.mem ≡ entry.mem) × IsUserState64 final.regs × (final.regs.rip ≡ Bits.ofNat 64 (sb.code_base + dest))
+      × ((r : Gpr) → r ≢ Gpr.rax → r ≢ Gpr.rdx → get final.regs.gpr r ≡ get entry.regs.gpr r))
+
+-- The callee labels are function indices. Their number is the fault
+-- label. The next label is reserved exclusively for a range miss.
+-- The indexed block theorem checks exact acceptance, the destination
+-- bounds and the sandboxed CPU run up to the selected adapter's RIP.
+abbrev pub SimulatesCallIndirectChunkOnX86Model :
+    Nat → List Nat → State → State → Bool → Type 0
+SimulatesCallIndirectChunkOnX86Model ty chunk old new ok =
+    (old.window ≡ None → RejectsWindow old new ok)
+    × ((w : Window) → old.window ≡ Some w → length w.types.now ≤ ty → RejectsWindow old new ok)
+    × ((w : Window) → old.window ≡ Some w → 4294967295 ≤ length w.funcs.now → RejectsWindow old new ok)
+    × ((w : Window) (ft : Decl) → old.window ≡ Some w → get_elem? w.types.now ty ≡ some ft →
+      length w.funcs.now < 4294967295 →
+      (labels : List Nat) × TypedRows w.refs.now
+        (record { params = record { now = ft.params }; results = record { now = ft.results };
+                  funcs = w.funcs; types = w.types }) (length w.funcs.now) [] labels
+      × ((i : Nat) → i < length w.refs.now →
+          MatchesSpecCallIndirect w.refs.now i
+            (record { params = record { now = ft.params }; results = record { now = ft.results };
+                      funcs = w.funcs; types = w.types })
+            (cond (eqb (List.getD labels i (length w.funcs.now + 1)) (length w.funcs.now))
+              (Err Trap.IndirectCallFault) (Ok (List.getD labels i (length w.funcs.now + 1)))))
+      × ((mid : List Nat) × SelectorStart w.base old.code mid
+          × SimulatesBrTableChunkOnX86Model labels (length w.funcs.now + 1) (drop 8 chunk)
+              (record old { code = mid }) new ok
+          × SelectorRange w.base (length w.refs.now) (length w.funcs.now + 1) labels (drop 8 chunk)
+              (record old { code = mid }) ok))

@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod SignedLeb {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌-◌
+from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌, ◌<◌, ◌%◌, ◌^◌
 use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
 use Rattle.verified_wasm_core.crate.proofs.Prefix {𝓁} as Prefix
 from Rattle.verified_wasm_core.crate.proofs.SignedCompare use cast32
@@ -9,8 +9,11 @@ from Rattle.verified_wasm_core.specs.Magnitude use MagnitudePrefix
 from Rattle.verified_wasm_core.specs.SignedLeb use MatchesSleb32
 from RattleGenerated.Prelude use None, Some
 from RattleLemmas.Widths use to_ℤ, w32
-from VerifiedWasmLemmas.SignedImmediate use signed_stream, exclusive_sign
-from X86.Init use List, false, true
+from VerifiedWasmLemmas.SignedImmediate use signed_stream, signed_digit, exclusive_sign
+from X86.Init use List, Bool, false, true
+from std.Bool use cond
+from RattleGenerated.Prelude use not
+from Rattle.verified_wasm_core.crate.proofs.Magnitude {𝓁} use terminal
 from native.List use length
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -36,27 +39,76 @@ neither : (raw : List ℕ) (pos : ℕ)
     → MatchesSleb32 signed_stream raw pos None
 neither raw pos absent bad = rw (sym absent, sym bad) refl
 
-pub signed_leb-decode_s32_leb-returns-in-Some :
-    needs.signed_leb-decode_s32_leb-returns-in-Some-goal
-signed_leb-decode_s32_leb-returns-in-Some it =
+
+-- Success carries an exact sign witness. On failure it is enough
+-- to exclude both signs, independently of their evaluation order.
+emit : (raw : List ℕ) (p n q : ℕ) (neg : Bool) →
+    MagnitudePrefix signed_stream raw p 5 31 neg (Some (n, q)) →
+    MatchesSleb32 signed_stream raw p (Some (to_ℤ w32 (cond neg (4294967295 - n) n), q))
+emit raw p n q false = positive raw p n q
+emit raw p n q true = negative raw p n q
+
+both : (raw : List ℕ) (p : ℕ) (first : Bool) →
+    MagnitudePrefix signed_stream raw p 5 31 first None →
+    MagnitudePrefix signed_stream raw p 5 31 (not first) None →
+    MatchesSleb32 signed_stream raw p None
+both raw p false a b = neither raw p a b
+both raw p true a b = neither raw p b a
+
+pub signed_leb-apply_sign-returns-then-negative :
+    needs.signed_leb-apply_sign-returns-then-negative-goal
+signed_leb-apply_sign-returns-then-negative it =
+    rw (it.if-negative.is, it.cast_signed.ensures.value, cast32 (4294967295 - it.args.n) (omega)) refl
+
+pub signed_leb-apply_sign-returns :
+    needs.signed_leb-apply_sign-returns-goal
+signed_leb-apply_sign-returns it =
+    rw (it.if-negative.is, it.cast_signed-2.ensures.value, cast32 it.args.n (omega only it.requires)) refl
+
+pub signed_leb-try_signs-returns-in-Some :
+    needs.signed_leb-try_signs-returns-in-Some-goal
+signed_leb-try_signs-returns-in-Some it =
     let parsed = it.in-Some.field-0 in
     let pair = it.in-Some.is ∙ ap Some (Prefix.tuple_view parsed) in
-    let small = it.magnitude.ensures.bounded parsed.0 parsed.1 pair in
-    rw (it.cast_signed.ensures.value, ← cast32 parsed.0 (omega only small)) (positive it.args.bytes.now it.args.pos parsed.0 parsed.1
-      (rw pair at it.magnitude.ensures.exact))
+    rw it.apply_sign.ensures.value
+      (emit it.args.bytes.now it.args.pos parsed.0 parsed.1 it.args.first
+        (rw pair at it.magnitude.ensures.exact))
 
-pub signed_leb-decode_s32_leb-returns-in-None :
-    needs.signed_leb-decode_s32_leb-returns-in-None-goal
-signed_leb-decode_s32_leb-returns-in-None it =
-    neither it.args.bytes.now it.args.pos
+pub signed_leb-try_signs-returns-in-None :
+    needs.signed_leb-try_signs-returns-in-None-goal
+signed_leb-try_signs-returns-in-None it =
+    both it.args.bytes.now it.args.pos it.args.first
       (rw it.in-None.is at it.magnitude.ensures.exact)
       (rw it.in-None-magnitude.is at it.magnitude-2.ensures.exact)
 
-pub signed_leb-decode_s32_leb-returns :
-    needs.signed_leb-decode_s32_leb-returns-goal
-signed_leb-decode_s32_leb-returns it =
+pub signed_leb-try_signs-returns :
+    needs.signed_leb-try_signs-returns-goal
+signed_leb-try_signs-returns it =
     let parsed = it.in-Some-magnitude.field-0 in
     let pair = it.in-Some-magnitude.is ∙ ap Some (Prefix.tuple_view parsed) in
-    rw (it.cast_signed-2.ensures.value, it.word.is, ← cast32 (4294967295 - parsed.0) (omega))
-      (negative it.args.bytes.now it.args.pos parsed.0 parsed.1
+    rw it.apply_sign-2.ensures.value
+      (emit it.args.bytes.now it.args.pos parsed.0 parsed.1 (not it.args.first)
         (rw pair at it.magnitude-2.ensures.exact))
+
+pub signed_leb-decode_s32_leb-returns-then-b-lt64 :
+    needs.signed_leb-decode_s32_leb-returns-then-b-lt64-goal
+signed_leb-decode_s32_leb-returns-then-b-lt64 it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let b = it.element-bytes.value in
+    let before : pos < length raw = omega only (it.requires, it.if-pos-len.is, it.len.ensures.value) in
+    let small : b < 64 = it.if-b-lt64.is in
+    let digit : signed_digit false b ≡ b = omega only small in
+    let accepted = terminal raw pos 4 31 b false it.element-bytes.is before it.if-b-lt128.is
+      (omega only small) (omega only small) in
+    rw it.apply_sign.ensures.value (positive raw pos b (pos + 1) (rw digit at accepted))
+
+pub signed_leb-decode_s32_leb-returns-then-b-lt128 :
+    needs.signed_leb-decode_s32_leb-returns-then-b-lt128-goal
+signed_leb-decode_s32_leb-returns-then-b-lt128 it =
+    let raw = it.args.bytes.now in let pos = it.args.pos in let b = it.element-bytes.value in
+    let before : pos < length raw = omega only (it.requires, it.if-pos-len.is, it.len.ensures.value) in
+    let small : b < 128 = it.if-b-lt128.is in
+    let digit : signed_digit true b ≡ 127 - b = omega only small in
+    let accepted = terminal raw pos 4 31 b true it.element-bytes.is before small
+      (omega only (small, it.if-b-lt64.is)) (omega only small) in
+    rw (it.apply_sign-then-b-lt128.ensures.value, it.digit.is)
+      (negative raw pos (127 - b) (pos + 1) (rw digit at accepted))

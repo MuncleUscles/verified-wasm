@@ -1,0 +1,265 @@
+-- Stage-1 custom-page-sizes grow/size stack typing: the
+-- operand-stack shape of memory.grow and memory.size on a
+-- memory whose page size is 1 byte or the Core 65536 bytes.
+-- Addressing stays i32, so grow consumes one i32 delta and
+-- produces one i32 result and size produces one i32 page
+-- count, stated through the frozen step_sig judgment with
+-- every extra caller value below preserved, and frame forms
+-- that additionally require the resulting stack to finish
+-- the caller frame at the caller return type through the
+-- frozen finish_frame. The page size is part of the
+-- judgment: any size other than 1 or 65536 is refused even
+-- on a polymorphic stack, as is a missing or mistyped grow
+-- operand or a frame the i32 result does not exactly
+-- finish.
+from X86.Init use
+    Bool, List, Nat, Option, [], false, none, refl, some,
+    true, if◌then◌else◌, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, finish_frame, pop_list, pop_one,
+    poly_stack, push_list, step_sig
+
+pub cpsgt_cond : Nat → Bool
+cpsgt_cond ps =
+    (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+    || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+
+pub cpsgt_grow_step :
+    Nat → StackState → Option StackState
+cpsgt_grow_step ps st =
+    if cpsgt_cond ps
+    then step_sig [ ValType.i32 ] [ ValType.i32 ] st
+    else none
+
+pub cpsgt_size_step :
+    Nat → StackState → Option StackState
+cpsgt_size_step ps st =
+    if cpsgt_cond ps
+    then step_sig [] [ ValType.i32 ] st
+    else none
+
+pub cpsgt_grow_frame :
+    Nat → List ValType → StackState → Option StackState
+cpsgt_grow_frame ps rtys st =
+    elim (if cpsgt_cond ps
+          then step_sig [ ValType.i32 ] [ ValType.i32 ] st
+          else none) [
+      | none ↦ none
+      | some out ↦
+          if finish_frame rtys out then some out else none
+    ]
+
+pub cpsgt_size_frame :
+    Nat → List ValType → StackState → Option StackState
+cpsgt_size_frame ps rtys st =
+    elim (if cpsgt_cond ps
+          then step_sig [] [ ValType.i32 ] st
+          else none) [
+      | none ↦ none
+      | some out ↦
+          if finish_frame rtys out then some out else none
+    ]
+
+pub record Stage1CustomPageSizesGrowTypingExtSocket
+    : Type 0 where
+  pub grow_step :
+    Nat → StackState → Option StackState
+  pub size_step :
+    Nat → StackState → Option StackState
+  pub grow_frame :
+    Nat → List ValType → StackState → Option StackState
+  pub size_frame :
+    Nat → List ValType → StackState → Option StackState
+  pub exact_grow_step :
+    (ps : Nat) → (st : StackState)
+    → grow_step ps st ≡
+        (if ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+             || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+         then step_sig [ ValType.i32 ] [ ValType.i32 ] st
+         else none)
+  pub exact_size_step :
+    (ps : Nat) → (st : StackState)
+    → size_step ps st ≡
+        (if ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+             || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+         then step_sig [] [ ValType.i32 ] st
+         else none)
+  pub exact_grow_frame :
+    (ps : Nat) → (rtys : List ValType) → (st : StackState)
+    → grow_frame ps rtys st ≡
+        (elim (if ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+                   || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+               then step_sig [ ValType.i32 ]
+                      [ ValType.i32 ] st
+               else none) [
+          | none ↦ none
+          | some out ↦
+              if finish_frame rtys out
+              then some out else none
+        ])
+  pub exact_size_frame :
+    (ps : Nat) → (rtys : List ValType) → (st : StackState)
+    → size_frame ps rtys st ≡
+        (elim (if ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+                   || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+               then step_sig [] [ ValType.i32 ] st
+               else none) [
+          | none ↦ none
+          | some out ↦
+              if finish_frame rtys out
+              then some out else none
+        ])
+
+pub socket_witness :
+    Stage1CustomPageSizesGrowTypingExtSocket
+unfolding cpsgt_grow_step cpsgt_size_step
+  cpsgt_grow_frame cpsgt_size_frame cpsgt_cond
+socket_witness = record {
+  grow_step = cpsgt_grow_step;
+  size_step = cpsgt_size_step;
+  grow_frame = cpsgt_grow_frame;
+  size_frame = cpsgt_size_frame;
+  exact_grow_step = λ ps st. refl;
+  exact_size_step = λ ps st. refl;
+  exact_grow_frame = λ ps rtys st. refl;
+  exact_size_frame = λ ps rtys st. refl
+}
+
+-- Grow and size type identically at the two legal page
+-- sizes on every operand stack.
+pub cpsgt_page_sizes_agree :
+    (st : StackState)
+    → (cpsgt_grow_step 1 st ≡ cpsgt_grow_step 65536 st)
+    × (cpsgt_size_step 1 st ≡ cpsgt_size_step 65536 st)
+unfolding cpsgt_grow_step cpsgt_size_step cpsgt_cond
+cpsgt_page_sizes_agree st = (refl, refl)
+
+-- Any extra caller value below the grow operand is
+-- preserved under the i32 result, whatever its type, on a
+-- 1-byte-page memory.
+pub cpsgt_grow_extra_preserved :
+    (t : ValType)
+    → cpsgt_grow_step 1
+          (push_list [ t, ValType.i32 ] empty_stack)
+        ≡ some (push_list [ t, ValType.i32 ] empty_stack)
+unfolding cpsgt_grow_step cpsgt_cond step_sig pop_list
+  pop_one push_list
+cpsgt_grow_extra_preserved t = refl
+
+-- Size consumes nothing: any extra caller value stays
+-- below the i32 page count, whatever its type.
+pub cpsgt_size_extra_preserved :
+    (t : ValType)
+    → cpsgt_size_step 65536 (push_list [ t ] empty_stack)
+        ≡ some (push_list [ t, ValType.i32 ] empty_stack)
+unfolding cpsgt_size_step cpsgt_cond step_sig pop_list
+  pop_one push_list
+cpsgt_size_extra_preserved t = refl
+
+-- An extra value below the operand means the i32 result
+-- alone does not finish a one-i32 frame, whatever the
+-- extra value's type.
+pub cpsgt_grow_frame_extra_rejected :
+    (t : ValType)
+    → cpsgt_grow_frame 1 [ ValType.i32 ]
+          (push_list [ t, ValType.i32 ] empty_stack)
+        ≡ none
+unfolding cpsgt_grow_frame cpsgt_cond step_sig pop_list
+  pop_one push_list finish_frame
+cpsgt_grow_frame_extra_rejected t = refl
+
+-- Size finishes a frame whose top is the i32 page count
+-- over a caller value below.
+pub cpsgt_size_frame_extra_preserved :
+    cpsgt_size_frame 1 [ ValType.f64, ValType.i32 ]
+        (push_list [ ValType.f64 ] empty_stack)
+      ≡ some (push_list [ ValType.f64, ValType.i32 ]
+                empty_stack)
+unfolding cpsgt_size_frame cpsgt_cond step_sig pop_list
+  pop_one push_list finish_frame
+cpsgt_size_frame_extra_preserved = refl
+
+pub cpsgt_grow_one_byte_page :
+    cpsgt_grow_step 1
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding cpsgt_grow_step cpsgt_cond step_sig pop_list
+  pop_one push_list
+cpsgt_grow_one_byte_page = refl
+
+pub cpsgt_size_core_page :
+    cpsgt_size_step 65536 empty_stack
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding cpsgt_size_step cpsgt_cond step_sig pop_list
+  pop_one push_list
+cpsgt_size_core_page = refl
+
+-- A bad page size is refused even on a polymorphic stack,
+-- for both grow and size and their frame forms.
+pub cpsgt_bad_page_size :
+    (cpsgt_grow_step 4096 poly_stack ≡ none)
+    × (cpsgt_size_step 2 poly_stack ≡ none)
+    × (cpsgt_grow_frame 4096 [ ValType.i32 ] poly_stack
+        ≡ none)
+    × (cpsgt_size_frame 0 [ ValType.i32 ] poly_stack
+        ≡ none)
+unfolding cpsgt_grow_step cpsgt_size_step
+  cpsgt_grow_frame cpsgt_size_frame cpsgt_cond
+cpsgt_bad_page_size = (refl, refl, refl, refl)
+
+-- Grow needs its i32 delta; the empty stack has no typing.
+pub cpsgt_grow_missing :
+    cpsgt_grow_step 1 empty_stack ≡ none
+unfolding cpsgt_grow_step cpsgt_cond step_sig pop_list
+  pop_one push_list
+cpsgt_grow_missing = refl
+
+-- The memory64 i64 delta does not type this grow.
+pub cpsgt_grow_wrong_operand :
+    cpsgt_grow_step 65536
+        (push_list [ ValType.i64 ] empty_stack)
+      ≡ none
+unfolding cpsgt_grow_step cpsgt_cond step_sig pop_list
+  pop_one push_list
+cpsgt_grow_wrong_operand = refl
+
+pub cpsgt_grow_poly_stack :
+    cpsgt_grow_step 1 poly_stack
+      ≡ some (push_list [ ValType.i32 ] poly_stack)
+unfolding cpsgt_grow_step cpsgt_cond step_sig pop_list
+  pop_one push_list
+cpsgt_grow_poly_stack = refl
+
+pub cpsgt_size_poly_stack :
+    cpsgt_size_step 65536 poly_stack
+      ≡ some (push_list [ ValType.i32 ] poly_stack)
+unfolding cpsgt_size_step cpsgt_cond step_sig pop_list
+  pop_one push_list
+cpsgt_size_poly_stack = refl
+
+-- The i32 result exactly finishes a one-i32 frame, for
+-- both grow and size.
+pub cpsgt_frame_matching :
+    (cpsgt_grow_frame 1 [ ValType.i32 ]
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack))
+    × (cpsgt_size_frame 65536 [ ValType.i32 ] empty_stack
+        ≡ some (push_list [ ValType.i32 ] empty_stack))
+unfolding cpsgt_grow_frame cpsgt_size_frame cpsgt_cond
+  step_sig pop_list pop_one push_list finish_frame
+cpsgt_frame_matching = (refl, refl)
+
+-- An i64 frame cannot absorb the i32 result of either
+-- instruction, and an empty frame cannot either.
+pub cpsgt_frame_wrong_return :
+    (cpsgt_grow_frame 1 [ ValType.i64 ]
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ none)
+    × (cpsgt_size_frame 1 [ ValType.i64 ] empty_stack
+        ≡ none)
+    × (cpsgt_size_frame 65536 [] empty_stack ≡ none)
+unfolding cpsgt_grow_frame cpsgt_size_frame cpsgt_cond
+  step_sig pop_list pop_one push_list finish_frame
+cpsgt_frame_wrong_return = (refl, refl, refl)

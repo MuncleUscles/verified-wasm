@@ -1,0 +1,193 @@
+from X86.Init use Nat, addNat, modNat, refl, subNat,
+    if◌then◌else◌, ◌&&◌, ◌%◌, ◌+◌, ◌-◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Stage-2 wide-arithmetic 256-bit absolute value: the sign
+-- of a four-limb two's-complement integer is the top bit of
+-- its highest limb. A non-negative value (top limb below
+-- 2^63) is itself in every limb; a negative value is negated
+-- limb by limb, each limb complemented against 2^64 - 1 with
+-- one added at the low limb carrying into limb k exactly
+-- when every lower limb is zero, across both 128-bit seams.
+-- The most negative value (top limb exactly 2^63, lower
+-- limbs zero) negates to itself, as two's-complement
+-- overflow requires; minus one maps to one and zero to
+-- zero. Nat inputs are limb magnitudes, results are reduced
+-- modulo 2^64, and width_valid_for pins the i64 limb width
+-- against the frozen spec. Carried wide sockets take the
+-- absolute value of three limbs, negate four limbs
+-- unconditionally and order four limbs signed and unsigned;
+-- none selects by the sign bit to take the absolute value
+-- of four limbs.
+
+pub abs256_neg0_of : Nat → Nat
+abs256_neg0_of a0 =
+    (18446744073709551615 - a0 + 1) % 18446744073709551616
+
+pub abs256_neg1_of : Nat → Nat → Nat
+abs256_neg1_of a0 a1 =
+    (18446744073709551615 - a1
+     + (if a0 ≤ᵇ 0 then 1 else 0)) % 18446744073709551616
+
+pub abs256_neg2_of : Nat → Nat → Nat → Nat
+abs256_neg2_of a0 a1 a2 =
+    (18446744073709551615 - a2
+     + (if a0 ≤ᵇ 0 then
+          if a1 ≤ᵇ 0 then 1 else 0
+        else 0)) % 18446744073709551616
+
+pub abs256_neg3_of : Nat → Nat → Nat → Nat → Nat
+abs256_neg3_of a0 a1 a2 a3 =
+    (18446744073709551615 - a3
+     + (if a0 ≤ᵇ 0 then
+          if a1 ≤ᵇ 0 then
+            if a2 ≤ᵇ 0 then 1 else 0
+          else 0
+        else 0)) % 18446744073709551616
+
+pub abs256_0_of : Nat → Nat → Nat
+abs256_0_of a0 a3 =
+    if width_valid_for ValType.i64 MemWidth.w64
+       && (9223372036854775808 ≤ᵇ a3)
+    then abs256_neg0_of a0 else a0
+
+pub abs256_1_of : Nat → Nat → Nat → Nat
+abs256_1_of a0 a1 a3 =
+    if width_valid_for ValType.i64 MemWidth.w64
+       && (9223372036854775808 ≤ᵇ a3)
+    then abs256_neg1_of a0 a1 else a1
+
+pub abs256_2_of : Nat → Nat → Nat → Nat → Nat
+abs256_2_of a0 a1 a2 a3 =
+    if width_valid_for ValType.i64 MemWidth.w64
+       && (9223372036854775808 ≤ᵇ a3)
+    then abs256_neg2_of a0 a1 a2 else a2
+
+pub abs256_3_of : Nat → Nat → Nat → Nat → Nat
+abs256_3_of a0 a1 a2 a3 =
+    if width_valid_for ValType.i64 MemWidth.w64
+       && (9223372036854775808 ≤ᵇ a3)
+    then abs256_neg3_of a0 a1 a2 a3 else a3
+
+pub record Stage2WideArithmeticAbs256ExtSocket
+    : Type 0 where
+  pub abs_0 : Nat → Nat → Nat
+  pub abs_1 : Nat → Nat → Nat → Nat
+  pub abs_2 : Nat → Nat → Nat → Nat → Nat
+  pub abs_3 : Nat → Nat → Nat → Nat → Nat
+  pub exact_abs_0 : (a0 a3 : Nat) →
+    abs_0 a0 a3 ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && (9223372036854775808 ≤ᵇ a3)
+       then abs256_neg0_of a0 else a0)
+  pub exact_abs_1 : (a0 a1 a3 : Nat) →
+    abs_1 a0 a1 a3 ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && (9223372036854775808 ≤ᵇ a3)
+       then abs256_neg1_of a0 a1 else a1)
+  pub exact_abs_2 : (a0 a1 a2 a3 : Nat) →
+    abs_2 a0 a1 a2 a3 ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && (9223372036854775808 ≤ᵇ a3)
+       then abs256_neg2_of a0 a1 a2 else a2)
+  pub exact_abs_3 : (a0 a1 a2 a3 : Nat) →
+    abs_3 a0 a1 a2 a3 ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && (9223372036854775808 ≤ᵇ a3)
+       then abs256_neg3_of a0 a1 a2 a3 else a3)
+
+pub socket_witness : Stage2WideArithmeticAbs256ExtSocket
+unfolding abs256_0_of abs256_1_of abs256_2_of abs256_3_of
+socket_witness = record {
+  abs_0 = abs256_0_of;
+  abs_1 = abs256_1_of;
+  abs_2 = abs256_2_of;
+  abs_3 = abs256_3_of;
+  exact_abs_0 = λ a0 a3. refl;
+  exact_abs_1 = λ a0 a1 a3. refl;
+  exact_abs_2 = λ a0 a1 a2 a3. refl;
+  exact_abs_3 = λ a0 a1 a2 a3. refl
+}
+
+-- Minus one is all-ones in every limb; its absolute value
+-- is one.
+pub abs256_minus_one :
+    (abs256_0_of 18446744073709551615 18446744073709551615 ≡ 1)
+    × (abs256_1_of 18446744073709551615 18446744073709551615 18446744073709551615 ≡ 0)
+    × (abs256_2_of 18446744073709551615 18446744073709551615
+       18446744073709551615 18446744073709551615 ≡ 0)
+    × (abs256_3_of 18446744073709551615 18446744073709551615
+       18446744073709551615 18446744073709551615 ≡ 0)
+unfolding abs256_0_of abs256_1_of abs256_2_of abs256_3_of
+  abs256_neg0_of abs256_neg1_of abs256_neg2_of
+  abs256_neg3_of width_valid_for
+abs256_minus_one = (refl, refl, refl, refl)
+
+-- A positive value just below the sign bit is itself in
+-- every limb.
+pub abs256_positive :
+    (abs256_0_of 5 9223372036854775807 ≡ 5)
+    × (abs256_1_of 5 6 9223372036854775807 ≡ 6)
+    × (abs256_2_of 5 6 7 9223372036854775807 ≡ 7)
+    × (abs256_3_of 5 6 7 9223372036854775807
+       ≡ 9223372036854775807)
+unfolding abs256_0_of abs256_1_of abs256_2_of abs256_3_of
+  width_valid_for
+abs256_positive = (refl, refl, refl, refl)
+
+-- Zero is itself.
+pub abs256_zero :
+    (abs256_0_of 0 0 ≡ 0)
+    × (abs256_3_of 0 0 0 0 ≡ 0)
+unfolding abs256_0_of abs256_3_of width_valid_for
+abs256_zero = (refl, refl)
+
+-- The most negative value negates to itself.
+pub abs256_most_negative :
+    (abs256_0_of 0 9223372036854775808 ≡ 0)
+    × (abs256_1_of 0 0 9223372036854775808 ≡ 0)
+    × (abs256_2_of 0 0 0 9223372036854775808 ≡ 0)
+    × (abs256_3_of 0 0 0 9223372036854775808
+       ≡ 9223372036854775808)
+unfolding abs256_0_of abs256_1_of abs256_2_of abs256_3_of
+  abs256_neg0_of abs256_neg1_of abs256_neg2_of
+  abs256_neg3_of width_valid_for
+abs256_most_negative = (refl, refl, refl, refl)
+
+-- Negation carry crosses both 128-bit seams exactly when
+-- every lower limb is zero: -(2^192) has zero lower limbs
+-- and all-ones above the seam structure, while a nonzero
+-- low limb stops the carry at the first limb.
+pub abs256_carry_through_zero_limbs :
+    (abs256_0_of 0 18446744073709551615 ≡ 0)
+    × (abs256_1_of 0 0 18446744073709551615 ≡ 0)
+    × (abs256_2_of 0 0 0 18446744073709551615 ≡ 0)
+    × (abs256_3_of 0 0 0 18446744073709551615 ≡ 1)
+unfolding abs256_0_of abs256_1_of abs256_2_of abs256_3_of
+  abs256_neg0_of abs256_neg1_of abs256_neg2_of
+  abs256_neg3_of width_valid_for
+abs256_carry_through_zero_limbs = (refl, refl, refl, refl)
+
+pub abs256_carry_stops :
+    (abs256_0_of 1 18446744073709551615
+       ≡ 18446744073709551615)
+    × (abs256_1_of 1 0 18446744073709551615
+       ≡ 18446744073709551615)
+    × (abs256_3_of 1 0 0 18446744073709551615 ≡ 0)
+unfolding abs256_0_of abs256_1_of abs256_3_of
+  abs256_neg0_of abs256_neg1_of abs256_neg3_of
+  width_valid_for
+abs256_carry_stops = (refl, refl, refl)
+
+-- A negative value with a mid-range top limb: the top limb
+-- complements without carry when a lower limb is nonzero.
+pub abs256_negative_mid :
+    (abs256_0_of 3 9223372036854775808
+       ≡ 18446744073709551613)
+    × (abs256_3_of 3 0 0 9223372036854775808
+       ≡ 9223372036854775807)
+unfolding abs256_0_of abs256_3_of
+  abs256_neg0_of abs256_neg3_of width_valid_for
+abs256_negative_mid = (refl, refl)
