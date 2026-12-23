@@ -1,0 +1,73 @@
+-- Exact decomposition and cap-monotonicity algebra for
+-- validate_module_cfg: an engine-config-valid module is module-valid,
+-- its memory cap fits the 65536-page bound, memory limits hold at the
+-- cap, and validity is monotone in raising the cap up to 65536.
+-- Anchored on VerifiedWasmSpec.Validation validate_module_cfg and
+-- composed with ModuleValidAlgebra / LimitsAlgebra.
+from VerifiedWasmSpec.Syntax use MemType, WasmModule
+from VerifiedWasmSpec.Validation use
+    EngineConfig, limits_valid, validate_module,
+    validate_module_cfg
+from VerifiedWasmLemmas.LimitsAlgebra use limits_valid_bound_mono
+from X86.Base.Prelude use ◌≤ᵇ◌
+from X86.Init use
+    Bool, List, Nat, [], false, refl, true, ◌&&◌, ◌≤◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- Engine-config validity implies plain module validity.
+pub validate_module_cfg_implies_module :
+    (cfg : EngineConfig) (m : WasmModule)
+    → validate_module_cfg cfg m ≡ true
+    → validate_module m ≡ true
+unfolding validate_module_cfg
+validate_module_cfg_implies_module cfg m h = grind_qf h
+
+-- The engine memory cap of a config-valid module fits 65536 pages.
+pub validate_module_cfg_cap_le :
+    (cfg : EngineConfig) (m : WasmModule)
+    → validate_module_cfg cfg m ≡ true
+    → cfg.max_memory_pages ≤ 65536
+unfolding validate_module_cfg
+validate_module_cfg_cap_le cfg m h = grind_qf h
+
+-- Every memory of a config-valid module has limits valid at the cap.
+pub validate_module_cfg_mem_limits_all :
+    (cfg : EngineConfig) (m : WasmModule)
+    → validate_module_cfg cfg m ≡ true
+    → List.all m.mems (λ mt. limits_valid cfg.max_memory_pages mt.limits) ≡ true
+unfolding validate_module_cfg
+validate_module_cfg_mem_limits_all cfg m h = grind_qf h
+
+
+-- List induction core: raising the bound preserves all-memory limits
+-- validity, composing LimitsAlgebra bound monotonicity per memory.
+all_mem_limits_mono :
+    (cap cap' : Nat) (mems : List MemType)
+    → cap ≤ cap'
+    → List.all mems (λ mt. limits_valid cap mt.limits) ≡ true
+    → List.all mems (λ mt. limits_valid cap' mt.limits) ≡ true
+all_mem_limits_mono cap cap' [] hle h = refl
+all_mem_limits_mono cap cap' (mt ∷ rest) hle h =
+    let head_h : limits_valid cap mt.limits ≡ true = grind_qf h in
+    let tail_h : List.all rest (λ x. limits_valid cap x.limits) ≡ true = grind_qf h in
+    let head' : limits_valid cap' mt.limits ≡ true =
+        limits_valid_bound_mono cap cap' mt.limits hle head_h in
+    let tail' : List.all rest (λ x. limits_valid cap' x.limits) ≡ true =
+        all_mem_limits_mono cap cap' rest hle tail_h in
+    grind_qf (head', tail')
+
+-- Cap monotonicity: a module config-valid at one memory cap stays
+-- config-valid at any larger cap up to the 65536-page bound, with the
+-- float setting unchanged.
+pub validate_module_cfg_cap_mono :
+    (fl : Bool) (cap cap' : Nat) (m : WasmModule)
+    → cap ≤ cap'
+    → cap' ≤ 65536
+    → validate_module_cfg (record { wasm_floats_enabled = fl; max_memory_pages = cap }) m ≡ true
+    → validate_module_cfg (record { wasm_floats_enabled = fl; max_memory_pages = cap' }) m ≡ true
+unfolding validate_module_cfg
+validate_module_cfg_cap_mono fl cap cap' m hle hcap h =
+    let mems_h : List.all m.mems (λ mt. limits_valid cap mt.limits) ≡ true = grind_qf h in
+    let mems' : List.all m.mems (λ mt. limits_valid cap' mt.limits) ≡ true =
+        all_mem_limits_mono cap cap' m.mems hle mems_h in
+    grind_qf (h, hcap, mems')

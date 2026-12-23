@@ -1,0 +1,111 @@
+-- Run-composition algebra for the JIT spec's `ExecutesOnModel`: a
+-- multi-step execution on the x86 model from an entry state to a
+-- final state whose instruction pointer is the stop address,
+-- recording the memory accesses performed along the way.
+--
+-- Consumer: chunk-simulation bricks (`SimulatesChunkOnModel`) and
+-- the `ModelWp` existence direction, which build a whole run by
+-- composing a proved prefix run with a proved suffix run meeting at
+-- a middle state, and then split the composite access trace for
+-- containment (`AllAccessesContained`) and budget accounting.  The
+-- spec defines the relation by recursion on the first step, so
+-- composition is not definitional: this module proves it by
+-- induction on the first run, together with the arrival and
+-- single-step constructors in usable form and additivity of trace
+-- length over composition.
+--
+-- Distinction from the nearest neighbours: `ModelStepAlgebra`
+-- characterises one step's fetch/decode determinism, not runs.
+-- The credited `JitSfiCompose` / `ExecModelProps` modules split and
+-- join access traces for containment but do not compose runs; the
+-- credited `SysVCallStack` consumes whole runs for ABI preservation.
+-- Here the subject is the run relation itself: two runs meeting at
+-- a middle state compose, with the trace exactly the concatenation.
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    ExecutesOnModel, MemoryAccess, ModelStep, SandboxRegions, X86MachineState
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use List, [], addNat, eqBits, false, suc, ◌++◌, ◌+◌, ◌==◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- Length of a concatenated access trace, by induction on the left
+-- trace.  The only list fact the additivity law below consumes.
+length_append_accesses : (xs ys : List MemoryAccess)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_accesses [] ys = sym (omega)
+length_append_accesses (_ ∷ xs) ys =
+    ap suc (length_append_accesses xs ys) ∙ omega
+
+-- Arrival: a state already at the stop address is a complete run
+-- with an empty access trace, whatever the sandbox and code bytes.
+pub executes_on_model_at_exit :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop_rip : U64)
+    (st : X86MachineState)
+    → st.regs.rip ≡ stop_rip
+    → ExecutesOnModel cpu sb bytes stop_rip st st []
+executes_on_model_at_exit _ _ _ _ _ h = ExecutesOnModel.at_exit h
+
+-- One model step from a state not at the stop address, followed by a
+-- run from the successor state, is a run whose trace starts with the
+-- step's accesses.
+pub executes_on_model_step :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop_rip : U64)
+    (st mid final : X86MachineState) (a1 a2 : List MemoryAccess)
+    → (st.regs.rip == stop_rip) ≡ false
+    → ModelStep cpu sb bytes st mid a1
+    → ExecutesOnModel cpu sb bytes stop_rip mid final a2
+    → ExecutesOnModel cpu sb bytes stop_rip st final (a1 ++ a2)
+executes_on_model_step _ _ _ _ _ _ _ _ _ hne hstep hrest =
+    ExecutesOnModel.step hne hstep hrest
+
+-- A single model step that lands exactly on the stop address is a
+-- complete run recording just that step's accesses.
+pub executes_on_model_single_step :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop_rip : U64)
+    (st final : X86MachineState) (a1 : List MemoryAccess)
+    → (st.regs.rip == stop_rip) ≡ false
+    → ModelStep cpu sb bytes st final a1
+    → final.regs.rip ≡ stop_rip
+    → ExecutesOnModel cpu sb bytes stop_rip st final a1
+executes_on_model_single_step cpu sb bytes stop_rip st final a1 hne hstep hstop =
+    grind (ExecutesOnModel.step hne hstep (ExecutesOnModel.at_exit hstop), append-nil a1)
+
+-- Composition: a run from `st` to `mid` and a run from `mid` to
+-- `final` (same CPU, sandbox, code and stop address) compose into a
+-- run from `st` to `final` whose access trace is the concatenation.
+-- Induction on the first run: if it is already at the stop address
+-- the second run is the composite; otherwise the first model step is
+-- kept and the tails compose.  Note the middle state needs no
+-- side condition -- if the first run ended at the stop address, the
+-- second run's own step guard is what rules out continuing past it.
+pub executes_on_model_append :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop_rip : U64)
+    (st mid final : X86MachineState) (a1 a2 : List MemoryAccess)
+    → ExecutesOnModel cpu sb bytes stop_rip st mid a1
+    → ExecutesOnModel cpu sb bytes stop_rip mid final a2
+    → ExecutesOnModel cpu sb bytes stop_rip st final (a1 ++ a2)
+executes_on_model_append cpu sb bytes stop_rip st mid final a1 a2 (ExecutesOnModel.at_exit _) h2 =
+    let rest : ExecutesOnModel cpu sb bytes stop_rip mid final a2 = h2 in
+    grind (rest, append-nil a2)
+executes_on_model_append cpu sb bytes stop_rip st mid final a1 a2 (ExecutesOnModel.step hne hstep hrest) h2 =
+    let tail = executes_on_model_append cpu sb bytes stop_rip _ mid final _ a2 hrest h2 in
+    grind (ExecutesOnModel.step hne hstep tail,
+           append_assoc _ _ a2)
+
+-- Trace-length additivity for a composite run, in the form access
+-- budgets are stated: the composite trace has as many accesses as
+-- the two halves together.
+pub executes_on_model_append_length :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop_rip : U64)
+    (st mid final : X86MachineState) (a1 a2 : List MemoryAccess)
+    → ExecutesOnModel cpu sb bytes stop_rip st mid a1
+    → ExecutesOnModel cpu sb bytes stop_rip mid final a2
+    → (a : List MemoryAccess) × ExecutesOnModel cpu sb bytes stop_rip st final a
+      × (List.length a ≡ List.length a1 + List.length a2)
+executes_on_model_append_length cpu sb bytes stop_rip st mid final a1 a2 h1 h2 =
+    (a1 ++ a2,
+     executes_on_model_append cpu sb bytes stop_rip st mid final a1 a2 h1 h2,
+     length_append_accesses a1 a2)

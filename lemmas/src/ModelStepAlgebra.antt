@@ -1,0 +1,151 @@
+-- Model-step algebra for the JIT spec's `ModelStep` and its fetch
+-- function `fetch_decode_at_rip`: one instruction step on the x86
+-- model is determined by fetching and decoding at the current
+-- instruction pointer inside the code region, then dispatching the
+-- decoded instruction.
+--
+-- Consumer: Stage-3 simulation bricks that step the x86 model
+-- against the Wasm semantics and must know the step is pinned by
+-- the code bytes alone. They cite the determinism and bound laws
+-- proved here: fetch outside the code region fails (and therefore
+-- no instruction can be fetched there), a successful fetch decodes
+-- a unique instruction with a unique step length, two model steps
+-- from one state execute the same instruction, and the step length
+-- never exceeds the code size -- so the next instruction pointer
+-- stays within one code length of the current one.
+--
+-- Distinction from the nearest predecessors: the spec defines
+-- `ModelStep` as a record bundling a fetch equation with a dispatch
+-- proof and states no determinism or length consequences; decoder
+-- correctness results characterise single instructions, not the
+-- fetch-at-`rip` composition. This module is the layer that turns
+-- the bundled fetch equation into uniqueness and code-size bounds
+-- on the executed instruction.
+from VerifiedWasmSpec.X86JitSpec use
+    MemoryAccess, ModelStep, SandboxRegions, X86MachineState, fetch_decode_at_rip
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Config.Config use CpuModel
+from X86.Init use
+    List, Nat, [], addNat, false, none, some, subNat, suc, zero,
+    ◌&&◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+from X86.State.Regs use Regs
+from X86.Syntax.Instr use Instr as X86Instr
+use X86.Std.List
+from X86.Proofs.Basics use by_cases
+
+-- Dropping a prefix never lengthens a list (the fetched remainder is
+-- a suffix of the code bytes).
+length_drop_le : {A : Type 0} (n : Nat) (xs : List A)
+    → List.length (List.drop n xs) ≤ List.length xs
+length_drop_le zero [] = omega
+length_drop_le (suc _) [] = omega
+length_drop_le zero (_ ∷ _) = omega
+length_drop_le (suc n) (_ ∷ xs) = omega (length_drop_le n xs)
+
+-- Fetch outside the code region fails: if the instruction pointer is
+-- not in `[code_base, code_base + length bytes)`, there is nothing
+-- to decode -- the fetch is `none`, and no instruction/length pair
+-- can be fetched there, so no model step can start outside code.
+pub fetch_decode_outside_none :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (r : Regs)
+    → ((sb.code_base ≤ᵇ Bits.toNat r.rip)
+       && (Bits.toNat r.rip <ᵇ sb.code_base + List.length bytes)) ≡ false
+    → (fetch_decode_at_rip cpu sb bytes r ≡ none)
+      × ((ins : X86Instr) (len : Nat)
+         → fetch_decode_at_rip cpu sb bytes r ≡ some (ins, len) → ⊥)
+unfolding fetch_decode_at_rip
+fetch_decode_outside_none cpu sb bytes r h =
+    let hnone : fetch_decode_at_rip cpu sb bytes r ≡ none = grind h in
+    let hno : (ins : X86Instr) (len : Nat)
+              → fetch_decode_at_rip cpu sb bytes r ≡ some (ins, len)
+              → ⊥ =
+        λ ins len hs. grind (hnone, hs) in
+    (hnone, hno)
+
+-- Fetch is deterministic: the same CPU, sandbox, code bytes and
+-- register state decode to the same instruction with the same step
+-- length.
+pub fetch_decode_unique :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (r : Regs)
+    (ins1 ins2 : X86Instr) (len1 len2 : Nat)
+    → fetch_decode_at_rip cpu sb bytes r ≡ some (ins1, len1)
+    → fetch_decode_at_rip cpu sb bytes r ≡ some (ins2, len2)
+    → (ins1 ≡ ins2) × (len1 ≡ len2)
+fetch_decode_unique _ _ _ _ ins1 ins2 len1 len2 h1 h2 =
+    let hpair : (ins1 ≡ ins2) × (len1 ≡ len2) = grind (h1, h2) in
+    hpair
+
+-- A successful fetch's step length is bounded by the code size: the
+-- decoder consumes a prefix of the remaining suffix of the code
+-- bytes, so it cannot step further than the whole code region.
+pub fetch_decode_step_len_le :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (r : Regs)
+    (ins : X86Instr) (step_len : Nat)
+    → fetch_decode_at_rip cpu sb bytes r ≡ some (ins, step_len)
+    → step_len ≤ List.length bytes
+unfolding fetch_decode_at_rip
+fetch_decode_step_len_le cpu sb bytes r ins step_len h =
+    by_cases ((sb.code_base ≤ᵇ Bits.toNat r.rip)
+              && (Bits.toNat r.rip <ᵇ sb.code_base + List.length bytes))
+      (λ hc. grind (hc, h,
+                    length_drop_le (Bits.toNat r.rip - sb.code_base) bytes))
+      (λ hc. grind (hc, h))
+
+-- Two model steps from the same state (same CPU, sandbox and code)
+-- execute the same instruction with the same step length, even if
+-- their successor states and access traces are stated differently:
+-- both are pinned by the same fetch, and that shared step length
+-- is bounded by the code size.
+pub model_step_unique_ins_len :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (st next1 next2 : X86MachineState)
+    (acc1 acc2 : List MemoryAccess)
+    (h1 : ModelStep cpu sb bytes st next1 acc1)
+    (h2 : ModelStep cpu sb bytes st next2 acc2)
+    → (h1.ins ≡ h2.ins) × (h1.step_len ≡ h2.step_len)
+      × (h1.step_len ≤ List.length bytes)
+model_step_unique_ins_len cpu sb bytes st _ _ _ _ h1 h2 =
+    let hfetch1 : fetch_decode_at_rip cpu sb bytes st.regs
+                  ≡ some (h1.ins, h1.step_len) = h1.fetched in
+    let hfetch2 : fetch_decode_at_rip cpu sb bytes st.regs
+                  ≡ some (h2.ins, h2.step_len) = h2.fetched in
+    let hpair : (h1.ins ≡ h2.ins) × (h1.step_len ≡ h2.step_len) =
+        grind (hfetch1, hfetch2) in
+    let hbound : h1.step_len ≤ List.length bytes =
+        fetch_decode_step_len_le cpu sb bytes st.regs
+          h1.ins h1.step_len hfetch1 in
+    (hpair.0, hpair.1, hbound)
+
+-- A model step's length is bounded by the code size, via its fetch.
+pub model_step_len_le_bytes :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (st next : X86MachineState) (acc : List MemoryAccess)
+    (h : ModelStep cpu sb bytes st next acc)
+    → h.step_len ≤ List.length bytes
+model_step_len_le_bytes cpu sb bytes st _ _ h =
+    let hfetch : fetch_decode_at_rip cpu sb bytes st.regs
+                 ≡ some (h.ins, h.step_len) = h.fetched in
+    let hbound : h.step_len ≤ List.length bytes =
+        fetch_decode_step_len_le cpu sb bytes st.regs
+          h.ins h.step_len hfetch in
+    hbound
+
+-- The fetch component of a model step, with its code-size bound:
+-- the executed instruction and step length are exactly what
+-- fetching at the entry instruction pointer decodes, and that
+-- length cannot step past the whole code region.
+pub model_step_fetched :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (st next : X86MachineState) (acc : List MemoryAccess)
+    (h : ModelStep cpu sb bytes st next acc)
+    → (fetch_decode_at_rip cpu sb bytes st.regs ≡ some (h.ins, h.step_len))
+      × (h.step_len ≤ List.length bytes)
+model_step_fetched cpu sb bytes st _ _ h =
+    let hfetch : fetch_decode_at_rip cpu sb bytes st.regs
+                 ≡ some (h.ins, h.step_len) = h.fetched in
+    let hbound : h.step_len ≤ List.length bytes =
+        fetch_decode_step_len_le cpu sb bytes st.regs
+          h.ins h.step_len hfetch in
+    (hfetch, hbound)

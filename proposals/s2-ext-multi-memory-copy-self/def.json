@@ -1,0 +1,21 @@
+{
+  "brick_id": "s2-ext-multi-memory-copy-self",
+  "w3c_proposal": "multi-memory",
+  "stage": 2,
+  "category": "memory-copy-self",
+  "title": "Same-index memory.copy overlap with snapshot (memmove) semantics and all-or-nothing bounds traps",
+  "author": "ezmlpbarjrej",
+  "bounty_tier": "structural_brick",
+  "base_points": 500,
+  "socket_record": "Stage2MultiMemoryCopySelfExtSocket",
+  "rattle_signature": "pub fn eval_multi_memory_copy_self(mems: &mut [Vec<u8>], idx: u32, dst_off: u32, src_off: u32, n: u32) -> Result<(), TrapCode>",
+  "requires": "mems holds one byte vector per declared memory in index order; idx is the single memory index used on both sides of memory.copy $i $i, and dst_off, src_off and n are the decoded operands, so the destination and source ranges may overlap inside that one memory.",
+  "ensures": "Ok with memory idx replaced by write_bytes_at mem dst_off (take n (drop src_off mem)) -- the pre-copy snapshot bytes, even when dst_off > src_off overlaps -- and every other memory unchanged, when both ranges are in bounds; Trap.OutOfBoundsMemory and no change when either range leaves the memory (including zero-length past the end, while zero-length at the end succeeds); Trap.InvalidModule for an unknown index. Distinct from the distinct-memory copy brick, where the two indices differ and overlap is impossible.",
+  "stub_fallback": {
+    "kind": "UNVERIFIED_STUB",
+    "trap_or_err": "TrapCode::UnverifiedStubSocket",
+    "w3c_spec_section": "WebAssembly Multi-Memory proposal, memory.copy with explicit destination and source memory indices (same index on both sides)"
+  },
+  "contract_antt_path": "proposals/s2-ext-multi-memory-copy-self/Stage2MultiMemoryCopySelfExtSocket.antt",
+  "wast_oracle_path": "proposals/s2-ext-multi-memory-copy-self/multi_memory_copy_self.wast"
+}

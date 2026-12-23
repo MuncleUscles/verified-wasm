@@ -1,0 +1,85 @@
+-- InstrSigTyping: exact typing fibers for the constant, parametric and
+-- numeric check_instr arms. Each arm is exactly its signature step or
+-- push: nop is identity, unreachable is the polymorphic stack, consts
+-- push their type, and eqz/unop/binop/relop/wrap/extend/float/simd arms
+-- are the corresponding step_sig. Downstream consumers: numeric and
+-- parametric validator sockets that must discharge these arms without
+-- unfolding the mutual check_instr definition.
+from VerifiedWasmSpec.Syntax use FloatBinOp, I32BinOp, I64RelOp, Instr, SimdOp, U32, V128, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, poly_stack, push_list, step_sig
+from X86.Init use [], refl, some, ◌∷◌, ◌≡◌
+
+pub check_nop_exact : (ctx : ValCtx) (st : StackState) → check_instr ctx Instr.nop st ≡ some st
+unfolding check_instr
+check_nop_exact ctx st = let step : check_instr ctx Instr.nop st ≡ some st = refl in step
+
+pub check_unreachable_exact :
+    (ctx : ValCtx) (st : StackState) → check_instr ctx Instr.unreachable st ≡ some poly_stack
+unfolding check_instr
+check_unreachable_exact ctx st =
+    let step : check_instr ctx Instr.unreachable st ≡ some poly_stack = refl in step
+
+pub check_i32_const_exact : (ctx : ValCtx) (v : U32) (st : StackState)
+    → check_instr ctx (Instr.i32_const v) st ≡ some (push_list [ ValType.i32 ] st)
+unfolding check_instr
+check_i32_const_exact ctx v st =
+    let step : check_instr ctx (Instr.i32_const v) st ≡ some (push_list [ ValType.i32 ] st) =
+      refl in
+    step
+
+pub check_v128_const_exact : (ctx : ValCtx) (v : V128) (st : StackState)
+    → check_instr ctx (Instr.v128_const v) st ≡ some (push_list [ ValType.v128 ] st)
+unfolding check_instr
+check_v128_const_exact ctx v st =
+    let step : check_instr ctx (Instr.v128_const v) st ≡ some (push_list [ ValType.v128 ] st) =
+      refl in
+    step
+
+pub check_i32_binop_exact : (ctx : ValCtx) (op : I32BinOp) (st : StackState)
+    → check_instr ctx (Instr.i32_binop op) st
+      ≡ step_sig [ ValType.i32, ValType.i32 ] [ ValType.i32 ] st
+unfolding check_instr
+check_i32_binop_exact ctx op st =
+    let step : check_instr ctx (Instr.i32_binop op) st
+        ≡ step_sig [ ValType.i32, ValType.i32 ] [ ValType.i32 ] st =
+      refl in
+    step
+
+pub check_i64_relop_exact : (ctx : ValCtx) (op : I64RelOp) (st : StackState)
+    → check_instr ctx (Instr.i64_relop op) st
+      ≡ step_sig [ ValType.i64, ValType.i64 ] [ ValType.i32 ] st
+unfolding check_instr
+check_i64_relop_exact ctx op st =
+    let step : check_instr ctx (Instr.i64_relop op) st
+        ≡ step_sig [ ValType.i64, ValType.i64 ] [ ValType.i32 ] st =
+      refl in
+    step
+
+pub check_wrap_extend_exact : (ctx : ValCtx) (st : StackState)
+    → check_instr ctx Instr.i32_wrap_i64 st ≡ step_sig [ ValType.i64 ] [ ValType.i32 ] st
+unfolding check_instr
+check_wrap_extend_exact ctx st =
+    let step : check_instr ctx Instr.i32_wrap_i64 st ≡ step_sig [ ValType.i64 ] [ ValType.i32 ] st =
+      refl in
+    step
+
+pub check_f64_binop_exact : (ctx : ValCtx) (op : FloatBinOp) (st : StackState)
+    → check_instr ctx (Instr.f64_binop op) st
+      ≡ step_sig [ ValType.f64, ValType.f64 ] [ ValType.f64 ] st
+unfolding check_instr
+check_f64_binop_exact ctx op st =
+    let step : check_instr ctx (Instr.f64_binop op) st
+        ≡ step_sig [ ValType.f64, ValType.f64 ] [ ValType.f64 ] st =
+      refl in
+    step
+
+pub check_simd_binop_exact : (ctx : ValCtx) (op : SimdOp) (st : StackState)
+    → check_instr ctx (Instr.simd_binop op) st
+      ≡ step_sig [ ValType.v128, ValType.v128 ] [ ValType.v128 ] st
+unfolding check_instr
+check_simd_binop_exact ctx op st =
+    let step : check_instr ctx (Instr.simd_binop op) st
+        ≡ step_sig [ ValType.v128, ValType.v128 ] [ ValType.v128 ] st =
+      refl in
+    step

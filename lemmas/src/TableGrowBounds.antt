@@ -1,0 +1,79 @@
+-- Table growth and index-bound algebra anchored to the frozen
+-- limits validation: exact limits_valid frontiers for table types,
+-- index containment, and append/grow monotonicity for table.grow
+-- and call_indirect bricks.
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
+from VerifiedWasmSpec.Syntax use Limits
+from VerifiedWasmSpec.Validation use limits_valid
+from X86.Base.Prelude use compareNat, leb_iff, ltb_iff, ◌≤ᵇ◌, ◌<ᵇ◌
+from X86.Init use List, Nat, none, some, true, ◌++◌, ◌&&◌, ◌≡◌
+from native.List use length, length-append
+from std.Logic use ◌⊎◌
+
+-- Unbounded-max limits are valid exactly when min is below bound.
+pub limits_no_max_valid :
+    (bound min : Nat)
+    → limits_valid bound (record { min = min; max = none })
+      ≡ (min ≤ᵇ bound)
+unfolding limits_valid
+limits_no_max_valid bound min =
+    let key_fact = (leb_iff min bound) in
+    grind key_fact
+
+-- Bounded-max limits: validity is the three-way conjunction.
+pub limits_some_max_valid :
+    (bound min hi : Nat)
+    → limits_valid bound (record { min = min; max = some hi })
+      ≡ (min ≤ᵇ bound) && (min ≤ᵇ hi) && (hi ≤ᵇ bound)
+unfolding limits_valid
+limits_some_max_valid bound min hi =
+    grind (leb_iff min bound,
+           leb_iff min hi,
+           leb_iff hi bound)
+
+-- Valid limits have min below bound and, when present, max above min.
+pub limits_valid_min_le :
+    (bound : Nat) (lim : Limits)
+    → limits_valid bound lim ≡ true → lim.min ≤ bound
+unfolding limits_valid
+limits_valid_min_le bound lim h =
+    let key_fact = (leb_iff lim.min bound) in
+    grind key_fact
+
+-- Widening the bound preserves validity (grow headroom law).
+pub limits_valid_widen :
+    (bound grow : Nat) (lim : Limits)
+    → limits_valid bound lim ≡ true
+    → limits_valid (bound + grow) lim ≡ true
+unfolding limits_valid
+limits_valid_widen bound grow lim h =
+    let key_fact = h in
+    grind key_fact
+
+-- Table index frontier: an index is usable exactly below length,
+-- and appending entries (table.grow) preserves usability.
+pub table_index_dichotomy :
+    (idx size : Nat) → (idx < size) ⊎ (size ≤ idx)
+table_index_dichotomy idx size =
+    let key_fact = (ltb_iff idx size) in
+    grind key_fact
+
+pub table_grow_index_mono :
+    {A : Type 0} → (table extra : List A) → (idx : Nat)
+    → idx < length table → idx < length (table ++ extra)
+table_grow_index_mono table extra idx h =
+    let key_fact = (length-append table extra) in
+    grind key_fact
+
+pub table_grow_length :
+    {A : Type 0} → (table extra : List A)
+    → length (table ++ extra) ≡ length table + length extra
+table_grow_length table extra = length-append table extra
+
+-- A table whose minimum fits the bound can grow by any amount
+-- that keeps the new size within a present maximum.
+pub table_grow_within_max :
+    (size grow hi : Nat) → size + grow ≤ hi → size ≤ hi × grow ≤ hi
+table_grow_within_max size grow hi h =
+    let key_fact = h in
+    omega only key_fact

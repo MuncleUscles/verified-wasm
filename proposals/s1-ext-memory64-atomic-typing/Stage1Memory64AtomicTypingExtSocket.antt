@@ -1,0 +1,203 @@
+-- Stage-1 memory64 atomic typing: atomic load, store and
+-- read-modify-write instructions on a 64-bit memory take an
+-- i64 address, and the declared alignment must be exactly
+-- the natural alignment of the access width (align log2 3
+-- for the 8-byte forms, 2 for the 4-byte forms) -- a smaller
+-- or larger alignment rejects, unlike ordinary loads. The
+-- stack transition is exactly the frozen step_sig: i64
+-- atomic load pops [i64] and pushes [i64], i32 atomic load
+-- pops [i64] and pushes [i32], i64 atomic store pops
+-- [i64, i64], and i32 atomic compare-exchange pops
+-- [i64, i32, i32] and pushes [i32]. Values below the
+-- operands are preserved and any missing or mistyped
+-- operand (in particular an i32 address) rejects. The s2
+-- memory64 atomic-bounds socket fixes run-time range and
+-- alignment traps and the s1 memory64 typing socket fixes
+-- ordinary load/store/size/grow; none states the atomic
+-- stack judgment with its exact-alignment gate.
+from X86.Init use Bool, Nat, Option, [], false, none, refl, some,
+    true, if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, max_align_log2, pop_list, pop_one,
+    push_list, step_sig, width_valid_for
+
+pub mem64_atomic_align_ok : Nat → Nat → Bool
+mem64_atomic_align_ok align_log2 natural =
+    (align_log2 ≤ᵇ natural) && (natural ≤ᵇ align_log2)
+
+pub check_mem64_atomic_load64 :
+    MemArg → StackState → Option StackState
+check_mem64_atomic_load64 arg st =
+    if width_valid_for ValType.i64 MemWidth.w64
+       && mem64_atomic_align_ok arg.align
+            (max_align_log2 MemWidth.w64)
+    then step_sig [ ValType.i64 ] [ ValType.i64 ] st
+    else none
+
+pub check_mem64_atomic_load32 :
+    MemArg → StackState → Option StackState
+check_mem64_atomic_load32 arg st =
+    if width_valid_for ValType.i32 MemWidth.w32
+       && mem64_atomic_align_ok arg.align
+            (max_align_log2 MemWidth.w32)
+    then step_sig [ ValType.i64 ] [ ValType.i32 ] st
+    else none
+
+pub check_mem64_atomic_store64 :
+    MemArg → StackState → Option StackState
+check_mem64_atomic_store64 arg st =
+    if width_valid_for ValType.i64 MemWidth.w64
+       && mem64_atomic_align_ok arg.align
+            (max_align_log2 MemWidth.w64)
+    then step_sig [ ValType.i64, ValType.i64 ] [] st
+    else none
+
+pub check_mem64_atomic_cmpxchg32 :
+    MemArg → StackState → Option StackState
+check_mem64_atomic_cmpxchg32 arg st =
+    if width_valid_for ValType.i32 MemWidth.w32
+       && mem64_atomic_align_ok arg.align
+            (max_align_log2 MemWidth.w32)
+    then step_sig
+           [ ValType.i64, ValType.i32, ValType.i32 ]
+           [ ValType.i32 ] st
+    else none
+
+pub record Stage1Memory64AtomicTypingExtSocket : Type 0 where
+  pub check_load64 : MemArg → StackState → Option StackState
+  pub check_load32 : MemArg → StackState → Option StackState
+  pub check_store64 : MemArg → StackState → Option StackState
+  pub check_cmpxchg32 : MemArg → StackState → Option StackState
+  pub exact_load64 : (arg : MemArg) → (st : StackState) →
+      check_load64 arg st ≡
+        (if width_valid_for ValType.i64 MemWidth.w64
+            && mem64_atomic_align_ok arg.align
+                 (max_align_log2 MemWidth.w64)
+         then step_sig [ ValType.i64 ] [ ValType.i64 ] st
+         else none)
+  pub exact_load32 : (arg : MemArg) → (st : StackState) →
+      check_load32 arg st ≡
+        (if width_valid_for ValType.i32 MemWidth.w32
+            && mem64_atomic_align_ok arg.align
+                 (max_align_log2 MemWidth.w32)
+         then step_sig [ ValType.i64 ] [ ValType.i32 ] st
+         else none)
+  pub exact_store64 : (arg : MemArg) → (st : StackState) →
+      check_store64 arg st ≡
+        (if width_valid_for ValType.i64 MemWidth.w64
+            && mem64_atomic_align_ok arg.align
+                 (max_align_log2 MemWidth.w64)
+         then step_sig [ ValType.i64, ValType.i64 ] [] st
+         else none)
+  pub exact_cmpxchg32 : (arg : MemArg) → (st : StackState) →
+      check_cmpxchg32 arg st ≡
+        (if width_valid_for ValType.i32 MemWidth.w32
+            && mem64_atomic_align_ok arg.align
+                 (max_align_log2 MemWidth.w32)
+         then step_sig
+                [ ValType.i64, ValType.i32, ValType.i32 ]
+                [ ValType.i32 ] st
+         else none)
+
+pub socket_witness : Stage1Memory64AtomicTypingExtSocket
+unfolding check_mem64_atomic_load64 check_mem64_atomic_load32
+    check_mem64_atomic_store64 check_mem64_atomic_cmpxchg32
+socket_witness = record {
+  check_load64 = check_mem64_atomic_load64;
+  check_load32 = check_mem64_atomic_load32;
+  check_store64 = check_mem64_atomic_store64;
+  check_cmpxchg32 = check_mem64_atomic_cmpxchg32;
+  exact_load64 = λ arg st. refl;
+  exact_load32 = λ arg st. refl;
+  exact_store64 = λ arg st. refl;
+  exact_cmpxchg32 = λ arg st. refl
+}
+
+-- Natural alignment accepted: i64 address in, i64 value out,
+-- and a value below the address is preserved.
+pub atomic_load64_accepted :
+    check_mem64_atomic_load64
+      (record { align = 3; offset = 0 })
+      (push_list [ ValType.f64, ValType.i64 ] empty_stack)
+      ≡ some (push_list [ ValType.f64, ValType.i64 ] empty_stack)
+unfolding check_mem64_atomic_load64 mem64_atomic_align_ok
+    width_valid_for max_align_log2 step_sig pop_list pop_one
+    push_list
+atomic_load64_accepted = refl
+
+pub atomic_load32_accepted :
+    check_mem64_atomic_load32
+      (record { align = 2; offset = 0 })
+      (push_list [ ValType.i64 ] empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding check_mem64_atomic_load32 mem64_atomic_align_ok
+    width_valid_for max_align_log2 step_sig pop_list pop_one
+    push_list
+atomic_load32_accepted = refl
+
+pub atomic_store64_accepted :
+    check_mem64_atomic_store64
+      (record { align = 3; offset = 8 })
+      (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+      ≡ some empty_stack
+unfolding check_mem64_atomic_store64 mem64_atomic_align_ok
+    width_valid_for max_align_log2 step_sig pop_list pop_one
+    push_list
+atomic_store64_accepted = refl
+
+pub atomic_cmpxchg32_accepted :
+    check_mem64_atomic_cmpxchg32
+      (record { align = 2; offset = 0 })
+      (push_list
+        [ ValType.i64, ValType.i32, ValType.i32 ] empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding check_mem64_atomic_cmpxchg32 mem64_atomic_align_ok
+    width_valid_for max_align_log2 step_sig pop_list pop_one
+    push_list
+atomic_cmpxchg32_accepted = refl
+
+-- An i32 address rejects on a 64-bit memory, however aligned.
+pub atomic_i32_address_rejected :
+    check_mem64_atomic_load64
+      (record { align = 3; offset = 0 })
+      (push_list [ ValType.i32 ] empty_stack)
+      ≡ none
+unfolding check_mem64_atomic_load64 mem64_atomic_align_ok
+    width_valid_for max_align_log2 step_sig pop_list pop_one
+    push_list
+atomic_i32_address_rejected = refl
+
+-- Alignment below or above the natural alignment rejects:
+-- atomics allow no under-aligned declaration.
+pub atomic_misalign_rejected :
+    (check_mem64_atomic_load64
+       (record { align = 2; offset = 0 })
+       (push_list [ ValType.i64 ] empty_stack) ≡ none)
+    × (check_mem64_atomic_load32
+         (record { align = 3; offset = 0 })
+         (push_list [ ValType.i64 ] empty_stack) ≡ none)
+    × (check_mem64_atomic_store64
+         (record { align = 0; offset = 0 })
+         (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+         ≡ none)
+unfolding check_mem64_atomic_load64 check_mem64_atomic_load32
+    check_mem64_atomic_store64 mem64_atomic_align_ok
+    width_valid_for max_align_log2 step_sig pop_list pop_one
+    push_list
+atomic_misalign_rejected = (refl, refl, refl)
+
+-- Missing operands reject.
+pub atomic_missing_operand_rejected :
+    (check_mem64_atomic_load64
+       (record { align = 3; offset = 0 }) empty_stack ≡ none)
+    × (check_mem64_atomic_cmpxchg32
+         (record { align = 2; offset = 0 })
+         (push_list [ ValType.i64, ValType.i32 ] empty_stack)
+         ≡ none)
+unfolding check_mem64_atomic_load64
+    check_mem64_atomic_cmpxchg32 mem64_atomic_align_ok
+    width_valid_for max_align_log2 step_sig pop_list pop_one
+    push_list
+atomic_missing_operand_rejected = (refl, refl)

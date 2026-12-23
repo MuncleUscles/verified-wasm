@@ -1,0 +1,56 @@
+-- Reflexivity algebra of the integer comparison operators: every
+-- value equals itself, is `≤`/`≥` itself in both signednesses, and is
+-- neither `≠` nor `<` itself, at both widths. The result is the exact
+-- i32 boolean encoding downstream sockets branch on.
+from VerifiedWasmSpec.Semantics use eval_i32_relop, eval_i64_relop
+from VerifiedWasmSpec.Syntax use I32RelOp, I64RelOp, U32, U64
+use X86.Base.Bits
+from X86.Base.Prelude use compareNat
+from X86.Init use false, refl, true, ◌#◌, ◌≡◌
+use X86.Std.BitVec
+
+ofBool_true : Bits.ofBool 32 true ≡ (1 # 32)
+unfolding Bits.ofBool BitVec.ofNat
+ofBool_true = refl
+
+ofBool_false : Bits.ofBool 32 false ≡ (0 # 32)
+unfolding Bits.ofBool BitVec.ofNat
+ofBool_false = refl
+
+pub i32_relop_eq_ne_self :
+    (a : U32)
+    → (eval_i32_relop I32RelOp.eq a a ≡ (1 # 32))
+      × (eval_i32_relop I32RelOp.ne a a ≡ (0 # 32))
+unfolding eval_i32_relop Bits.sle Bits.ule Bits.slt Bits.ult
+i32_relop_eq_ne_self a =
+    (grind only (ofBool_true, ofBool_false),
+     grind only (ofBool_true, ofBool_false))
+
+pub i32_relop_le_lt_s_self :
+    (a : U32)
+    → (eval_i32_relop I32RelOp.le_s a a ≡ (1 # 32))
+      × (eval_i32_relop I32RelOp.lt_s a a ≡ (0 # 32))
+unfolding eval_i32_relop Bits.sle Bits.ule Bits.slt Bits.ult
+i32_relop_le_lt_s_self a =
+    (grind only (ofBool_true, ofBool_false),
+     grind only (ofBool_true, ofBool_false))
+
+pub i32_relop_ge_gt_u_self :
+    (a : U32)
+    → (eval_i32_relop I32RelOp.ge_u a a ≡ (1 # 32))
+      × (eval_i32_relop I32RelOp.gt_u a a ≡ (0 # 32))
+unfolding eval_i32_relop Bits.sle Bits.ule Bits.slt Bits.ult
+i32_relop_ge_gt_u_self a =
+    (grind only (ofBool_true, ofBool_false),
+     grind only (ofBool_true, ofBool_false))
+
+pub i64_relop_eq_le_lt_self :
+    (a : U64)
+    → (eval_i64_relop I64RelOp.eq a a ≡ (1 # 32))
+      × (eval_i64_relop I64RelOp.le_u a a ≡ (1 # 32))
+      × (eval_i64_relop I64RelOp.lt_u a a ≡ (0 # 32))
+unfolding eval_i64_relop Bits.sle Bits.ule Bits.slt Bits.ult
+i64_relop_eq_le_lt_self a =
+    (grind only (ofBool_true, ofBool_false),
+     grind only (ofBool_true, ofBool_false),
+     grind only (ofBool_true, ofBool_false))

@@ -1,0 +1,143 @@
+-- Multi-memory bulk initialisation: memory.init and
+-- memory.fill carry an explicit memory index, and the range
+-- is checked against the selected memory's current size, not
+-- against memory 0 and not against any other memory. The
+-- page counts of every memory are given in declaration
+-- order; an index that does not resolve rejects, a resolved
+-- index bounds dst + n by that memory's pages * 65536, and
+-- memory.init additionally bounds src + n by the passive
+-- data segment's current length. A zero-length range may
+-- start flush at either end but not past it. No carried
+-- socket states this: multi-memory copy bounds two memory
+-- ranges, grow bounds one memory's growth, and the
+-- validation socket types grow/size; none selects a memory
+-- for init or fill, and none has a segment bound.
+from X86.Init use
+    Bool, List, Nat, [], addNat, false, mulNat, none, refl, some, true,
+    ◌&&◌, ◌*◌, ◌+◌, ◌≡◌, ◌∷◌
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+pub mm_init_ok_of :
+    List Nat → Nat → Nat → Nat → Nat → Nat → Bool
+mm_init_ok_of pages_list idx seg_len dst src n =
+    elim (List.get? pages_list idx) [
+      | none ↦ false
+      | some pages ↦ width_valid_for ValType.i32 MemWidth.w32
+          && ((dst + n) ≤ᵇ (pages * 65536))
+          && ((src + n) ≤ᵇ seg_len)
+    ]
+
+pub mm_fill_ok_of : List Nat → Nat → Nat → Nat → Bool
+mm_fill_ok_of pages_list idx dst n =
+    elim (List.get? pages_list idx) [
+      | none ↦ false
+      | some pages ↦ width_valid_for ValType.i32 MemWidth.w32
+          && ((dst + n) ≤ᵇ (pages * 65536))
+    ]
+
+pub record Stage2MultiMemoryInitFillExtSocket
+    : Type 0 where
+  pub init_ok :
+    List Nat → Nat → Nat → Nat → Nat → Nat → Bool
+  pub fill_ok : List Nat → Nat → Nat → Nat → Bool
+  pub exact_init_ok : (pages_list : List Nat) → (idx : Nat) →
+      (seg_len : Nat) → (dst : Nat) → (src : Nat) →
+      (n : Nat) →
+      init_ok pages_list idx seg_len dst src n ≡
+        (elim (List.get? pages_list idx) [
+          | none ↦ false
+          | some pages ↦
+              width_valid_for ValType.i32 MemWidth.w32
+              && ((dst + n) ≤ᵇ (pages * 65536))
+              && ((src + n) ≤ᵇ seg_len)
+        ])
+  pub exact_fill_ok : (pages_list : List Nat) → (idx : Nat) →
+      (dst : Nat) → (n : Nat) →
+      fill_ok pages_list idx dst n ≡
+        (elim (List.get? pages_list idx) [
+          | none ↦ false
+          | some pages ↦
+              width_valid_for ValType.i32 MemWidth.w32
+              && ((dst + n) ≤ᵇ (pages * 65536))
+        ])
+
+pub socket_witness : Stage2MultiMemoryInitFillExtSocket
+unfolding mm_init_ok_of mm_fill_ok_of
+socket_witness = record {
+  init_ok = mm_init_ok_of;
+  fill_ok = mm_fill_ok_of;
+  exact_init_ok = λ pages_list idx seg_len dst src n. refl;
+  exact_fill_ok = λ pages_list idx dst n. refl
+}
+
+-- The i32 index width both instructions take, and the Core
+-- page as 16384 such widths.
+pub mm_index_width :
+    (mem_byte_width MemWidth.w32 ≡ 4)
+    × (width_valid_for ValType.i32 MemWidth.w32 ≡ true)
+    × (65536 ≡ 16384 * mem_byte_width MemWidth.w32)
+unfolding mem_byte_width width_valid_for
+mm_index_width = (refl, refl, refl)
+
+-- An index past the declared memories rejects both
+-- instructions, whatever the ranges.
+pub mm_init_unknown_memory_rejected :
+    (seg_len dst src n : Nat) →
+    mm_init_ok_of [] 0 seg_len dst src n ≡ false
+unfolding mm_init_ok_of
+mm_init_unknown_memory_rejected seg_len dst src n = refl
+
+pub mm_fill_unknown_memory_rejected : (dst n : Nat) →
+    mm_fill_ok_of [] 0 dst n ≡ false
+unfolding mm_fill_ok_of
+mm_fill_unknown_memory_rejected dst n = refl
+
+-- Selection matters: memories of 1 and 2 pages; an init
+-- ending at 131072 fits memory 1 but not memory 0.
+pub mm_init_second_memory_accepted :
+    mm_init_ok_of (1 ∷ 2 ∷ []) 1 4 131068 0 4 ≡ true
+unfolding mm_init_ok_of width_valid_for
+mm_init_second_memory_accepted = refl
+
+pub mm_init_first_memory_rejected :
+    mm_init_ok_of (1 ∷ 2 ∷ []) 0 4 131068 0 4 ≡ false
+unfolding mm_init_ok_of width_valid_for
+mm_init_first_memory_rejected = refl
+
+-- The segment bound bites independently of the memory.
+pub mm_init_segment_overflow_rejected :
+    mm_init_ok_of (1 ∷ 2 ∷ []) 1 4 0 1 4 ≡ false
+unfolding mm_init_ok_of width_valid_for
+mm_init_segment_overflow_rejected = refl
+
+-- Zero length flush at both ends of memory 1 and the
+-- segment is accepted; one past the memory end is not.
+pub mm_init_zero_at_ends_accepted :
+    mm_init_ok_of (1 ∷ 2 ∷ []) 1 4 131072 4 0 ≡ true
+unfolding mm_init_ok_of width_valid_for
+mm_init_zero_at_ends_accepted = refl
+
+pub mm_init_zero_past_end_rejected :
+    mm_init_ok_of (1 ∷ 2 ∷ []) 1 4 131073 4 0 ≡ false
+unfolding mm_init_ok_of width_valid_for
+mm_init_zero_past_end_rejected = refl
+
+-- Fill likewise selects its memory.
+pub mm_fill_second_memory_accepted :
+    mm_fill_ok_of (1 ∷ 2 ∷ []) 1 131068 4 ≡ true
+unfolding mm_fill_ok_of width_valid_for
+mm_fill_second_memory_accepted = refl
+
+pub mm_fill_first_memory_rejected :
+    mm_fill_ok_of (1 ∷ 2 ∷ []) 0 131068 4 ≡ false
+unfolding mm_fill_ok_of width_valid_for
+mm_fill_first_memory_rejected = refl
+
+pub mm_fill_zero_at_end_accepted :
+    mm_fill_ok_of (1 ∷ 2 ∷ []) 1 131072 0 ≡ true
+unfolding mm_fill_ok_of width_valid_for
+mm_fill_zero_at_end_accepted = refl

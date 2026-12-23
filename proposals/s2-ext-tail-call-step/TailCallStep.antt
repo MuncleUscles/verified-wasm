@@ -1,0 +1,399 @@
+-- Operational step of `return_call f`. Validation leaves its operands on top
+-- of the current function's stack; the step hands them to the callee and gives
+-- the callee the CALLER's continuation, so the current activation disappears.
+--
+-- The contract is one equation over the frozen machine. `unwind_return []`
+-- is the frozen lookup of the innermost function activation. With no result
+-- values to carry it returns exactly what that activation saved: the locals,
+-- operand stack, outer control frames and code of the function to resume.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, StepResult, Store, Trap, WasmVal,
+    apply_fuel, default_val, exec_instr, step, unwind_return
+from VerifiedWasmSpec.Syntax use FuncBody, FuncType, Instr, InstrSeq, WasmModule
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    List, Nat, Option, [], addNat, false, none, refl, some, subNat, suc, zero,
+    ◌++◌, ◌-◌, ◌≤◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from native.List use take-nil
+from std.Path use ap, sym, ◌∙◌
+
+pub record Stage2TailCallStepExtSocket : Type 0 where
+  pub tail_step : WasmModule → Nat → Store → Frame → InstrOutcome
+  pub replaces_activation : (m : WasmModule) → (f : Nat) → (s : Store) → (fr : Frame) →
+    tail_step m f s fr ≡
+      (elim (unwind_return [] fr.ctrls) [
+        | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+        | some (locs, stk, outer, k) ↦ elim (List.get? m.funcs f) [
+          | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+          | some callee ↦ elim (List.get? m.types callee.type_idx) [
+            | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some ft ↦ InstrOutcome.Next s
+                (record {
+                  locals = List.reverse (List.take (List.length ft.params) fr.stack) ++ List.map default_val callee.locals;
+                  stack = [];
+                  ctrls = (record { kind = CtrlKind.func_k (List.length ft.results) locs; saved_stack = stk; rest_code = k }) ∷ outer;
+                  call_depth = fr.call_depth
+                })
+                callee.body
+          ]
+        ]
+      ])
+
+-- ## Witness: resolve first, then overwrite the activation record in place
+-- One scan of the control stack. Labels of the current body are dropped, and
+-- the first function frame keeps everything except its result arity.
+unfoldable pub reuse : FuncBody → FuncType → List WasmVal → Store → Nat → List CtrlFrame → InstrOutcome
+reuse _ _ _ s _ [] = InstrOutcome.Fail s Trap.InvalidModule
+reuse callee ft args s depth (cf ∷ outer) =
+    elim cf.kind [
+      | CtrlKind.func_k _ locs ↦
+          let activation = record cf { kind = CtrlKind.func_k (List.length ft.results) locs } in
+          let params = args ++ List.map default_val callee.locals in
+          InstrOutcome.Next s (record { locals = params; stack = []; ctrls = activation ∷ outer; call_depth = depth }) callee.body
+      | _ ↦ reuse callee ft args s depth outer
+    ]
+
+unfoldable pub resolve : WasmModule → Nat → Option (FuncBody × FuncType)
+resolve m f =
+    elim (List.get? m.funcs f) [
+      | none ↦ none
+      | some callee ↦ elim (List.get? m.types callee.type_idx) [ none ↦ none | some ft ↦ some (callee, ft) ]
+    ]
+
+unfoldable pub start : Option (FuncBody × FuncType) → Store → Frame → InstrOutcome
+start none s _ = InstrOutcome.Fail s Trap.InvalidModule
+start (some (callee, ft)) s fr =
+    reuse callee ft (List.reverse (List.take (List.length ft.params) fr.stack)) s fr.call_depth fr.ctrls
+
+abbrev frame_of : CtrlKind → List WasmVal → InstrSeq → CtrlFrame
+frame_of kind stk k = record { kind = kind; saved_stack = stk; rest_code = k }
+
+abbrev Saved : Type 0
+Saved = List WasmVal × List WasmVal × List CtrlFrame × InstrSeq
+
+abbrev install : FuncBody → FuncType → List WasmVal → Store → Nat → Option Saved → InstrOutcome
+install callee ft args s depth found =
+    elim found [
+      | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+      | some (locs, stk, outer, k) ↦ InstrOutcome.Next s
+          (record {
+            locals = args ++ List.map default_val callee.locals; stack = [];
+            ctrls = frame_of (CtrlKind.func_k (List.length ft.results) locs) stk k ∷ outer;
+            call_depth = depth
+          })
+          callee.body
+    ]
+
+-- The in-place scan finds the activation that the frozen unwinder finds.
+scan_kind :
+    (callee : FuncBody) (ft : FuncType) (args : List WasmVal) (s : Store) (d : Nat)
+    (kind : CtrlKind) (stk : List WasmVal) (k : InstrSeq) (outer : List CtrlFrame)
+    → reuse callee ft args s d outer ≡ install callee ft args s d (unwind_return [] outer)
+    → reuse callee ft args s d (frame_of kind stk k ∷ outer)
+      ≡ install callee ft args s d (unwind_return [] (frame_of kind stk k ∷ outer))
+unfolding reuse unwind_return
+scan_kind _ _ _ _ _ (CtrlKind.block_k _) _ _ _ rec = rec
+scan_kind _ _ _ _ _ (CtrlKind.loop_k _ _ _) _ _ _ rec = rec
+scan_kind _ _ _ _ _ (CtrlKind.func_k arity _) _ _ _ _ = rw (take-nil {A = WasmVal} arity) refl
+
+scan : (callee : FuncBody) (ft : FuncType) (args : List WasmVal) (s : Store) (d : Nat) (ctrls : List CtrlFrame)
+    → reuse callee ft args s d ctrls ≡ install callee ft args s d (unwind_return [] ctrls)
+scan _ _ _ _ _ [] = unfold reuse unwind_return in refl
+scan callee ft args s d (cf ∷ outer) =
+    scan_kind callee ft args s d cf.kind cf.saved_stack cf.rest_code outer (scan callee ft args s d outer)
+
+abbrev contract_form : Option Saved → Option FuncBody → (FuncBody → Option FuncType) → Store → Frame → InstrOutcome
+contract_form found body types s fr =
+    elim found [
+      | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+      | some (locs, stk, outer, k) ↦ elim body [
+        | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+        | some callee ↦ elim (types callee) [
+          | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+          | some ft ↦ install callee ft (List.reverse (List.take (List.length ft.params) fr.stack)) s fr.call_depth
+              (some (locs, stk, outer, k))
+        ]
+      ]
+    ]
+
+-- Resolving the callee before or after the scan gives the same outcome.
+no_body : (found : Option Saved) (types : FuncBody → Option FuncType) (s : Store) (fr : Frame)
+    → InstrOutcome.Fail s Trap.InvalidModule ≡ contract_form found none types s fr
+no_body none _ _ _ = refl
+no_body (some _) _ _ _ = refl
+
+with_type : (found : Option Saved) (callee : FuncBody) (types : FuncBody → Option FuncType) (t : Option FuncType)
+    (s : Store) (fr : Frame) → types callee ≡ t
+    → (elim t [
+        | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+        | some ft ↦ install callee ft (List.reverse (List.take (List.length ft.params) fr.stack)) s fr.call_depth found
+      ]) ≡ contract_form found (some callee) types s fr
+with_type none _ _ none _ _ _ = refl
+with_type none _ _ (some _) _ _ _ = refl
+with_type (some _) _ _ none _ _ e = rw e refl
+with_type (some _) _ _ (some _) _ _ e = rw e refl
+
+by_type : (m : WasmModule) (callee : FuncBody) (t : Option FuncType) (s : Store) (fr : Frame)
+    → List.get? m.types callee.type_idx ≡ t
+    → start (elim t [ none ↦ none | some ft ↦ some (callee, ft) ]) s fr
+      ≡ contract_form (unwind_return [] fr.ctrls) (some callee) (λ c. List.get? m.types c.type_idx) s fr
+unfolding start
+by_type m callee none s fr e = with_type _ callee (λ c. List.get? m.types c.type_idx) none s fr e
+by_type m callee (some ft) s fr e =
+    scan callee ft _ s fr.call_depth fr.ctrls ∙ with_type _ callee (λ c. List.get? m.types c.type_idx) (some ft) s fr e
+
+by_body : (m : WasmModule) (body : Option FuncBody) (s : Store) (fr : Frame)
+    → start (elim body [
+        | none ↦ none
+        | some callee ↦ elim (List.get? m.types callee.type_idx) [ none ↦ none | some ft ↦ some (callee, ft) ]
+      ]) s fr
+      ≡ contract_form (unwind_return [] fr.ctrls) body (λ c. List.get? m.types c.type_idx) s fr
+by_body m none s fr = unfold start in no_body (unwind_return [] fr.ctrls) (λ c. List.get? m.types c.type_idx) s fr
+by_body m (some callee) s fr = by_type m callee (List.get? m.types callee.type_idx) s fr refl
+
+pub socket_witness : Stage2TailCallStepExtSocket
+unfolding resolve
+socket_witness = record {
+    tail_step = λ m f s fr. start (resolve m f) s fr;
+    replaces_activation = λ m f s fr. by_body m (List.get? m.funcs f) s fr
+}
+
+-- ## Every inhabitant runs in constant control space
+-- Function frames on the control stack, and the height of the stack once the
+-- labels entered by the current body are removed.
+unfoldable pub activations : List CtrlFrame → Nat
+activations [] = zero
+activations (cf ∷ outer) = elim cf.kind [ CtrlKind.func_k _ _ ↦ suc (activations outer) | _ ↦ activations outer ]
+
+unfoldable pub base_height : List CtrlFrame → Nat
+base_height [] = zero
+base_height (cf ∷ outer) = elim cf.kind [ CtrlKind.func_k _ _ ↦ suc (List.length outer) | _ ↦ base_height outer ]
+
+abbrev FoundIn : List CtrlFrame → Option Saved → Type 0
+FoundIn ctrls found =
+    elim found [
+      | none ↦ Unit {0}
+      | some (_, _, outer, _) ↦ (activations ctrls ≡ suc (activations outer)) × (base_height ctrls ≡ suc (List.length outer))
+    ]
+
+under_label : (found : Option Saved) (cf : CtrlFrame) (outer : List CtrlFrame)
+    → activations (cf ∷ outer) ≡ activations outer → base_height (cf ∷ outer) ≡ base_height outer
+    → FoundIn outer found → FoundIn (cf ∷ outer) found
+under_label none _ _ _ _ _ = tt
+under_label (some _) _ _ same level (count, size) = (same ∙ count, level ∙ size)
+
+innermost_kind : (kind : CtrlKind) (stk : List WasmVal) (k : InstrSeq) (outer : List CtrlFrame)
+    → FoundIn outer (unwind_return [] outer)
+    → FoundIn (frame_of kind stk k ∷ outer) (unwind_return [] (frame_of kind stk k ∷ outer))
+unfolding unwind_return activations base_height
+innermost_kind (CtrlKind.block_k n) stk k outer rec = under_label (unwind_return [] outer) (frame_of (CtrlKind.block_k n) stk k) outer refl refl rec
+innermost_kind (CtrlKind.loop_k p n b) stk k outer rec = under_label (unwind_return [] outer) (frame_of (CtrlKind.loop_k p n b) stk k) outer refl refl rec
+innermost_kind (CtrlKind.func_k _ _) _ _ _ _ = (refl, refl)
+
+innermost : (ctrls : List CtrlFrame) → FoundIn ctrls (unwind_return [] ctrls)
+innermost [] = unfold unwind_return in tt
+innermost (cf ∷ outer) = innermost_kind cf.kind cf.saved_stack cf.rest_code outer (innermost outer)
+
+-- What a tail call from `fr` may do. It keeps the call depth and the number of
+-- activations, and leaves exactly the control stack below the caller's labels.
+-- Its only failure is an invalid module: `CallStackExhausted` is impossible.
+abbrev pub Reuses : Store → Frame → InstrOutcome → Type 0
+Reuses s fr out =
+    elim out [
+      | InstrOutcome.Next s' next _ ↦ (s' ≡ s) × (next.call_depth ≡ fr.call_depth)
+          × (activations next.ctrls ≡ activations fr.ctrls)
+          × (List.length next.ctrls ≡ base_height fr.ctrls) × (base_height next.ctrls ≡ base_height fr.ctrls)
+      | InstrOutcome.Fail s' t ↦ (s' ≡ s) × (t ≡ Trap.InvalidModule)
+      | InstrOutcome.Done _ _ ↦ Prim.⊥
+    ]
+
+reuses_form : (found : Option Saved) (body : Option FuncBody) (types : FuncBody → Option FuncType) (s : Store) (fr : Frame)
+    → FoundIn fr.ctrls found → Reuses s fr (contract_form found body types s fr)
+unfolding activations base_height
+reuses_form none _ _ _ _ _ = (refl, refl)
+reuses_form (some _) none _ _ _ _ = (refl, refl)
+reuses_form (some (locs, stk, outer, k)) (some callee) types s fr (count, size) = by_ft (types callee)
+  where
+    by_ft : (t : Option FuncType) → Reuses s fr (elim t [
+      | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+      | some ft ↦ install callee ft (List.reverse (List.take (List.length ft.params) fr.stack)) s fr.call_depth (some (locs, stk, outer, k))
+    ])
+    by_ft none = (refl, refl)
+    by_ft (some _) = (refl, refl, sym count, sym size, sym size)
+
+pub reuses_activation : (sock : Stage2TailCallStepExtSocket) (m : WasmModule) (f : Nat) (s : Store) (fr : Frame)
+    → Reuses s fr (sock.tail_step m f s fr)
+reuses_activation sock m f s fr =
+    rw (sock.replaces_activation m f s fr)
+      (reuses_form (unwind_return [] fr.ctrls) (List.get? m.funcs f) (λ c. List.get? m.types c.type_idx) s fr (innermost fr.ctrls))
+
+-- A tail-recursive run. Before each jump the body may have entered blocks and
+-- loops (`labels`) and computed any operands.
+pub record Jump : Type 0 where
+  pub target : Nat
+  pub operands : List WasmVal
+  pub labels : List CtrlFrame
+  pub only_labels : activations labels ≡ 0
+
+abbrev pub at_jump : Frame → Jump → Frame
+at_jump fr j = record fr { stack = j.operands; ctrls = j.labels ++ fr.ctrls }
+
+abbrev pub continue_with : InstrOutcome → (Store → Frame → InstrSeq → InstrOutcome) → InstrOutcome
+continue_with out next =
+    elim out [
+      | InstrOutcome.Next s fr code ↦ next s fr code
+      | InstrOutcome.Done s vs ↦ InstrOutcome.Done s vs
+      | InstrOutcome.Fail s t ↦ InstrOutcome.Fail s t
+    ]
+
+unfoldable pub run_jumps : Stage2TailCallStepExtSocket → WasmModule → List Jump → Store → Frame → InstrSeq → InstrOutcome
+run_jumps _ _ [] s fr code = InstrOutcome.Next s fr code
+run_jumps sock m (j ∷ js) s fr _ = continue_with (sock.tail_step m j.target s (at_jump fr j)) (run_jumps sock m js)
+
+label_kind : (kind : CtrlKind) (stk : List WasmVal) (k : InstrSeq) (labels outer : List CtrlFrame)
+    → (activations labels ≡ 0
+        → (activations (labels ++ outer) ≡ activations outer) × (base_height (labels ++ outer) ≡ base_height outer))
+    → activations (frame_of kind stk k ∷ labels) ≡ 0
+    → (activations (frame_of kind stk k ∷ labels ++ outer) ≡ activations outer)
+      × (base_height (frame_of kind stk k ∷ labels ++ outer) ≡ base_height outer)
+unfolding activations base_height
+label_kind (CtrlKind.block_k _) _ _ _ _ rec none_here = rec none_here
+label_kind (CtrlKind.loop_k _ _ _) _ _ _ _ rec none_here = rec none_here
+label_kind (CtrlKind.func_k _ _) _ _ _ _ _ clash = absurd omega
+
+labels_invisible : (labels outer : List CtrlFrame) → activations labels ≡ 0
+    → (activations (labels ++ outer) ≡ activations outer) × (base_height (labels ++ outer) ≡ base_height outer)
+labels_invisible [] _ = λ _. (refl, refl)
+labels_invisible (cf ∷ labels) outer = label_kind cf.kind cf.saved_stack cf.rest_code labels outer (labels_invisible labels outer)
+
+chain : (first : InstrOutcome) (rest : Store → Frame → InstrSeq → InstrOutcome) (s : Store) (fr : Frame) (j : Jump)
+    → Reuses s (at_jump fr j) first
+    → ((s' : Store) (next : Frame) (code : InstrSeq) → base_height next.ctrls ≡ List.length next.ctrls → Reuses s' next (rest s' next code))
+    → Reuses s fr (continue_with first rest)
+chain (InstrOutcome.Done _ _) _ _ _ _ impossible _ = impossible
+chain (InstrOutcome.Fail _ _) _ _ _ _ same _ = same
+chain (InstrOutcome.Next s' next code) rest s fr j (store, depth, count, size, base) later =
+    let clear = labels_invisible j.labels fr.ctrls j.only_labels in
+    weaken (rest s' next code) (later s' next code (base ∙ sym size))
+      (depth, count ∙ clear.0, base ∙ clear.1)
+  where
+    weaken : (out : InstrOutcome) → Reuses s' next out
+        → (next.call_depth ≡ fr.call_depth) × (activations next.ctrls ≡ activations fr.ctrls) × (base_height next.ctrls ≡ base_height fr.ctrls)
+        → Reuses s fr out
+    weaken (InstrOutcome.Done _ _) impossible _ = impossible
+    weaken (InstrOutcome.Fail _ _) (st, t) _ = (st ∙ store, t)
+    weaken (InstrOutcome.Next _ _ _) (st, d, a, l, b) (d', a', b') = (st ∙ store, d ∙ d', a ∙ a', l ∙ b', b ∙ b')
+
+-- Any number of tail calls, from any labels, stays in the caller's space.
+pub jumps_in_constant_space :
+    (sock : Stage2TailCallStepExtSocket) (m : WasmModule) (js : List Jump) (s : Store) (fr : Frame) (code : InstrSeq)
+    → base_height fr.ctrls ≡ List.length fr.ctrls → Reuses s fr (run_jumps sock m js s fr code)
+unfolding run_jumps
+jumps_in_constant_space _ _ [] _ _ _ at_base = (refl, refl, refl, sym at_base, refl)
+jumps_in_constant_space sock m (j ∷ js) s fr _ _ =
+    chain (sock.tail_step m j.target s (at_jump fr j)) (run_jumps sock m js) s fr j
+      (reuses_activation sock m j.target s (at_jump fr j)) (jumps_in_constant_space sock m js)
+
+-- ## `return_call f` is `call f` followed by `return`
+unfoldable pub returning : List CtrlFrame → Option Nat
+returning [] = none
+returning (cf ∷ outer) = elim cf.kind [ CtrlKind.func_k n _ ↦ some n | _ ↦ returning outer ]
+
+return_kind : (kind : CtrlKind) (saved : List WasmVal) (code : InstrSeq) (below : List CtrlFrame) (vals : List WasmVal)
+    (locs stk : List WasmVal) (outer : List CtrlFrame) (k : InstrSeq) (n : Nat)
+    → (unwind_return [] below ≡ some (locs, stk, outer, k) → returning below ≡ some n
+        → unwind_return vals below ≡ some (locs, List.take n vals ++ stk, outer, k))
+    → unwind_return [] (frame_of kind saved code ∷ below) ≡ some (locs, stk, outer, k)
+    → returning (frame_of kind saved code ∷ below) ≡ some n
+    → unwind_return vals (frame_of kind saved code ∷ below) ≡ some (locs, List.take n vals ++ stk, outer, k)
+unfolding unwind_return returning
+return_kind (CtrlKind.block_k _) _ _ _ _ _ _ _ _ _ rec found arity = rec found arity
+return_kind (CtrlKind.loop_k _ _ _) _ _ _ _ _ _ _ _ _ rec found arity = rec found arity
+return_kind (CtrlKind.func_k ar _) _ _ _ _ _ _ _ _ _ _ found arity = cc (take-nil {A = WasmVal} ar, found, arity)
+
+-- Returning `vals` passes the top `n` of them to the saved continuation.
+return_lands : (ctrls : List CtrlFrame) (vals locs stk : List WasmVal) (outer : List CtrlFrame) (k : InstrSeq) (n : Nat)
+    → unwind_return [] ctrls ≡ some (locs, stk, outer, k) → returning ctrls ≡ some n
+    → unwind_return vals ctrls ≡ some (locs, List.take n vals ++ stk, outer, k)
+return_lands [] _ _ _ _ _ _ clash _ = unfold unwind_return in cc clash
+return_lands (cf ∷ below) vals locs stk outer k n found arity =
+    return_kind cf.kind cf.saved_stack cf.rest_code below vals locs stk outer k n (return_lands below vals locs stk outer k n) found arity
+
+take_twice : (n : Nat) (vals rest : List WasmVal) → n ≤ List.length vals
+    → List.take n (List.take n vals ++ rest) ≡ List.take n vals
+take_twice zero _ _ _ = refl
+take_twice (suc n) [] _ short = absurd omega
+take_twice (suc n) (v ∷ vals) rest enough = ap (λ t. v ∷ t) (take_twice n vals rest (omega only enough))
+
+-- The callee entered by `out` has run to the end of its body: it changed the
+-- store to `after` and its locals to `locals`, and left `vals` on its stack.
+abbrev pub completes : WasmModule → Nat → Store → List WasmVal → List WasmVal → InstrOutcome → StepResult
+completes m fuel after locals vals out =
+    elim out [
+      | InstrOutcome.Next _ fr _ ↦ step m fuel after (record fr { locals = locals; stack = vals }) InstrSeq.snil
+      | InstrOutcome.Done s vs ↦ StepResult.Returned fuel s vs
+      | InstrOutcome.Fail s t ↦ StepResult.Trapped fuel s t
+    ]
+
+abbrev pub then_step : WasmModule → StepResult → StepResult
+then_step m r =
+    elim r [
+      | StepResult.Running fuel s fr code ↦ step m fuel s fr code
+      | StepResult.Returned fuel s vs ↦ StepResult.Returned fuel s vs
+      | StepResult.Trapped fuel s t ↦ StepResult.Trapped fuel s t
+    ]
+
+return_step : (m : WasmModule) (g : Nat) (after : Store) (fr : Frame) (rest : InstrSeq)
+    (locs stk : List WasmVal) (outer : List CtrlFrame) (k : InstrSeq)
+    → unwind_return fr.stack fr.ctrls ≡ some (locs, stk, outer, k)
+    → step m (suc g) after fr (InstrSeq.scons Instr.return_instr rest)
+      ≡ StepResult.Running g after (record { locals = locs; stack = stk; ctrls = outer; call_depth = fr.call_depth - 1 }) k
+unfolding step apply_fuel exec_instr
+return_step m g after fr rest locs stk outer k = go fr.ctrls
+  where
+    go : (ctrls : List CtrlFrame) → unwind_return fr.stack ctrls ≡ some (locs, stk, outer, k)
+        → step m (suc g) after (record fr { ctrls = ctrls }) (InstrSeq.scons Instr.return_instr rest)
+          ≡ StepResult.Running g after (record { locals = locs; stack = stk; ctrls = outer; call_depth = fr.call_depth - 1 }) k
+    go [] clash = unfold unwind_return in cc clash
+    go (_ ∷ _) found = rw found refl
+
+-- For every callee completion both forms reach the same store, frame and
+-- continuation. The labels of the current body (inside `fr.ctrls`) and its
+-- remaining operands vanish in both. The explicit `return` costs one fuel.
+pub tail_call_is_call_then_return :
+    (sock : Stage2TailCallStepExtSocket) (m : WasmModule) (f : Nat) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (callee : FuncBody) (ft : FuncType) (locs stk : List WasmVal) (outer : List CtrlFrame) (k : InstrSeq)
+    (g : Nat) (after : Store) (locals vals : List WasmVal)
+    → List.get? m.funcs f ≡ some callee → List.get? m.types callee.type_idx ≡ some ft
+    → (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false
+    → unwind_return [] fr.ctrls ≡ some (locs, stk, outer, k)
+    → returning fr.ctrls ≡ some (List.length ft.results)
+    → List.length ft.results ≤ List.length vals
+    → then_step m (completes m (suc g) after locals vals
+          (exec_instr m (Instr.call f) (InstrSeq.scons Instr.return_instr rest) s fr))
+      ≡ completes m g after locals vals (sock.tail_step m f s fr)
+unfolding step exec_instr
+tail_call_is_call_then_return sock m f s fr rest callee ft locs stk outer k g after locals vals body type room found arity enough =
+    let n = List.length ft.results in
+    let below = List.drop (List.length ft.params) fr.stack in
+    let top = List.take n vals ++ below in
+    let back : suc fr.call_depth - 1 ≡ fr.call_depth = omega in
+    let landed = return_lands fr.ctrls top locs stk outer k n found arity in
+    rw (sock.replaces_activation m f s fr, room, body, type, found)
+      (return_step m g after (record { locals = fr.locals; stack = top; ctrls = fr.ctrls; call_depth = suc fr.call_depth - 1 })
+        rest locs (List.take n top ++ stk) outer k landed
+      ∙ rw (take_twice n vals below enough, back) refl)
+
+-- At the depth limit an ordinary call traps and the tail call still proceeds.
+pub depth_limit_contrast :
+    (sock : Stage2TailCallStepExtSocket) (m : WasmModule) (f : Nat) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (callee : FuncBody) (ft : FuncType) (locs stk : List WasmVal) (outer : List CtrlFrame) (k : InstrSeq)
+    → List.get? m.funcs f ≡ some callee → List.get? m.types callee.type_idx ≡ some ft
+    → fr.call_depth ≡ MAX_CALL_DEPTH → unwind_return [] fr.ctrls ≡ some (locs, stk, outer, k)
+    → (exec_instr m (Instr.call f) rest s fr ≡ InstrOutcome.Fail s Trap.CallStackExhausted)
+      × (sock.tail_step m f s fr ≡ install callee ft (List.reverse (List.take (List.length ft.params) fr.stack)) s MAX_CALL_DEPTH
+          (some (locs, stk, outer, k)))
+unfolding exec_instr
+depth_limit_contrast sock m f s fr rest callee ft locs stk outer k body type full found =
+    (rw full refl, rw (sock.replaces_activation m f s fr, found, body, type, full) refl)

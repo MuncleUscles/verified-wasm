@@ -1,0 +1,102 @@
+-- Instruction-sequence composition and module-limit monotonicity algebra.
+-- check_seq / seq_floats_ok are the two sequence consumers in the frozen
+-- validation spec; downstream validator sockets split bodies at sequence
+-- boundaries and weaken memory limits to engine caps, both of which need
+-- these laws stated once instead of re-derived per socket.
+from VerifiedWasmSpec.Syntax use FuncBody, FuncType, InstrSeq, Limits
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, check_seq, limits_valid,
+    resolve_func_sigs, seq_floats_ok
+from X86.Init use
+    Bool, List, Nat, Option, [], none, refl, some, suc, true, ◌&&◌, ◌+◌, ◌≤◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.Path use ap
+
+-- Sequence concatenation, recursing on the left sequence like check_seq.
+abbrev pub append_seq : InstrSeq → InstrSeq → InstrSeq
+append_seq InstrSeq.snil ys = ys
+append_seq (InstrSeq.scons i xs) ys = InstrSeq.scons i (append_seq xs ys)
+
+abbrev continue_seq : ValCtx → InstrSeq → Option StackState → Option StackState
+continue_seq ctx ys r =
+    elim r [ none ↦ none | some mid ↦ check_seq ctx ys mid ]
+
+-- Checking a concatenated body is checking the prefix, then the suffix
+-- from wherever the prefix landed; a failing prefix short-circuits.
+pub check_seq_append :
+    (ctx : ValCtx) (xs ys : InstrSeq) (st : StackState)
+    → check_seq ctx (append_seq xs ys) st
+      ≡ continue_seq ctx ys (check_seq ctx xs st)
+unfolding check_seq
+check_seq_append ctx InstrSeq.snil ys st = refl
+check_seq_append ctx (InstrSeq.scons i xs) ys st =
+    split (check_instr ctx i st) (check_seq_append ctx xs ys)
+  where
+    split : (r : Option StackState)
+        → ((s : StackState) → check_seq ctx (append_seq xs ys) s
+            ≡ continue_seq ctx ys (check_seq ctx xs s))
+        → continue_seq ctx (append_seq xs ys) r
+          ≡ continue_seq ctx ys (continue_seq ctx xs r)
+    split none _ = refl
+    split (some s) ih = ih s
+
+-- Float-freedom of a concatenated body splits over the boundary.
+pub seq_floats_ok_append :
+    (fl : Bool) (xs ys : InstrSeq)
+    → seq_floats_ok fl (append_seq xs ys)
+      ≡ (seq_floats_ok fl xs && seq_floats_ok fl ys)
+unfolding seq_floats_ok
+seq_floats_ok_append fl InstrSeq.snil ys = grind
+seq_floats_ok_append fl (InstrSeq.scons i xs) ys =
+    rw (seq_floats_ok_append fl xs ys) grind
+
+-- Weakening the limit bound preserves validity: an engine cap above the
+-- module's own bound accepts every memory/table limit the module accepts.
+pub limits_valid_mono :
+    (bound bound' : Nat) (lim : Limits)
+    → bound ≤ bound' → limits_valid bound lim ≡ true
+    → limits_valid bound' lim ≡ true
+unfolding limits_valid
+limits_valid_mono bound bound' lim hle h = grind only (hle, h)
+
+-- A valid limit's minimum never exceeds the bound, with or without a max.
+pub limits_valid_min_le :
+    (bound : Nat) (lim : Limits)
+    → limits_valid bound lim ≡ true → lim.min ≤ bound
+unfolding limits_valid
+limits_valid_min_le bound lim h = grind only (h, lim.min)
+
+-- Resolving function signatures preserves the function count.
+pub resolve_func_sigs_length :
+    (types : List FuncType) (funcs : List FuncBody) (sigs : List FuncType)
+    → resolve_func_sigs types funcs ≡ some sigs
+    → List.length sigs ≡ List.length funcs
+unfolding resolve_func_sigs
+resolve_func_sigs_length types [] sigs h = cc
+resolve_func_sigs_length types (fb ∷ rest) sigs h =
+    split (List.get? types fb.type_idx) refl h (resolve_func_sigs_length types rest)
+  where
+    split : (r : Option FuncType) → List.get? types fb.type_idx ≡ r
+        → (elim r
+            [ none ↦ none
+            | some ft ↦ elim (resolve_func_sigs types rest)
+                [ none ↦ none | some tail ↦ some (ft ∷ tail) ] ])
+          ≡ some sigs
+        → ((s2 : List FuncType) → resolve_func_sigs types rest ≡ some s2
+            → List.length s2 ≡ List.length rest)
+        → List.length sigs ≡ List.length (fb ∷ rest)
+    split none _ bad _ = cc
+    split (some ft) _ h1 ih =
+        split2 (resolve_func_sigs types rest) refl h1 ih
+      where
+        split2 : (r2 : Option (List FuncType))
+            → resolve_func_sigs types rest ≡ r2
+            → (elim r2 [ none ↦ none | some tail ↦ some (ft ∷ tail) ])
+              ≡ some sigs
+            → ((s2 : List FuncType) → resolve_func_sigs types rest ≡ some s2
+                → List.length s2 ≡ List.length rest)
+            → List.length sigs ≡ List.length (fb ∷ rest)
+        split2 none _ bad _ = cc
+        split2 (some tail) e h2 ih =
+            let e2 : sigs ≡ ft ∷ tail = cc in
+            rw e2 (ap suc (ih tail e))

@@ -1,0 +1,358 @@
+-- Exact algebra of the Wasm 32-bit integer unary operators (clz / ctz / popcnt):
+-- every result is Bits.ofNat 32 of a count at most 32, with no wraparound.
+from VerifiedWasmSpec.Syntax use I32UnOp, U32
+from VerifiedWasmSpec.Semantics use eval_i32_unop, popcount_bits
+from X86.Arith.Lanes use leadingZeros, trailingZeros
+use X86.Base.Bits
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+from X86.Std.List use ◌∈◌
+from X86.Init use
+    Bool, List, Nat, [], addNat, eqBits, false, inl, inr, modNat,
+    refl, subNat, suc, true, zero, if◌then◌else◌,
+    ◌#◌, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌==◌, ◌^◌, ◌∷◌, ◌++◌
+from X86.Proofs.Basics use by_cases, filter_nil, mem_of_filter
+i32_length_range' : (start len : Nat) → List.length (List.range' start len) ≡ len
+i32_length_range' _ zero = refl
+i32_length_range' start (suc len) =
+    let ih = i32_length_range' (suc start) len in
+    rw ih refl
+i32_length_range : (len : Nat) → List.length (List.range len) ≡ len
+i32_length_range len = i32_length_range' zero len
+i32_length_filter_le : (pred : Nat → Bool) (xs : List Nat) → List.length (List.filter pred xs) ≤ List.length xs
+i32_length_filter_le _ [] = omega
+i32_length_filter_le pred (x ∷ xs) =
+    let ih = i32_length_filter_le pred xs in
+    by_cases (pred x)
+      (λ h. let step : suc (List.length (List.filter pred xs))
+              ≤ suc (List.length xs) = omega only ih in
+            rw h step)
+      (λ h. let step : List.length (List.filter pred xs)
+              ≤ suc (List.length xs) = omega only ih in
+            rw h step)
+i32_length_append : (xs ys : List Nat) → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+i32_length_append [] ys = omega
+i32_length_append (x ∷ xs) ys =
+    let ih = i32_length_append xs ys in
+    rw ih omega
+i32_filter_append : (pred : Nat → Bool) (xs ys : List Nat) → List.filter pred (xs ++ ys)
+      ≡ List.filter pred xs ++ List.filter pred ys
+i32_filter_append _ [] _ = refl
+i32_filter_append pred (x ∷ xs) ys =
+    let ih = i32_filter_append pred xs ys in
+    by_cases (pred x)
+      (λ h. rw (h, ih) refl)
+      (λ h. rw (h, ih) refl)
+i32_range'_append : (start m n : Nat) → List.range' start (m + n)
+      ≡ List.range' start m ++ List.range' (start + m) n
+i32_range'_append start zero n =
+    let step : start + zero ≡ start = omega in
+    let step₀ : zero + n ≡ n = omega in
+    rw (step₀, step) refl
+i32_range'_append start (suc m) n =
+    let total : suc m + n ≡ suc (m + n) = omega in
+    let shift : start + suc m ≡ suc start + m = omega in
+    let ih = i32_range'_append (suc start) m n in
+    rw (total, shift, ih) refl
+i32_mem_range'_lt : (start len a : Nat) → a ∈ List.range' start len → a < start + len
+i32_mem_range'_lt _ zero _ h = elim h [ ]
+i32_mem_range'_lt start (suc len) _ ◌∈◌.head = omega
+i32_mem_range'_lt start (suc len) a (◌∈◌.tail h) =
+    let ih = i32_mem_range'_lt (suc start) len a h in
+    omega only ih
+i32_mem_range_lt : (len a : Nat) → a ∈ List.range len → a < len
+i32_mem_range_lt len a h =
+    let ih = i32_mem_range'_lt zero len a h in
+    omega only ih
+i32_length_filter_mono : (pred₁ pred₂ : Nat → Bool) (xs : List Nat) → ((i : Nat) → pred₁ i ≡ true → pred₂ i ≡ true) → List.length (List.filter pred₁ xs)
+      ≤ List.length (List.filter pred₂ xs)
+i32_length_filter_mono _ _ [] _ = omega
+i32_length_filter_mono pred₁ pred₂ (x ∷ xs) h =
+    let ih = i32_length_filter_mono pred₁ pred₂ xs h in
+    by_cases (pred₁ x)
+      (λ h₁. let step : suc (List.length (List.filter pred₁ xs))
+              ≤ suc (List.length (List.filter pred₂ xs))
+              = omega only ih in
+            rw (h₁, h x h₁) step)
+      (λ h₁. by_cases (pred₂ x)
+        (λ h₂. let step : List.length (List.filter pred₁ xs)
+                ≤ suc (List.length (List.filter pred₂ xs))
+                = omega only ih in
+              rw (h₁, h₂) step)
+        (λ h₂. rw (h₁, h₂) ih))
+i32_length_filter_add_complement : (pred : Nat → Bool) (xs : List Nat) → List.length (List.filter pred xs)
+      + List.length (List.filter
+          (λ i. elim (pred i) [ true ↦ false | false ↦ true ]) xs)
+      ≡ List.length xs
+i32_length_filter_add_complement _ [] = refl
+i32_length_filter_add_complement pred (x ∷ xs) =
+    let ih = i32_length_filter_add_complement pred xs in
+    by_cases (pred x)
+      (λ h. let step : suc (List.length (List.filter pred xs))
+              + List.length (List.filter
+                  (λ i. elim (pred i) [ true ↦ false | false ↦ true ]) xs)
+              ≡ suc (List.length xs) = omega only ih in
+            rw h step)
+      (λ h. let step : List.length (List.filter pred xs)
+              + suc (List.length (List.filter
+                  (λ i. elim (pred i) [ true ↦ false | false ↦ true ]) xs))
+              ≡ suc (List.length xs) = omega only ih in
+            rw h step)
+i32_filter_eq_self_of_all : (pred : Nat → Bool) (xs : List Nat) → ((i : Nat) → i ∈ xs → pred i ≡ true) → List.filter pred xs ≡ xs
+i32_filter_eq_self_of_all _ [] _ = refl
+i32_filter_eq_self_of_all pred (x ∷ xs) h =
+    let ih = i32_filter_eq_self_of_all pred xs
+          (λ i m. h i (◌∈◌.tail m)) in
+    rw (h x ◌∈◌.head, ih) refl
+i32_headD_le_of_all_le : (ys : List Nat) (bound : Nat) → ((a : Nat) → a ∈ ys → a ≤ bound) → List.headD ys bound ≤ bound
+i32_headD_le_of_all_le [] bound _ = omega
+i32_headD_le_of_all_le (y ∷ ys) bound h = h y ◌∈◌.head
+i32_length_eq_zero_of_headD_eq : (ys : List Nat) (bound : Nat) → ((a : Nat) → a ∈ ys → a < bound) → List.headD ys bound ≡ bound → List.length ys ≡ zero
+i32_length_eq_zero_of_headD_eq [] _ _ _ = refl
+i32_length_eq_zero_of_headD_eq (y ∷ ys) bound h heq =
+    let below = h y ◌∈◌.head in
+    omega only (below, heq)
+i32_headD_eq_of_length_eq_zero : (ys : List Nat) (bound : Nat) → List.length ys ≡ zero → List.headD ys bound ≡ bound
+i32_headD_eq_of_length_eq_zero [] _ _ = refl
+i32_headD_eq_of_length_eq_zero (_ ∷ _) _ h = cc
+i32_toNat_ofNat_small : (k : Nat) → k ≤ 32 → Bits.toNat (Bits.ofNat 32 k) ≡ k
+i32_toNat_ofNat_small k h =
+    let reduced = BitVec.toNat_ofNat 32 k in
+    let pow_eq : 2 ^ 32 ≡ 4294967296 = refl in
+    let trimmed : k % 4294967296 ≡ k = omega only h in
+    rw (reduced, pow_eq) trimmed
+i32_unop_clz_eq_aux : (x : U32) → eval_i32_unop I32UnOp.clz x ≡ Bits.ofNat 32 (leadingZeros x)
+unfolding eval_i32_unop
+i32_unop_clz_eq_aux _ = refl
+
+pub i32_unop_clz_eq : (x : U32) → eval_i32_unop I32UnOp.clz x ≡ Bits.ofNat 32 (leadingZeros x)
+i32_unop_clz_eq x = rw (i32_unop_clz_eq_aux x) refl
+i32_unop_ctz_eq_aux : (x : U32) → eval_i32_unop I32UnOp.ctz x ≡ Bits.ofNat 32 (trailingZeros x)
+unfolding eval_i32_unop
+i32_unop_ctz_eq_aux _ = refl
+
+pub i32_unop_ctz_eq : (x : U32) → eval_i32_unop I32UnOp.ctz x ≡ Bits.ofNat 32 (trailingZeros x)
+i32_unop_ctz_eq x = rw (i32_unop_ctz_eq_aux x) refl
+i32_unop_popcnt_eq_aux : (x : U32) → eval_i32_unop I32UnOp.popcnt x ≡ Bits.ofNat 32 (popcount_bits x)
+unfolding eval_i32_unop
+i32_unop_popcnt_eq_aux _ = refl
+
+pub i32_unop_popcnt_eq : (x : U32) → eval_i32_unop I32UnOp.popcnt x ≡ Bits.ofNat 32 (popcount_bits x)
+i32_unop_popcnt_eq x = rw (i32_unop_popcnt_eq_aux x) refl
+
+pub i32_unop_cases : (op : I32UnOp) (x : U32) → (eval_i32_unop op x ≡ Bits.ofNat 32 (leadingZeros x))
+      ⊎ (eval_i32_unop op x ≡ Bits.ofNat 32 (trailingZeros x))
+      ⊎ (eval_i32_unop op x ≡ Bits.ofNat 32 (popcount_bits x))
+i32_unop_cases I32UnOp.clz x = inl (i32_unop_clz_eq x)
+i32_unop_cases I32UnOp.ctz x = inr (inl (i32_unop_ctz_eq x))
+i32_unop_cases I32UnOp.popcnt x = inr (inr (i32_unop_popcnt_eq x))
+
+pub i32_unop_op_cases : (op : I32UnOp) → (op ≡ I32UnOp.clz) ⊎ (op ≡ I32UnOp.ctz) ⊎ (op ≡ I32UnOp.popcnt)
+i32_unop_op_cases I32UnOp.clz = inl refl
+i32_unop_op_cases I32UnOp.ctz = inr (inl refl)
+i32_unop_op_cases I32UnOp.popcnt = inr (inr refl)
+
+pub i32_unop_congr : (op : I32UnOp) (x y : U32) → x ≡ y → eval_i32_unop op x ≡ eval_i32_unop op y
+i32_unop_congr _ _ _ h = rw h refl
+
+pub i32_unop_op_congr : (op₁ op₂ : I32UnOp) (x : U32) → op₁ ≡ op₂ → eval_i32_unop op₁ x ≡ eval_i32_unop op₂ x
+i32_unop_op_congr _ _ _ h = rw h refl
+i32_popcount_eq_filter_aux : (x : U32) → popcount_bits x ≡ List.length (List.filter (Bits.bit x) (List.range 32))
+unfolding popcount_bits
+i32_popcount_eq_filter_aux _ = refl
+
+pub i32_popcount_eq_filter : (x : U32) → popcount_bits x ≡ List.length (List.filter (Bits.bit x) (List.range 32))
+i32_popcount_eq_filter x = rw (i32_popcount_eq_filter_aux x) refl
+i32_one_positions_eq_filter_aux : (x : U32) → Bits.onePositions x ≡ List.filter (Bits.bit x) (List.range 32)
+unfolding Bits.onePositions
+i32_one_positions_eq_filter_aux _ = refl
+
+pub i32_one_positions_eq_filter : (x : U32) → Bits.onePositions x ≡ List.filter (Bits.bit x) (List.range 32)
+i32_one_positions_eq_filter x = rw (i32_one_positions_eq_filter_aux x) refl
+
+pub i32_popcount_eq_one_positions : (x : U32) → popcount_bits x ≡ List.length (Bits.onePositions x)
+i32_popcount_eq_one_positions x =
+    rw (i32_popcount_eq_filter x, i32_one_positions_eq_filter x) refl
+
+pub i32_popcount_le : (x : U32) → popcount_bits x ≤ 32
+i32_popcount_le x =
+    let unfolded = i32_popcount_eq_filter x in
+    let filtered = i32_length_filter_le (Bits.bit x) (List.range 32) in
+    let ranged = i32_length_range 32 in
+    let bounded : List.length (List.filter (Bits.bit x) (List.range 32))
+          ≤ 32 = omega only (filtered, ranged) in
+    rw unfolded bounded
+
+pub i32_popcount_range_suc_true : (x : U32) (start len : Nat) → Bits.bit x start ≡ true → List.length (List.filter (Bits.bit x) (List.range' start (suc len)))
+      ≡ suc (List.length
+          (List.filter (Bits.bit x) (List.range' (suc start) len)))
+i32_popcount_range_suc_true x start len h = rw h refl
+
+pub i32_popcount_range_suc_false : (x : U32) (start len : Nat) → Bits.bit x start ≡ false → List.length (List.filter (Bits.bit x) (List.range' start (suc len)))
+      ≡ List.length
+          (List.filter (Bits.bit x) (List.range' (suc start) len))
+i32_popcount_range_suc_false x start len h = rw h refl
+
+pub i32_popcount_split_halves : (x : U32) → popcount_bits x
+      ≡ List.length (List.filter (Bits.bit x) (List.range' zero 16))
+        + List.length (List.filter (Bits.bit x) (List.range' 16 16))
+i32_popcount_split_halves x =
+    let unfolded = i32_popcount_eq_filter x in
+    let split : List.range 32
+          ≡ List.range' zero 16 ++ List.range' 16 16 =
+        i32_range'_append zero 16 16 in
+    let filtered = i32_filter_append (Bits.bit x)
+          (List.range' zero 16) (List.range' 16 16) in
+    let lengthed = i32_length_append
+          (List.filter (Bits.bit x) (List.range' zero 16))
+          (List.filter (Bits.bit x) (List.range' 16 16)) in
+    rw (unfolded, split, filtered) lengthed
+
+pub i32_popcount_add_complement : (x : U32) → popcount_bits x
+      + List.length (List.filter
+          (λ i. elim (Bits.bit x i) [ true ↦ false | false ↦ true ])
+          (List.range 32))
+      ≡ 32
+i32_popcount_add_complement x =
+    let unfolded = i32_popcount_eq_filter x in
+    let partitioned = i32_length_filter_add_complement
+          (Bits.bit x) (List.range 32) in
+    let ranged = i32_length_range 32 in
+    let total : List.length (List.filter (Bits.bit x) (List.range 32))
+          + List.length (List.filter
+              (λ i. elim (Bits.bit x i) [ true ↦ false | false ↦ true ])
+              (List.range 32))
+          ≡ 32 = omega only (partitioned, ranged) in
+    rw unfolded total
+
+pub i32_popcount_mono : (x y : U32) → ((i : Nat) → Bits.bit x i ≡ true → Bits.bit y i ≡ true) → popcount_bits x ≤ popcount_bits y
+i32_popcount_mono x y h =
+    let left = i32_popcount_eq_filter x in
+    let right = i32_popcount_eq_filter y in
+    let counted = i32_length_filter_mono (Bits.bit x) (Bits.bit y)
+          (List.range 32) h in
+    rw (left, right) counted
+
+pub i32_popcount_eq_zero_of_all_false : (x : U32) → ((i : Nat) → Bits.bit x i ≡ false) → popcount_bits x ≡ zero
+i32_popcount_eq_zero_of_all_false x h =
+    let unfolded = i32_popcount_eq_filter x in
+    let emptied = filter_nil (Bits.bit x) (List.range 32)
+          (λ i _m. h i) in
+    rw (unfolded, emptied) refl
+
+pub i32_popcount_eq_width_of_all_true : (x : U32) → ((i : Nat) → i < 32 → Bits.bit x i ≡ true) → popcount_bits x ≡ 32
+i32_popcount_eq_width_of_all_true x h =
+    let unfolded = i32_popcount_eq_filter x in
+    let kept = i32_filter_eq_self_of_all (Bits.bit x) (List.range 32)
+          (λ i m. h i (i32_mem_range_lt 32 i m)) in
+    let ranged = i32_length_range 32 in
+    rw (unfolded, kept) ranged
+i32_leading_zeros_eq_aux : (x : U32) → leadingZeros x ≡ (if x == 0 # 32 then 32 else 32 - 1 - Nat.log2 (Bits.toNat x))
+unfolding leadingZeros
+i32_leading_zeros_eq_aux _ = refl
+
+pub i32_leading_zeros_eq : (x : U32) → leadingZeros x ≡ (if x == 0 # 32 then 32 else 32 - 1 - Nat.log2 (Bits.toNat x))
+i32_leading_zeros_eq x = rw (i32_leading_zeros_eq_aux x) refl
+
+pub i32_leading_zeros_le : (x : U32) → leadingZeros x ≤ 32
+i32_leading_zeros_le x =
+    let unfolded = i32_leading_zeros_eq x in
+    by_cases (x == 0 # 32)
+      (λ h. let step : 32 ≤ 32 = omega in
+            rw (unfolded, h) step)
+      (λ h. let step : 32 - 1 - Nat.log2 (Bits.toNat x) ≤ 32
+              = omega in
+            rw (unfolded, h) step)
+
+pub i32_leading_zeros_eq_width_of_eq_zero : (x : U32) → (x == 0 # 32) ≡ true → leadingZeros x ≡ 32
+i32_leading_zeros_eq_width_of_eq_zero x h =
+    rw (i32_leading_zeros_eq x, h) refl
+
+pub i32_leading_zeros_lt_of_ne_zero : (x : U32) → (x == 0 # 32) ≡ false → leadingZeros x < 32
+i32_leading_zeros_lt_of_ne_zero x h =
+    let step : 32 - 1 - Nat.log2 (Bits.toNat x) < 32 = omega in
+    rw (i32_leading_zeros_eq x, h) step
+
+pub i32_eq_zero_of_leading_zeros_eq_width : (x : U32) → leadingZeros x ≡ 32 → (x == 0 # 32) ≡ true
+i32_eq_zero_of_leading_zeros_eq_width x h =
+    by_cases (x == 0 # 32)
+      (λ hzero. hzero)
+      (λ hne. let below = i32_leading_zeros_lt_of_ne_zero x hne in
+              absurd (omega only (below, h)))
+i32_trailing_zeros_eq_headD_aux : (x : U32) → trailingZeros x ≡ List.headD (Bits.onePositions x) 32
+unfolding trailingZeros
+i32_trailing_zeros_eq_headD_aux _ = refl
+
+pub i32_trailing_zeros_eq_headD : (x : U32) → trailingZeros x ≡ List.headD (Bits.onePositions x) 32
+i32_trailing_zeros_eq_headD x = rw (i32_trailing_zeros_eq_headD_aux x) refl
+i32_one_positions_lt : (x : U32) (a : Nat) → a ∈ Bits.onePositions x → a < 32
+i32_one_positions_lt x a h =
+    let filtered : a ∈ List.filter (Bits.bit x) (List.range 32) =
+        rw (i32_one_positions_eq_filter x) at h in
+    let ranged = mem_of_filter (Bits.bit x) (List.range 32) filtered in
+    i32_mem_range_lt 32 a ranged
+
+pub i32_trailing_zeros_le : (x : U32) → trailingZeros x ≤ 32
+i32_trailing_zeros_le x =
+    let unfolded = i32_trailing_zeros_eq_headD x in
+    let bounded = i32_headD_le_of_all_le (Bits.onePositions x) 32
+          (λ a m. omega only (i32_one_positions_lt x a m)) in
+    rw unfolded bounded
+
+pub i32_trailing_zeros_eq_width_of_popcount_zero : (x : U32) → popcount_bits x ≡ zero → trailingZeros x ≡ 32
+i32_trailing_zeros_eq_width_of_popcount_zero x h =
+    let counted : List.length (Bits.onePositions x) ≡ zero =
+        rw (i32_popcount_eq_one_positions x) at h in
+    let headed = i32_headD_eq_of_length_eq_zero
+          (Bits.onePositions x) 32 counted in
+    rw (i32_trailing_zeros_eq_headD x) headed
+
+pub i32_popcount_zero_of_trailing_zeros_eq_width : (x : U32) → trailingZeros x ≡ 32 → popcount_bits x ≡ zero
+i32_popcount_zero_of_trailing_zeros_eq_width x h =
+    let headed : List.headD (Bits.onePositions x) 32 ≡ 32 =
+        rw (i32_trailing_zeros_eq_headD x) at h in
+    let emptied = i32_length_eq_zero_of_headD_eq
+          (Bits.onePositions x) 32
+          (λ a m. i32_one_positions_lt x a m) headed in
+    rw (i32_popcount_eq_one_positions x) emptied
+
+pub i32_unop_toNat_clz : (x : U32) → Bits.toNat (eval_i32_unop I32UnOp.clz x) ≡ leadingZeros x
+i32_unop_toNat_clz x =
+    rw (i32_unop_clz_eq x)
+      (i32_toNat_ofNat_small (leadingZeros x) (i32_leading_zeros_le x))
+
+pub i32_unop_toNat_ctz : (x : U32) → Bits.toNat (eval_i32_unop I32UnOp.ctz x) ≡ trailingZeros x
+i32_unop_toNat_ctz x =
+    rw (i32_unop_ctz_eq x)
+      (i32_toNat_ofNat_small (trailingZeros x) (i32_trailing_zeros_le x))
+
+pub i32_unop_toNat_popcnt : (x : U32) → Bits.toNat (eval_i32_unop I32UnOp.popcnt x) ≡ popcount_bits x
+i32_unop_toNat_popcnt x =
+    rw (i32_unop_popcnt_eq x)
+      (i32_toNat_ofNat_small (popcount_bits x) (i32_popcount_le x))
+
+pub i32_unop_toNat_cases : (op : I32UnOp) (x : U32) → (Bits.toNat (eval_i32_unop op x) ≡ leadingZeros x)
+      ⊎ (Bits.toNat (eval_i32_unop op x) ≡ trailingZeros x)
+      ⊎ (Bits.toNat (eval_i32_unop op x) ≡ popcount_bits x)
+i32_unop_toNat_cases I32UnOp.clz x = inl (i32_unop_toNat_clz x)
+i32_unop_toNat_cases I32UnOp.ctz x = inr (inl (i32_unop_toNat_ctz x))
+i32_unop_toNat_cases I32UnOp.popcnt x = inr (inr (i32_unop_toNat_popcnt x))
+
+pub i32_unop_toNat_le : (op : I32UnOp) (x : U32) → Bits.toNat (eval_i32_unop op x) ≤ 32
+i32_unop_toNat_le I32UnOp.clz x =
+    rw (i32_unop_toNat_clz x) (i32_leading_zeros_le x)
+i32_unop_toNat_le I32UnOp.ctz x =
+    rw (i32_unop_toNat_ctz x) (i32_trailing_zeros_le x)
+i32_unop_toNat_le I32UnOp.popcnt x =
+    rw (i32_unop_toNat_popcnt x) (i32_popcount_le x)
+
+pub i32_unop_counts_bounds : (x : U32) → (leadingZeros x ≤ 32) × (trailingZeros x ≤ 32)
+      × (popcount_bits x ≤ 32)
+      × (leadingZeros x + trailingZeros x ≤ 32 + 32)
+i32_unop_counts_bounds x =
+    let clz_bound = i32_leading_zeros_le x in
+    let ctz_bound = i32_trailing_zeros_le x in
+    let pop_bound = i32_popcount_le x in
+    (clz_bound, ctz_bound, pop_bound,
+     omega only (clz_bound, ctz_bound))

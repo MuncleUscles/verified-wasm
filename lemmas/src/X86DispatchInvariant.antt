@@ -1,0 +1,337 @@
+-- Dispatch invariant algebra for the JIT spec's `X86Dispatches`:
+-- an instruction, dispatched on any CPU model and register state
+-- with `rip` advanced by `step_bytes`, returns (never faults, in
+-- the `Prog` sense) in a state satisfying the postcondition.
+--
+-- Consumer: Stage-3 per-instruction simulation bricks. Each such
+-- brick establishes one `X86Dispatches` with a strong
+-- postcondition (the register/memory effect of its instruction),
+-- and the chunk-assembly layer consumes it in weaker, split, or
+-- recombined forms: postconditions weakened to what the next
+-- chunk needs, conjunctions split between the register-effect and
+-- sandbox-effect arguments and merged back, the same dispatch
+-- cited at a reassociated or zero step width, and the dispatch
+-- turned into a `ModelStep` once the instruction is fetched.
+-- Those consumers cite the laws proved here -- postcondition
+-- monotonicity and extensionality, conjunction split/merge,
+-- determinism of the result state, step-width arithmetic, and the
+-- fetch-to-model-step composition -- instead of unfolding the
+-- existential dispatch definition at every use site.
+--
+-- Distinction from the nearest predecessors: the spec only defines
+-- `X86Dispatches` as a universally quantified existential and
+-- states no consequences; model-step results pin which
+-- instruction a step executes but say nothing about the
+-- postcondition algebra of dispatching it, and user-state results
+-- preserve the mode precondition of the dispatched state, not the
+-- result. The load-bearing fact here is determinism: two
+-- dispatches of one instruction at one step width from one state
+-- return the same result state, because both equal the same
+-- `dispatch` term. That is what makes conjunction merge sound --
+-- the two halves of a split postcondition are about one state,
+-- not two -- and it is proved, not assumed: `X86Dispatches`
+-- quantifies over all CPUs and states, so its witness is a
+-- function, and determinism says that function is the only one.
+from VerifiedWasmSpec.X86JitSpec use
+    ModelStep, ProgStep, SandboxRegions, X86Dispatches,
+    X86MachineState, fetch_decode_at_rip
+from VerifiedWasmSpec.Syntax use U64
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use
+    List, Nat, [], addBits, addNat, modNat, refl, some,
+    ◌#◌, ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌^◌
+from X86.Insn.Instr use dispatch
+from X86.Machine.Prog use Prog
+from X86.State.Regs use Regs
+from X86.Syntax.Instr use Instr as X86Instr
+use X86.Std.BitVec
+from native.Nat use add-mod-mod, add_assoc, mod-add-mod
+
+-- Numeric value of a wrapping 64-bit sum (private arithmetic
+-- infrastructure for the step-width laws below).
+toNat_add_u64 :
+    (x y : U64)
+    → Bits.toNat (x + y) ≡ (Bits.toNat x + Bits.toNat y) % 2 ^ 64
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+toNat_add_u64 x y = refl
+
+add_u64_assoc :
+    (x y z : U64) → (x + y) + z ≡ x + (y + z)
+add_u64_assoc x y z =
+    BitVec.ext _ _ (rw (toNat_add_u64 (x + y) z, toNat_add_u64 x y,
+        mod-add-mod (Bits.toNat x + Bits.toNat y) (2 ^ 64)
+          (Bits.toNat z),
+        toNat_add_u64 x (y + z), toNat_add_u64 y z,
+        add-mod-mod (Bits.toNat x) (Bits.toNat y + Bits.toNat z)
+          (2 ^ 64),
+        add_assoc (Bits.toNat x) (Bits.toNat y) (Bits.toNat z))
+      refl)
+
+add_u64_zero :
+    (x : U64) → x + 0 # 64 ≡ x
+unfolding BitVec.toNat BitVec.add BitVec.ofNat
+add_u64_zero x =
+    BitVec.ext _ _ (grind (toNat_add_u64 x (0 # 64),
+                           BitVec.toNat_lt x))
+
+-- Postcondition monotonicity: a dispatch proving a strong
+-- postcondition proves every weaker one, pointwise. This is the
+-- basic consumption move -- a per-instruction brick's exact
+-- effect weakened to the invariant the surrounding chunk keeps.
+pub dispatch_post_mono :
+    (ins : X86Instr) (step_bytes : U64)
+    (post post' : Regs → Regs → Type 0)
+    → ((r t : Regs) → post r t → post' r t)
+    → X86Dispatches ins step_bytes post
+    → X86Dispatches ins step_bytes post'
+dispatch_post_mono ins step_bytes post post' weaken h cpu r =
+    let w = h cpu r in
+    (w.0, w.1, weaken r w.0 w.2)
+
+-- Postcondition extensionality: pointwise-equivalent
+-- postconditions give equivalent dispatch statements, in both
+-- directions. Two bricks stating the same effect in different
+-- forms (a register equation versus its contrapositive-shaped
+-- invariant, say) are interchangeable without re-dispatching.
+pub dispatch_post_ext_iff :
+    (ins : X86Instr) (step_bytes : U64)
+    (post post' : Regs → Regs → Type 0)
+    → ((r t : Regs) → (post r t → post' r t)
+                       × (post' r t → post r t))
+    → (X86Dispatches ins step_bytes post
+       → X86Dispatches ins step_bytes post')
+      × (X86Dispatches ins step_bytes post'
+         → X86Dispatches ins step_bytes post)
+dispatch_post_ext_iff ins step_bytes post post' equiv =
+    (dispatch_post_mono ins step_bytes post post'
+       (λ r t. (equiv r t).0),
+     dispatch_post_mono ins step_bytes post' post
+       (λ r t. (equiv r t).1))
+
+-- Determinism: two dispatch proofs for one instruction, step
+-- width, CPU and starting state return the same result state,
+-- which satisfies both postconditions. The result is not merely
+-- existent but unique -- it is the value of the `dispatch` term
+-- both proofs equate to `Prog.ret` -- so consumers may speak of
+-- *the* dispatched state.
+pub dispatch_deterministic :
+    (ins : X86Instr) (step_bytes : U64)
+    (post post' : Regs → Regs → Type 0)
+    (h : X86Dispatches ins step_bytes post)
+    (h' : X86Dispatches ins step_bytes post')
+    (cpu : CpuModel) (r : Regs)
+    → ((h cpu r).0 ≡ (h' cpu r).0)
+      × post r (h cpu r).0
+      × post' r (h cpu r).0
+dispatch_deterministic ins step_bytes post post' h h' cpu r =
+    let w = h cpu r in
+    let w' = h' cpu r in
+    let heq : w.0 ≡ w'.0 = grind (w.1, w'.1) in
+    (heq, w.2, rw heq w'.2)
+
+-- Any state a dispatch equation returns is the canonical result:
+-- if `dispatch` on the advanced state returns `t`, then `t` is
+-- the witness of every dispatch proof for that instruction and
+-- step width, and the postcondition holds of it. A consumer that
+-- computes a candidate result state by other means (a symbolic
+-- execution of the instruction, say) therefore only has to check
+-- the one equation to inherit the postcondition.
+pub dispatch_witness_unique :
+    (ins : X86Instr) (step_bytes : U64)
+    (post : Regs → Regs → Type 0)
+    (h : X86Dispatches ins step_bytes post)
+    (cpu : CpuModel) (r t : Regs)
+    → dispatch ins (record { cpu = cpu; start = r })
+        (record r { rip = r.rip + step_bytes })
+      ≡ Prog.ret (tt, t)
+    → (t ≡ (h cpu r).0) × post r t
+dispatch_witness_unique ins step_bytes post h cpu r t heq =
+    let w = h cpu r in
+    let hteq : t ≡ w.0 = grind (heq, w.1) in
+    (hteq, rw hteq w.2)
+
+-- Conjunction split and merge are inverse. Split is monotonicity;
+-- merge is where determinism earns its keep: the two dispatch
+-- proofs return the same state, so their postconditions conjoin
+-- about that one state. Register-effect and sandbox-effect
+-- arguments can thus be developed as separate dispatch proofs
+-- and recombined into the single postcondition a chunk consumes,
+-- with no information lost in either direction.
+pub dispatch_post_and_iff :
+    (ins : X86Instr) (step_bytes : U64)
+    (post post' : Regs → Regs → Type 0)
+    → (X86Dispatches ins step_bytes
+         (λ r t. post r t × post' r t)
+       → X86Dispatches ins step_bytes post
+         × X86Dispatches ins step_bytes post')
+      × (X86Dispatches ins step_bytes post
+         × X86Dispatches ins step_bytes post'
+         → X86Dispatches ins step_bytes
+             (λ r t. post r t × post' r t))
+dispatch_post_and_iff ins step_bytes post post' =
+    let split : X86Dispatches ins step_bytes
+                  (λ r t. post r t × post' r t)
+                → X86Dispatches ins step_bytes post
+                  × X86Dispatches ins step_bytes post' =
+        λ h. (dispatch_post_mono ins step_bytes _ post
+                (λ r t c. c.0) h,
+              dispatch_post_mono ins step_bytes _ post'
+                (λ r t c. c.1) h) in
+    let merge : X86Dispatches ins step_bytes post
+                × X86Dispatches ins step_bytes post'
+                → X86Dispatches ins step_bytes
+                    (λ r t. post r t × post' r t) =
+        λ hh cpu r.
+          let det = dispatch_deterministic ins step_bytes post post'
+                      hh.0 hh.1 cpu r in
+          ((hh.0 cpu r).0, (hh.0 cpu r).1, (det.1, det.2)) in
+    (split, merge)
+
+-- Transport along instruction and step-width equality, both
+-- directions: a dispatch proof stated for one decoding of an
+-- instruction, or one presentation of its length, serves for any
+-- equal one. Fetch determinism upstream produces exactly such
+-- equalities between the instruction a brick was proved for and
+-- the instruction a step fetched.
+pub dispatch_ins_step_transport_iff :
+    (ins ins' : X86Instr) (step_bytes step_bytes' : U64)
+    (post : Regs → Regs → Type 0)
+    → ins ≡ ins' → step_bytes ≡ step_bytes'
+    → (X86Dispatches ins step_bytes post
+       → X86Dispatches ins' step_bytes' post)
+      × (X86Dispatches ins' step_bytes' post
+         → X86Dispatches ins step_bytes post)
+dispatch_ins_step_transport_iff ins ins' step_bytes step_bytes' post hins hstep =
+    let fwd : X86Dispatches ins step_bytes post
+              → X86Dispatches ins' step_bytes' post =
+        λ h. rw (← hins, ← hstep) h in
+    let bwd : X86Dispatches ins' step_bytes' post
+              → X86Dispatches ins step_bytes post =
+        λ h. rw (hins, hstep) h in
+    (fwd, bwd)
+
+-- Zero step width: dispatching with `step_bytes = 0` is
+-- dispatching on the unadvanced state -- the advanced `rip` is
+-- `r.rip` and the record update is the identity. The base case
+-- of step-width arithmetic, and the form a zero-length chunk
+-- boundary consumes.
+pub dispatch_step_zero :
+    (ins : X86Instr) (post : Regs → Regs → Type 0)
+    (h : X86Dispatches ins (0 # 64) post)
+    (cpu : CpuModel) (r : Regs)
+    → (t : Regs)
+      × (dispatch ins (record { cpu = cpu; start = r }) r
+         ≡ Prog.ret (tt, t))
+      × post r t
+dispatch_step_zero ins post h cpu r =
+    let w = h cpu r in
+    let hrip : (record r { rip = r.rip + 0 # 64 }) ≡ r =
+        grind (add_u64_zero r.rip) in
+    let heq : dispatch ins (record { cpu = cpu; start = r }) r
+              ≡ Prog.ret (tt, w.0) = grind (hrip, w.1) in
+    (w.0, heq, w.2)
+
+-- Step widths add: a dispatch at width `a + b` is a dispatch on
+-- the state advanced by `a` and then by `b`. Chunk assembly
+-- advances `rip` instruction by instruction; this reassociation
+-- is what lets a whole-chunk width be cited where the two-stage
+-- advance is what the model step performs, and conversely.
+pub dispatch_step_add :
+    (ins : X86Instr) (a b : U64)
+    (post : Regs → Regs → Type 0)
+    (h : X86Dispatches ins (a + b) post)
+    (cpu : CpuModel) (r : Regs)
+    → (t : Regs)
+      × (dispatch ins (record { cpu = cpu; start = r })
+           (record r { rip = (r.rip + a) + b })
+         ≡ Prog.ret (tt, t))
+      × post r t
+      × ((record r { rip = (r.rip + a) + b }).rip
+         ≡ r.rip + (a + b))
+dispatch_step_add ins a b post h cpu r =
+    let w = h cpu r in
+    let hrip : (record r { rip = (r.rip + a) + b })
+               ≡ (record r { rip = r.rip + (a + b) }) =
+        grind (add_u64_assoc r.rip a b) in
+    (w.0, rw hrip w.1, w.2, add_u64_assoc r.rip a b)
+
+-- Natural step width without wraparound: when the starting
+-- pointer plus a natural step length fits in 64 bits, the
+-- advanced pointer's numeric value is the sum -- the form in
+-- which code-region bounds (`code_base ≤ rip < code_base + len`)
+-- are stated. Bundled with the dispatch witness at that width,
+-- so a consumer gets the result state, its postcondition, and
+-- the numeric advance in one citation.
+pub dispatch_step_ofNat_rip :
+    (ins : X86Instr) (step_len : Nat)
+    (post : Regs → Regs → Type 0)
+    (h : X86Dispatches ins (Bits.ofNat 64 step_len) post)
+    (cpu : CpuModel) (r : Regs)
+    → Bits.toNat r.rip + step_len < 2 ^ 64
+    → (t : Regs)
+      × (dispatch ins (record { cpu = cpu; start = r })
+           (record r { rip = r.rip + Bits.ofNat 64 step_len })
+         ≡ Prog.ret (tt, t))
+      × post r t
+      × (Bits.toNat (r.rip + Bits.ofNat 64 step_len)
+         ≡ Bits.toNat r.rip + step_len)
+dispatch_step_ofNat_rip ins step_len post h cpu r hfit =
+    let w = h cpu r in
+    let hsum : Bits.toNat (r.rip + Bits.ofNat 64 step_len)
+               ≡ (Bits.toNat r.rip
+                  + Bits.toNat (Bits.ofNat 64 step_len)) % 2 ^ 64 =
+        toNat_add_u64 r.rip (Bits.ofNat 64 step_len) in
+    let hofNat : Bits.toNat (Bits.ofNat 64 step_len)
+                 ≡ step_len % 2 ^ 64 =
+        BitVec.toNat_ofNat 64 step_len in
+    let hnum : Bits.toNat (r.rip + Bits.ofNat 64 step_len)
+               ≡ Bits.toNat r.rip + step_len =
+        grind (hsum, hofNat, hfit) in
+    (w.0, w.1, w.2, hnum)
+
+-- From dispatch to a model step: a dispatch proof at the fetched
+-- instruction's natural length, together with the fetch equation,
+-- is a `ModelStep` whose successor memory is the starting memory
+-- and whose access trace is empty -- the `Prog.ret` the dispatch
+-- returns is the base case of `ProgStep`. This is the seam
+-- between per-instruction bricks (which prove `X86Dispatches`)
+-- and multi-step execution (which consumes `ModelStep`s): a
+-- register-only instruction needs no memory argument to cross it.
+pub dispatch_model_step_of_fetch :
+    (ins : X86Instr) (step_len : Nat)
+    (post : Regs → Regs → Type 0)
+    (h : X86Dispatches ins (Bits.ofNat 64 step_len) post)
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (st : X86MachineState)
+    → fetch_decode_at_rip cpu sb bytes st.regs
+      ≡ some (ins, step_len)
+    → (t : Regs)
+      × ModelStep cpu sb bytes st
+          (record { regs = t; mem = st.mem }) []
+      × post st.regs t
+      × ProgStep sb bytes
+          (dispatch ins (record { cpu = cpu; start = st.regs })
+            (record st.regs
+               { rip = st.regs.rip + Bits.ofNat 64 step_len }))
+          st.mem t st.mem []
+dispatch_model_step_of_fetch ins step_len post h cpu sb bytes st hfetch =
+    let w = h cpu st.regs in
+    let hprog : ProgStep sb bytes
+                  (dispatch ins
+                     (record { cpu = cpu; start = st.regs })
+                     (record st.regs
+                        { rip = st.regs.rip
+                                + Bits.ofNat 64 step_len }))
+                  st.mem w.0 st.mem [] =
+        rw w.1 ProgStep.ret in
+    let hstep : ModelStep cpu sb bytes st
+                  (record { regs = w.0; mem = st.mem }) [] =
+        record {
+          ins = ins;
+          step_len = step_len;
+          fetched = hfetch;
+          dispatched = hprog;
+        } in
+    (w.0, hstep, w.2, hprog)

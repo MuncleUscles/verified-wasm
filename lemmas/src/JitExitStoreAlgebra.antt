@@ -1,0 +1,195 @@
+-- Exit-store algebra for the JIT spec's `DecodeJitExit`: reading the
+-- final machine state back into a Wasm `ExecOutcome` -- linear memory
+-- and globals decoded from the sandbox, remaining fuel and page cap
+-- read from the VM-context block, and the trap code deciding between
+-- a trap result and the return value.
+--
+-- Consumer: Stage-3 JIT exit bricks that must show the decoded
+-- outcome is a well-formed Wasm result -- the exit store's memory
+-- has exactly the recorded current length, its globals are one per
+-- declared global and correctly typed (the same globals-typing
+-- invariant the entry state requires), the remaining fuel and page
+-- cap are the recorded VM-context slots and fit in a `u64`, and the
+-- trap/no-trap decision is exactly trap code zero versus nonzero.
+--
+-- Distinction from the nearest predecessors: the spec only defines
+-- `DecodeJitExit` as a record construction and states none of these
+-- invariants; entry-side layout results describe where the
+-- VM-context slots sit, not what reading them back guarantees.
+-- This module is the read-back invariant layer for the exit store,
+-- including the two-sided trap-code characterisation (code zero is
+-- the only no-trap code, and every nonzero code -- unknown ones
+-- included -- decodes to some trap rather than being dropped).
+from VerifiedWasmSpec.Semantics use Trap
+from VerifiedWasmSpec.Syntax use GlobalType, ValType, WasmModule
+from VerifiedWasmSpec.X86JitSpec use
+    DecodeJitExit, SandboxRegions, X86MachineState, decode_trap_code,
+    decode_wasm_val64, read_bytes_mem, read_globals_mem, read_u64_mem,
+    val_has_type, vals_match_types
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Base.Table use get
+from X86.Init use
+    List, Nat, [], addNat, eqNat, false, none, refl, some, suc,
+    true, zero, ◌+◌, ◌==◌, ◌<◌, ◌∷◌, ◌≡◌, ◌^◌
+use X86.Std.BitVec
+from X86.State.Regs use Gpr
+use X86.Std.List
+from std.Path use ap
+
+-- Reading `len` bytes from contents yields exactly `len` bytes,
+-- whatever the contents and starting address.
+pub read_bytes_mem_length :
+    (mem : Contents) (addr len : Nat)
+    → List.length (read_bytes_mem mem addr len) ≡ len
+unfolding read_bytes_mem
+read_bytes_mem_length _ _ zero = refl
+read_bytes_mem_length mem addr (suc len) =
+    ap suc (read_bytes_mem_length mem (suc addr) len)
+
+-- Decoding globals yields one value per declared global type.
+pub read_globals_mem_length :
+    (mem : Contents) (base : Nat) (gts : List GlobalType)
+    → List.length (read_globals_mem mem base gts) ≡ List.length gts
+unfolding read_globals_mem
+read_globals_mem_length _ _ [] = refl
+read_globals_mem_length mem base (_ ∷ gts) =
+    ap suc (read_globals_mem_length mem (base + 8) gts)
+
+-- A value decoded at a type has that type: `decode_wasm_val64`
+-- builds the constructor matching the requested `ValType`.
+pub decode_wasm_val64_has_type :
+    (t : ValType) (raw : Bits 64)
+    → val_has_type (decode_wasm_val64 t raw) t ≡ true
+unfolding decode_wasm_val64 val_has_type
+decode_wasm_val64_has_type ValType.i32 _ = refl
+decode_wasm_val64_has_type ValType.i64 _ = refl
+decode_wasm_val64_has_type ValType.f32 _ = refl
+decode_wasm_val64_has_type ValType.f64 _ = refl
+decode_wasm_val64_has_type ValType.v128 _ = refl
+
+-- Hence the decoded globals are pointwise correctly typed against
+-- the declared global types -- the exit store satisfies the same
+-- globals-typing invariant the entry state requires.
+pub read_globals_mem_typed :
+    (mem : Contents) (base : Nat) (gts : List GlobalType)
+    → vals_match_types (read_globals_mem mem base gts)
+        (List.map (λ g. g.val_type) gts) ≡ true
+unfolding read_globals_mem vals_match_types
+read_globals_mem_typed _ _ [] = refl
+read_globals_mem_typed mem base (gt ∷ gts) =
+    grind (decode_wasm_val64_has_type gt.val_type (read_u64_mem mem base),
+           read_globals_mem_typed mem (base + 8) gts)
+
+-- The only trap code decoding to `none` (no trap) is zero, in both
+-- directions: a missing trap forces code zero, and code zero is
+-- exactly the no-trap case the exit decoder branches on.
+pub decode_trap_code_none_zero :
+    (n : Nat)
+    → (decode_trap_code n ≡ none → n ≡ 0)
+      × (n ≡ 0 → decode_trap_code n ≡ none)
+unfolding decode_trap_code
+decode_trap_code_none_zero n =
+    let fwd : decode_trap_code n ≡ none → n ≡ 0 = λ h. grind h in
+    let bwd : n ≡ 0 → decode_trap_code n ≡ none = λ h. grind h in
+    (fwd, bwd)
+
+-- Every nonzero code decodes to some trap -- unknown codes fall
+-- back to `InvalidModule` rather than being silently dropped --
+-- and conversely a decoded trap can only come from a nonzero code,
+-- so the trap branch of the exit decoder is taken exactly on
+-- nonzero codes.
+pub decode_trap_code_nonzero_some :
+    (n : Nat)
+    → ((n == 0) ≡ false → (t : Trap) × (decode_trap_code n ≡ some t))
+      × ((t : Trap) × (decode_trap_code n ≡ some t) → (n == 0) ≡ false)
+unfolding decode_trap_code
+decode_trap_code_nonzero_some n =
+    let fwd : (n == 0) ≡ false
+              → (t : Trap) × (decode_trap_code n ≡ some t) =
+        λ h. grind h in
+    let bwd : (t : Trap) × (decode_trap_code n ≡ some t)
+              → (n == 0) ≡ false =
+        λ hex. grind hex.1 in
+    (fwd, bwd)
+
+-- Exit store, memory length: the decoded linear memory has exactly
+-- the current length recorded in the VM-context block (offset 8
+-- from the context address in `rdi` at entry).
+pub decode_jit_exit_store_mem_length :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (entry final : X86MachineState)
+    → List.length (DecodeJitExit m func_idx sb entry final).store.mem
+      ≡ Bits.toNat (read_u64_mem final.mem
+          (Bits.toNat (get entry.regs.gpr Gpr.rdi) + 8))
+unfolding DecodeJitExit
+decode_jit_exit_store_mem_length _ _ sb _ final =
+    read_bytes_mem_length final.mem sb.mem_base _
+
+-- Exit store, globals: one decoded global per declared global, and
+-- the decoded globals are correctly typed.
+pub decode_jit_exit_store_globals_length :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (entry final : X86MachineState)
+    → List.length (DecodeJitExit m func_idx sb entry final).store.globals
+      ≡ List.length m.globals
+unfolding DecodeJitExit
+decode_jit_exit_store_globals_length m _ _ _ final =
+    read_globals_mem_length final.mem _ m.globals
+
+pub decode_jit_exit_store_globals_typed :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (entry final : X86MachineState)
+    → vals_match_types (DecodeJitExit m func_idx sb entry final).store.globals
+        (List.map (λ g. g.val_type) m.globals) ≡ true
+unfolding DecodeJitExit
+decode_jit_exit_store_globals_typed m _ _ _ final =
+    read_globals_mem_typed final.mem _ m.globals
+
+-- Exit outcome, remaining fuel: it is read back from its VM-context
+-- slot (offset 24), so the outcome's fuel accounting is exactly
+-- what the JIT recorded, and as a `u64` slot value it fits the
+-- entry state's `fuel < 2 ^ 64` invariant if re-entered.
+pub decode_jit_exit_rem_fuel :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (entry final : X86MachineState)
+    → ((DecodeJitExit m func_idx sb entry final).rem_fuel
+       ≡ Bits.toNat (read_u64_mem final.mem
+           (Bits.toNat (get entry.regs.gpr Gpr.rdi) + 24)))
+      × ((DecodeJitExit m func_idx sb entry final).rem_fuel < 2 ^ 64)
+unfolding DecodeJitExit
+decode_jit_exit_rem_fuel m func_idx sb entry final =
+    let heq : (DecodeJitExit m func_idx sb entry final).rem_fuel
+              ≡ Bits.toNat (read_u64_mem final.mem
+                  (Bits.toNat (get entry.regs.gpr Gpr.rdi) + 24)) = refl in
+    let hlt : Bits.toNat (read_u64_mem final.mem
+                  (Bits.toNat (get entry.regs.gpr Gpr.rdi) + 24))
+              < 2 ^ 64 = BitVec.toNat_lt _ in
+    let hbound : (DecodeJitExit m func_idx sb entry final).rem_fuel
+                 < 2 ^ 64 = grind (heq, hlt) in
+    (heq, hbound)
+
+-- Exit store, page cap: likewise read back from its VM-context
+-- slot (offset 72) and bounded by the `u64` slot width, so the
+-- decoded store's `max_pages` is the recorded cap with no overflow
+-- beyond what the slot can hold.
+pub decode_jit_exit_max_pages :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (entry final : X86MachineState)
+    → ((DecodeJitExit m func_idx sb entry final).store.max_pages
+       ≡ Bits.toNat (read_u64_mem final.mem
+           (Bits.toNat (get entry.regs.gpr Gpr.rdi) + 72)))
+      × ((DecodeJitExit m func_idx sb entry final).store.max_pages
+         < 2 ^ 64)
+unfolding DecodeJitExit
+decode_jit_exit_max_pages m func_idx sb entry final =
+    let heq : (DecodeJitExit m func_idx sb entry final).store.max_pages
+              ≡ Bits.toNat (read_u64_mem final.mem
+                  (Bits.toNat (get entry.regs.gpr Gpr.rdi) + 72)) = refl in
+    let hlt : Bits.toNat (read_u64_mem final.mem
+                  (Bits.toNat (get entry.regs.gpr Gpr.rdi) + 72))
+              < 2 ^ 64 = BitVec.toNat_lt _ in
+    let hbound : (DecodeJitExit m func_idx sb entry final).store.max_pages
+                 < 2 ^ 64 = grind (heq, hlt) in
+    (heq, hbound)

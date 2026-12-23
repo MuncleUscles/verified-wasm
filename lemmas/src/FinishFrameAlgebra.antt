@@ -1,0 +1,65 @@
+-- Shared finish_frame algebra for validator sockets: exact empty-result
+-- behaviour on empty and non-empty stacks, agreement with pop_list, and
+-- counting finishable frames in a batch by induction. Anchored on the
+-- frozen VerifiedWasmSpec.Validation finish_frame and pop_list.
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, finish_frame, pop_list, poly_stack
+from X86.Init use
+    Bool, List, Nat, Option, [], addNat, false, none, refl, some, suc,
+    true, zero, if◌then◌else◌, ◌++◌, ◌+◌, ◌≤◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.List use reverse
+
+pub finish_frame_empty_results_cases :
+    (p : Bool) (t : ValType) (rest : List ValType)
+    → (finish_frame [] (record { poly = p; stack = [] }) ≡ true)
+      × (finish_frame [] (record { poly = p; stack = t ∷ rest }) ≡ false)
+unfolding finish_frame pop_list
+finish_frame_empty_results_cases p t rest = (refl, refl)
+
+pub finish_frame_agrees_pop_list_and_poly :
+    (results : List ValType) (st : StackState)
+    → (finish_frame results st
+        ≡ elim (pop_list (reverse results) st) [
+            | none ↦ false
+            | some rem ↦ List.isEmpty rem.stack
+          ])
+      × (finish_frame [] poly_stack ≡ true)
+unfolding finish_frame pop_list poly_stack
+finish_frame_agrees_pop_list_and_poly results st = (refl, refl)
+
+abbrev pub count_finishable :
+    List ValType → List StackState → Nat
+count_finishable results [] = zero
+count_finishable results (st ∷ sts) =
+    (if finish_frame results st then suc zero else zero)
+    + count_finishable results sts
+
+pub count_finishable_le_length :
+    (results : List ValType) (sts : List StackState)
+    → count_finishable results sts ≤ List.length sts
+count_finishable_le_length results [] = omega
+count_finishable_le_length results (st ∷ sts) =
+    grind_qf (count_finishable_le_length results sts)
+
+pub count_finishable_append :
+    (results : List ValType) (xs ys : List StackState)
+    → count_finishable results (xs ++ ys)
+      ≡ count_finishable results xs + count_finishable results ys
+count_finishable_append results [] ys = omega
+count_finishable_append results (st ∷ xs) ys =
+    grind_qf (count_finishable_append results xs ys)
+
+pub count_finishable_cons_le :
+    (results : List ValType) (st : StackState) (sts : List StackState)
+    → count_finishable results (st ∷ sts) ≤ suc (List.length sts)
+count_finishable_cons_le results st sts =
+    let total : count_finishable results (st ∷ sts)
+                ≤ List.length (st ∷ sts) =
+        count_finishable_le_length results (st ∷ sts) in
+    let split : count_finishable results ([ st ] ++ sts)
+                ≡ count_finishable results [ st ]
+                  + count_finishable results sts =
+        count_finishable_append results [ st ] sts in
+    omega (total, split, count_finishable_le_length results sts)

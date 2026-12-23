@@ -1,0 +1,77 @@
+-- Signed LEB128 canonical payload bounds: exact terminal-byte
+-- frontiers for s32 (5 bytes) and s64 (10 bytes) encodings and the
+-- sign-bit dichotomy, for downstream signed-immediate decoder bricks.
+from Prim.Native.Nat use ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from X86.Init use Nat
+from std.Logic use ◌⊎◌
+
+-- 1-byte signed LEB128: payload below 64 is the non-negative range,
+-- payload in [64,128) is the negative range; together exhaustive.
+pub sleb_1byte_dichotomy :
+    (b : Nat) → b < 128 → (b < 64) ⊎ (64 ≤ b × b < 128)
+sleb_1byte_dichotomy b h =
+    let key_fact = h in
+    grind key_fact
+
+-- 5-byte s32: four full payload bytes plus a terminal byte below 8
+-- (sign bit at position 31) keeps the unsigned payload below 2^32.
+pub sleb32_5byte_bound :
+    (p0 p1 p2 p3 p4 : Nat)
+    → p0 < 128 → p1 < 128 → p2 < 128 → p3 < 128 → p4 < 8
+    → p0 + 128 * p1 + 16384 * p2 + 2097152 * p3 + 268435456 * p4
+      < 4294967296
+sleb32_5byte_bound _ _ _ _ _ h0 h1 h2 h3 h4 =
+    omega only (h0,
+           h1,
+           h2,
+           h3,
+           h4)
+
+-- The s32 sign frontier is exact: terminal payload 7 is the largest
+-- non-negative head, 8..15 would already cross into bit 32.
+pub sleb32_terminal_exact :
+    (p4 : Nat) → p4 < 16
+    → (p4 < 8 × 268435456 * p4 < 2147483648)
+      ⊎ (8 ≤ p4 × 2147483648 ≤ 268435456 * p4)
+sleb32_terminal_exact p4 h =
+    let key_fact = h in
+    grind key_fact
+
+-- 10-byte s64: nine full payload bytes plus terminal below 2 keeps
+-- the unsigned payload below 2^64.
+pub sleb64_10byte_bound :
+    (p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 : Nat)
+    → p0 < 128 → p1 < 128 → p2 < 128 → p3 < 128 → p4 < 128
+    → p5 < 128 → p6 < 128 → p7 < 128 → p8 < 128 → p9 < 2
+    → p0 + 128 * p1 + 16384 * p2 + 2097152 * p3 + 268435456 * p4
+      + 34359738368 * p5 + 4398046511104 * p6 + 562949953421312 * p7
+      + 72057594037927936 * p8 + 9223372036854775808 * p9
+      < 18446744073709551616
+sleb64_10byte_bound _ _ _ _ _ _ _ _ _ _ h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 =
+    omega only (h0,
+           h1,
+           h2,
+           h3,
+           h4,
+           h5,
+           h6,
+           h7,
+           h8,
+           h9)
+
+-- Shorter signed encodings are strictly contained in longer ones:
+-- any 2-byte payload fits the s32 range with room to spare.
+pub sleb_2byte_in_s32 :
+    (p0 p1 : Nat) → p0 < 128 → p1 < 128
+    → p0 + 128 * p1 < 2147483648
+sleb_2byte_in_s32 _ _ h0 h1 =
+    omega only (h0,
+           h1)
+
+pub sleb_3byte_in_s32 :
+    (p0 p1 p2 : Nat) → p0 < 128 → p1 < 128 → p2 < 128
+    → p0 + 128 * p1 + 16384 * p2 < 2147483648
+sleb_3byte_in_s32 _ _ _ h0 h1 h2 =
+    omega only (h0,
+           h1,
+           h2)

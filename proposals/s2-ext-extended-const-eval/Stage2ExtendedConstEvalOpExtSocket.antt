@@ -1,0 +1,207 @@
+-- Extended-const constant-expression evaluation: an extended
+-- constant expression over i32 values built from i32.const,
+-- immutable global.get and the three extended operators
+-- i32.add, i32.sub and i32.mul evaluates with ordinary i32
+-- wraparound modulo 2^32 and never traps. Operator codes here:
+-- 0 = add, 1 = sub, 2 = mul; any other operator is not an
+-- extended-const operator and has no evaluation. The exact
+-- equation is anchored in the frozen semantics: each admitted
+-- operator is routed through the frozen `eval_i32_binop` on the
+-- 32-bit patterns of the operands, so the socket operation is
+-- coupled to root `VerifiedWasmSpec` for every opcode and both
+-- operands. Carried extended-const sockets state validation of
+-- the whitelist, global typing and whole-expression stepping;
+-- none states this per-operator evaluated-value judgment.
+from VerifiedWasmSpec.Semantics use Result, eval_i32_binop
+from VerifiedWasmSpec.Syntax use I32BinOp
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Std.BitVec
+from X86.Init use
+    Nat, Option, addBits, mulBits, none, refl, some, subBits,
+    suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌≡◌
+from std.Path use ◌∙◌
+
+pub record Stage2ExtendedConstEvalOpExtSocket : Type 0 where
+  pub eval_op : Nat → Nat → Nat → Option Nat
+  pub exact_eval : (op a b : Nat) →
+    eval_op op a b ≡
+      elim op [
+        | zero ↦
+            elim (eval_i32_binop I32BinOp.add
+                    (Bits.ofNat 32 a) (Bits.ofNat 32 b)) [
+              | Result.ok v ↦ some (Bits.toNat v)
+              | Result.trap err ↦ none
+            ]
+        | suc k0 ↦
+            elim k0 [
+              | zero ↦
+                  elim (eval_i32_binop I32BinOp.sub
+                          (Bits.ofNat 32 a) (Bits.ofNat 32 b)) [
+                    | Result.ok v ↦ some (Bits.toNat v)
+                    | Result.trap err ↦ none
+                  ]
+              | suc k1 ↦
+                  elim k1 [
+                    | zero ↦
+                        elim (eval_i32_binop I32BinOp.mul
+                                (Bits.ofNat 32 a)
+                                (Bits.ofNat 32 b)) [
+                          | Result.ok v ↦ some (Bits.toNat v)
+                          | Result.trap err ↦ none
+                        ]
+                    | suc k2 ↦ none
+                  ]
+            ]
+      ]
+
+-- The witness computes directly on the 32-bit operand patterns
+-- with the wrapping bit operations, instead of routing through
+-- the frozen evaluator.
+abbrev witness_eval : Nat → Nat → Nat → Option Nat
+witness_eval zero a b =
+    some (Bits.toNat (Bits.ofNat 32 a + Bits.ofNat 32 b))
+witness_eval (suc zero) a b =
+    some (Bits.toNat (Bits.ofNat 32 a - Bits.ofNat 32 b))
+witness_eval (suc (suc zero)) a b =
+    some (Bits.toNat (Bits.ofNat 32 a * Bits.ofNat 32 b))
+witness_eval (suc (suc (suc k))) a b = none
+
+witness_eval_correct : (op a b : Nat) →
+    witness_eval op a b ≡
+      elim op [
+        | zero ↦
+            elim (eval_i32_binop I32BinOp.add
+                    (Bits.ofNat 32 a) (Bits.ofNat 32 b)) [
+              | Result.ok v ↦ some (Bits.toNat v)
+              | Result.trap err ↦ none
+            ]
+        | suc k0 ↦
+            elim k0 [
+              | zero ↦
+                  elim (eval_i32_binop I32BinOp.sub
+                          (Bits.ofNat 32 a) (Bits.ofNat 32 b)) [
+                    | Result.ok v ↦ some (Bits.toNat v)
+                    | Result.trap err ↦ none
+                  ]
+              | suc k1 ↦
+                  elim k1 [
+                    | zero ↦
+                        elim (eval_i32_binop I32BinOp.mul
+                                (Bits.ofNat 32 a)
+                                (Bits.ofNat 32 b)) [
+                          | Result.ok v ↦ some (Bits.toNat v)
+                          | Result.trap err ↦ none
+                        ]
+                    | suc k2 ↦ none
+                  ]
+            ]
+      ]
+unfolding eval_i32_binop
+witness_eval_correct zero a b = cc
+witness_eval_correct (suc zero) a b = cc
+witness_eval_correct (suc (suc zero)) a b = refl
+witness_eval_correct (suc (suc (suc k))) a b = cc
+
+pub socket_witness : Stage2ExtendedConstEvalOpExtSocket
+socket_witness = record {
+  eval_op = witness_eval;
+  exact_eval = witness_eval_correct
+}
+
+-- Operator codes past the three extended-const operators have
+-- no evaluation on any operands, for every inhabitant:
+-- division, remainder and the bitwise operators are not
+-- constant-expression operators.
+pub unknown_op_rejected :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    (k a b : Nat)
+    → s.eval_op (suc (suc (suc k))) a b ≡ none
+unknown_op_rejected s k a b =
+    s.exact_eval (suc (suc (suc k))) a b ∙ cc
+
+pub div_not_operator :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    → s.eval_op 3 8 2 ≡ none
+div_not_operator s = s.exact_eval 3 8 2 ∙ cc
+
+-- The three admitted operators always evaluate (never trap):
+-- each is the frozen evaluator's add/sub/mul arm read back as a
+-- natural, for every inhabitant and all operands.
+pub add_evaluates :
+    (s : Stage2ExtendedConstEvalOpExtSocket) (a b : Nat)
+    → s.eval_op 0 a b
+      ≡ some (Bits.toNat (Bits.ofNat 32 a + Bits.ofNat 32 b))
+unfolding eval_i32_binop
+add_evaluates s a b = s.exact_eval 0 a b ∙ cc
+
+pub sub_evaluates :
+    (s : Stage2ExtendedConstEvalOpExtSocket) (a b : Nat)
+    → s.eval_op 1 a b
+      ≡ some (Bits.toNat (Bits.ofNat 32 a - Bits.ofNat 32 b))
+unfolding eval_i32_binop
+sub_evaluates s a b = s.exact_eval 1 a b ∙ cc
+
+pub mul_evaluates :
+    (s : Stage2ExtendedConstEvalOpExtSocket) (a b : Nat)
+    → s.eval_op 2 a b
+      ≡ some (Bits.toNat (Bits.ofNat 32 a * Bits.ofNat 32 b))
+unfolding eval_i32_binop
+mul_evaluates s a b = s.exact_eval 2 a b ∙ cc
+
+-- Concrete evaluations, including wraparound at 2^32, for
+-- every inhabitant.
+pub add_plain :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    → s.eval_op 0 40 2 ≡ some 42
+unfolding BitVec.toNat BitVec.add BitVec.ofNat
+add_plain s = add_evaluates s 40 2 ∙ cc
+
+pub add_wraps :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    → s.eval_op 0 4294967295 1 ≡ some 0
+unfolding BitVec.toNat BitVec.add BitVec.ofNat
+add_wraps s = add_evaluates s 4294967295 1 ∙ cc
+
+pub add_global_offset :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    → s.eval_op 0 65536 16 ≡ some 65552
+unfolding BitVec.toNat BitVec.add BitVec.ofNat
+add_global_offset s = add_evaluates s 65536 16 ∙ cc
+
+pub sub_plain :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    → s.eval_op 1 50 8 ≡ some 42
+unfolding BitVec.toNat BitVec.sub BitVec.ofNat
+sub_plain s = sub_evaluates s 50 8 ∙ cc
+
+pub sub_wraps :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    → s.eval_op 1 0 1 ≡ some 4294967295
+unfolding BitVec.toNat BitVec.sub BitVec.ofNat
+sub_wraps s = sub_evaluates s 0 1 ∙ cc
+
+pub sub_equal :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    → s.eval_op 1 7 7 ≡ some 0
+unfolding BitVec.toNat BitVec.sub BitVec.ofNat
+sub_equal s = sub_evaluates s 7 7 ∙ cc
+
+pub mul_plain :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    → s.eval_op 2 6 7 ≡ some 42
+unfolding BitVec.toNat BitVec.mul BitVec.ofNat
+mul_plain s = mul_evaluates s 6 7 ∙ cc
+
+pub mul_wraps :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    → s.eval_op 2 65536 65536 ≡ some 0
+unfolding BitVec.toNat BitVec.mul BitVec.ofNat
+mul_wraps s = mul_evaluates s 65536 65536 ∙ cc
+
+pub mul_negative_one :
+    (s : Stage2ExtendedConstEvalOpExtSocket)
+    → s.eval_op 2 4294967295 4294967295 ≡ some 1
+unfolding BitVec.toNat BitVec.mul BitVec.ofNat
+mul_negative_one s =
+    mul_evaluates s 4294967295 4294967295 ∙ cc

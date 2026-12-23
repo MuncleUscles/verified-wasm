@@ -1,0 +1,350 @@
+-- Numeric execution invariant for the frozen small-step semantics:
+-- the exact `VerifiedWasmSpec.Semantics.exec_instr` outcome of every
+-- numeric instruction -- `i32/i64.eqz`, the unary, binary and
+-- relational operators, `i32.wrap_i64`, `i64.extend_i32_s/u`, the
+-- float binary operators and the SIMD binary operators -- for every
+-- stack shape, including the precise failure frontier.
+--
+-- Consumer: Stage-2 interpreter dispatch and Stage-3 JIT numeric
+-- lowering proofs. A lowering that emits one machine instruction
+-- per numeric opcode, or a simulation proof stepping one, needs the
+-- whole outcome at once: on a well-shaped stack the result value is
+-- exactly the frozen evaluator applied to the operands (in stack
+-- order: top of stack is the right operand), the store comes back
+-- verbatim, locals/control-frames/call-depth never move, and the
+-- continuation is `rest`. Failure happens exactly on a bad stack
+-- shape (`InvalidModule`), plus -- for the integer binary operators
+-- only -- when the evaluator itself traps (division by zero,
+-- signed-division overflow), in which case that trap reason, and
+-- no other, is reported with the input store.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `TrapStoreInvariant` proves every `Fail` returns the input
+--     store for all opcodes; it does not say which numeric stacks
+--     fail, that a binop failure on a well-shaped stack is exactly
+--     the evaluator's trap, or what value a success pushes.
+--   * `DefaultValAlgebra` fixes default/decode value shapes;
+--     `LocalGlobalCheckAlgebra` is validation-time access typing.
+--     Neither executes a numeric instruction.
+--   * `MemGrowBounds`/`MemLoadStoreAlgebra` concern linear memory;
+--     numeric instructions never touch it, which is part of what
+--     is proved here (the store comes back verbatim).
+-- The evaluator algebra itself (what `eval_i32_binop` computes) is
+-- deliberately not reproved: these theorems are the execution
+-- contract around it, stated relationally in the evaluator.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Result, Store, Trap, WasmVal, eval_f32_binop,
+    eval_f64_binop, eval_i32_binop, eval_i32_relop, eval_i32_unop,
+    eval_i64_binop, eval_i64_relop, eval_i64_unop, eval_simd_binop,
+    exec_instr
+from VerifiedWasmSpec.Syntax use
+    FloatBinOp, I32BinOp, I32RelOp, I32UnOp, I64BinOp, I64RelOp,
+    I64UnOp, Instr, InstrSeq, SimdOp, U32, U64, V128, WasmModule
+use X86.Base.Bits
+from X86.Init use List, [], eqBits, refl, ◌#◌, ◌==◌, ◌∷◌, ◌≡◌
+-- `i32.eqz` replaces the top i32 with the boolean `a == 0` as an
+-- i32, store verbatim, continuation `rest`.
+pub i32_eqz_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (a : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 a ∷ tl
+    → exec_instr m Instr.i32_eqz rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.ofBool 32 (a == 0 # 32)) ∷ tl }) rest
+unfolding exec_instr
+i32_eqz_exact m rest s fr a tl h =
+    let key_fact :
+        exec_instr m Instr.i32_eqz rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.ofBool 32 (a == 0 # 32)) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- `i64.eqz` replaces the top i64 with the boolean `a == 0` as an
+-- i32 (note the result width), store verbatim.
+pub i64_eqz_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (a : U64) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v64 a ∷ tl
+    → exec_instr m Instr.i64_eqz rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.ofBool 32 (a == 0 # 64)) ∷ tl }) rest
+unfolding exec_instr
+i64_eqz_exact m rest s fr a tl h =
+    let key_fact :
+        exec_instr m Instr.i64_eqz rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.ofBool 32 (a == 0 # 64)) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- Every i32 unary operator (clz/ctz/popcnt) pushes exactly
+-- `eval_i32_unop op a` over the stack tail, store verbatim.
+pub i32_unop_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (op : I32UnOp) (s : Store) (fr : Frame) (a : U32)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 a ∷ tl
+    → exec_instr m (Instr.i32_unop op) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (eval_i32_unop op a) ∷ tl }) rest
+unfolding exec_instr
+i32_unop_exact m rest op s fr a tl h =
+    let key_fact :
+        exec_instr m (Instr.i32_unop op) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (eval_i32_unop op a) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- Every i64 unary operator pushes exactly `eval_i64_unop op a`
+-- over the stack tail, store verbatim.
+pub i64_unop_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (op : I64UnOp) (s : Store) (fr : Frame) (a : U64)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v64 a ∷ tl
+    → exec_instr m (Instr.i64_unop op) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (eval_i64_unop op a) ∷ tl }) rest
+unfolding exec_instr
+i64_unop_exact m rest op s fr a tl h =
+    let key_fact :
+        exec_instr m (Instr.i64_unop op) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (eval_i64_unop op a) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- Every i32 relational operator pushes the i32 boolean
+-- `eval_i32_relop op a b` (top of stack `b` is the right
+-- operand), store verbatim; relops never trap.
+pub i32_relop_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (op : I32RelOp) (s : Store) (fr : Frame) (b a : U32)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 b ∷ WasmVal.v32 a ∷ tl
+    → exec_instr m (Instr.i32_relop op) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (eval_i32_relop op a b) ∷ tl }) rest
+unfolding exec_instr
+i32_relop_exact m rest op s fr b a tl h =
+    let key_fact :
+        exec_instr m (Instr.i32_relop op) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (eval_i32_relop op a b) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- Every i64 relational operator pushes the i32 boolean
+-- `eval_i64_relop op a b`, store verbatim; relops never trap.
+pub i64_relop_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (op : I64RelOp) (s : Store) (fr : Frame) (b a : U64)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v64 b ∷ WasmVal.v64 a ∷ tl
+    → exec_instr m (Instr.i64_relop op) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (eval_i64_relop op a b) ∷ tl }) rest
+unfolding exec_instr
+i64_relop_exact m rest op s fr b a tl h =
+    let key_fact :
+        exec_instr m (Instr.i64_relop op) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (eval_i64_relop op a b) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- `i32.wrap_i64` pushes the low 32 bits of the top i64
+-- (`Bits.zext 32 a` at the narrower width), store verbatim.
+pub i32_wrap_i64_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (a : U64) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v64 a ∷ tl
+    → exec_instr m Instr.i32_wrap_i64 rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.zext 32 a) ∷ tl }) rest
+unfolding exec_instr
+i32_wrap_i64_exact m rest s fr a tl h =
+    let key_fact :
+        exec_instr m Instr.i32_wrap_i64 rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.zext 32 a) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- `i64.extend_i32_s` pushes the sign-extension of the top i32
+-- to 64 bits, store verbatim.
+pub i64_extend_i32_s_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (a : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 a ∷ tl
+    → exec_instr m Instr.i64_extend_i32_s rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (Bits.sext 64 a) ∷ tl }) rest
+unfolding exec_instr
+i64_extend_i32_s_exact m rest s fr a tl h =
+    let key_fact :
+        exec_instr m Instr.i64_extend_i32_s rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (Bits.sext 64 a) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- `i64.extend_i32_u` pushes the zero-extension of the top i32
+-- to 64 bits, store verbatim.
+pub i64_extend_i32_u_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (a : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 a ∷ tl
+    → exec_instr m Instr.i64_extend_i32_u rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (Bits.zext 64 a) ∷ tl }) rest
+unfolding exec_instr
+i64_extend_i32_u_exact m rest s fr a tl h =
+    let key_fact :
+        exec_instr m Instr.i64_extend_i32_u rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (Bits.zext 64 a) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- Every f32 binary operator pushes exactly
+-- `eval_f32_binop op a b` (canonical-NaN evaluator, top of
+-- stack is the right operand), store verbatim; floats never
+-- trap in this semantics.
+pub f32_binop_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (op : FloatBinOp) (s : Store) (fr : Frame) (b a : U32)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.vf32 b ∷ WasmVal.vf32 a ∷ tl
+    → exec_instr m (Instr.f32_binop op) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.vf32 (eval_f32_binop op a b) ∷ tl }) rest
+unfolding exec_instr
+f32_binop_exact m rest op s fr b a tl h =
+    let key_fact :
+        exec_instr m (Instr.f32_binop op) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.vf32 (eval_f32_binop op a b) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- Every f64 binary operator pushes exactly
+-- `eval_f64_binop op a b`, store verbatim; floats never trap.
+pub f64_binop_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (op : FloatBinOp) (s : Store) (fr : Frame) (b a : U64)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.vf64 b ∷ WasmVal.vf64 a ∷ tl
+    → exec_instr m (Instr.f64_binop op) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.vf64 (eval_f64_binop op a b) ∷ tl }) rest
+unfolding exec_instr
+f64_binop_exact m rest op s fr b a tl h =
+    let key_fact :
+        exec_instr m (Instr.f64_binop op) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.vf64 (eval_f64_binop op a b) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- Every SIMD binary operator pushes exactly
+-- `eval_simd_binop op a b` as a v128, store verbatim; SIMD
+-- binops never trap in this semantics.
+pub simd_binop_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (op : SimdOp) (s : Store) (fr : Frame) (b a : V128)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.vv128 b ∷ WasmVal.vv128 a ∷ tl
+    → exec_instr m (Instr.simd_binop op) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.vv128 (eval_simd_binop op a b) ∷ tl }) rest
+unfolding exec_instr
+simd_binop_exact m rest op s fr b a tl h =
+    let key_fact :
+        exec_instr m (Instr.simd_binop op) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.vv128 (eval_simd_binop op a b) ∷ tl }) rest =
+        rw h refl in
+    key_fact
+-- An i32 binary operator whose evaluator succeeds pushes exactly
+-- the evaluator's result (top of stack `b` is the right operand),
+-- store verbatim, continuation `rest`.
+pub i32_binop_ok_exact :
+    (m : WasmModule) (rest : InstrSeq) (op : I32BinOp)
+    (s : Store) (fr : Frame) (b a r : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 b ∷ WasmVal.v32 a ∷ tl
+    → eval_i32_binop op a b ≡ Result.ok r
+    → exec_instr m (Instr.i32_binop op) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { stack = WasmVal.v32 r ∷ tl }) rest
+unfolding exec_instr
+i32_binop_ok_exact m rest op s fr b a r tl h heval =
+    let key_fact :
+        exec_instr m (Instr.i32_binop op) rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr { stack = WasmVal.v32 r ∷ tl }) rest =
+        rw (h, heval) refl in
+    key_fact
+-- An i32 binary operator whose evaluator traps fails with exactly
+-- the evaluator's trap reason and the input store: no partial
+-- result is pushed and no other reason can be reported.
+pub i32_binop_trap_exact :
+    (m : WasmModule) (rest : InstrSeq) (op : I32BinOp)
+    (s : Store) (fr : Frame) (b a : U32) (tl : List WasmVal)
+    (t : Trap)
+    → fr.stack ≡ WasmVal.v32 b ∷ WasmVal.v32 a ∷ tl
+    → eval_i32_binop op a b ≡ Result.trap t
+    → exec_instr m (Instr.i32_binop op) rest s fr
+      ≡ InstrOutcome.Fail s t
+unfolding exec_instr
+i32_binop_trap_exact m rest op s fr b a tl t h heval =
+    let key_fact :
+        exec_instr m (Instr.i32_binop op) rest s fr
+        ≡ InstrOutcome.Fail s t =
+        rw (h, heval) refl in
+    key_fact
+-- The i32 binop failure frontier on a well-shaped stack, backwards:
+-- any failure there is exactly the evaluator's trap, with the
+-- input store. With the two theorems above: on a well-shaped
+-- stack the binop fails iff the evaluator traps.
+pub i32_binop_fail_iff_eval_trap :
+    (m : WasmModule) (rest : InstrSeq) (op : I32BinOp)
+    (s s' : Store) (fr : Frame) (b a : U32) (tl : List WasmVal)
+    (e : Trap)
+    → fr.stack ≡ WasmVal.v32 b ∷ WasmVal.v32 a ∷ tl
+    → exec_instr m (Instr.i32_binop op) rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (eval_i32_binop op a b ≡ Result.trap e)
+unfolding exec_instr
+i32_binop_fail_iff_eval_trap m rest op s s' fr b a tl e hstack h =
+    let key_fact : (s' ≡ s) × (eval_i32_binop op a b ≡ Result.trap e) =
+        grind in
+    key_fact
+-- An i64 binary operator whose evaluator succeeds pushes exactly
+-- the evaluator's result (top of stack `b` is the right operand),
+-- store verbatim, continuation `rest`.
+pub i64_binop_ok_exact :
+    (m : WasmModule) (rest : InstrSeq) (op : I64BinOp)
+    (s : Store) (fr : Frame) (b a r : U64) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v64 b ∷ WasmVal.v64 a ∷ tl
+    → eval_i64_binop op a b ≡ Result.ok r
+    → exec_instr m (Instr.i64_binop op) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { stack = WasmVal.v64 r ∷ tl }) rest
+unfolding exec_instr
+i64_binop_ok_exact m rest op s fr b a r tl h heval =
+    let key_fact :
+        exec_instr m (Instr.i64_binop op) rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr { stack = WasmVal.v64 r ∷ tl }) rest =
+        rw (h, heval) refl in
+    key_fact
+-- An i64 binary operator whose evaluator traps fails with exactly
+-- the evaluator's trap reason and the input store: no partial
+-- result is pushed and no other reason can be reported.
+pub i64_binop_trap_exact :
+    (m : WasmModule) (rest : InstrSeq) (op : I64BinOp)
+    (s : Store) (fr : Frame) (b a : U64) (tl : List WasmVal)
+    (t : Trap)
+    → fr.stack ≡ WasmVal.v64 b ∷ WasmVal.v64 a ∷ tl
+    → eval_i64_binop op a b ≡ Result.trap t
+    → exec_instr m (Instr.i64_binop op) rest s fr
+      ≡ InstrOutcome.Fail s t
+unfolding exec_instr
+i64_binop_trap_exact m rest op s fr b a tl t h heval =
+    let key_fact :
+        exec_instr m (Instr.i64_binop op) rest s fr
+        ≡ InstrOutcome.Fail s t =
+        rw (h, heval) refl in
+    key_fact
+-- The i64 binop failure frontier on a well-shaped stack, backwards:
+-- any failure there is exactly the evaluator's trap, with the
+-- input store. With the two theorems above: on a well-shaped
+-- stack the binop fails iff the evaluator traps.
+pub i64_binop_fail_iff_eval_trap :
+    (m : WasmModule) (rest : InstrSeq) (op : I64BinOp)
+    (s s' : Store) (fr : Frame) (b a : U64) (tl : List WasmVal)
+    (e : Trap)
+    → fr.stack ≡ WasmVal.v64 b ∷ WasmVal.v64 a ∷ tl
+    → exec_instr m (Instr.i64_binop op) rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (eval_i64_binop op a b ≡ Result.trap e)
+unfolding exec_instr
+i64_binop_fail_iff_eval_trap m rest op s s' fr b a tl e hstack h =
+    let key_fact : (s' ≡ s) × (eval_i64_binop op a b ≡ Result.trap e) =
+        grind in
+    key_fact
+-- Bad stack shapes fail every numeric family with `InvalidModule`
+-- and the input store: empty stack for the unary shapes (eqz,
+-- unop, wrap, extend), a single value for the binary shapes
+-- (binop, relop, float binop, SIMD binop). Together with the
+-- exact-success theorems above, the frontier is: well-shaped
+-- stack continues (or reports the evaluator's trap for integer
+-- binops), every other shape is `InvalidModule`.

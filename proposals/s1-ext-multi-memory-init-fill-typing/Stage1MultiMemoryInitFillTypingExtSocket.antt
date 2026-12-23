@@ -1,0 +1,166 @@
+-- Multi-memory init/fill typing: memory.init with explicit
+-- memory and data indices is well typed exactly when both
+-- indices resolve and the operand stack supplies
+-- [i32 i32 i32] (destination, segment offset, length)
+-- consumed by the frozen step_sig into no results;
+-- memory.fill with an explicit memory index is well typed
+-- exactly when the memory resolves and the stack supplies
+-- [i32 i32 i32] (destination, value, length). An unknown
+-- memory or data index rejects for every stack, and an
+-- i64 operand rejects because multi-memory keeps i32
+-- addressing. No carried socket states this: multi-memory
+-- typing covers load/store/grow/size contexts, the s2
+-- init/fill socket bounds ranges at runtime, and none
+-- types the indexed bulk instructions against step_sig.
+from X86.Init use
+    Bool, List, Nat, [], false, none, refl, some, true,
+    ◌≡◌, ◌∷◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, pop_list, pop_one, push_list,
+    step_sig
+
+pub mm_bulk_stack_ok : StackState → Bool
+mm_bulk_stack_ok st =
+    elim (step_sig
+        [ ValType.i32, ValType.i32, ValType.i32 ] [] st) [
+      | none ↦ false
+      | some _ ↦ true
+    ]
+
+pub mm_init_typing_of :
+    List Nat → Nat → List Nat → Nat → StackState → Bool
+mm_init_typing_of pages_list idx seg_lens data_idx st =
+    elim (List.get? pages_list idx) [
+      | none ↦ false
+      | some _ ↦ elim (List.get? seg_lens data_idx) [
+          | none ↦ false
+          | some _ ↦ mm_bulk_stack_ok st
+        ]
+    ]
+
+pub mm_fill_typing_of :
+    List Nat → Nat → StackState → Bool
+mm_fill_typing_of pages_list idx st =
+    elim (List.get? pages_list idx) [
+      | none ↦ false
+      | some _ ↦ mm_bulk_stack_ok st
+    ]
+
+pub record Stage1MultiMemoryInitFillTypingExtSocket
+    : Type 0 where
+  pub init_typing :
+    List Nat → Nat → List Nat → Nat → StackState → Bool
+  pub fill_typing : List Nat → Nat → StackState → Bool
+  pub exact_init_typing : (pages_list : List Nat) →
+      (idx : Nat) → (seg_lens : List Nat) →
+      (data_idx : Nat) → (st : StackState) →
+      init_typing pages_list idx seg_lens data_idx st ≡
+        (elim (List.get? pages_list idx) [
+          | none ↦ false
+          | some _ ↦ elim (List.get? seg_lens data_idx) [
+              | none ↦ false
+              | some _ ↦ elim (step_sig
+                  [ ValType.i32, ValType.i32, ValType.i32 ]
+                  [] st) [
+                  | none ↦ false
+                  | some _ ↦ true
+                ]
+            ]
+        ])
+  pub exact_fill_typing : (pages_list : List Nat) →
+      (idx : Nat) → (st : StackState) →
+      fill_typing pages_list idx st ≡
+        (elim (List.get? pages_list idx) [
+          | none ↦ false
+          | some _ ↦ elim (step_sig
+                  [ ValType.i32, ValType.i32, ValType.i32 ]
+                  [] st) [
+                  | none ↦ false
+                  | some _ ↦ true
+                ]
+        ])
+
+pub socket_witness :
+    Stage1MultiMemoryInitFillTypingExtSocket
+unfolding mm_init_typing_of mm_fill_typing_of
+  mm_bulk_stack_ok
+socket_witness = record {
+  init_typing = mm_init_typing_of;
+  fill_typing = mm_fill_typing_of;
+  exact_init_typing =
+    λ pages_list idx seg_lens data_idx st. refl;
+  exact_fill_typing = λ pages_list idx st. refl
+}
+
+-- Unknown indices reject for every stack.
+pub mm_init_unknown_memory_rejected :
+    (seg_lens : List Nat) → (data_idx : Nat) →
+    (st : StackState) →
+    mm_init_typing_of [] 0 seg_lens data_idx st ≡ false
+unfolding mm_init_typing_of
+mm_init_unknown_memory_rejected seg_lens data_idx st = refl
+
+pub mm_init_unknown_data_rejected : (st : StackState) →
+    mm_init_typing_of (1 ∷ []) 0 [] 0 st ≡ false
+unfolding mm_init_typing_of
+mm_init_unknown_data_rejected st = refl
+
+pub mm_fill_unknown_memory_rejected : (st : StackState) →
+    mm_fill_typing_of [] 0 st ≡ false
+unfolding mm_fill_typing_of
+mm_fill_unknown_memory_rejected st = refl
+
+-- Resolved indices with the exact i32 triple accept, for
+-- the second memory as for the first.
+pub mm_init_second_memory_accepted :
+    mm_init_typing_of (1 ∷ 2 ∷ []) 1 (4 ∷ []) 0
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack)
+      ≡ true
+unfolding mm_init_typing_of mm_bulk_stack_ok step_sig
+  pop_list pop_one push_list
+mm_init_second_memory_accepted = refl
+
+pub mm_fill_second_memory_accepted :
+    mm_fill_typing_of (1 ∷ 2 ∷ []) 1
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack)
+      ≡ true
+unfolding mm_fill_typing_of mm_bulk_stack_ok step_sig
+  pop_list pop_one push_list
+mm_fill_second_memory_accepted = refl
+
+-- Extra values below the triple stay on the stack.
+pub mm_init_extra_stack_accepted :
+    mm_init_typing_of (1 ∷ 2 ∷ []) 1 (4 ∷ []) 0
+      (push_list
+        [ ValType.f64, ValType.i32, ValType.i32,
+         ValType.i32 ]
+        empty_stack)
+      ≡ true
+unfolding mm_init_typing_of mm_bulk_stack_ok step_sig
+  pop_list pop_one push_list
+mm_init_extra_stack_accepted = refl
+
+-- A missing operand and an i64 length both reject.
+pub mm_init_missing_operand_rejected :
+    mm_init_typing_of (1 ∷ 2 ∷ []) 1 (4 ∷ []) 0
+      (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ false
+unfolding mm_init_typing_of mm_bulk_stack_ok step_sig
+  pop_list pop_one push_list
+mm_init_missing_operand_rejected = refl
+
+pub mm_fill_i64_length_rejected :
+    mm_fill_typing_of (1 ∷ 2 ∷ []) 1
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i64 ]
+        empty_stack)
+      ≡ false
+unfolding mm_fill_typing_of mm_bulk_stack_ok step_sig
+  pop_list pop_one push_list
+mm_fill_i64_length_rejected = refl

@@ -1,0 +1,62 @@
+-- PushPopRoundtripAlgebra: push/pop roundtrip invariant of the
+-- validator stack. Popping the reverse of a pushed signature returns
+-- exactly the original stack state, by induction over the signature;
+-- a single push/pop pair is the base corollary. Block/loop result
+-- handling consumes the roundtrip to restore caller stacks.
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, pop_list, pop_one, push_list
+use X86.Std.List
+from X86.Init use List, Option, none, refl, some, [], ◌++◌, ◌∷◌, ◌≡◌
+from std.List use reverse, reverse-cons
+
+pop_list_append :
+    (xs ys : List ValType) (st out : StackState)
+    → pop_list xs st ≡ some out
+    → pop_list (xs ++ ys) st
+      ≡ elim (pop_list ys out) [ none ↦ none | some r ↦ some r ]
+unfolding pop_list pop_one
+pop_list_append [] ys st out h = grind_qf
+pop_list_append (x ∷ xs) ys st out h =
+    split (pop_one x st) refl h
+      (λ mid out' rest. pop_list_append xs ys mid out' rest)
+  where
+    split : (r : Option StackState) → pop_one x st ≡ r
+        → (elim r [ none ↦ none | some s ↦ pop_list xs s ]) ≡ some out
+        → ((mid : StackState) (out' : StackState)
+            → pop_list xs mid ≡ some out'
+            → pop_list (xs ++ ys) mid
+              ≡ elim (pop_list ys out')
+                  [ none ↦ none | some r ↦ some r ])
+        → (elim r [ none ↦ none | some s ↦ pop_list (xs ++ ys) s ])
+          ≡ elim (pop_list ys out) [ none ↦ none | some r ↦ some r ]
+    split none _ bad _ = absurd (cc only bad)
+    split (some mid) e rest ih = ih mid out rest
+
+pub pop_push_roundtrip :
+    (ts : List ValType) (st : StackState)
+    → pop_list (reverse ts) (push_list ts st) ≡ some st
+unfolding pop_list pop_one push_list
+pop_push_roundtrip [] st = refl
+pop_push_roundtrip (t ∷ ts) st =
+    let ih : pop_list (reverse ts)
+          (push_list ts (record st { stack = t ∷ st.stack }))
+        ≡ some (record st { stack = t ∷ st.stack }) =
+      pop_push_roundtrip ts (record st { stack = t ∷ st.stack }) in
+    let appended : pop_list (reverse ts ++ [ t ])
+          (push_list (t ∷ ts) st)
+        ≡ elim (pop_list [ t ]
+              (record st { stack = t ∷ st.stack }))
+            [ none ↦ none | some r ↦ some r ] =
+      pop_list_append (reverse ts) [ t ] (push_list (t ∷ ts) st)
+        (record st { stack = t ∷ st.stack }) ih in
+    rw (reverse-cons t ts) grind_qf
+
+pub pop_one_push_one_roundtrip :
+    (t : ValType) (st : StackState)
+    → pop_one t (record st { stack = t ∷ st.stack }) ≡ some st
+unfolding pop_one
+pop_one_push_one_roundtrip t st =
+    let shaped : StackState = record st { stack = t ∷ st.stack } in
+    let top : ValType = t in
+    grind_qf

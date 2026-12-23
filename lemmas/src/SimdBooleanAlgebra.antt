@@ -1,0 +1,529 @@
+-- Shared v128 Boolean algebra for the frozen SIMD semantics:
+-- the `v128_and` / `v128_or` / `v128_xor` arms of
+-- `eval_simd_binop` form the Boolean algebra of 128-bit words --
+-- commutative, associative, idempotent where the operation
+-- allows it, with the all-zero and all-ones vectors as identity
+-- and annihilator, absorption between `and` and `or`,
+-- distributivity of `and` over `or` and `xor` (and of `or`
+-- over `and`), and xor cancellation / self-inversion.
+-- Downstream s4-simd socket, masking and flag-vector lowering
+-- proofs can cite these whole-vector laws instead of
+-- re-expanding the `BitVec` operations bit by bit.  This is
+-- deliberately distinct from the credited SimdLaneAlgebra,
+-- which is about lane projection (`Bits.lane` / `Bits.ofLanes`)
+-- of the arithmetic SIMD operations: nothing here mentions a
+-- lane, and every law is about the full 128-bit result.
+from VerifiedWasmSpec.Syntax use SimdOp, V128
+from VerifiedWasmSpec.Semantics use eval_simd_binop
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use
+    Nat, addNat, modNat, refl, subNat,
+    ◌#◌, ◌%◌, ◌<◌, ◌≤◌, ◌≡◌, ◌^◌, ◌&&&◌, ◌|||◌, ◌^^^◌, ◌-◌
+use X86.Std.BitVec
+from Prim.Native.Nat use bit_and, bit_or, bit_xor
+from native.Bits use
+    bit_and-bit_or_distrib_left, bit_and-bit_or_self,
+    bit_and-bit_xor_distrib_left, bit_and-two-pow-sub-one,
+    bit_and_assoc, bit_and_comm, bit_and-le_left, bit_and_self,
+    bit_and-zero, bit_not_of_lt, bit_or-bit_and_distrib_left,
+    bit_or-bit_and_self, bit_or_assoc, bit_or_comm, bit_or_self,
+    bit_or-lt-two-pow, bit_or-zero, bit_xor-two-pow-sub-one,
+    bit_xor-lt-two-pow, bit_xor_assoc, bit_xor_cancel_left,
+    bit_xor_cancel_right, bit_xor_comm, bit_xor_self, bit_xor-zero,
+    le-bit_or_left, le-bit_or_right, two-pow-pos
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, sym, ◌∙◌
+
+-- Numeric value of a bitwise AND at any width: the natural
+-- `bit_and` reduced at the width (vacuous for in-width words).
+toNat_and_simd :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x &&& y)
+      ≡ bit_and (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+toNat_and_simd x y = refl
+
+toNat_or_simd :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x ||| y)
+      ≡ bit_or (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌|||◌ BitVec.toNat BitVec.ofNat
+toNat_or_simd x y = refl
+
+toNat_xor_simd :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x ^^^ y)
+      ≡ bit_xor (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌^^^◌ BitVec.toNat BitVec.ofNat
+toNat_xor_simd x y = refl
+
+-- The `bit_and` of two in-width values is itself in width, so
+-- the reduction above can be dropped whenever it appears.
+bit_and_in_width_simd :
+    {n : Nat} (x y : Bits n)
+    → bit_and (Bits.toNat x) (Bits.toNat y) < 2 ^ n
+bit_and_in_width_simd {n} x y =
+    let hle : bit_and (Bits.toNat x) (Bits.toNat y)
+        ≤ Bits.toNat x =
+        bit_and-le_left (Bits.toNat x) (Bits.toNat y) in
+    let hx : Bits.toNat x < 2 ^ n = BitVec.toNat_lt x in
+    omega only (hle, hx)
+
+toNat_zero_simd :
+    {n : Nat} → Bits.toNat (0 # n) ≡ 0
+unfolding BitVec.toNat BitVec.ofNat
+toNat_zero_simd = grind
+
+-- The all-ones vector really has every bit set: its numeric
+-- value is one below the width modulus.
+toNat_ones_simd :
+    Bits.toNat ((2 ^ 128 - 1) # 128) ≡ 2 ^ 128 - 1
+unfolding BitVec.toNat BitVec.ofNat
+toNat_ones_simd =
+    let hlt : 2 ^ 128 - 1 < 2 ^ 128 =
+        omega only (two-pow-pos 128) in
+    mod-eq_of_lt hlt
+
+and_simd_comm :
+    {n : Nat} (x y : Bits n) → x &&& y ≡ y &&& x
+and_simd_comm {n} x y =
+    BitVec.ext _ _ (rw (toNat_and_simd x y, toNat_and_simd y x,
+        bit_and_comm (Bits.toNat x) (Bits.toNat y)) refl)
+
+or_simd_comm :
+    {n : Nat} (x y : Bits n) → x ||| y ≡ y ||| x
+or_simd_comm {n} x y =
+    BitVec.ext _ _ (rw (toNat_or_simd x y, toNat_or_simd y x,
+        bit_or_comm (Bits.toNat x) (Bits.toNat y)) refl)
+
+xor_simd_comm :
+    {n : Nat} (x y : Bits n) → x ^^^ y ≡ y ^^^ x
+xor_simd_comm {n} x y =
+    BitVec.ext _ _ (rw (toNat_xor_simd x y, toNat_xor_simd y x,
+        bit_xor_comm (Bits.toNat x) (Bits.toNat y)) refl)
+
+and_simd_assoc :
+    {n : Nat} (x y z : Bits n)
+    → (x &&& y) &&& z ≡ x &&& (y &&& z)
+and_simd_assoc {n} x y z =
+    BitVec.ext _ _ (rw (toNat_and_simd (x &&& y) z,
+        toNat_and_simd x y, toNat_and_simd x (y &&& z),
+        toNat_and_simd y z,
+        mod-eq_of_lt (bit_and_in_width_simd x y),
+        mod-eq_of_lt (bit_and_in_width_simd y z),
+        bit_and_assoc (Bits.toNat x) (Bits.toNat y)
+          (Bits.toNat z))
+      refl)
+
+or_simd_assoc :
+    {n : Nat} (x y z : Bits n)
+    → (x ||| y) ||| z ≡ x ||| (y ||| z)
+or_simd_assoc {n} x y z =
+    let hxy : bit_or (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_or-lt-two-pow n _ _ (BitVec.toNat_lt x)
+          (BitVec.toNat_lt y) in
+    let hyz : bit_or (Bits.toNat y) (Bits.toNat z) < 2 ^ n =
+        bit_or-lt-two-pow n _ _ (BitVec.toNat_lt y)
+          (BitVec.toNat_lt z) in
+    BitVec.ext _ _ (rw (toNat_or_simd (x ||| y) z,
+        toNat_or_simd x y, toNat_or_simd x (y ||| z),
+        toNat_or_simd y z, mod-eq_of_lt hxy, mod-eq_of_lt hyz,
+        bit_or_assoc (Bits.toNat x) (Bits.toNat y)
+          (Bits.toNat z))
+      refl)
+
+xor_simd_assoc :
+    {n : Nat} (x y z : Bits n)
+    → (x ^^^ y) ^^^ z ≡ x ^^^ (y ^^^ z)
+xor_simd_assoc {n} x y z =
+    let hxy : bit_xor (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_xor-lt-two-pow n _ _ (BitVec.toNat_lt x)
+          (BitVec.toNat_lt y) in
+    let hyz : bit_xor (Bits.toNat y) (Bits.toNat z) < 2 ^ n =
+        bit_xor-lt-two-pow n _ _ (BitVec.toNat_lt y)
+          (BitVec.toNat_lt z) in
+    BitVec.ext _ _ (rw (toNat_xor_simd (x ^^^ y) z,
+        toNat_xor_simd x y, toNat_xor_simd x (y ^^^ z),
+        toNat_xor_simd y z, mod-eq_of_lt hxy, mod-eq_of_lt hyz,
+        bit_xor_assoc (Bits.toNat x) (Bits.toNat y)
+          (Bits.toNat z))
+      refl)
+
+and_simd_self :
+    {n : Nat} (x : Bits n) → x &&& x ≡ x
+and_simd_self {n} x =
+    BitVec.ext _ _ (rw (toNat_and_simd x x,
+        bit_and_self (Bits.toNat x),
+        mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+or_simd_self :
+    {n : Nat} (x : Bits n) → x ||| x ≡ x
+or_simd_self {n} x =
+    BitVec.ext _ _ (rw (toNat_or_simd x x,
+        bit_or_self (Bits.toNat x),
+        mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+xor_simd_self :
+    {n : Nat} (x : Bits n) → x ^^^ x ≡ 0 # n
+unfolding BitVec.toNat BitVec.ofNat
+xor_simd_self {n} x =
+    BitVec.ext _ _ (rw (toNat_xor_simd x x,
+        bit_xor_self (Bits.toNat x)) refl)
+
+and_simd_zero :
+    {n : Nat} (x : Bits n) → x &&& 0 # n ≡ 0 # n
+unfolding BitVec.toNat BitVec.ofNat
+and_simd_zero {n} x =
+    BitVec.ext _ _ (rw (toNat_and_simd x (0 # n),
+        toNat_zero_simd, bit_and-zero (Bits.toNat x)) grind)
+
+or_simd_zero :
+    {n : Nat} (x : Bits n) → x ||| 0 # n ≡ x
+unfolding BitVec.toNat BitVec.ofNat
+or_simd_zero {n} x =
+    BitVec.ext _ _ (rw (toNat_or_simd x (0 # n),
+        toNat_zero_simd, bit_or-zero (Bits.toNat x),
+        mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+xor_simd_zero :
+    {n : Nat} (x : Bits n) → x ^^^ 0 # n ≡ x
+unfolding BitVec.toNat BitVec.ofNat
+xor_simd_zero {n} x =
+    BitVec.ext _ _ (rw (toNat_xor_simd x (0 # n),
+        toNat_zero_simd, bit_xor-zero (Bits.toNat x),
+        mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+-- Masking with the all-ones vector is the identity: every bit
+-- of the operand survives.
+and_simd_ones :
+    (x : V128) → x &&& (2 ^ 128 - 1) # 128 ≡ x
+and_simd_ones x =
+    BitVec.ext _ _ (grind (toNat_and_simd x ((2 ^ 128 - 1) # 128),
+        toNat_ones_simd,
+        bit_and-two-pow-sub-one 128 (Bits.toNat x),
+        mod-eq_of_lt (BitVec.toNat_lt x)))
+
+-- OR-ing with the all-ones vector annihilates the operand:
+-- the result is all ones whatever the input was.
+or_simd_ones :
+    (x : V128) → x ||| (2 ^ 128 - 1) # 128
+      ≡ (2 ^ 128 - 1) # 128
+unfolding BitVec.toNat BitVec.ofNat
+or_simd_ones x =
+    let hge : 2 ^ 128 - 1
+        ≤ bit_or (Bits.toNat x) (2 ^ 128 - 1) =
+        le-bit_or_right (Bits.toNat x) (2 ^ 128 - 1) in
+    let hlt : bit_or (Bits.toNat x) (2 ^ 128 - 1) < 2 ^ 128 =
+        bit_or-lt-two-pow 128 _ _ (BitVec.toNat_lt x)
+          (omega only (two-pow-pos 128)) in
+    let heq : bit_or (Bits.toNat x) (2 ^ 128 - 1)
+        ≡ 2 ^ 128 - 1 =
+        omega only (hge, hlt) in
+    let hones : 2 ^ 128 - 1 < 2 ^ 128 =
+        omega only (two-pow-pos 128) in
+    BitVec.ext _ _ (grind (toNat_or_simd x ((2 ^ 128 - 1) # 128),
+        toNat_ones_simd, heq, mod-eq_of_lt hones))
+
+-- XOR with the all-ones vector is bitwise complement: the
+-- numeric value is reflected in the width modulus.
+toNat_xor_simd_ones :
+    (x : V128)
+    → Bits.toNat (x ^^^ (2 ^ 128 - 1) # 128)
+      ≡ 2 ^ 128 - 1 - Bits.toNat x
+toNat_xor_simd_ones x =
+    grind (toNat_xor_simd x ((2 ^ 128 - 1) # 128),
+        toNat_ones_simd,
+        bit_xor-two-pow-sub-one 128 (Bits.toNat x),
+        bit_not_of_lt 128 (Bits.toNat x) (BitVec.toNat_lt x),
+        mod-eq_of_lt (BitVec.toNat_lt x), BitVec.toNat_lt x,
+        two-pow-pos 128)
+
+-- Absorption: masking with a vector that already contains the
+-- original bits, or OR-ing in a submask, changes nothing.
+and_or_simd_absorb :
+    {n : Nat} (x y : Bits n) → x &&& (x ||| y) ≡ x
+and_or_simd_absorb {n} x y =
+    let hxy : bit_or (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_or-lt-two-pow n _ _ (BitVec.toNat_lt x)
+          (BitVec.toNat_lt y) in
+    BitVec.ext _ _ (rw (toNat_and_simd x (x ||| y),
+        toNat_or_simd x y, mod-eq_of_lt hxy,
+        bit_and-bit_or_self (Bits.toNat x) (Bits.toNat y),
+        mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+or_and_simd_absorb :
+    {n : Nat} (x y : Bits n) → x ||| (x &&& y) ≡ x
+or_and_simd_absorb {n} x y =
+    BitVec.ext _ _ (rw (toNat_or_simd x (x &&& y),
+        toNat_and_simd x y,
+        mod-eq_of_lt (bit_and_in_width_simd x y),
+        bit_or-bit_and_self (Bits.toNat x) (Bits.toNat y),
+        mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+-- AND distributes over OR, so a mask can be pushed through a
+-- union of flag vectors.
+and_or_simd_distrib :
+    {n : Nat} (x y z : Bits n)
+    → x &&& (y ||| z) ≡ (x &&& y) ||| (x &&& z)
+and_or_simd_distrib {n} x y z =
+    let hyz : bit_or (Bits.toNat y) (Bits.toNat z) < 2 ^ n =
+        bit_or-lt-two-pow n _ _ (BitVec.toNat_lt y)
+          (BitVec.toNat_lt z) in
+    let hxy : bit_and (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_and_in_width_simd x y in
+    let hxz : bit_and (Bits.toNat x) (Bits.toNat z) < 2 ^ n =
+        bit_and_in_width_simd x z in
+    BitVec.ext _ _ (rw (toNat_and_simd x (y ||| z),
+        toNat_or_simd y z, mod-eq_of_lt hyz,
+        bit_and-bit_or_distrib_left (Bits.toNat x)
+          (Bits.toNat y) (Bits.toNat z),
+        toNat_or_simd (x &&& y) (x &&& z),
+        toNat_and_simd x y, toNat_and_simd x z,
+        mod-eq_of_lt hxy, mod-eq_of_lt hxz)
+      refl)
+
+-- OR distributes over AND, the dual lattice law.
+or_and_simd_distrib :
+    {n : Nat} (x y z : Bits n)
+    → x ||| (y &&& z) ≡ (x ||| y) &&& (x ||| z)
+or_and_simd_distrib {n} x y z =
+    let hyz : bit_and (Bits.toNat y) (Bits.toNat z) < 2 ^ n =
+        bit_and_in_width_simd y z in
+    let hxy : bit_or (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_or-lt-two-pow n _ _ (BitVec.toNat_lt x)
+          (BitVec.toNat_lt y) in
+    let hxz : bit_or (Bits.toNat x) (Bits.toNat z) < 2 ^ n =
+        bit_or-lt-two-pow n _ _ (BitVec.toNat_lt x)
+          (BitVec.toNat_lt z) in
+    BitVec.ext _ _ (rw (toNat_or_simd x (y &&& z),
+        toNat_and_simd y z, mod-eq_of_lt hyz,
+        bit_or-bit_and_distrib_left (Bits.toNat x)
+          (Bits.toNat y) (Bits.toNat z),
+        toNat_and_simd (x ||| y) (x ||| z),
+        toNat_or_simd x y, toNat_or_simd x z,
+        mod-eq_of_lt hxy, mod-eq_of_lt hxz)
+      refl)
+
+-- AND distributes over XOR, so a mask can be pushed through a
+-- symmetric difference of flag vectors.
+and_xor_simd_distrib :
+    {n : Nat} (x y z : Bits n)
+    → x &&& (y ^^^ z) ≡ (x &&& y) ^^^ (x &&& z)
+and_xor_simd_distrib {n} x y z =
+    let hyz : bit_xor (Bits.toNat y) (Bits.toNat z) < 2 ^ n =
+        bit_xor-lt-two-pow n _ _ (BitVec.toNat_lt y)
+          (BitVec.toNat_lt z) in
+    let hxy : bit_and (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_and_in_width_simd x y in
+    let hxz : bit_and (Bits.toNat x) (Bits.toNat z) < 2 ^ n =
+        bit_and_in_width_simd x z in
+    BitVec.ext _ _ (rw (toNat_and_simd x (y ^^^ z),
+        toNat_xor_simd y z, mod-eq_of_lt hyz,
+        bit_and-bit_xor_distrib_left (Bits.toNat x)
+          (Bits.toNat y) (Bits.toNat z),
+        toNat_xor_simd (x &&& y) (x &&& z),
+        toNat_and_simd x y, toNat_and_simd x z,
+        mod-eq_of_lt hxy, mod-eq_of_lt hxz)
+      refl)
+
+-- XOR is its own inverse on either side: xoring the same mask
+-- twice restores the original vector.
+xor_simd_cancel_left :
+    {n : Nat} (x y : Bits n) → x ^^^ (x ^^^ y) ≡ y
+xor_simd_cancel_left {n} x y =
+    let hxy : bit_xor (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_xor-lt-two-pow n _ _ (BitVec.toNat_lt x)
+          (BitVec.toNat_lt y) in
+    BitVec.ext _ _ (rw (toNat_xor_simd x (x ^^^ y),
+        toNat_xor_simd x y, mod-eq_of_lt hxy,
+        bit_xor_cancel_left (Bits.toNat x) (Bits.toNat y),
+        mod-eq_of_lt (BitVec.toNat_lt y))
+      refl)
+
+xor_simd_cancel_right :
+    {n : Nat} (x y : Bits n) → (x ^^^ y) ^^^ y ≡ x
+xor_simd_cancel_right {n} x y =
+    let hxy : bit_xor (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_xor-lt-two-pow n _ _ (BitVec.toNat_lt x)
+          (BitVec.toNat_lt y) in
+    BitVec.ext _ _ (rw (toNat_xor_simd (x ^^^ y) y,
+        toNat_xor_simd x y, mod-eq_of_lt hxy,
+        bit_xor_cancel_right (Bits.toNat x) (Bits.toNat y),
+        mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+-- Commutativity of all three v128 Boolean operations: mask
+-- order is immaterial through the evaluator.
+pub v128_boolean_comm :
+    (a b : V128)
+    → (eval_simd_binop SimdOp.v128_and a b
+       ≡ eval_simd_binop SimdOp.v128_and b a)
+      × (eval_simd_binop SimdOp.v128_or a b
+         ≡ eval_simd_binop SimdOp.v128_or b a)
+      × (eval_simd_binop SimdOp.v128_xor a b
+         ≡ eval_simd_binop SimdOp.v128_xor b a)
+unfolding eval_simd_binop
+v128_boolean_comm a b =
+    (and_simd_comm a b, or_simd_comm a b, xor_simd_comm a b)
+
+-- Associativity of all three v128 Boolean operations:
+-- grouping of a chain of masks is immaterial.
+pub v128_boolean_assoc :
+    (a b c : V128)
+    → (eval_simd_binop SimdOp.v128_and
+         (eval_simd_binop SimdOp.v128_and a b) c
+       ≡ eval_simd_binop SimdOp.v128_and a
+           (eval_simd_binop SimdOp.v128_and b c))
+      × (eval_simd_binop SimdOp.v128_or
+           (eval_simd_binop SimdOp.v128_or a b) c
+         ≡ eval_simd_binop SimdOp.v128_or a
+             (eval_simd_binop SimdOp.v128_or b c))
+      × (eval_simd_binop SimdOp.v128_xor
+           (eval_simd_binop SimdOp.v128_xor a b) c
+         ≡ eval_simd_binop SimdOp.v128_xor a
+             (eval_simd_binop SimdOp.v128_xor b c))
+unfolding eval_simd_binop
+v128_boolean_assoc a b c =
+    (and_simd_assoc a b c, or_simd_assoc a b c,
+     xor_simd_assoc a b c)
+
+-- Idempotence and self-annihilation: AND/OR with itself is
+-- the identity, XOR with itself is the zero vector, and the
+-- double-XOR of a vector with itself restores it.
+pub v128_boolean_idempotent :
+    (a : V128)
+    → (eval_simd_binop SimdOp.v128_and a a ≡ a)
+      × (eval_simd_binop SimdOp.v128_or a a ≡ a)
+      × (eval_simd_binop SimdOp.v128_xor a a ≡ 0 # 128)
+      × (eval_simd_binop SimdOp.v128_xor
+           (eval_simd_binop SimdOp.v128_xor a a) a ≡ a)
+unfolding eval_simd_binop
+v128_boolean_idempotent a =
+    (and_simd_self a, or_simd_self a, xor_simd_self a,
+     rw (xor_simd_self a) (xor_simd_comm (0 # 128) a
+       ∙ xor_simd_zero a))
+
+-- Identity and annihilator laws for the all-zero and all-ones
+-- vectors, including XOR-with-ones as bitwise complement.
+pub v128_boolean_identity_annihilator :
+    (a : V128)
+    → (eval_simd_binop SimdOp.v128_and a (0 # 128) ≡ 0 # 128)
+      × (eval_simd_binop SimdOp.v128_or a (0 # 128) ≡ a)
+      × (eval_simd_binop SimdOp.v128_xor a (0 # 128) ≡ a)
+      × (eval_simd_binop SimdOp.v128_and a
+           ((2 ^ 128 - 1) # 128) ≡ a)
+      × (eval_simd_binop SimdOp.v128_or a
+           ((2 ^ 128 - 1) # 128) ≡ (2 ^ 128 - 1) # 128)
+      × (Bits.toNat
+           (eval_simd_binop SimdOp.v128_xor a
+             ((2 ^ 128 - 1) # 128))
+         ≡ 2 ^ 128 - 1 - Bits.toNat a)
+unfolding eval_simd_binop
+v128_boolean_identity_annihilator a =
+    (and_simd_zero a, or_simd_zero a, xor_simd_zero a,
+     and_simd_ones a, or_simd_ones a, toNat_xor_simd_ones a)
+
+-- Absorption between AND and OR through the evaluator: the
+-- lattice laws masking proofs rewrite with.
+pub v128_boolean_absorption :
+    (a b : V128)
+    → (eval_simd_binop SimdOp.v128_and a
+         (eval_simd_binop SimdOp.v128_or a b) ≡ a)
+      × (eval_simd_binop SimdOp.v128_or a
+           (eval_simd_binop SimdOp.v128_and a b) ≡ a)
+      × (eval_simd_binop SimdOp.v128_and b
+           (eval_simd_binop SimdOp.v128_or b a) ≡ b)
+      × (eval_simd_binop SimdOp.v128_or b
+           (eval_simd_binop SimdOp.v128_and b a) ≡ b)
+unfolding eval_simd_binop
+v128_boolean_absorption a b =
+    (and_or_simd_absorb a b, or_and_simd_absorb a b,
+     and_or_simd_absorb b a, or_and_simd_absorb b a)
+
+-- Distributivity: AND over OR, OR over AND, and AND over XOR,
+-- all through the evaluator.
+pub v128_boolean_distributivity :
+    (a b c : V128)
+    → (eval_simd_binop SimdOp.v128_and a
+         (eval_simd_binop SimdOp.v128_or b c)
+       ≡ eval_simd_binop SimdOp.v128_or
+           (eval_simd_binop SimdOp.v128_and a b)
+           (eval_simd_binop SimdOp.v128_and a c))
+      × (eval_simd_binop SimdOp.v128_or a
+           (eval_simd_binop SimdOp.v128_and b c)
+         ≡ eval_simd_binop SimdOp.v128_and
+             (eval_simd_binop SimdOp.v128_or a b)
+             (eval_simd_binop SimdOp.v128_or a c))
+      × (eval_simd_binop SimdOp.v128_and a
+           (eval_simd_binop SimdOp.v128_xor b c)
+         ≡ eval_simd_binop SimdOp.v128_xor
+             (eval_simd_binop SimdOp.v128_and a b)
+             (eval_simd_binop SimdOp.v128_and a c))
+unfolding eval_simd_binop
+v128_boolean_distributivity a b c =
+    (and_or_simd_distrib a b c, or_and_simd_distrib a b c,
+     and_xor_simd_distrib a b c)
+
+-- XOR cancellation and self-inversion: applying the same xor
+-- mask twice, on either side, is the identity, and an xor
+-- result is zero exactly when the operands agree.
+pub v128_xor_cancellation :
+    (a b : V128)
+    → (eval_simd_binop SimdOp.v128_xor a
+         (eval_simd_binop SimdOp.v128_xor a b) ≡ b)
+      × (eval_simd_binop SimdOp.v128_xor
+           (eval_simd_binop SimdOp.v128_xor a b) b ≡ a)
+      × (eval_simd_binop SimdOp.v128_xor a b ≡ 0 # 128
+         → a ≡ b)
+      × (a ≡ b
+         → eval_simd_binop SimdOp.v128_xor a b ≡ 0 # 128)
+unfolding eval_simd_binop
+v128_xor_cancellation a b =
+    (xor_simd_cancel_left a b, xor_simd_cancel_right a b,
+     λ h. sym (xor_simd_cancel_right a b)
+       ∙ ap (λ v. v ^^^ b) h ∙ xor_simd_comm (0 # 128) b
+       ∙ xor_simd_zero b,
+     λ h. rw h (xor_simd_self b))
+
+-- Exact numeric characterisation and mask bounds: the `toNat`
+-- of each result is the natural-number Boolean operation of
+-- the operand values, masking never increases the value, and
+-- OR-ing never decreases it.
+pub v128_boolean_toNat_bounds :
+    (a b : V128)
+    → (Bits.toNat (eval_simd_binop SimdOp.v128_and a b)
+       ≡ bit_and (Bits.toNat a) (Bits.toNat b) % 2 ^ 128)
+      × (Bits.toNat (eval_simd_binop SimdOp.v128_or a b)
+         ≡ bit_or (Bits.toNat a) (Bits.toNat b) % 2 ^ 128)
+      × (Bits.toNat (eval_simd_binop SimdOp.v128_xor a b)
+         ≡ bit_xor (Bits.toNat a) (Bits.toNat b) % 2 ^ 128)
+      × (Bits.toNat (eval_simd_binop SimdOp.v128_and a b)
+         ≤ Bits.toNat a)
+      × (Bits.toNat (eval_simd_binop SimdOp.v128_and a b)
+         ≤ Bits.toNat b)
+      × (Bits.toNat a
+         ≤ Bits.toNat (eval_simd_binop SimdOp.v128_or a b))
+unfolding eval_simd_binop
+v128_boolean_toNat_bounds a b =
+    let hand : Bits.toNat (a &&& b)
+        ≡ bit_and (Bits.toNat a) (Bits.toNat b) =
+        toNat_and_simd a b
+        ∙ mod-eq_of_lt (bit_and_in_width_simd a b) in
+    let hor : Bits.toNat (a ||| b)
+        ≡ bit_or (Bits.toNat a) (Bits.toNat b) =
+        toNat_or_simd a b
+        ∙ mod-eq_of_lt (bit_or-lt-two-pow 128 _ _
+            (BitVec.toNat_lt a) (BitVec.toNat_lt b)) in
+    (toNat_and_simd a b, toNat_or_simd a b, toNat_xor_simd a b,
+     rw hand (bit_and-le_left (Bits.toNat a) (Bits.toNat b)),
+     rw hand (grind (bit_and-le_left (Bits.toNat b)
+       (Bits.toNat a), bit_and_comm (Bits.toNat a)
+       (Bits.toNat b))),
+     rw hor (le-bit_or_left (Bits.toNat a) (Bits.toNat b)))

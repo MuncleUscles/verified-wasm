@@ -1,0 +1,253 @@
+-- Disjointness invariants of a valid SFI sandbox: what the three
+-- pairwise region separations in `ValidSandbox` buy at the level of
+-- individual addresses and of the `sandbox_permission` lookup.
+--
+-- Consumer: any brick that must reason about one concrete address
+-- against the sandbox layout -- the flat-translation / fetch bricks
+-- (an executable address is exactly a code-region address, never a
+-- data address), the load/store containment bricks (a writable
+-- address is exactly a guest-memory or scratch address, never a
+-- code address), and W^X arguments that need the region of an
+-- address, not just the abstract permission.  The classification
+-- laws are two-way (iff) so either direction can be applied without
+-- unfolding `sandbox_permission` at the use site, and the final
+-- trichotomy packages the three cases for case analysis on an
+-- arbitrary address.
+--
+-- Distinction from the nearest neighbours: `SandboxPerm` proves
+-- W^X for an abstract `MemPerm` value (`mem_perm_no_wx`) and never
+-- looks at regions or addresses; here the permission is the actual
+-- `sandbox_permission sb addr` lookup and the content is which
+-- region the address lies in.  `SfiBounds` and `JitSfiCompose`
+-- prove containment of whole accesses (addr + width inside a
+-- region); this module is about single addresses and permission
+-- classification, including the negative facts (code is not
+-- writable, data is not executable) that containment alone does
+-- not state.  `SysVCallStack` projects one separation onto frame
+-- subintervals; here all three separations are turned into
+-- address-level exclusions and the full permission trichotomy.
+-- Note which laws need `ValidSandbox`: the code branch is checked
+-- first in `sandbox_permission`, so "executable iff in code" and
+-- "unmapped iff in no region" hold for any layout, while "writable
+-- iff in memory or scratch" genuinely needs disjointness -- with
+-- overlapping regions a memory address inside the code region
+-- would be executable instead of writable.
+from VerifiedWasmSpec.X86JitSpec use
+    MemPerm, SandboxRegions, ValidSandbox, can_exec_perm, can_write_perm,
+    sandbox_permission
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Init use
+    Nat, addNat, false, inl, inr, refl, true,
+    ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from X86.Proofs.Basics use by_cases
+from std.Logic use ◌↔◌
+
+-- No address is both in the code region and in guest memory: the
+-- code/memory separation in `ValidSandbox`, whichever orientation
+-- it takes, excludes a common address.  This is the address-level
+-- fact behind "guest data is never executed".
+pub sandbox_code_mem_exclusive :
+    (sb : SandboxRegions) (valid : ValidSandbox sb) (addr : Nat)
+    → (sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len)
+    → (sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap)
+    → ⊥
+sandbox_code_mem_exclusive sb valid addr hc hm =
+    elim valid.code_mem_disjoint [
+      inl h ↦ omega only (h, hc.0, hc.1, hm.0, hm.1)
+    | inr h ↦ omega only (h, hc.0, hc.1, hm.0, hm.1)
+    ]
+
+-- No address is both in the code region and in the scratch arena:
+-- locals, operand-stack slots and spills can never alias code.
+pub sandbox_code_scratch_exclusive :
+    (sb : SandboxRegions) (valid : ValidSandbox sb) (addr : Nat)
+    → (sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len)
+    → (sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap)
+    → ⊥
+sandbox_code_scratch_exclusive sb valid addr hc hs =
+    elim valid.code_scratch_disjoint [
+      inl h ↦ omega only (h, hc.0, hc.1, hs.0, hs.1)
+    | inr h ↦ omega only (h, hc.0, hc.1, hs.0, hs.1)
+    ]
+
+-- No address is both in guest memory and in the scratch arena: the
+-- two writable regions are still disjoint from each other, so a
+-- contained access has a unique home region.
+pub sandbox_mem_scratch_exclusive :
+    (sb : SandboxRegions) (valid : ValidSandbox sb) (addr : Nat)
+    → (sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap)
+    → (sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap)
+    → ⊥
+sandbox_mem_scratch_exclusive sb valid addr hm hs =
+    elim valid.mem_scratch_disjoint [
+      inl h ↦ omega only (h, hm.0, hm.1, hs.0, hs.1)
+    | inr h ↦ omega only (h, hm.0, hm.1, hs.0, hs.1)
+    ]
+
+-- Executable permission is exactly code-region membership.  No
+-- validity hypothesis is needed: the code test comes first in
+-- `sandbox_permission`, so this holds for every layout, and in
+-- particular no address outside the code region is executable.
+pub sandbox_perm_read_exec_iff :
+    (sb : SandboxRegions) (addr : Nat)
+    → sandbox_permission sb addr ≡ MemPerm.read_exec
+      ↔ (sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len)
+unfolding sandbox_permission
+sandbox_perm_read_exec_iff sb addr =
+    by_cases ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + sb.code_len))
+      (λ hc. rw hc (grind hc))
+      (λ hc. rw hc (by_cases ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+        (λ hm. rw hm (grind (hc, hm)))
+        (λ hm. rw hm (by_cases ((sb.scratch_base ≤ᵇ addr) && (addr <ᵇ sb.scratch_base + sb.scratch_cap))
+          (λ hs. rw hs (grind (hc, hm, hs)))
+          (λ hs. rw hs (grind (hc, hm, hs)))))))
+
+-- Writable permission is exactly membership in one of the two data
+-- regions.  Validity is essential in the reverse direction: it is
+-- the code/data disjointness that stops a memory or scratch
+-- address from being captured by the earlier code test.
+pub sandbox_perm_read_write_iff :
+    (sb : SandboxRegions) (valid : ValidSandbox sb) (addr : Nat)
+    → sandbox_permission sb addr ≡ MemPerm.read_write
+      ↔ ((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+        ⊎ ((sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap))
+unfolding sandbox_permission
+sandbox_perm_read_write_iff sb valid addr =
+    by_cases ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + sb.code_len))
+      (λ hc. rw hc (grind (hc, sandbox_code_mem_exclusive sb valid addr,
+                             sandbox_code_scratch_exclusive sb valid addr)))
+      (λ hc. rw hc (by_cases ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+        (λ hm. rw hm (grind hm))
+        (λ hm. rw hm (by_cases ((sb.scratch_base ≤ᵇ addr) && (addr <ᵇ sb.scratch_base + sb.scratch_cap))
+          (λ hs. rw hs (grind hs))
+          (λ hs. rw hs (grind (hm, hs)))))))
+
+-- Unmapped permission is exactly membership in no region at all:
+-- the fall-through case of the lookup, again for every layout.
+pub sandbox_perm_unmapped_iff :
+    (sb : SandboxRegions) (addr : Nat)
+    → sandbox_permission sb addr ≡ MemPerm.unmapped
+      ↔ ((sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len) → ⊥)
+        × ((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap) → ⊥)
+        × ((sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap) → ⊥)
+unfolding sandbox_permission
+sandbox_perm_unmapped_iff sb addr =
+    by_cases ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + sb.code_len))
+      (λ hc. rw hc (grind hc))
+      (λ hc. rw hc (by_cases ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+        (λ hm. rw hm (grind (hc, hm)))
+        (λ hm. rw hm (by_cases ((sb.scratch_base ≤ᵇ addr) && (addr <ᵇ sb.scratch_base + sb.scratch_cap))
+          (λ hs. rw hs (grind (hc, hm, hs)))
+          (λ hs. rw hs (grind (hc, hm, hs)))))))
+
+-- The executable bit of the looked-up permission is set exactly on
+-- code addresses: the boolean face of `sandbox_perm_read_exec_iff`
+-- for consumers that case on `can_exec_perm` directly.
+pub sandbox_can_exec_iff :
+    (sb : SandboxRegions) (addr : Nat)
+    → can_exec_perm (sandbox_permission sb addr) ≡ true
+      ↔ (sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len)
+unfolding sandbox_permission can_exec_perm
+sandbox_can_exec_iff sb addr =
+    by_cases ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + sb.code_len))
+      (λ hc. rw hc (grind hc))
+      (λ hc. rw hc (by_cases ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+        (λ hm. rw hm (grind (hc, hm)))
+        (λ hm. rw hm (by_cases ((sb.scratch_base ≤ᵇ addr) && (addr <ᵇ sb.scratch_base + sb.scratch_cap))
+          (λ hs. rw hs (grind (hc, hm, hs)))
+          (λ hs. rw hs (grind (hc, hm, hs)))))))
+
+-- The writable bit of the looked-up permission is set exactly on
+-- data addresses (guest memory or scratch), under validity: the
+-- boolean face of `sandbox_perm_read_write_iff`.
+pub sandbox_can_write_iff :
+    (sb : SandboxRegions) (valid : ValidSandbox sb) (addr : Nat)
+    → can_write_perm (sandbox_permission sb addr) ≡ true
+      ↔ ((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+        ⊎ ((sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap))
+unfolding sandbox_permission can_write_perm
+sandbox_can_write_iff sb valid addr =
+    by_cases ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + sb.code_len))
+      (λ hc. rw hc (grind (hc, sandbox_code_mem_exclusive sb valid addr,
+                             sandbox_code_scratch_exclusive sb valid addr)))
+      (λ hc. rw hc (by_cases ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+        (λ hm. rw hm (grind hm))
+        (λ hm. rw hm (by_cases ((sb.scratch_base ≤ᵇ addr) && (addr <ᵇ sb.scratch_base + sb.scratch_cap))
+          (λ hs. rw hs (grind hs))
+          (λ hs. rw hs (grind (hm, hs)))))))
+
+-- A code address is executable and not writable: the permission is
+-- pinned to `read_exec`, so a store to a code address can be
+-- rejected from region membership alone.
+pub sandbox_code_not_write :
+    (sb : SandboxRegions) (addr : Nat)
+    → (sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len)
+    → (sandbox_permission sb addr ≡ MemPerm.read_exec)
+      × (can_write_perm (sandbox_permission sb addr) ≡ false)
+unfolding can_write_perm
+sandbox_code_not_write sb addr hc =
+    let hp = (sandbox_perm_read_exec_iff sb addr).1 hc in
+    (hp, rw hp refl)
+
+-- A data address (guest memory or scratch) in a valid sandbox is
+-- writable and not executable: the permission is pinned to
+-- `read_write`, so a fetch from a data address can be rejected
+-- from region membership alone.  Disjointness is what keeps the
+-- code test from capturing the address first.
+pub sandbox_data_not_exec :
+    (sb : SandboxRegions) (valid : ValidSandbox sb) (addr : Nat)
+    → ((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+      ⊎ ((sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap))
+    → (sandbox_permission sb addr ≡ MemPerm.read_write)
+      × (can_exec_perm (sandbox_permission sb addr) ≡ false)
+unfolding can_exec_perm
+sandbox_data_not_exec sb valid addr hd =
+    let hp = (sandbox_perm_read_write_iff sb valid addr).1 hd in
+    (hp, rw hp refl)
+
+-- Full classification of an address in a valid sandbox: exactly
+-- one of executable-code, writable-data, or unmapped-nowhere
+-- holds, with the region membership (or non-membership) that
+-- justifies it.  This is the case-analysis principle the three
+-- iff laws assemble into; disjointness makes the cases exclusive
+-- as well as exhaustive.
+pub sandbox_perm_classify :
+    (sb : SandboxRegions) (valid : ValidSandbox sb) (addr : Nat)
+    → ((sandbox_permission sb addr ≡ MemPerm.read_exec)
+        × (sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len))
+      ⊎ ((sandbox_permission sb addr ≡ MemPerm.read_write)
+        × (((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+           ⊎ ((sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap))))
+      ⊎ ((sandbox_permission sb addr ≡ MemPerm.unmapped)
+        × ((sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len) → ⊥)
+        × ((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap) → ⊥)
+        × ((sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap) → ⊥))
+unfolding sandbox_permission
+sandbox_perm_classify sb valid addr =
+    by_cases ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + sb.code_len))
+      (λ hc. let hcode : (sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len) = grind hc in rw hc (inl (refl, hcode.0, hcode.1)))
+      (λ hc. rw hc (by_cases ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+        (λ hm. rw hm (inr (inl (refl, inl (grind hm)))))
+        (λ hm. rw hm (by_cases ((sb.scratch_base ≤ᵇ addr) && (addr <ᵇ sb.scratch_base + sb.scratch_cap))
+          (λ hs. rw hs (inr (inl (refl, inr (grind hs)))))
+          (λ hs. rw hs (inr (inr (refl, (λ h. grind (hc, h)),
+                                         (λ h. grind (hm, h)),
+                                         (λ h. grind (hs, h))))))))))
+
+-- A live guest-memory address -- below `mem_len`, not merely below
+-- the reserved capacity `mem_cap` -- is writable and not
+-- executable.  This bridges the validator's live-size bound
+-- (`mem_bounded`) to the permission lookup, which is stated
+-- against the capacity.
+pub sandbox_live_mem_read_write :
+    (sb : SandboxRegions) (valid : ValidSandbox sb) (addr : Nat)
+    → sb.mem_base ≤ addr → addr < sb.mem_base + sb.mem_len
+    → (sandbox_permission sb addr ≡ MemPerm.read_write)
+      × (can_write_perm (sandbox_permission sb addr) ≡ true)
+      × (can_exec_perm (sandbox_permission sb addr) ≡ false)
+unfolding can_write_perm can_exec_perm
+sandbox_live_mem_read_write sb valid addr hbase hlive =
+    let hcap : addr < sb.mem_base + sb.mem_cap =
+        omega only (valid.mem_bounded, hlive) in
+    let hd = sandbox_data_not_exec sb valid addr (inl (hbase, hcap)) in
+    (hd.0, rw hd.0 refl, hd.1)

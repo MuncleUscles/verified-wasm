@@ -1,0 +1,256 @@
+-- CodeFetchReadInvariant: exact fiber for the frozen read_code_loc
+-- instruction-fetch reader and read_bytes_mem linear-memory reader
+-- in X86JitSpec.
+-- Consumer: Stage-3 fetch/decode bricks (ProgStep.ask_fetch,
+-- ProgWp fetch arm, fetch_decode_at_rip, JitEntryState's
+-- linear_mem_holds_store) need to know fetch succeeds exactly
+-- byte-by-byte inside the loaded code interval, preserves length
+-- and order over appends, and that read_bytes_mem reads exactly
+-- len consecutive cells; these laws state that without unfolding
+-- the readers at every fetch site.
+-- Distinction from nearest credited modules: Leb128Bits/Uleb*
+-- decode Wasm binary integers, MemByteCompose/MemValueCodec move
+-- Wasm linear-memory bytes, SandboxPerm reasons about regions;
+-- none characterizes read_code_loc success/failure, its append
+-- composition, or read_bytes_mem length/step laws.
+from VerifiedWasmSpec.X86JitSpec use
+    SandboxRegions, fetch_decode_at_rip, read_bytes_mem, read_code_loc
+from X86.Base.Address use Contents, Loc
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Base.Table use get
+from X86.Config.Config use CpuModel
+from X86.Init use
+    List, Nat, [], addNat, false, none, some, subNat, suc, true,
+    zero, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌&&◌
+from X86.State.Regs use Regs
+use X86.Std.List
+
+-- Fetching no bytes always succeeds, even with no code loaded:
+-- the empty location never touches the interval test.
+pub read_code_empty_loc :
+    (sb : SandboxRegions) (bytes : List Byte)
+    → read_code_loc sb bytes [] ≡ some []
+unfolding read_code_loc
+read_code_empty_loc sb bytes =
+    let step : read_code_loc sb bytes [] ≡ some [] = grind in
+    step
+
+-- Head-first exact step: an in-interval head address whose byte
+-- and tail fetch both succeed fetches head byte before tail.
+pub read_code_cons_some :
+    (sb : SandboxRegions) (bytes : List Byte) (a : Nat) (loc : Loc)
+    (b : Byte) (tail : List Byte)
+    → ((sb.code_base ≤ᵇ a) && (a <ᵇ sb.code_base + List.length bytes))
+      ≡ true
+    → List.get? bytes (a - sb.code_base) ≡ some b
+    → read_code_loc sb bytes loc ≡ some tail
+    → read_code_loc sb bytes (a ∷ loc) ≡ some (b ∷ tail)
+unfolding read_code_loc
+read_code_cons_some sb bytes a loc b tail hrange hget htail =
+    let gate : ((sb.code_base ≤ᵇ a)
+        && (a <ᵇ sb.code_base + List.length bytes)) ≡ true = hrange in
+    let step : read_code_loc sb bytes (a ∷ loc) ≡ some (b ∷ tail) =
+        grind (gate, hget, htail) in
+    step
+
+-- A head address outside the loaded code interval fails the
+-- whole fetch immediately, whatever the tail holds.
+pub read_code_cons_outside :
+    (sb : SandboxRegions) (bytes : List Byte) (a : Nat) (loc : Loc)
+    → ((sb.code_base ≤ᵇ a) && (a <ᵇ sb.code_base + List.length bytes))
+      ≡ false
+    → read_code_loc sb bytes (a ∷ loc) ≡ none
+unfolding read_code_loc
+read_code_cons_outside sb bytes a loc hrange =
+    let gate : ((sb.code_base ≤ᵇ a)
+        && (a <ᵇ sb.code_base + List.length bytes)) ≡ false = hrange in
+    let step : read_code_loc sb bytes (a ∷ loc) ≡ none = grind gate in
+    step
+
+-- If the head byte lookup itself misses, fetch fails even inside
+-- the nominal interval (interval and backing bytes must agree).
+pub read_code_cons_get_none :
+    (sb : SandboxRegions) (bytes : List Byte) (a : Nat) (loc : Loc)
+    → ((sb.code_base ≤ᵇ a) && (a <ᵇ sb.code_base + List.length bytes))
+      ≡ true
+    → List.get? bytes (a - sb.code_base) ≡ none
+    → read_code_loc sb bytes (a ∷ loc) ≡ none
+unfolding read_code_loc
+read_code_cons_get_none sb bytes a loc hrange hget =
+    let gate : ((sb.code_base ≤ᵇ a)
+        && (a <ᵇ sb.code_base + List.length bytes)) ≡ true = hrange in
+    let step : read_code_loc sb bytes (a ∷ loc) ≡ none =
+        grind (gate, hget) in
+    step
+
+-- Failure anywhere in the tail fails the whole fetch: there is
+-- no partial-fetch result a decoder could mistakenly consume.
+pub read_code_cons_tail_none :
+    (sb : SandboxRegions) (bytes : List Byte) (a : Nat) (loc : Loc)
+    (b : Byte)
+    → ((sb.code_base ≤ᵇ a) && (a <ᵇ sb.code_base + List.length bytes))
+      ≡ true
+    → List.get? bytes (a - sb.code_base) ≡ some b
+    → read_code_loc sb bytes loc ≡ none
+    → read_code_loc sb bytes (a ∷ loc) ≡ none
+unfolding read_code_loc
+read_code_cons_tail_none sb bytes a loc b hrange hget htail =
+    let gate : ((sb.code_base ≤ᵇ a)
+        && (a <ᵇ sb.code_base + List.length bytes)) ≡ true = hrange in
+    let step : read_code_loc sb bytes (a ∷ loc) ≡ none =
+        grind (gate, hget, htail) in
+    step
+
+-- Successful fetch preserves length exactly: one fetched byte
+-- per requested address, so decoder step lengths stay honest.
+pub read_code_length :
+    (sb : SandboxRegions) (bytes : List Byte) (loc : Loc)
+    (fetched : List Byte)
+    → read_code_loc sb bytes loc ≡ some fetched
+    → List.length fetched ≡ List.length loc
+unfolding read_code_loc
+read_code_length sb bytes [] fetched h =
+    let step : List.length fetched ≡ 0 = grind h in
+    step
+read_code_length sb bytes (a ∷ loc) fetched h =
+    let ih : (tail : List Byte)
+        → read_code_loc sb bytes loc ≡ some tail
+        → List.length tail ≡ List.length loc =
+        λ tail htail. read_code_length sb bytes loc tail htail in
+    let step : List.length fetched ≡ List.length (a ∷ loc) =
+        grind (h, ih) in
+    step
+
+-- Fetch composes over location append: fetching a concatenated
+-- location is the concatenation of the two fetches, matching how
+-- multi-byte instruction fetch splits across Prog requests.
+pub read_code_append_some :
+    (sb : SandboxRegions) (bytes : List Byte) (loc1 loc2 : Loc)
+    (fetched1 fetched2 : List Byte)
+    → read_code_loc sb bytes loc1 ≡ some fetched1
+    → read_code_loc sb bytes loc2 ≡ some fetched2
+    → read_code_loc sb bytes (loc1 ++ loc2) ≡ some (fetched1 ++ fetched2)
+unfolding read_code_loc
+read_code_append_some sb bytes [] loc2 fetched1 fetched2 h1 h2 =
+    let step : read_code_loc sb bytes ([] ++ loc2)
+        ≡ some (fetched1 ++ fetched2) = grind (h1, h2) in
+    step
+read_code_append_some sb bytes (a ∷ loc1) loc2 fetched1 fetched2 h1 h2 =
+    let ih : (tail1 : List Byte)
+        → read_code_loc sb bytes loc1 ≡ some tail1
+        → read_code_loc sb bytes (loc1 ++ loc2)
+          ≡ some (tail1 ++ fetched2) =
+        λ tail1 htail. read_code_append_some sb bytes loc1 loc2
+          tail1 fetched2 htail h2 in
+    let step : read_code_loc sb bytes ((a ∷ loc1) ++ loc2)
+        ≡ some (fetched1 ++ fetched2) = grind (h1, ih) in
+    step
+
+-- Fetch depends only on code_base and the backing bytes: mem,
+-- scratch and code_len fields of the region record are
+-- irrelevant, so region-layout updates cannot change decoding.
+pub read_code_mem_fields_irrel :
+    (sb : SandboxRegions) (bytes : List Byte) (loc : Loc)
+    (mem_base mem_len mem_cap : Nat)
+    → read_code_loc
+        (record sb { mem_base = mem_base; mem_len = mem_len;
+                     mem_cap = mem_cap }) bytes loc
+      ≡ read_code_loc sb bytes loc
+unfolding read_code_loc
+read_code_mem_fields_irrel sb bytes [] mem_base mem_len mem_cap =
+    let step : read_code_loc
+        (record sb { mem_base = mem_base; mem_len = mem_len;
+                     mem_cap = mem_cap }) bytes []
+        ≡ read_code_loc sb bytes [] = grind in
+    step
+read_code_mem_fields_irrel sb bytes (a ∷ loc) mem_base mem_len mem_cap =
+    let ih : read_code_loc
+        (record sb { mem_base = mem_base; mem_len = mem_len;
+                     mem_cap = mem_cap }) bytes loc
+        ≡ read_code_loc sb bytes loc =
+        read_code_mem_fields_irrel sb bytes loc mem_base mem_len mem_cap in
+    let step : read_code_loc
+        (record sb { mem_base = mem_base; mem_len = mem_len;
+                     mem_cap = mem_cap }) bytes (a ∷ loc)
+        ≡ read_code_loc sb bytes (a ∷ loc) = grind ih in
+    step
+
+-- Decode-at-rip refuses outright when rip lies outside the
+-- loaded code interval, before any decoder runs.
+pub fetch_decode_outside_code_none :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (r : Regs)
+    → ((sb.code_base ≤ᵇ Bits.toNat r.rip)
+        && (Bits.toNat r.rip <ᵇ sb.code_base + List.length bytes)) ≡ false
+    → fetch_decode_at_rip cpu sb bytes r ≡ none
+unfolding fetch_decode_at_rip
+fetch_decode_outside_code_none cpu sb bytes r hrange =
+    let gate : ((sb.code_base ≤ᵇ Bits.toNat r.rip)
+        && (Bits.toNat r.rip <ᵇ sb.code_base + List.length bytes))
+        ≡ false = hrange in
+    let step : fetch_decode_at_rip cpu sb bytes r ≡ none = grind gate in
+    step
+
+-- Reading zero linear-memory bytes yields the empty list at any
+-- address, so empty transfers never fault or invent data.
+pub read_bytes_mem_zero :
+    (mem : Contents) (addr : Nat)
+    → read_bytes_mem mem addr zero ≡ []
+unfolding read_bytes_mem
+read_bytes_mem_zero mem addr =
+    let step : read_bytes_mem mem addr zero ≡ [] = grind in
+    step
+
+-- One-step reader law: the head byte is the cell at addr and the
+-- rest reads the consecutive window starting at addr + 1.
+pub read_bytes_mem_suc :
+    (mem : Contents) (addr len : Nat)
+    → read_bytes_mem mem addr (suc len)
+      ≡ get mem addr ∷ read_bytes_mem mem (suc addr) len
+unfolding read_bytes_mem
+read_bytes_mem_suc mem addr len =
+    let step : read_bytes_mem mem addr (suc len)
+        ≡ get mem addr ∷ read_bytes_mem mem (suc addr) len = grind in
+    step
+
+-- The reader returns exactly len bytes: the window length in
+-- JitEntryState.linear_mem_holds_store is preserved verbatim.
+pub read_bytes_mem_length :
+    (mem : Contents) (addr len : Nat)
+    → List.length (read_bytes_mem mem addr len) ≡ len
+unfolding read_bytes_mem
+read_bytes_mem_length mem addr zero =
+    let step : List.length (read_bytes_mem mem addr zero) ≡ zero =
+        grind in
+    step
+read_bytes_mem_length mem addr (suc len) =
+    let ih : List.length (read_bytes_mem mem (suc addr) len) ≡ len =
+        read_bytes_mem_length mem (suc addr) len in
+    let step : List.length (read_bytes_mem mem addr (suc len)) ≡ suc len =
+        grind ih in
+    step
+
+-- Reader append law: reading len1 + len2 bytes splits into the
+-- first window followed by the window right after it, the form
+-- entry/exit state comparisons over memory slices consume.
+pub read_bytes_mem_append :
+    (mem : Contents) (addr len1 len2 : Nat)
+    → read_bytes_mem mem addr (len1 + len2)
+      ≡ read_bytes_mem mem addr len1
+        ++ read_bytes_mem mem (addr + len1) len2
+unfolding read_bytes_mem
+read_bytes_mem_append mem addr zero len2 =
+    let step : read_bytes_mem mem addr (zero + len2)
+        ≡ read_bytes_mem mem addr zero
+          ++ read_bytes_mem mem (addr + zero) len2 = grind in
+    step
+read_bytes_mem_append mem addr (suc len1) len2 =
+    let ih : read_bytes_mem mem (suc addr) (len1 + len2)
+        ≡ read_bytes_mem mem (suc addr) len1
+          ++ read_bytes_mem mem (suc addr + len1) len2 =
+        read_bytes_mem_append mem (suc addr) len1 len2 in
+    let step : read_bytes_mem mem addr (suc len1 + len2)
+        ≡ read_bytes_mem mem addr (suc len1)
+          ++ read_bytes_mem mem (addr + suc len1) len2 = grind ih in
+    step

@@ -1,0 +1,55 @@
+-- Shared export-index algebra over the frozen validation rules:
+-- exact characterization of export_valid per descriptor kind and
+-- append monotonicity of export validity under section growth.
+-- Stage-1 validator bricks import these instead of re-deriving
+-- descriptor case splits per socket (20% royalty attribution).
+from VerifiedWasmSpec.Syntax use ExportDesc, FuncBody, WasmModule
+from VerifiedWasmSpec.Validation use export_valid
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Init use List, Nat, addNat, refl, true, [], ◌++◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+use X86.Std.List
+
+-- Each descriptor kind checks exactly its own section length.
+pub export_valid_exact :
+    (m : WasmModule) (idx : Nat)
+    → (export_valid m (record { name = []; desc = ExportDesc.func idx })
+        ≡ (idx <ᵇ List.length m.funcs))
+      × (export_valid m (record { name = []; desc = ExportDesc.table idx })
+          ≡ (idx <ᵇ List.length m.tables))
+      × (export_valid m (record { name = []; desc = ExportDesc.mem idx })
+          ≡ (idx <ᵇ List.length m.mems))
+      × (export_valid m (record { name = []; desc = ExportDesc.global idx })
+          ≡ (idx <ᵇ List.length m.globals))
+unfolding export_valid
+export_valid_exact m idx = (refl, refl, refl, refl)
+
+-- Length of an appended section dominates each side, by induction.
+length_append_ge_left :
+    (xs ys : List Nat) → List.length xs ≤ List.length (xs ++ ys)
+length_append_ge_left [] ys = omega only
+length_append_ge_left (x ∷ xs) ys =
+    grind (length_append_ge_left xs ys)
+
+-- A valid function export stays valid when the function section
+-- grows by append: indices never move under section extension.
+pub export_valid_func_append :
+    (m : WasmModule) (idx : Nat) (extra : List FuncBody)
+    → export_valid m (record { name = []; desc = ExportDesc.func idx }) ≡ true
+    → idx < List.length m.funcs + List.length extra
+unfolding export_valid
+export_valid_func_append m idx extra h =
+    grind (h, export_valid_exact m idx)
+
+-- The first index of a nonempty section always exports validly,
+-- for every descriptor kind.
+pub export_valid_zero_of_nonempty :
+    (m : WasmModule)
+    → (0 < List.length m.funcs
+        → export_valid m (record { name = []; desc = ExportDesc.func 0 }) ≡ true)
+      × (0 < List.length m.mems
+          → export_valid m (record { name = []; desc = ExportDesc.mem 0 }) ≡ true)
+      × (0 < List.length m.globals
+          → export_valid m (record { name = []; desc = ExportDesc.global 0 }) ≡ true)
+unfolding export_valid
+export_valid_zero_of_nonempty m =
+    (λ h. grind (h, export_valid_exact m 0), λ h. grind (h, export_valid_exact m 0), λ h. grind (h, export_valid_exact m 0))

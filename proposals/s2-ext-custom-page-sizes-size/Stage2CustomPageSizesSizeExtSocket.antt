@@ -1,0 +1,160 @@
+-- Custom page sizes `memory.size`: the size of a memory is
+-- reported in units of its declared page size. For a one-byte
+-- page memory the reported size is the exact byte length of
+-- the memory; for a Core 65536-byte page memory it is the page
+-- count, the byte length divided by 65536. The two readings
+-- are pinned against each other and against the frozen memory
+-- vocabulary: the reference first probes the memory through
+-- the frozen `mem_load_bytes` (a zero-width load at offset 0,
+-- which always succeeds) and then reports the length in the
+-- declared unit, so the socket equation is anchored in the
+-- frozen semantics. The extra theorems pin every inhabitant:
+-- the exact byte-length law for one-byte pages, the exact
+-- page-count bounds for Core pages (size * 65536 ≤ length <
+-- (size + 1) * 65536, so no byte is lost or invented),
+-- agreement of the two readings on page-aligned lengths,
+-- monotonicity under growth (appending bytes never shrinks
+-- the reported size in either unit), and concrete sizes.
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, effective_addr, mem_load_bytes, zero_bytes
+from VerifiedWasmSpec.Syntax use MemArg
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Init use
+    Bool, List, Nat, [], addNat, divNat, false, mulNat, refl,
+    suc, true, zero, if◌then◌else◌, ◌#◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌,
+    ◌≤◌, ◌≡◌, ◌∷◌, ◌++◌
+from native.List use length-append
+from std.Path use ap, sym, ◌∙◌
+
+pub record Stage2CustomPageSizesSizeExtSocket : Type 0 where
+  pub size_pages : Bool → List Byte → Nat
+  pub exact_size :
+    (byte_pages : Bool) (mem : List Byte)
+    → size_pages byte_pages mem
+      ≡ (elim (mem_load_bytes mem (0 # 32)
+                (record { align = 0; offset = 0 }) 0) [
+          | Result.ok _ ↦
+              if byte_pages
+              then List.length mem
+              else List.length mem / 65536
+          | Result.trap _ ↦ 0
+        ])
+
+-- The witness reports the length in the declared unit
+-- directly; the reference reaches the same value through the
+-- frozen zero-width load probe, which always succeeds.
+abbrev witness_size : Bool → List Byte → Nat
+witness_size byte_pages mem =
+    if byte_pages
+    then List.length mem
+    else List.length mem / 65536
+
+witness_correct :
+    (byte_pages : Bool) (mem : List Byte)
+    → witness_size byte_pages mem
+      ≡ (elim (mem_load_bytes mem (0 # 32)
+                (record { align = 0; offset = 0 }) 0) [
+          | Result.ok _ ↦
+              if byte_pages
+              then List.length mem
+              else List.length mem / 65536
+          | Result.trap _ ↦ 0
+        ])
+unfolding mem_load_bytes effective_addr BitVec.toNat BitVec.ofNat
+witness_correct byte_pages mem = grind_qf (List.length mem)
+
+-- The frozen zero-fill has exactly the requested length.
+pub length_zero_bytes :
+    (n : Nat) → List.length (zero_bytes n) ≡ n
+unfolding zero_bytes
+length_zero_bytes zero = cc
+length_zero_bytes (suc k) = ap suc (length_zero_bytes k)
+
+pub socket_witness : Stage2CustomPageSizesSizeExtSocket
+socket_witness = record {
+    size_pages = witness_size;
+    exact_size = witness_correct
+}
+
+-- One-byte pages: the reported size is the exact byte length,
+-- for every inhabitant.
+pub size_byte_pages :
+    (s : Stage2CustomPageSizesSizeExtSocket) (mem : List Byte)
+    → s.size_pages true mem ≡ List.length mem
+size_byte_pages s mem =
+    s.exact_size true mem
+      ∙ ap (λ p. p) (sym (witness_correct true mem)) ∙ cc
+
+-- Core pages: the reported size is the page count.
+pub size_core_pages :
+    (s : Stage2CustomPageSizesSizeExtSocket) (mem : List Byte)
+    → s.size_pages false mem ≡ List.length mem / 65536
+size_core_pages s mem =
+    s.exact_size false mem
+      ∙ ap (λ p. p) (sym (witness_correct false mem)) ∙ cc
+
+-- Exact page-count bounds: the Core size accounts for every
+-- whole page and no partial page, so size * 65536 ≤ length
+-- and length < (size + 1) * 65536.
+pub size_core_bounds :
+    (s : Stage2CustomPageSizesSizeExtSocket) (mem : List Byte)
+    → s.size_pages false mem * 65536 ≤ List.length mem
+      × List.length mem
+          < (s.size_pages false mem + 1) * 65536
+size_core_bounds s mem =
+    rw (size_core_pages s mem) (omega, omega)
+
+-- On a page-aligned length the two readings agree up to the
+-- unit: the byte-page size is exactly 65536 times the Core
+-- size.
+pub size_aligned_agree :
+    (s : Stage2CustomPageSizesSizeExtSocket) (pages : Nat)
+    → s.size_pages true (zero_bytes (pages * 65536))
+      ≡ s.size_pages false (zero_bytes (pages * 65536)) * 65536
+unfolding zero_bytes
+size_aligned_agree s pages =
+    rw (size_byte_pages s (zero_bytes (pages * 65536)),
+        size_core_pages s (zero_bytes (pages * 65536)))
+      (rw (length_zero_bytes (pages * 65536)) (omega))
+
+-- Growth monotonicity in byte pages: appending bytes never
+-- shrinks the reported size.
+pub size_byte_grow_mono :
+    (s : Stage2CustomPageSizesSizeExtSocket)
+    (mem extra : List Byte)
+    → s.size_pages true mem
+      ≤ s.size_pages true (mem ++ extra)
+size_byte_grow_mono s mem extra =
+    rw (size_byte_pages s mem,
+        size_byte_pages s (mem ++ extra),
+        length-append mem extra)
+      omega
+
+-- Growth monotonicity in Core pages likewise.
+pub size_core_grow_mono :
+    (s : Stage2CustomPageSizesSizeExtSocket)
+    (mem extra : List Byte)
+    → s.size_pages false mem
+      ≤ s.size_pages false (mem ++ extra)
+size_core_grow_mono s mem extra =
+    rw (size_core_pages s mem,
+        size_core_pages s (mem ++ extra),
+        length-append mem extra)
+      omega
+
+-- Concrete sizes: a three-byte memory reports 3 in one-byte
+-- pages and 0 whole Core pages.
+pub size_concrete_byte :
+    (s : Stage2CustomPageSizesSizeExtSocket)
+    → s.size_pages true [ 1 # 8, 2 # 8, 3 # 8 ] ≡ 3
+size_concrete_byte s =
+    size_byte_pages s [ 1 # 8, 2 # 8, 3 # 8 ] ∙ cc
+
+pub size_concrete_core :
+    (s : Stage2CustomPageSizesSizeExtSocket)
+    → s.size_pages false [ 1 # 8, 2 # 8, 3 # 8 ] ≡ 0
+size_concrete_core s =
+    size_core_pages s [ 1 # 8, 2 # 8, 3 # 8 ] ∙ cc

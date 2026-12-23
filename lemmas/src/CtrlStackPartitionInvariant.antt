@@ -1,0 +1,393 @@
+-- Ctrl-stack value partition invariant for the frozen small-step semantics.
+--
+-- Consumer: Stage-3 stack-slot allocation and branch lowering. They must
+-- know WHICH values sit in the current operand segment and which sit in
+-- each control frame's saved segment, in order, at every entry and exit:
+-- heights alone cannot prove a restored value is the value that was
+-- saved, and a retained count alone cannot prove the retained prefix and
+-- restored saved segment are disjoint pieces of the pre-branch stack.
+-- This module fixes the value-level canonical form
+--   total_stack_vals fr = fr.stack ++ saved_stack_vals fr.ctrls
+-- (current segment, then saved segments innermost-first) and proves the
+-- exact partition identities around it: block/loop entry splits kept
+-- prefix from saved remainder with total unchanged; `if` entry pops
+-- exactly the condition off the total; call entry moves exactly the
+-- reversed argument window out of the total; `snil` exit and
+-- branch/return unwind splice the retained prefix back over the saved
+-- segment, readable by take/drop at the arity when it fits and at the
+-- stack length past the short-stack frontier; entry then immediate exit
+-- at equal arity is the identity on the partitioned stack. All
+-- identities are list equalities (value level), each split carrying its
+-- frontier dichotomy: count fits, or exceeds the stack and the whole
+-- stack is kept with nothing fabricated.
+--
+-- Distinction from the nearest carried predecessors, read in full:
+--   * StackHeightInvariant: total HEIGHT and its preservation/spending;
+--     entry split is lengths of take/drop. No value identity or readback.
+--   * LabelArityInvariant: retained arity and target decomposition
+--     `out_stack = take arity stack ++ saved`; no splice readback, no
+--     entry partition, no total value form. Its target theorems are
+--     imported below as the selection half of the unwind results.
+--   * BlockEntryInvariant: exact pushed frame/failure frontier for
+--     block/loop/if; pins take/drop as operands but never proves
+--     take ++ drop reconstructs the stack, frontier, total, or inverse.
+--   * CallEntryInvariant: exact callee frame/call frontier; likewise
+--     pins reverse/take/drop without partition identity, total relation,
+--     or short-stack frontier.
+--   * ExactStackHeightInvariantAlgebra: validator-side type-stack
+--     heights; no runtime values, control frames, or saved stacks.
+--   * CtrlStackShapeInvariant: control-stack shape and frame counts;
+--     nothing about which operand values each frame saves/restores.
+--   * BlockFrameCompose / CallFrameCompose (also read): entry/exit
+--     splices; call_args_order already states reverse-of-args and
+--     take ++ drop at the parameter count, so that identity is NOT
+--     restated -- the call theorem adds total relation, frontier
+--     dichotomy and Next form. Neither defines a total value form,
+--     proves splice readback, or states entry/exit inverse.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, WasmVal, exec_instr, step,
+    unwind_branch, unwind_return
+from VerifiedWasmSpec.Syntax use BlockType, FuncType, Instr, InstrSeq, U32, WasmModule
+from VerifiedWasmSpec.Validation use resolve_block_type
+from VerifiedWasmLemmas.LabelArityInvariant use
+    unwind_branch_label_target_exact, unwind_return_label_target_exact
+from std.List use reverse-cons, reverse-reverse
+from X86.Init use
+    List, Nat, [], addNat, eqBits, false, inl, inr, some, subNat, suc, true, zero, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌, ◌!=◌, ◌#◌, ◌-◌, if◌then◌else◌
+use X86.Std.List
+
+-- Every saved segment below the current one, innermost frame first:
+-- value-level analogue of a saved-height sum, keeping identity/order.
+abbrev pub saved_stack_vals : List CtrlFrame → List WasmVal
+saved_stack_vals [] = []
+saved_stack_vals (cf ∷ rest) = cf.saved_stack ++ saved_stack_vals rest
+-- Canonical total: current segment, then every saved segment.
+abbrev pub total_stack_vals : Frame → List WasmVal
+total_stack_vals fr = fr.stack ++ saved_stack_vals fr.ctrls
+-- Append is associative on value lists.
+append_assoc_vals : (xs ys zs : List WasmVal) → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+append_assoc_vals [] ys zs =
+    grind
+append_assoc_vals (_ ∷ xs) ys zs =
+    grind (append_assoc_vals xs ys zs)
+-- The entry split reconstructs the stack exactly, at any count.
+take_drop_append_vals : (n : Nat) (xs : List WasmVal) → List.take n xs ++ List.drop n xs ≡ xs
+take_drop_append_vals zero xs =
+    grind
+take_drop_append_vals (suc n) [] =
+    grind
+take_drop_append_vals (suc n) (_ ∷ xs) =
+    grind (take_drop_append_vals n xs)
+-- Frontier dichotomy of a split: count fits (exact prefix/remainder
+-- lengths) or exceeds the stack (whole stack kept, remainder empty).
+partition_dichotomy : (n : Nat) (xs : List WasmVal)
+    → ((n ≤ List.length xs) × (List.length (List.take n xs) ≡ n)
+        × (List.length (List.drop n xs) ≡ List.length xs - n))
+      ⊎ ((List.length xs < n) × (List.take n xs ≡ xs) × (List.drop n xs ≡ []))
+partition_dichotomy zero xs =
+    inl (grind, grind, grind)
+partition_dichotomy (suc n) [] =
+    inr (grind, grind, grind)
+partition_dichotomy (suc n) (x ∷ xs) =
+    elim (partition_dichotomy n xs) [
+      | inl h ↦ inl (grind h, grind h, grind h)
+      | inr h ↦ inr (grind h, grind h, grind h)
+    ]
+-- Splice readback, kept segment: take at prefix length returns prefix.
+take_append_readback : (xs ys : List WasmVal) → List.take (List.length xs) (xs ++ ys) ≡ xs
+take_append_readback [] ys =
+    grind
+take_append_readback (_ ∷ xs) ys =
+    grind (take_append_readback xs ys)
+-- Splice readback, restored segment: drop at prefix length returns ys.
+drop_append_readback : (xs ys : List WasmVal) → List.drop (List.length xs) (xs ++ ys) ≡ ys
+drop_append_readback [] ys =
+    grind
+drop_append_readback (_ ∷ xs) ys =
+    grind (drop_append_readback xs ys)
+-- Exit splice dichotomy: fitting arity reads back by take/drop at the
+-- arity; past the frontier the whole stack is retained and segments
+-- read back at the stack length instead.
+exit_splice_readback : (a : Nat) (xs ys : List WasmVal)
+    → ((a ≤ List.length xs) × (List.take a (List.take a xs ++ ys) ≡ List.take a xs)
+        × (List.drop a (List.take a xs ++ ys) ≡ ys))
+      ⊎ ((List.length xs < a) × (List.take a xs ++ ys ≡ xs ++ ys)
+          × (List.take (List.length xs) (List.take a xs ++ ys) ≡ xs)
+          × (List.drop (List.length xs) (List.take a xs ++ ys) ≡ ys))
+exit_splice_readback a xs ys =
+    elim (partition_dichotomy a xs) [
+      | inl h ↦ inl (grind h, grind (h, take_append_readback (List.take a xs) ys),
+          grind (h, drop_append_readback (List.take a xs) ys))
+      | inr h ↦ inr (grind h, grind h, grind (h, take_append_readback xs ys),
+          grind (h, drop_append_readback xs ys))
+    ]
+-- Length of a splice is the sum of segment lengths.
+length_append_vals : (xs ys : List WasmVal)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_vals [] ys =
+    grind
+length_append_vals (_ ∷ xs) ys =
+    grind (length_append_vals xs ys)
+-- Reversal preserves the argument count (call frontier accounting).
+length_reverse_vals : (xs : List WasmVal) → List.length (List.reverse xs) ≡ List.length xs
+length_reverse_vals [] =
+    grind
+length_reverse_vals (x ∷ xs) =
+    grind (reverse-cons x xs, length_reverse_vals xs, length_append_vals (List.reverse xs) [ x ])
+-- Taking the same window twice is taking it once (inverse step).
+take_take_self : (n : Nat) (xs : List WasmVal) → List.take n (List.take n xs) ≡ List.take n xs
+take_take_self zero xs =
+    grind
+take_take_self (suc n) [] =
+    grind
+take_take_self (suc n) (_ ∷ xs) =
+    grind (take_take_self n xs)
+-- Entry split against the total: kept prefix over (saved remainder over
+-- everything below) regroups to the unsplit total.
+entry_total_regroup : (pc : Nat) (stack : List WasmVal) (ctrls : List CtrlFrame)
+    → List.take pc stack ++ (List.drop pc stack ++ saved_stack_vals ctrls)
+      ≡ stack ++ saved_stack_vals ctrls
+entry_total_regroup pc stack ctrls =
+    grind (take_drop_append_vals pc stack, append_assoc_vals)
+-- Saved segments concatenate over appended control stacks, so a total
+-- decomposes at any control-stack split point.
+pub saved_stack_vals_append : (xs ys : List CtrlFrame)
+    → saved_stack_vals (xs ++ ys) ≡ saved_stack_vals xs ++ saved_stack_vals ys
+saved_stack_vals_append [] ys =
+    grind
+saved_stack_vals_append (cf ∷ xs) ys =
+    grind (saved_stack_vals_append xs ys, append_assoc_vals)
+-- Block entry partition: kept prefix and saved remainder are
+-- complementary pieces of the old stack (splice is the old stack
+-- value-for-value), total unchanged, split frontier exact.
+pub exec_block_partition_total :
+    (m : WasmModule) (bt : BlockType) (body rest_code : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.block bt body) rest_code s fr ≡ InstrOutcome.Next s' fr' code'
+    → (pc : Nat) × (cf : CtrlFrame) × (res : Nat) × (fr'.ctrls ≡ cf ∷ fr.ctrls)
+      × (cf.kind ≡ CtrlKind.block_k res) × (fr'.stack ≡ List.take pc fr.stack)
+      × (cf.saved_stack ≡ List.drop pc fr.stack) × (fr'.stack ++ cf.saved_stack ≡ fr.stack)
+      × (total_stack_vals fr' ≡ total_stack_vals fr)
+      × (((pc ≤ List.length fr.stack) × (List.length fr'.stack ≡ pc)
+            × (List.length cf.saved_stack ≡ List.length fr.stack - pc))
+          ⊎ ((List.length fr.stack < pc) × (fr'.stack ≡ fr.stack) × (cf.saved_stack ≡ [])))
+      × (code' ≡ body) × (s' ≡ s)
+unfolding exec_instr
+exec_block_partition_total m bt body rest_code s s' fr fr' code' h =
+    grind (h, partition_dichotomy, entry_total_regroup, take_drop_append_vals)
+-- Loop entry partition: same value split and total preservation; the
+-- pushed kind records pc as branch-retained parameter arity.
+pub exec_loop_partition_total :
+    (m : WasmModule) (bt : BlockType) (body rest_code : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.loop bt body) rest_code s fr ≡ InstrOutcome.Next s' fr' code'
+    → (pc : Nat) × (cf : CtrlFrame) × (res : Nat) × (fr'.ctrls ≡ cf ∷ fr.ctrls)
+      × (cf.kind ≡ CtrlKind.loop_k pc res body) × (fr'.stack ≡ List.take pc fr.stack)
+      × (cf.saved_stack ≡ List.drop pc fr.stack) × (fr'.stack ++ cf.saved_stack ≡ fr.stack)
+      × (total_stack_vals fr' ≡ total_stack_vals fr)
+      × (((pc ≤ List.length fr.stack) × (List.length fr'.stack ≡ pc)
+            × (List.length cf.saved_stack ≡ List.length fr.stack - pc))
+          ⊎ ((List.length fr.stack < pc) × (fr'.stack ≡ fr.stack) × (cf.saved_stack ≡ [])))
+      × (code' ≡ body) × (s' ≡ s)
+unfolding exec_instr
+exec_loop_partition_total m bt body rest_code s s' fr fr' code' h =
+    grind (h, partition_dichotomy, entry_total_regroup, take_drop_append_vals)
+
+-- If entry partition: condition popped off the total exactly (old total
+-- is condition consed onto new total), stack below splits as for a
+-- block, code selection exact both ways, same pushed frame either way.
+pub exec_if_partition_total :
+    (m : WasmModule) (bt : BlockType) (then_b else_b rest_code : InstrSeq) (s : Store)
+    (fr : Frame) (ft : FuncType) (c : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ tl
+    → resolve_block_type m.types bt ≡ some ft
+    → (exec_instr m (Instr.if_else bt then_b else_b) rest_code s fr
+        ≡ InstrOutcome.Next s
+            (record fr { stack = List.take (List.length ft.params) tl;
+              ctrls = (record { kind = CtrlKind.block_k (List.length ft.results);
+                saved_stack = List.drop (List.length ft.params) tl;
+                rest_code = rest_code }) ∷ fr.ctrls })
+            (if c != 0 # 32 then then_b else else_b))
+      × (List.take (List.length ft.params) tl
+          ++ List.drop (List.length ft.params) tl ≡ tl)
+      × (total_stack_vals fr ≡ WasmVal.v32 c ∷ (List.take (List.length ft.params) tl
+            ++ (List.drop (List.length ft.params) tl ++ saved_stack_vals fr.ctrls)))
+      × (((List.length ft.params ≤ List.length tl)
+            × (List.length (List.take (List.length ft.params) tl) ≡ List.length ft.params)
+            × (List.length (List.drop (List.length ft.params) tl)
+                ≡ List.length tl - List.length ft.params))
+          ⊎ ((List.length tl < List.length ft.params)
+              × (List.take (List.length ft.params) tl ≡ tl)
+              × (List.drop (List.length ft.params) tl ≡ [])))
+      × (((c != 0 # 32) ≡ true
+            → (if c != 0 # 32 then then_b else else_b) ≡ then_b)
+          × ((c != 0 # 32) ≡ false
+              → (if c != 0 # 32 then then_b else else_b) ≡ else_b))
+unfolding exec_instr
+exec_if_partition_total m bt then_b else_b rest_code s fr ft c tl hstack hres =
+    grind (hstack, hres, partition_dichotomy (List.length ft.params) tl,
+      entry_total_regroup (List.length ft.params) tl fr.ctrls,
+      take_drop_append_vals (List.length ft.params) tl)
+
+-- Call entry partition: exactly the argument window leaves the total
+-- (old total is un-reversed args over callee total, whose current
+-- segment is empty); short caller stack hands over its whole stack
+-- reversed over an empty saved segment, fabricating nothing.
+pub exec_call_partition_total :
+    (m : WasmModule) (fidx : Nat) (rest_code : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.call fidx) rest_code s fr ≡ InstrOutcome.Next s' fr' code'
+    → (pc : Nat) × (cf : CtrlFrame) × (res : Nat) × (args defaults : List WasmVal)
+      × (fr'.stack ≡ []) × (fr'.ctrls ≡ cf ∷ fr.ctrls)
+      × (cf.kind ≡ CtrlKind.func_k res fr.locals) × (cf.saved_stack ≡ List.drop pc fr.stack)
+      × (args ≡ List.reverse (List.take pc fr.stack))
+      × (List.reverse args ++ cf.saved_stack ≡ fr.stack) × (fr'.locals ≡ args ++ defaults)
+      × (total_stack_vals fr ≡ List.reverse args ++ total_stack_vals fr')
+      × (((pc ≤ List.length fr.stack) × (List.length args ≡ pc)
+            × (List.length cf.saved_stack ≡ List.length fr.stack - pc))
+          ⊎ ((List.length fr.stack < pc) × (args ≡ List.reverse fr.stack)
+              × (cf.saved_stack ≡ [])))
+      × (fr'.call_depth ≡ suc fr.call_depth) × (s' ≡ s)
+unfolding exec_instr
+exec_call_partition_total m fidx rest_code s s' fr fr' code' h =
+    grind (h, partition_dichotomy, entry_total_regroup, take_drop_append_vals,
+      reverse-reverse, length_reverse_vals)
+
+-- Frame exit partition: running `snil` splices retained prefix over
+-- saved segment, readable back at arity or frontier; in total terms it
+-- deletes exactly the unretained middle segment `drop arity stack`.
+pub step_snil_partition_readback :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → step m fuel s fr InstrSeq.snil ≡ StepResult.Running rem s' fr' code'
+    → (cf : CtrlFrame) × (rest : List CtrlFrame) × (arity : Nat) × (fr.ctrls ≡ cf ∷ rest)
+      × (((res : Nat) × cf.kind ≡ CtrlKind.block_k res × arity ≡ res)
+          ⊎ ((param res : Nat) × (body : InstrSeq)
+              × cf.kind ≡ CtrlKind.loop_k param res body × arity ≡ res)
+          ⊎ ((saved_locals : List WasmVal) × cf.kind ≡ CtrlKind.func_k arity saved_locals))
+      × (fr'.stack ≡ List.take arity fr.stack ++ cf.saved_stack) × (fr'.ctrls ≡ rest)
+      × (((arity ≤ List.length fr.stack) × (List.take arity fr'.stack ≡ List.take arity fr.stack)
+            × (List.drop arity fr'.stack ≡ cf.saved_stack))
+          ⊎ ((List.length fr.stack < arity) × (fr'.stack ≡ fr.stack ++ cf.saved_stack)
+              × (List.take (List.length fr.stack) fr'.stack ≡ fr.stack)
+              × (List.drop (List.length fr.stack) fr'.stack ≡ cf.saved_stack)))
+      × (total_stack_vals fr' ≡ List.take arity fr.stack ++ saved_stack_vals fr.ctrls)
+      × (total_stack_vals fr ≡ List.take arity fr.stack
+            ++ (List.drop arity fr.stack ++ saved_stack_vals fr.ctrls))
+      × (code' ≡ cf.rest_code) × (rem ≡ fuel) × (s' ≡ s)
+unfolding step
+step_snil_partition_readback m fuel rem s s' fr fr' code' h =
+    grind (h, exit_splice_readback, entry_total_regroup, append_assoc_vals)
+
+-- Branch unwind partition: hit frame's retained splice reads back
+-- exactly; outcome over saved segments below the hit frame is retained
+-- prefix over all saved segments from the hit frame down (discarded
+-- frames above contribute no values).
+pub unwind_branch_partition_readback :
+    (l : Nat) (stack locals : List WasmVal) (ctrls : List CtrlFrame)
+    (out_locals out_stack : List WasmVal) (out_ctrls : List CtrlFrame) (code : InstrSeq)
+    (charge : Nat)
+    → unwind_branch l stack ctrls locals ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+    → (pre : List CtrlFrame) × (cf : CtrlFrame) × (rest : List CtrlFrame) × (arity : Nat)
+      × (ctrls ≡ pre ++ cf ∷ rest) × (List.length pre ≡ l)
+      × (out_stack ≡ List.take arity stack ++ cf.saved_stack)
+      × (((arity ≤ List.length stack) × (List.take arity out_stack ≡ List.take arity stack)
+            × (List.drop arity out_stack ≡ cf.saved_stack))
+          ⊎ ((List.length stack < arity) × (out_stack ≡ stack ++ cf.saved_stack)
+              × (List.take (List.length stack) out_stack ≡ stack)
+              × (List.drop (List.length stack) out_stack ≡ cf.saved_stack)))
+      × (out_stack ++ saved_stack_vals rest
+          ≡ List.take arity stack ++ saved_stack_vals (cf ∷ rest))
+      × ((out_ctrls ≡ rest) ⊎ (out_ctrls ≡ cf ∷ rest)) × (charge ≤ 1)
+unwind_branch_partition_readback l stack locals ctrls out_locals out_stack out_ctrls code charge h =
+    grind (unwind_branch_label_target_exact l stack locals ctrls out_locals out_stack out_ctrls
+        code charge h, exit_splice_readback, append_assoc_vals)
+
+-- Return unwind partition: same readback at the hit function frame;
+-- outcome total is retained prefix over saved segments from the hit
+-- frame down, skipped frames contributing no values.
+pub unwind_return_partition_readback :
+    (stack : List WasmVal) (ctrls : List CtrlFrame)
+    (out_locals out_stack : List WasmVal) (out_ctrls : List CtrlFrame) (code : InstrSeq)
+    → unwind_return stack ctrls ≡ some (out_locals, out_stack, out_ctrls, code)
+    → (pre : List CtrlFrame) × (cf : CtrlFrame) × (rest : List CtrlFrame) × (arity : Nat)
+      × (saved_locals : List WasmVal) × (ctrls ≡ pre ++ cf ∷ rest)
+      × (cf.kind ≡ CtrlKind.func_k arity saved_locals)
+      × (out_stack ≡ List.take arity stack ++ cf.saved_stack)
+      × (((arity ≤ List.length stack) × (List.take arity out_stack ≡ List.take arity stack)
+            × (List.drop arity out_stack ≡ cf.saved_stack))
+          ⊎ ((List.length stack < arity) × (out_stack ≡ stack ++ cf.saved_stack)
+              × (List.take (List.length stack) out_stack ≡ stack)
+              × (List.drop (List.length stack) out_stack ≡ cf.saved_stack)))
+      × (out_stack ++ saved_stack_vals out_ctrls
+          ≡ List.take arity stack ++ saved_stack_vals (cf ∷ rest))
+      × (out_ctrls ≡ rest) × (code ≡ cf.rest_code) × (out_locals ≡ saved_locals)
+unwind_return_partition_readback stack ctrls out_locals out_stack out_ctrls code h =
+    grind (unwind_return_label_target_exact stack ctrls out_locals out_stack out_ctrls code h,
+      exit_splice_readback, append_assoc_vals)
+
+-- Branch-to-loop total duplication, exact: loop target retained while
+-- its saved segment is restored under the retained prefix, so outcome
+-- total holds that segment twice in known positions, nothing else
+-- duplicated or lost (value form of the extra saved-height term).
+pub unwind_branch_loop_partition_duplication :
+    (stack locals : List WasmVal) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (param_arity res_arity : Nat) (body : InstrSeq)
+    (out_locals out_stack : List WasmVal) (out_ctrls : List CtrlFrame) (code : InstrSeq)
+    (charge : Nat)
+    → cf.kind ≡ CtrlKind.loop_k param_arity res_arity body
+    → unwind_branch zero stack (cf ∷ rest) locals ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+    → (out_stack ≡ List.take param_arity stack ++ cf.saved_stack)
+      × (((param_arity ≤ List.length stack)
+            × (List.take param_arity out_stack ≡ List.take param_arity stack)
+            × (List.drop param_arity out_stack ≡ cf.saved_stack))
+          ⊎ ((List.length stack < param_arity) × (out_stack ≡ stack ++ cf.saved_stack)
+              × (List.take (List.length stack) out_stack ≡ stack)
+              × (List.drop (List.length stack) out_stack ≡ cf.saved_stack)))
+      × (out_ctrls ≡ cf ∷ rest)
+      × (out_stack ++ saved_stack_vals out_ctrls ≡ List.take param_arity stack
+            ++ (cf.saved_stack ++ (cf.saved_stack ++ saved_stack_vals rest)))
+      × (code ≡ body) × (charge ≡ zero) × (out_locals ≡ locals)
+unfolding unwind_branch
+unwind_branch_loop_partition_duplication st loc cf rest pa ra body ol os oc code ch hk h =
+    grind (hk, h, exit_splice_readback, append_assoc_vals)
+
+-- Entry/exit inverse at equal arity, block form: entering a block with
+-- result count = parameter count and immediately falling off its empty
+-- body restores original stack value-for-value and control stack;
+-- split and splice are exact inverses, frontier included.
+pub block_entry_snil_partition_inverse :
+    (m : WasmModule) (bt : BlockType) (rest_code : InstrSeq) (s : Store) (fr fr' : Frame)
+    (ft : FuncType) (fuel : Nat)
+    → resolve_block_type m.types bt ≡ some ft
+    → List.length ft.results ≡ List.length ft.params
+    → exec_instr m (Instr.block bt InstrSeq.snil) rest_code s fr ≡ InstrOutcome.Next s fr' InstrSeq.snil
+    → (step m fuel s fr' InstrSeq.snil
+        ≡ StepResult.Running fuel s (record fr' { stack = fr.stack; ctrls = fr.ctrls }) rest_code)
+      × (total_stack_vals fr' ≡ total_stack_vals fr)
+unfolding exec_instr step
+block_entry_snil_partition_inverse m bt rest_code s fr fr' ft fuel hres hlen hentry =
+    grind (hres, hlen, hentry, take_take_self (List.length ft.params) fr.stack,
+      take_drop_append_vals (List.length ft.params) fr.stack,
+      entry_total_regroup (List.length ft.params) fr.stack fr.ctrls)
+
+-- Entry/exit inverse at equal arity, if form: same inverse with the
+-- condition spent; immediate exit from either empty branch restores
+-- exactly the stack below the condition and original control stack.
+pub if_entry_snil_partition_inverse :
+    (m : WasmModule) (bt : BlockType) (rest_code : InstrSeq) (s : Store) (fr fr' : Frame)
+    (ft : FuncType) (fuel : Nat) (c : U32) (tl : List WasmVal) (code' : InstrSeq)
+    → fr.stack ≡ WasmVal.v32 c ∷ tl
+    → resolve_block_type m.types bt ≡ some ft
+    → List.length ft.results ≡ List.length ft.params
+    → exec_instr m (Instr.if_else bt InstrSeq.snil InstrSeq.snil) rest_code s fr
+      ≡ InstrOutcome.Next s fr' code'
+    → (code' ≡ InstrSeq.snil)
+      × (step m fuel s fr' code'
+          ≡ StepResult.Running fuel s (record fr' { stack = tl; ctrls = fr.ctrls }) rest_code)
+      × (total_stack_vals fr ≡ WasmVal.v32 c ∷ total_stack_vals fr')
+unfolding exec_instr step
+if_entry_snil_partition_inverse m bt rest_code s fr fr' ft fuel c tl code' hstack hres hlen hentry =
+    grind (hstack, hres, hlen, hentry, take_take_self (List.length ft.params) tl,
+      take_drop_append_vals (List.length ft.params) tl,
+      entry_total_regroup (List.length ft.params) tl fr.ctrls)

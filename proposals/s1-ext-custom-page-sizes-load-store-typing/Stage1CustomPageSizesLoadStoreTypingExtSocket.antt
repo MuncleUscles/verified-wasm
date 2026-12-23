@@ -1,0 +1,197 @@
+-- Stage-1 custom-page-sizes load/store sequence typing: a
+-- load immediately followed by a store of the same type and
+-- width, and a store immediately followed by a load, on a
+-- memory whose page size is 1 byte or the Core 65536 bytes.
+-- The carried custom-page typing socket types single load,
+-- store, size and grow instructions; this socket types the
+-- two-instruction round trips as one stack judgment. The
+-- page size is part of the judgment (any other size is
+-- refused even on a polymorphic stack), addressing stays i32,
+-- and both accesses keep the frozen width/align discipline:
+-- the width must be valid for the value type and the align
+-- hint must not exceed the frozen maximum for the width.
+-- Load-then-store consumes two i32 addresses and leaves the
+-- stack below untouched; store-then-load consumes a load
+-- address, a store address and the stored value, and leaves
+-- exactly the loaded value of the same type on top.
+from X86.Init use
+    Bool, Nat, Option, [], none, refl, some,
+    if◌then◌else◌, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, max_align_log2, poly_stack,
+    pop_list, pop_one, push_list, step_sig, width_valid_for
+
+pub cpsls_cond :
+    Nat → ValType → MemWidth → MemArg → Bool
+cpsls_cond ps ty w arg =
+    ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+     || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+    && width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+
+pub cpsls_load_store_step :
+    Nat → ValType → MemWidth → MemArg → StackState
+    → Option StackState
+cpsls_load_store_step ps ty w arg st =
+    if cpsls_cond ps ty w arg
+    then step_sig [ ValType.i32, ValType.i32 ] [] st
+    else none
+
+pub cpsls_store_load_step :
+    Nat → ValType → MemWidth → MemArg → StackState
+    → Option StackState
+cpsls_store_load_step ps ty w arg st =
+    if cpsls_cond ps ty w arg
+    then step_sig [ ValType.i32, ValType.i32, ty ] [ ty ] st
+    else none
+
+pub record Stage1CustomPageSizesLoadStoreTypingExtSocket
+    : Type 0 where
+  pub load_store_step :
+    Nat → ValType → MemWidth → MemArg → StackState
+    → Option StackState
+  pub store_load_step :
+    Nat → ValType → MemWidth → MemArg → StackState
+    → Option StackState
+  pub exact_load_store :
+    (ps : Nat) → (ty : ValType) → (w : MemWidth)
+    → (arg : MemArg) → (st : StackState)
+    → load_store_step ps ty w arg st ≡
+        (if (((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+           || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+          && width_valid_for ty w
+          && arg.align ≤ᵇ max_align_log2 w)
+         then step_sig [ ValType.i32, ValType.i32 ] [] st
+         else none)
+  pub exact_store_load :
+    (ps : Nat) → (ty : ValType) → (w : MemWidth)
+    → (arg : MemArg) → (st : StackState)
+    → store_load_step ps ty w arg st ≡
+        (if (((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+           || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+          && width_valid_for ty w
+          && arg.align ≤ᵇ max_align_log2 w)
+         then step_sig [ ValType.i32, ValType.i32, ty ]
+                [ ty ] st
+         else none)
+
+pub socket_witness :
+    Stage1CustomPageSizesLoadStoreTypingExtSocket
+unfolding cpsls_load_store_step cpsls_store_load_step
+  cpsls_cond
+socket_witness = record {
+  load_store_step = cpsls_load_store_step;
+  store_load_step = cpsls_store_load_step;
+  exact_load_store = λ ps ty w arg st. refl;
+  exact_store_load = λ ps ty w arg st. refl
+}
+
+pub cpsls_load_store_one_byte_page :
+    cpsls_load_store_step 1 ValType.i32 MemWidth.w8_u
+        (record { align = 0; offset = 0 })
+        (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ some empty_stack
+unfolding cpsls_load_store_step cpsls_cond step_sig pop_list
+  pop_one push_list width_valid_for max_align_log2
+cpsls_load_store_one_byte_page = refl
+
+pub cpsls_load_store_core_page :
+    cpsls_load_store_step 65536 ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ some empty_stack
+unfolding cpsls_load_store_step cpsls_cond step_sig pop_list
+  pop_one push_list width_valid_for max_align_log2
+cpsls_load_store_core_page = refl
+
+-- Values below the two addresses are preserved.
+pub cpsls_load_store_preserves_below :
+    cpsls_load_store_step 1 ValType.i32 MemWidth.w16_u
+        (record { align = 1; offset = 4 })
+        (push_list [ ValType.f64, ValType.i32, ValType.i32 ]
+          empty_stack)
+      ≡ some (push_list [ ValType.f64 ] empty_stack)
+unfolding cpsls_load_store_step cpsls_cond step_sig pop_list
+  pop_one push_list width_valid_for max_align_log2
+cpsls_load_store_preserves_below = refl
+
+pub cpsls_load_store_bad_page_size :
+    cpsls_load_store_step 4096 ValType.i32 MemWidth.w32
+        (record { align = 0; offset = 0 }) poly_stack
+      ≡ none
+unfolding cpsls_load_store_step cpsls_cond width_valid_for
+  max_align_log2
+cpsls_load_store_bad_page_size = refl
+
+pub cpsls_load_store_overaligned :
+    cpsls_load_store_step 1 ValType.i32 MemWidth.w8_u
+        (record { align = 1; offset = 0 }) poly_stack
+      ≡ none
+unfolding cpsls_load_store_step cpsls_cond width_valid_for
+  max_align_log2
+cpsls_load_store_overaligned = refl
+
+pub cpsls_load_store_bad_width :
+    cpsls_load_store_step 65536 ValType.f32 MemWidth.w8_u
+        (record { align = 0; offset = 0 }) poly_stack
+      ≡ none
+unfolding cpsls_load_store_step cpsls_cond width_valid_for
+  max_align_log2
+cpsls_load_store_bad_width = refl
+
+pub cpsls_load_store_missing_address :
+    cpsls_load_store_step 1 ValType.i32 MemWidth.w8_u
+        (record { align = 0; offset = 0 })
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ none
+unfolding cpsls_load_store_step cpsls_cond step_sig pop_list
+  pop_one push_list width_valid_for max_align_log2
+cpsls_load_store_missing_address = refl
+
+pub cpsls_load_store_wrong_address_type :
+    cpsls_load_store_step 1 ValType.i32 MemWidth.w8_u
+        (record { align = 0; offset = 0 })
+        (push_list [ ValType.i32, ValType.i64 ] empty_stack)
+      ≡ none
+unfolding cpsls_load_store_step cpsls_cond step_sig pop_list
+  pop_one push_list width_valid_for max_align_log2
+cpsls_load_store_wrong_address_type = refl
+
+pub cpsls_store_load_one_byte_page :
+    cpsls_store_load_step 1 ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
+          empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding cpsls_store_load_step cpsls_cond step_sig pop_list
+  pop_one push_list width_valid_for max_align_log2
+cpsls_store_load_one_byte_page = refl
+
+pub cpsls_store_load_core_page_i64 :
+    cpsls_store_load_step 65536 ValType.i64 MemWidth.w32_u
+        (record { align = 2; offset = 8 })
+        (push_list [ ValType.i32, ValType.i32, ValType.i64 ]
+          empty_stack)
+      ≡ some (push_list [ ValType.i64 ] empty_stack)
+unfolding cpsls_store_load_step cpsls_cond step_sig pop_list
+  pop_one push_list width_valid_for max_align_log2
+cpsls_store_load_core_page_i64 = refl
+
+pub cpsls_store_load_bad_page_size :
+    cpsls_store_load_step 2 ValType.i32 MemWidth.w32
+        (record { align = 0; offset = 0 }) poly_stack
+      ≡ none
+unfolding cpsls_store_load_step cpsls_cond width_valid_for
+  max_align_log2
+cpsls_store_load_bad_page_size = refl
+
+pub cpsls_store_load_wrong_value_type :
+    cpsls_store_load_step 1 ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i32, ValType.i32, ValType.i64 ]
+          empty_stack)
+      ≡ none
+unfolding cpsls_store_load_step cpsls_cond step_sig pop_list
+  pop_one push_list width_valid_for max_align_log2
+cpsls_store_load_wrong_value_type = refl

@@ -1,0 +1,315 @@
+-- Wide-arithmetic subtraction past 128 bits with an explicit
+-- incoming borrow: `i64.sub128` consumes two limbs per operand
+-- and exposes no borrow-out limb, so a 192-bit subtraction is a
+-- borrow chain through low, middle and high i64 limbs. This
+-- socket states that chain as one exact judgment: the three
+-- limbs of the minuend minus the three limbs of the subtrahend
+-- minus an incoming borrow bit, reduced modulo 2^192 and
+-- returned through the frozen `Result` vocabulary, together
+-- with the outgoing borrow bit of the whole chain (1 exactly
+-- when subtrahend plus incoming borrow exceeds the minuend).
+-- The witness computes limb by limb, splitting each limb
+-- difference into its digit and its outgoing borrow bit, so
+-- the borrow really is chained through the middle limb into
+-- the high limb; the carried add192 socket has no incoming
+-- borrow and exposes no borrow-out.
+from X86.Init use
+    Bool, Nat, addNat, false, mulNat, refl, subNat, true,
+    zero, suc,
+    if◌then◌else◌, ◌#◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Path use ap, ◌∙◌
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.Semantics use Result
+
+abbrev pub s192_limb_base : Nat
+s192_limb_base = 18446744073709551616
+
+abbrev pub s192_modulus128 : Nat
+s192_modulus128 = 340282366920938463463374607431768211456
+
+abbrev pub s192_modulus192 : Nat
+s192_modulus192 =
+    6277101735386680763835789423207666416102355444464034512896
+
+abbrev pub s192_pack : Nat → Nat → Nat → Nat
+s192_pack l m h = l + s192_limb_base * m + s192_modulus128 * h
+
+abbrev pub s192_unsigned : U64 → U64 → U64 → Nat
+s192_unsigned a b c =
+    s192_pack (Bits.toNat a) (Bits.toNat b) (Bits.toNat c)
+
+abbrev pub s192_threshold : Nat → Nat → Nat
+s192_threshold m n = (n - (m - 1)) - (n - m)
+
+abbrev pub s192_reduce : Nat → Nat
+s192_reduce n =
+    n - s192_modulus192 * s192_threshold s192_modulus192 n
+
+abbrev pub s192_bit : Bool → Nat
+s192_bit borrow = if borrow then 1 else 0
+
+abbrev pub S192LimbSplit : Nat → Type 0
+S192LimbSplit n =
+    (d : Nat) × (k : Nat) × (d < s192_limb_base) × (k ≤ 1)
+      × (d + s192_limb_base * k ≡ n)
+
+pub s192_limb_split :
+    (n : Nat) → n < 2 * s192_limb_base → S192LimbSplit n
+s192_limb_split n bound =
+    let k = s192_threshold s192_limb_base n in
+    (n - s192_limb_base * k, k, omega, omega, omega)
+
+pub s192_limb_carry :
+    (a b c : Nat) → a < s192_limb_base → b < s192_limb_base
+    → c ≤ 1 → S192LimbSplit (a + b + c)
+s192_limb_carry a b c ha hb hc =
+    s192_limb_split (a + b + c) (omega only (ha, hb, hc))
+
+-- Borrow is carry on the complemented subtrahend with the
+-- incoming borrow inverted, stated without signed subtraction
+-- so it chains the same way through every limb.
+pub s192_limb_borrow :
+    (a b c : Nat) → a < s192_limb_base → b < s192_limb_base
+    → c ≤ 1
+    → (d : Nat) × (k : Nat) × (d < s192_limb_base) × (k ≤ 1)
+        × (d + b + c ≡ a + s192_limb_base * k)
+unfolding s192_limb_carry s192_limb_split
+s192_limb_borrow a b c ha hb hc =
+    let p = s192_limb_carry a (s192_limb_base - 1 - b) (1 - c)
+        ha (omega) (omega) in
+    (p.0, 1 - p.1, p.2, omega, omega only (p.4, hb, hc))
+
+pub s192_sub_chain :
+    (a b c x y z : U64) → (borrow : Bool)
+    → (l : Nat) × (m : Nat) × (h : Nat) × (k : Nat)
+        × (l < s192_limb_base) × (m < s192_limb_base)
+        × (h < s192_limb_base) × (k ≤ 1)
+        × (s192_pack l m h + s192_unsigned x y z
+            + s192_bit borrow
+            ≡ s192_unsigned a b c + s192_modulus192 * k)
+s192_sub_chain a b c x y z borrow =
+    let lo = s192_limb_borrow (Bits.toNat a) (Bits.toNat x)
+        (s192_bit borrow)
+        (BitVec.toNat_lt a) (BitVec.toNat_lt x)
+        (grind) in
+    let mid = s192_limb_borrow (Bits.toNat b) (Bits.toNat y)
+        lo.1 (BitVec.toNat_lt b) (BitVec.toNat_lt y) lo.3 in
+    let hi = s192_limb_borrow (Bits.toNat c) (Bits.toNat z)
+        mid.1 (BitVec.toNat_lt c) (BitVec.toNat_lt z) mid.3 in
+    (lo.0, mid.0, hi.0, hi.1, lo.2, mid.2, hi.2, hi.3,
+     omega only (lo.4, mid.4, hi.4))
+
+pub s192_canonical :
+    (l m h k n : Nat)
+    → l < s192_limb_base → m < s192_limb_base
+    → h < s192_limb_base → k ≤ 1
+    → s192_pack l m h + s192_modulus192 * k ≡ n
+    → s192_pack l m h ≡ s192_reduce n
+s192_canonical l m h zero n hl hm hh hk e =
+    omega only (hl, hm, hh, e)
+s192_canonical l m h (suc k) n hl hm hh hk e =
+    omega only (hl, hm, hh, hk, e)
+
+pub s192_unsigned_lt :
+    (a b c : U64) → s192_unsigned a b c < s192_modulus192
+s192_unsigned_lt a b c =
+    omega only
+        (BitVec.toNat_lt a, BitVec.toNat_lt b,
+         BitVec.toNat_lt c)
+
+pub s192_difference_exact :
+    (a b c x y z : U64) → (borrow : Bool)
+    → s192_pack (s192_sub_chain a b c x y z borrow).0
+          (s192_sub_chain a b c x y z borrow).1
+          (s192_sub_chain a b c x y z borrow).2
+        ≡ s192_reduce
+            (s192_unsigned a b c + s192_modulus192
+              - s192_unsigned x y z - s192_bit borrow)
+s192_difference_exact a b c x y z borrow =
+    let p = s192_sub_chain a b c x y z borrow in
+    s192_canonical p.0 p.1 p.2 (1 - p.3)
+        (s192_unsigned a b c + s192_modulus192
+          - s192_unsigned x y z - s192_bit borrow)
+        p.4 p.5 p.6 (omega)
+        (omega only (p.7, p.8, s192_unsigned_lt x y z))
+
+pub s192_borrow_out_of :
+    U64 → U64 → U64 → U64 → U64 → U64 → Bool → Result Nat
+s192_borrow_out_of a b c x y z borrow =
+    Result.ok
+      (if (s192_unsigned x y z + s192_bit borrow)
+            ≤ᵇ s192_unsigned a b c
+       then 0 else 1)
+
+pub record Stage2WideArithmeticSub192ChainExtSocket
+    : Type 0 where
+  pub sub192_borrow :
+    U64 → U64 → U64 → U64 → U64 → U64 → Bool → Result Nat
+  pub borrow_out192 :
+    U64 → U64 → U64 → U64 → U64 → U64 → Bool → Result Nat
+  pub exact_sub192_borrow :
+    (a b c x y z : U64) → (borrow : Bool)
+    → sub192_borrow a b c x y z borrow
+        ≡ Result.ok
+            (s192_reduce
+              (s192_unsigned a b c + s192_modulus192
+                - s192_unsigned x y z - s192_bit borrow))
+  pub exact_borrow_out192 :
+    (a b c x y z : U64) → (borrow : Bool)
+    → borrow_out192 a b c x y z borrow
+        ≡ Result.ok
+            (if (s192_unsigned x y z + s192_bit borrow)
+                  ≤ᵇ s192_unsigned a b c
+             then 0 else 1)
+
+pub socket_witness :
+    Stage2WideArithmeticSub192ChainExtSocket
+unfolding s192_borrow_out_of
+socket_witness = record {
+    sub192_borrow = λ a b c x y z borrow.
+        let p = s192_sub_chain a b c x y z borrow in
+        Result.ok (s192_pack p.0 p.1 p.2);
+    borrow_out192 = s192_borrow_out_of;
+    exact_sub192_borrow = λ a b c x y z borrow.
+        ap Result.ok (s192_difference_exact a b c x y z borrow);
+    exact_borrow_out192 = λ a b c x y z borrow. refl
+}
+
+pub s192_reduce_small :
+    (n : Nat) → n < s192_modulus192 → s192_reduce n ≡ n
+s192_reduce_small n h = omega only h
+
+pub s192_reduce_mod_add :
+    (k : Nat) → k < s192_modulus192
+    → s192_reduce (s192_modulus192 + k) ≡ k
+s192_reduce_mod_add k h = omega only h
+
+pub s192_zero_identity :
+    (s : Stage2WideArithmeticSub192ChainExtSocket)
+    (a b c : U64)
+    → s.sub192_borrow a b c (0 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok (s192_unsigned a b c)
+unfolding BitVec.toNat BitVec.ofNat
+s192_zero_identity s a b c =
+    s.exact_sub192_borrow a b c (0 # 64) (0 # 64) (0 # 64)
+        false
+      ∙ ap Result.ok
+          (omega only
+              (s192_reduce_small
+                  (s192_unsigned a b c + s192_modulus192
+                    - s192_unsigned (0 # 64) (0 # 64) (0 # 64)
+                    - s192_modulus192)
+                  (omega only (s192_unsigned_lt a b c)),
+               s192_unsigned_lt a b c))
+
+-- Subtracting itself with an incoming borrow wraps the whole
+-- chain to 2^192 - 1: every limb borrows.
+pub s192_self_minus_borrow :
+    (s : Stage2WideArithmeticSub192ChainExtSocket)
+    (a b c : U64)
+    → s.sub192_borrow a b c a b c true
+        ≡ Result.ok
+            6277101735386680763835789423207666416102355444464034512895
+s192_self_minus_borrow s a b c =
+    s.exact_sub192_borrow a b c a b c true
+      ∙ ap Result.ok
+          (omega only
+              (s192_reduce_small
+                  (s192_modulus192 - 1) (omega),
+               s192_unsigned_lt a b c))
+
+pub s192_zero_minus_one :
+    (s : Stage2WideArithmeticSub192ChainExtSocket)
+    → s.sub192_borrow (0 # 64) (0 # 64) (0 # 64)
+          (1 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok
+            6277101735386680763835789423207666416102355444464034512895
+unfolding BitVec.toNat BitVec.ofNat
+s192_zero_minus_one s =
+    s.exact_sub192_borrow (0 # 64) (0 # 64) (0 # 64)
+        (1 # 64) (0 # 64) (0 # 64) false
+      ∙ ap Result.ok
+          (s192_reduce_small
+              (s192_unsigned (0 # 64) (0 # 64) (0 # 64)
+                + s192_modulus192
+                - s192_unsigned (1 # 64) (0 # 64) (0 # 64) - 0)
+              (omega)
+            ∙ omega)
+
+-- Concrete low borrow: (0, 1, 0) - (1, 0, 0) borrows out of
+-- the low limb into the middle limb, giving 2^64 - 1.
+pub s192_low_borrow_concrete :
+    (s : Stage2WideArithmeticSub192ChainExtSocket)
+    → s.sub192_borrow (0 # 64) (1 # 64) (0 # 64)
+          (1 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok 18446744073709551615
+unfolding BitVec.toNat BitVec.ofNat
+s192_low_borrow_concrete s =
+    s.exact_sub192_borrow (0 # 64) (1 # 64) (0 # 64)
+        (1 # 64) (0 # 64) (0 # 64) false
+      ∙ ap Result.ok
+          (omega only
+              (s192_reduce_mod_add 18446744073709551615
+                  (omega)))
+
+-- Concrete middle borrow: (0, 0, 1) - (0, 1, 0) borrows out
+-- of the middle limb into the high limb, giving 2^128 - 2^64.
+pub s192_mid_borrow_concrete :
+    (s : Stage2WideArithmeticSub192ChainExtSocket)
+    → s.sub192_borrow (0 # 64) (0 # 64) (1 # 64)
+          (0 # 64) (1 # 64) (0 # 64) false
+        ≡ Result.ok
+            340282366920938463444927863358058659840
+unfolding BitVec.toNat BitVec.ofNat
+s192_mid_borrow_concrete s =
+    s.exact_sub192_borrow (0 # 64) (0 # 64) (1 # 64)
+        (0 # 64) (1 # 64) (0 # 64) false
+      ∙ ap Result.ok
+          (omega only
+              (s192_reduce_mod_add
+                  340282366920938463444927863358058659840
+                  (omega)))
+
+pub s192_borrow_out_zero_minus_one :
+    (s : Stage2WideArithmeticSub192ChainExtSocket)
+    → s.borrow_out192 (0 # 64) (0 # 64) (0 # 64)
+          (1 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok 1
+unfolding BitVec.toNat BitVec.ofNat
+s192_borrow_out_zero_minus_one s =
+    s.exact_borrow_out192 (0 # 64) (0 # 64) (0 # 64)
+      (1 # 64) (0 # 64) (0 # 64) false
+
+pub s192_borrow_out_none_concrete :
+    (s : Stage2WideArithmeticSub192ChainExtSocket)
+    → s.borrow_out192 (5 # 64) (0 # 64) (0 # 64)
+          (3 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok 0
+unfolding BitVec.toNat BitVec.ofNat
+s192_borrow_out_none_concrete s =
+    s.exact_borrow_out192 (5 # 64) (0 # 64) (0 # 64)
+      (3 # 64) (0 # 64) (0 # 64) false
+
+-- Equal operands with an incoming borrow still borrow out.
+pub s192_borrow_out_equal_with_borrow :
+    (s : Stage2WideArithmeticSub192ChainExtSocket)
+    → s.borrow_out192 (7 # 64) (0 # 64) (0 # 64)
+          (7 # 64) (0 # 64) (0 # 64) true
+        ≡ Result.ok 1
+unfolding BitVec.toNat BitVec.ofNat
+s192_borrow_out_equal_with_borrow s =
+    s.exact_borrow_out192 (7 # 64) (0 # 64) (0 # 64)
+      (7 # 64) (0 # 64) (0 # 64) true
+
+pub s192_borrow_out_equal_no_borrow :
+    (s : Stage2WideArithmeticSub192ChainExtSocket)
+    → s.borrow_out192 (7 # 64) (0 # 64) (0 # 64)
+          (7 # 64) (0 # 64) (0 # 64) false
+        ≡ Result.ok 0
+unfolding BitVec.toNat BitVec.ofNat
+s192_borrow_out_equal_no_borrow s =
+    s.exact_borrow_out192 (7 # 64) (0 # 64) (0 # 64)
+      (7 # 64) (0 # 64) (0 # 64) false

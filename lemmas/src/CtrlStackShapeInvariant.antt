@@ -1,0 +1,328 @@
+-- Control-stack shape transformation invariant for the frozen semantics.
+--
+-- Consumer: label resolution and JIT frame layout. A `br l` is resolved
+-- against the control stack as it stands when the branch executes, and a
+-- baseline JIT lays out one native frame slot per live control frame, so
+-- both need to know exactly how one transition may reshape that stack --
+-- not merely how tall it is. This module proves the shape law: every
+-- continuing instruction, and every running `step`, leaves the control
+-- stack either unchanged, extended by exactly one freshly pushed frame
+-- (block / loop / if entry, or a call), or replaced by a suffix of itself
+-- (a branch or return unwind, or the `snil` frame-exit step). In
+-- particular no transition invents, reorders, duplicates or splices
+-- frames in the middle of the stack, and the length grows by at most one
+-- per step (at most two over two steps).
+--
+-- Distinction from neighbouring credited modules: CallDepthInvariant
+-- counts only the `func_k` frames against `call_depth` and says nothing
+-- about block/loop frames or their order; LabelArityInvariant and
+-- StackHeightInvariant track label arities and operand-stack height, not
+-- control-stack shape; CtrlUnwindAlgebra proves laws of the unwind
+-- functions alone, without lifting them through `exec_instr` and `step`
+-- to a whole-transition classification. Here the suffix relation is the
+-- organising notion and the classification covers every instruction.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, Trap, WasmVal,
+    apply_fuel, exec_instr, step, unwind_branch, unwind_return
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use
+    List, Nat, Option, [], addNat, inl, inr, none, refl, some, subNat, suc,
+    zero, ◌++◌, ◌+◌, ◌-◌, ◌≤◌, ◌≡◌, ◌∷◌, ◌⊎◌
+use X86.Std.List
+
+-- `ctrl_suffix residual original`: the residual control stack is what
+-- remains of the original after dropping a (possibly empty) prefix of
+-- innermost frames. The dropped prefix is exhibited, so consumers get
+-- the exact frames an unwind removed, not just a length bound.
+abbrev pub ctrl_suffix : List CtrlFrame → List CtrlFrame → Type 0
+ctrl_suffix residual original =
+    (dropped : List CtrlFrame) × original ≡ dropped ++ residual
+
+-- The one-transition shape law, as a relation between the control stack
+-- before and after: unchanged, one fresh frame pushed, or unwound to a
+-- suffix. Every continuing instruction and running step lands in one of
+-- these three cases (proved below).
+abbrev pub ctrl_shape_transition : List CtrlFrame → List CtrlFrame → Type 0
+ctrl_shape_transition before after =
+    (after ≡ before)
+    ⊎ ((cf : CtrlFrame) × after ≡ cf ∷ before)
+    ⊎ ctrl_suffix after before
+
+-- Append associativity and length for control-frame lists (private
+-- plumbing for the suffix algebra).
+append_assoc_ctrl :
+    (xs ys zs : List CtrlFrame)
+    → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+append_assoc_ctrl [] ys zs = refl
+append_assoc_ctrl (x ∷ xs) ys zs = grind (append_assoc_ctrl xs ys zs)
+
+length_append_ctrl :
+    (xs ys : List CtrlFrame)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_ctrl [] ys = omega
+length_append_ctrl (x ∷ xs) ys = omega (length_append_ctrl xs ys)
+
+-- A suffix of the tail is a suffix of the whole stack: dropping one more
+-- innermost frame. This is the induction step for both unwinds and the
+-- reason a residual can never reach below the frames it started from.
+ctrl_suffix_cons :
+    (cf : CtrlFrame) (residual rest : List CtrlFrame)
+    → ctrl_suffix residual rest
+    → ctrl_suffix residual (cf ∷ rest)
+ctrl_suffix_cons cf residual rest h =
+    let (dropped, e) = h in (cf ∷ dropped, grind (e))
+
+-- The tail itself is a suffix (the `snil` frame-exit shape).
+ctrl_suffix_tail :
+    (cf : CtrlFrame) (rest : List CtrlFrame)
+    → ctrl_suffix rest (cf ∷ rest)
+ctrl_suffix_tail cf rest = ([ cf ], refl)
+
+-- Suffix reflexivity: dropping nothing. This is the loop-branch case,
+-- where the loop frame is retained and the stack is literally unchanged.
+pub ctrl_suffix_refl :
+    (ctrls : List CtrlFrame) → ctrl_suffix ctrls ctrls
+ctrl_suffix_refl ctrls = ([], refl)
+
+-- Suffix transitivity: successive unwinds compose, and the dropped
+-- prefixes concatenate in order, so a chain of branches/returns still
+-- leaves a suffix of the stack it started from.
+pub ctrl_suffix_trans :
+    (xs ys zs : List CtrlFrame)
+    → ctrl_suffix ys xs
+    → ctrl_suffix zs ys
+    → ctrl_suffix zs xs
+ctrl_suffix_trans xs ys zs h1 h2 =
+    let (d1, e1) = h1 in
+    let (d2, e2) = h2 in
+    (d1 ++ d2, grind (e1, e2, append_assoc_ctrl d1 d2 zs))
+
+-- Length monotonicity of the suffix relation: an unwind never grows the
+-- control stack, and the deficit is exactly the dropped prefix.
+pub ctrl_suffix_length_le :
+    (residual original : List CtrlFrame)
+    → ctrl_suffix residual original
+    → List.length residual ≤ List.length original
+ctrl_suffix_length_le residual original h =
+    let (dropped, e) = h in
+    grind (e, length_append_ctrl dropped residual)
+
+-- Branch unwind shape: a successful `unwind_branch`, at any label
+-- depth, leaves a suffix of the original control stack. Depth zero
+-- either pops the selected frame (block/function) or retains it (loop,
+-- the reflexive suffix); each skipped non-function frame extends the
+-- dropped prefix by one. No frame below the target is touched.
+pub unwind_branch_ctrl_suffix :
+    (l : Nat) (stack locals : List WasmVal) (ctrls : List CtrlFrame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame)
+    (nxt : InstrSeq) (p : Nat)
+    → unwind_branch l stack ctrls locals ≡ some (locs, stk, cfs, nxt, p)
+    → ctrl_suffix cfs ctrls
+unfolding unwind_branch
+unwind_branch_ctrl_suffix zero stack locals [] locs stk cfs nxt p h = cc
+unwind_branch_ctrl_suffix zero stack locals (cf ∷ rest) locs stk cfs nxt p h =
+    grind (ctrl_suffix_tail cf rest, ctrl_suffix_refl (cf ∷ rest))
+unwind_branch_ctrl_suffix (suc l) stack locals [] locs stk cfs nxt p h = cc
+unwind_branch_ctrl_suffix (suc l) stack locals (cf ∷ rest) locs stk cfs nxt p h =
+    grind (ctrl_suffix_cons cf,
+           unwind_branch_ctrl_suffix l stack locals rest)
+
+-- Return unwind shape: a successful `unwind_return` leaves a suffix of
+-- the original control stack -- the frames below the first enclosing
+-- function frame, untouched and in order, however many block/loop frames
+-- were skipped to reach it.
+pub unwind_return_ctrl_suffix :
+    (stack : List WasmVal) (ctrls : List CtrlFrame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame) (nxt : InstrSeq)
+    → unwind_return stack ctrls ≡ some (locs, stk, cfs, nxt)
+    → ctrl_suffix cfs ctrls
+unfolding unwind_return
+unwind_return_ctrl_suffix stack [] locs stk cfs nxt h = cc
+unwind_return_ctrl_suffix stack (cf ∷ rest) locs stk cfs nxt h =
+    grind (ctrl_suffix_tail cf rest, ctrl_suffix_cons cf,
+           unwind_return_ctrl_suffix stack rest)
+
+-- Branch case of the shape law, isolated because the unwind result must
+-- be destructured before its suffix law applies to the residual stack.
+exec_br_ctrl_shape :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.br l) rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → ctrl_shape_transition fr.ctrls fr'.ctrls
+unfolding exec_instr
+exec_br_ctrl_shape m l rest s s' fr fr' code' h =
+    go (unwind_branch l fr.stack fr.ctrls fr.locals) refl h
+  where
+    go : (r : Option (List WasmVal × List WasmVal × List CtrlFrame × InstrSeq × Nat))
+        → unwind_branch l fr.stack fr.ctrls fr.locals ≡ r
+        → (elim r [
+              none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some (locs, stk, cfs, nxt, p) ↦
+                InstrOutcome.Next s
+                  (record fr { locals = locs; stack = stk; ctrls = cfs;
+                               call_depth = fr.call_depth - p }) nxt
+            ]) ≡ InstrOutcome.Next s' fr' code'
+        → ctrl_shape_transition fr.ctrls fr'.ctrls
+    go none _ h = cc
+    go (some (locs, stk, cfs, nxt, p)) hr h =
+        inr (inr (grind (unwind_branch_ctrl_suffix l fr.stack fr.locals
+                           fr.ctrls locs stk cfs nxt p hr, h)))
+
+-- The whole-instruction shape law: every `exec_instr` outcome that
+-- continues execution either keeps the control stack, pushes exactly
+-- one fresh frame (block/loop/if entry, call), or unwinds to a suffix
+-- of it (taken branch, return). Plain instructions, including all
+-- operand-stack and memory traffic, are in the first case; nothing
+-- reorders, duplicates or splices frames.
+pub exec_next_ctrl_shape :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → ctrl_shape_transition fr.ctrls fr'.ctrls
+unfolding exec_instr unwind_branch unwind_return
+exec_next_ctrl_shape m Instr.nop rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.unreachable rest s s' fr fr' code' h = cc
+exec_next_ctrl_shape m Instr.drop rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.select rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.i32_eqz rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.i64_eqz rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.i32_wrap_i64 rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.i64_extend_i32_s rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.i64_extend_i32_u rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.memory_size rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.memory_grow rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.return_instr rest s s' fr fr' code' h =
+    inr (inr (grind (unwind_return_ctrl_suffix fr.stack fr.ctrls)))
+exec_next_ctrl_shape m (Instr.i32_const _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.i64_const _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.f32_const _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.f64_const _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.v128_const _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.i32_unop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.i32_binop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.i32_relop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.i64_unop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.i64_binop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.i64_relop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.f32_binop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.f64_binop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.simd_binop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.local_get _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.local_set _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.local_tee _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.global_get _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.global_set _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.br l) rest s s' fr fr' code' h =
+    exec_br_ctrl_shape m l rest s s' fr fr' code' h
+exec_next_ctrl_shape m (Instr.br_if l) rest s s' fr fr' code' h =
+    grind (unwind_branch_ctrl_suffix l)
+exec_next_ctrl_shape m (Instr.call _) rest s s' fr fr' code' h =
+    inr (inl (grind))
+exec_next_ctrl_shape m (Instr.call_indirect _) rest s s' fr fr' code' h = cc
+exec_next_ctrl_shape m (Instr.mem_load _ _ _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.mem_store _ _ _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.block _ _) rest s s' fr fr' code' h =
+    inr (inl (grind))
+exec_next_ctrl_shape m (Instr.loop _ _) rest s s' fr fr' code' h =
+    inr (inl (grind))
+exec_next_ctrl_shape m (Instr.if_else _ _ _) rest s s' fr fr' code' h =
+    inr (inl (grind))
+
+-- Length corollary of the shape law, stated for the transition relation
+-- itself so step-level consumers need not redo the case split: one
+-- transition grows the control stack by at most one frame.
+ctrl_shape_transition_length_le :
+    (before after : List CtrlFrame)
+    → ctrl_shape_transition before after
+    → List.length after ≤ suc (List.length before)
+ctrl_shape_transition_length_le before after h =
+    elim h [
+      | inl e ↦ grind (e)
+      | inr h' ↦ elim h' [
+          | inl hp ↦ let (cf, e) = hp in grind (e)
+          | inr hs ↦ omega (ctrl_suffix_length_le after before hs)
+        ]
+    ]
+
+-- One continuing instruction grows the control stack by at most one
+-- frame: the bound a JIT frame-layout pass needs to size its control
+-- area incrementally, with equality only on block/loop/if/call entry.
+pub exec_next_ctrl_length_suc_le :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → List.length fr'.ctrls ≤ suc (List.length fr.ctrls)
+exec_next_ctrl_length_suc_le m ins rest s s' fr fr' code' h =
+    ctrl_shape_transition_length_le fr.ctrls fr'.ctrls
+      (exec_next_ctrl_shape m ins rest s s' fr fr' code' h)
+
+-- The shape law at `step` granularity: a running step either keeps the
+-- control stack, pushes one frame, or unwinds to a suffix. The `snil`
+-- frame-exit step is the suffix case (it pops exactly the innermost
+-- frame without consuming fuel); an instruction step inherits the
+-- `exec_instr` classification.
+pub step_running_ctrl_shape :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store)
+    (fr fr' : Frame) (code code' : InstrSeq)
+    → step m fuel s fr code ≡ StepResult.Running rem s' fr' code'
+    → ctrl_shape_transition fr.ctrls fr'.ctrls
+unfolding step apply_fuel
+step_running_ctrl_shape m fuel rem s s' fr fr' InstrSeq.snil code' h =
+    go fr.ctrls refl h
+  where
+    go : (ctrls : List CtrlFrame) → fr.ctrls ≡ ctrls
+        → (elim ctrls [
+              [] ↦ StepResult.Returned fuel s (List.reverse fr.stack)
+            | cf ∷ rest_cfs ↦
+                elim cf.kind [
+                  | CtrlKind.block_k arity ↦
+                      StepResult.Running fuel s
+                        (record fr { stack = List.take arity fr.stack ++ cf.saved_stack;
+                                     ctrls = rest_cfs }) cf.rest_code
+                  | CtrlKind.loop_k _ arity _ ↦
+                      StepResult.Running fuel s
+                        (record fr { stack = List.take arity fr.stack ++ cf.saved_stack;
+                                     ctrls = rest_cfs }) cf.rest_code
+                  | CtrlKind.func_k arity saved_locals ↦
+                      StepResult.Running fuel s
+                        (record fr { locals = saved_locals;
+                                     stack = List.take arity fr.stack ++ cf.saved_stack;
+                                     ctrls = rest_cfs;
+                                     call_depth = fr.call_depth - 1 })
+                        cf.rest_code
+                ]
+            ]) ≡ StepResult.Running rem s' fr' code'
+        → ctrl_shape_transition fr.ctrls fr'.ctrls
+    go [] _ h = cc
+    go (cf ∷ rest_cfs) e h =
+        inr (inr (grind (ctrl_suffix_tail cf rest_cfs, e, h)))
+step_running_ctrl_shape m zero rem s s' fr fr' (InstrSeq.scons ins rest) code' h = cc
+step_running_ctrl_shape m (suc f) rem s s' fr fr' (InstrSeq.scons ins rest) code' h =
+    exec_next_ctrl_shape m ins rest s s' fr fr' code' (grind)
+
+-- One running step grows the control stack by at most one frame,
+-- including the fuel-free `snil` exit step (which only shrinks it).
+pub step_running_ctrl_length_suc_le :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store)
+    (fr fr' : Frame) (code code' : InstrSeq)
+    → step m fuel s fr code ≡ StepResult.Running rem s' fr' code'
+    → List.length fr'.ctrls ≤ suc (List.length fr.ctrls)
+step_running_ctrl_length_suc_le m fuel rem s s' fr fr' code code' h =
+    ctrl_shape_transition_length_le fr.ctrls fr'.ctrls
+      (step_running_ctrl_shape m fuel rem s s' fr fr' code code' h)
+
+-- Two-step composition bound: two consecutive running steps grow the
+-- control stack by at most two frames. Iterating the one-step law is
+-- what bounds control-stack growth by the step budget, since
+-- `run_steps` itself returns no frame to measure.
+pub two_step_running_ctrl_length_le :
+    (m : WasmModule) (fuel1 rem1 fuel2 rem2 : Nat)
+    (s s1 s2 : Store) (fr fr1 fr2 : Frame)
+    (code code1 code2 : InstrSeq)
+    → step m fuel1 s fr code ≡ StepResult.Running rem1 s1 fr1 code1
+    → step m fuel2 s1 fr1 code1 ≡ StepResult.Running rem2 s2 fr2 code2
+    → List.length fr2.ctrls ≤ suc (suc (List.length fr.ctrls))
+two_step_running_ctrl_length_le m fuel1 rem1 fuel2 rem2 s s1 s2 fr fr1 fr2
+    code code1 code2 h1 h2 =
+    omega (step_running_ctrl_length_suc_le m fuel1 rem1 s s1 fr fr1 code code1 h1,
+           step_running_ctrl_length_suc_le m fuel2 rem2 s1 s2 fr1 fr2 code1 code2 h2)

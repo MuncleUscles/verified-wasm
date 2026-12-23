@@ -1,0 +1,166 @@
+-- Memory64 load/store range judgment: a load or store of the
+-- given byte width at the i64 address addr with static offset
+-- on a 64-bit memory of the given page count succeeds exactly
+-- when the frozen limits are valid at the memory64 bound
+-- 2^48 = 281474976710656 pages, the page count itself does not
+-- pass that bound, and the mathematical exclusive end
+-- addr + offset + width does not pass pages * 65536; success
+-- returns some end, failure traps and returns none. Address
+-- and offset are unsigned magnitudes, so the end is computed
+-- without wraparound: an offset that pushes the end past
+-- 2^64 traps even on a full 2^48-page memory, whose last
+-- eight bytes end at exactly 2^64. A zero-width access flush
+-- with the end succeeds; one byte past it traps. Carried
+-- memory64 sockets state module validation, the effective
+-- address bound with a u64-representable end, copy/fill, init,
+-- grow and size; none states the load/store end-or-trap
+-- judgment at the full address space.
+from X86.Init use Bool, Nat, Option, addNat, mulNat, none, refl,
+    some, if◌then◌else◌, ◌&&◌, ◌+◌, ◌*◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+
+pub ls64_cond : MemType → Nat → Nat → Nat → Nat → Bool
+ls64_cond mt pages addr offset width =
+    limits_valid 281474976710656 mt.limits
+    && (pages ≤ᵇ 281474976710656)
+    && ((addr + offset + width) ≤ᵇ (pages * 65536))
+
+pub ls64_load_end_of : MemType → Nat → Nat → Nat → Nat → Option Nat
+ls64_load_end_of mt pages addr offset width =
+    if ls64_cond mt pages addr offset width
+    then some (addr + offset + width) else none
+
+pub ls64_store_end_of : MemType → Nat → Nat → Nat → Nat → Option Nat
+ls64_store_end_of mt pages addr offset width =
+    if ls64_cond mt pages addr offset width
+    then some (addr + offset + width) else none
+
+pub record Stage2Memory64LoadStoreExtSocket : Type 0 where
+  pub load_end : MemType → Nat → Nat → Nat → Nat → Option Nat
+  pub store_end : MemType → Nat → Nat → Nat → Nat → Option Nat
+  pub exact_load : (mt : MemType) → (pages addr offset width : Nat) →
+    load_end mt pages addr offset width ≡
+      (if (limits_valid 281474976710656 mt.limits
+           && (pages ≤ᵇ 281474976710656)
+           && ((addr + offset + width) ≤ᵇ (pages * 65536)))
+       then some (addr + offset + width) else none)
+  pub exact_store : (mt : MemType) → (pages addr offset width : Nat) →
+    store_end mt pages addr offset width ≡
+      (if (limits_valid 281474976710656 mt.limits
+           && (pages ≤ᵇ 281474976710656)
+           && ((addr + offset + width) ≤ᵇ (pages * 65536)))
+       then some (addr + offset + width) else none)
+
+pub socket_witness : Stage2Memory64LoadStoreExtSocket
+unfolding ls64_load_end_of ls64_store_end_of ls64_cond
+socket_witness = record {
+  load_end = ls64_load_end_of;
+  store_end = ls64_store_end_of;
+  exact_load = λ mt pages addr offset width. refl;
+  exact_store = λ mt pages addr offset width. refl
+}
+
+pub ls64_load_flush_with_end : ls64_load_end_of
+      (record { limits = record { min = 1; max = some 4 } })
+      1 65528 0 8 ≡ some 65536
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_load_flush_with_end = refl
+
+pub ls64_load_one_past_end : ls64_load_end_of
+      (record { limits = record { min = 1; max = some 4 } })
+      1 65529 0 8 ≡ none
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_load_one_past_end = refl
+
+pub ls64_load_offset_flush : ls64_load_end_of
+      (record { limits = record { min = 1; max = some 4 } })
+      2 131000 64 8 ≡ some 131072
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_load_offset_flush = refl
+
+pub ls64_load_offset_one_past : ls64_load_end_of
+      (record { limits = record { min = 1; max = some 4 } })
+      2 131001 64 8 ≡ none
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_load_offset_one_past = refl
+
+-- The offset addition does not wrap: the largest i64 address
+-- plus a one-byte offset traps on a one-page memory.
+pub ls64_load_offset_overflow_traps : ls64_load_end_of
+      (record { limits = record { min = 1; max = some 4 } })
+      1 18446744073709551615 1 1 ≡ none
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_load_offset_overflow_traps = refl
+
+pub ls64_store_flush_with_end : ls64_store_end_of
+      (record { limits = record { min = 1; max = some 4 } })
+      1 65532 0 4 ≡ some 65536
+unfolding ls64_store_end_of ls64_cond limits_valid
+ls64_store_flush_with_end = refl
+
+pub ls64_store_one_past_end : ls64_store_end_of
+      (record { limits = record { min = 1; max = some 4 } })
+      1 65533 0 4 ≡ none
+unfolding ls64_store_end_of ls64_cond limits_valid
+ls64_store_one_past_end = refl
+
+pub ls64_zero_width_at_end : ls64_load_end_of
+      (record { limits = record { min = 1; max = some 4 } })
+      1 65536 0 0 ≡ some 65536
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_zero_width_at_end = refl
+
+pub ls64_zero_width_past_end : ls64_load_end_of
+      (record { limits = record { min = 1; max = some 4 } })
+      1 65537 0 0 ≡ none
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_zero_width_past_end = refl
+
+pub ls64_empty_memory_zero_width : ls64_store_end_of
+      (record { limits = record { min = 0; max = some 4 } })
+      0 0 0 0 ≡ some 0
+unfolding ls64_store_end_of ls64_cond limits_valid
+ls64_empty_memory_zero_width = refl
+
+pub ls64_empty_memory_one_byte : ls64_load_end_of
+      (record { limits = record { min = 0; max = some 4 } })
+      0 0 0 1 ≡ none
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_empty_memory_one_byte = refl
+
+-- A full 2^48-page memory spans the whole 2^64-byte address
+-- space: its last eight bytes end at exactly 2^64.
+pub ls64_full_space_last_eight : ls64_load_end_of
+      (record { limits = record { min = 0; max = none } })
+      281474976710656 18446744073709551608 0 8
+      ≡ some 18446744073709551616
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_full_space_last_eight = refl
+
+pub ls64_full_space_one_past : ls64_load_end_of
+      (record { limits = record { min = 0; max = none } })
+      281474976710656 18446744073709551609 0 8 ≡ none
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_full_space_one_past = refl
+
+-- Even at full size an offset past the last byte traps; the
+-- end is never reduced modulo 2^64.
+pub ls64_full_space_offset_overflow : ls64_store_end_of
+      (record { limits = record { min = 0; max = none } })
+      281474976710656 18446744073709551615 1 1 ≡ none
+unfolding ls64_store_end_of ls64_cond limits_valid
+ls64_full_space_offset_overflow = refl
+
+pub ls64_pages_past_bound : ls64_load_end_of
+      (record { limits = record { min = 0; max = none } })
+      281474976710657 0 0 1 ≡ none
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_pages_past_bound = refl
+
+pub ls64_invalid_limits : ls64_load_end_of
+      (record { limits = record { min = 5; max = some 4 } })
+      5 0 0 1 ≡ none
+unfolding ls64_load_end_of ls64_cond limits_valid
+ls64_invalid_limits = refl

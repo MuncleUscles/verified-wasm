@@ -7,6 +7,7 @@ use crate::types::DecodeErr;
 
 ghost { from Rattle.verified_wasm_core.specs.Contracts use Uleb32TerminalValid };
 
+#[inline]
 pub fn read_u8(bytes: &[u8], pos: usize) -> Result<(u8, usize), DecodeErr> {
     if pos < bytes.len() {
         Ok((bytes[pos], pos + 1))
@@ -15,6 +16,7 @@ pub fn read_u8(bytes: &[u8], pos: usize) -> Result<(u8, usize), DecodeErr> {
     }
 }
 
+#[inline]
 pub fn read_slice<'a>(bytes: &'a [u8], pos: usize, len: usize) -> Result<(&'a [u8], usize), DecodeErr> {
     let Some(end) = pos.checked_add(len) else {
         return Err(DecodeErr::UnexpectedEof);
@@ -51,9 +53,47 @@ pub fn uleb32_5th_byte_ok(b4: u8) -> bool
     b4 < 0x10
 }
 
-pub fn decode_u32_leb128(bytes: &[u8], mut pos: usize) -> Result<(u32, usize), DecodeErr> {
-    let mut acc: u32 = 0;
-    let mut idx: u32 = 0;
+#[inline]
+pub fn decode_u32_leb128(bytes: &[u8], pos: usize) -> Result<(u32, usize), DecodeErr> {
+    if pos >= bytes.len() { return Err(DecodeErr::UnexpectedEof); }
+    let first = bytes[pos];
+    let next = pos + 1;
+    if first < 0x80 {
+        return Ok((first as u32, next));
+    }
+    decode_u32_multi(bytes, pos, first)
+}
+
+fn decode_u32_multi(bytes: &[u8], pos: usize, first: u8) -> Result<(u32, usize), DecodeErr> {
+    if pos >= bytes.len() {
+        return Err(DecodeErr::UnexpectedEof);
+    }
+    let next = pos + 1;
+    // A complete window permits one bounds guard for the maximum-width case.
+    if pos < bytes.len() && bytes.len() - pos >= 5 {
+        if (bytes[pos + 1] & bytes[pos + 2] & bytes[pos + 3]) >= 0x80 {
+            let last = bytes[pos + 4];
+            if !uleb32_5th_byte_ok(last) {
+                return Err(DecodeErr::OverlongLeb128);
+            }
+            let value = ((first & 0x7f) as u32)
+                | ((bytes[pos + 1] & 0x7f) as u32).wrapping_shl(7)
+                | ((bytes[pos + 2] & 0x7f) as u32).wrapping_shl(14)
+                | ((bytes[pos + 3] & 0x7f) as u32).wrapping_shl(21)
+                | (last as u32).wrapping_shl(28);
+            return Ok((value, pos + 5));
+        }
+    }
+    let (second, end) = read_u8(bytes, next)?;
+    let prefix = ((first & 0x7f) as u32) | ((second & 0x7f) as u32).wrapping_shl(7);
+    if second < 0x80 {
+        return Ok((prefix, end));
+    }
+    decode_u32_leb128_tail(bytes, end, prefix)
+}
+
+fn decode_u32_leb128_tail(bytes: &[u8], mut pos: usize, mut acc: u32) -> Result<(u32, usize), DecodeErr> {
+    let mut idx: u32 = 2;
     while idx < 5 {
         let (b, next_pos) = read_u8(bytes, pos)?;
         pos = next_pos;
@@ -74,9 +114,47 @@ pub fn decode_u32_leb128(bytes: &[u8], mut pos: usize) -> Result<(u32, usize), D
     Err(DecodeErr::OverlongLeb128)
 }
 
-pub fn decode_s32_leb128(bytes: &[u8], mut pos: usize) -> Result<(i32, usize), DecodeErr> {
-    let mut acc: u32 = 0;
-    let mut idx: u32 = 0;
+#[inline]
+pub fn decode_s32_leb128(bytes: &[u8], pos: usize) -> Result<(i32, usize), DecodeErr> {
+    if pos >= bytes.len() { return Err(DecodeErr::UnexpectedEof); }
+    let first = bytes[pos];
+    let next = pos + 1;
+    if first < 0x80 {
+        return Ok((((first ^ 0x40) as i32).wrapping_sub(64), next));
+    }
+    decode_s32_multi(bytes, pos, first)
+}
+
+fn decode_s32_multi(bytes: &[u8], pos: usize, first: u8) -> Result<(i32, usize), DecodeErr> {
+    if pos >= bytes.len() {
+        return Err(DecodeErr::UnexpectedEof);
+    }
+    let next = pos + 1;
+    // A complete window permits one bounds guard for the maximum-width case.
+    if pos < bytes.len() && bytes.len() - pos >= 5 {
+        if (bytes[pos + 1] & bytes[pos + 2] & bytes[pos + 3]) >= 0x80 {
+            let last = bytes[pos + 4];
+            if last > 7 && (last < 0x78 || last > 0x7f) {
+                return Err(DecodeErr::OverlongLeb128);
+            }
+            let value = ((first & 0x7f) as u32)
+                | ((bytes[pos + 1] & 0x7f) as u32).wrapping_shl(7)
+                | ((bytes[pos + 2] & 0x7f) as u32).wrapping_shl(14)
+                | ((bytes[pos + 3] & 0x7f) as u32).wrapping_shl(21)
+                | (last as u32).wrapping_shl(28);
+            return Ok((value.cast_signed(), pos + 5));
+        }
+    }
+    let (second, end) = read_u8(bytes, next)?;
+    let prefix = ((first & 0x7f) as u32) | ((second & 0x7f) as u32).wrapping_shl(7);
+    if second < 0x80 {
+        return Ok(((prefix.cast_signed() ^ 0x2000i32).wrapping_sub(0x2000), end));
+    }
+    decode_s32_leb128_tail(bytes, end, prefix)
+}
+
+fn decode_s32_leb128_tail(bytes: &[u8], mut pos: usize, mut acc: u32) -> Result<(i32, usize), DecodeErr> {
+    let mut idx: u32 = 2;
     while idx < 5 {
         let (b, next_pos) = read_u8(bytes, pos)?;
         pos = next_pos;
@@ -106,9 +184,87 @@ pub fn decode_s32_leb128(bytes: &[u8], mut pos: usize) -> Result<(i32, usize), D
     Err(DecodeErr::OverlongLeb128)
 }
 
-pub fn decode_u64_leb128(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), DecodeErr> {
-    let mut acc: u64 = 0;
-    let mut idx: u32 = 0;
+/// Read eight bytes at `pos` with one load, or nothing near the end of the buffer.
+#[inline]
+pub fn word_at(bytes: &[u8], pos: usize) -> Option<u64> {
+    if pos > bytes.len() { return None; }
+    let chunk = bytes[pos..].first_chunk::<8>()?;
+    Some(u64::from_le_bytes(*chunk))
+}
+
+const CONTINUATION: u64 = 0x8080808080808080;
+
+// Clear the continuation bits and close their gaps in three stages: 7-bit payloads become 14-bit
+// pairs, then 28-bit quads, then one 56-bit value. Each stage moves its upper halves down, and
+// halving a field in place is subtracting its half.
+#[inline(always)]
+fn pack_payloads(word: u64) -> u64 {
+    let payloads = word & !CONTINUATION;
+    let pairs = payloads.wrapping_sub((payloads & 0x7f007f007f007f00).wrapping_shr(1));
+    let upper = pairs & 0x3fff00003fff0000;
+    let quads = pairs.wrapping_sub(upper) | upper.wrapping_shr(2);
+    (quads & 0xffffffff) | quads.wrapping_shr(32).wrapping_shl(28)
+}
+
+/// Decode a signed LEB128 of at most eight bytes from the word that starts with it.
+/// Returns the sign-extended value and its length, which is eight too if no byte ends it.
+#[inline(always)]
+pub fn signed_word_leb128(word: u64) -> (i64, usize) {
+    let stops = !word & CONTINUATION;
+    // All bits up to and including the first clear continuation bit.
+    let keep = stops ^ stops.wrapping_sub(1);
+    let len = keep.count_ones() / 8;
+    // Each byte of the encoding gives one bit less than it takes.
+    let unused = keep.leading_zeros().wrapping_add(len);
+    let value = pack_payloads(word & keep).wrapping_shl(unused).cast_signed().wrapping_shr(unused);
+    (value, len as usize)
+}
+
+#[inline]
+pub fn decode_u64_leb128(bytes: &[u8], pos: usize) -> Result<(u64, usize), DecodeErr> {
+    if pos >= bytes.len() { return Err(DecodeErr::UnexpectedEof); }
+    let first = bytes[pos];
+    let next = pos + 1;
+    if first < 0x80 {
+        return Ok((first as u64, next));
+    }
+    decode_u64_multi(bytes, pos, first)
+}
+
+fn decode_u64_multi(bytes: &[u8], pos: usize, first: u8) -> Result<(u64, usize), DecodeErr> {
+    if pos >= bytes.len() {
+        return Err(DecodeErr::UnexpectedEof);
+    }
+    let next = pos + 1;
+    if bytes.len() - pos >= 9 {
+        let Some(word) = word_at(bytes, pos) else { return Err(DecodeErr::UnexpectedEof); };
+        if word & CONTINUATION == CONTINUATION {
+            let ninth = bytes[pos + 8];
+            let value = pack_payloads(word) | ((ninth & 0x7f) as u64).wrapping_shl(56);
+            if ninth < 0x80 {
+                return Ok((value, pos + 9));
+            }
+            if bytes.len() - pos < 10 {
+                return Err(DecodeErr::UnexpectedEof);
+            }
+            let last = bytes[pos + 9];
+            if last > 1 {
+                return Err(DecodeErr::OverlongLeb128);
+            }
+            let bits = value | (last as u64).wrapping_shl(63);
+            return Ok((bits, pos + 10));
+        }
+    }
+    let (second, end) = read_u8(bytes, next)?;
+    let prefix = ((first & 0x7f) as u64) | ((second & 0x7f) as u64).wrapping_shl(7);
+    if second < 0x80 {
+        return Ok((prefix, end));
+    }
+    decode_u64_leb128_tail(bytes, end, prefix)
+}
+
+fn decode_u64_leb128_tail(bytes: &[u8], mut pos: usize, mut acc: u64) -> Result<(u64, usize), DecodeErr> {
+    let mut idx: u32 = 2;
     while idx < 10 {
         let (b, next_pos) = read_u8(bytes, pos)?;
         pos = next_pos;
@@ -128,9 +284,48 @@ pub fn decode_u64_leb128(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), D
     Err(DecodeErr::OverlongLeb128)
 }
 
-pub fn decode_s64_leb128(bytes: &[u8], mut pos: usize) -> Result<(i64, usize), DecodeErr> {
-    let mut acc: u64 = 0;
-    let mut idx: u32 = 0;
+#[inline]
+pub fn decode_s64_leb128(bytes: &[u8], pos: usize) -> Result<(i64, usize), DecodeErr> {
+    if pos >= bytes.len() { return Err(DecodeErr::UnexpectedEof); }
+    let first = bytes[pos];
+    let next = pos + 1;
+    if first < 0x80 {
+        return Ok((((first ^ 0x40) as i64).wrapping_sub(64), next));
+    }
+    decode_s64_multi(bytes, pos, first)
+}
+
+/// Decode the signed 64-bit LEB128 after the opcode at `pos`, whose first byte is `first`, with one
+/// load for the next eight. Declines a malformed one and one near the end of the buffer, without
+/// saying which.
+#[inline(always)]
+pub fn s64_after_opcode(bytes: &[u8], pos: usize, first: u8) -> Option<(i64, usize)> {
+    if first < 0x80 { return Some((((first ^ 0x40) as i64).wrapping_sub(64), pos.wrapping_add(2))); }
+    if pos > bytes.len() || bytes.len() - pos < 11 { return None; }
+    let word = word_at(bytes, pos + 2)?;
+    let low = (first & 0x7f) as u64;
+    if word & CONTINUATION != CONTINUATION {
+        let (value, len) = signed_word_leb128(word);
+        return Some((value.wrapping_shl(7) | low.cast_signed(), pos.wrapping_add(2).wrapping_add(len)));
+    }
+    // The tenth byte holds only the sign.
+    let last = bytes[pos + 10];
+    if last != 0 && last != 0x7f { return None; }
+    let value = low | pack_payloads(word).wrapping_shl(7) | (last as u64).wrapping_shl(63);
+    Some((value.cast_signed(), pos + 11))
+}
+
+fn decode_s64_multi(bytes: &[u8], pos: usize, first: u8) -> Result<(i64, usize), DecodeErr> {
+    let (second, end) = read_u8(bytes, pos.wrapping_add(1))?;
+    let prefix = ((first & 0x7f) as u64) | ((second & 0x7f) as u64).wrapping_shl(7);
+    if second < 0x80 {
+        return Ok(((prefix.cast_signed() ^ 0x2000i64).wrapping_sub(0x2000), end));
+    }
+    decode_s64_leb128_tail(bytes, end, prefix)
+}
+
+fn decode_s64_leb128_tail(bytes: &[u8], mut pos: usize, mut acc: u64) -> Result<(i64, usize), DecodeErr> {
+    let mut idx: u32 = 2;
     while idx < 10 {
         let (b, next_pos) = read_u8(bytes, pos)?;
         pos = next_pos;

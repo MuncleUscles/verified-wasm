@@ -1,0 +1,59 @@
+-- Exact evaluation of the SIMD binary operators: the v128 bitwise
+-- operators act on the whole vector, and the lane arithmetic
+-- operators rebuild the vector lane by lane at 32- and 64-bit width.
+from VerifiedWasmSpec.Semantics use eval_simd_binop
+from VerifiedWasmSpec.Syntax use SimdOp, V128
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Init use
+    addBits, mulBits, refl, subBits,
+    ◌&&&◌, ◌*◌, ◌+◌, ◌-◌, ◌^^^◌, ◌≡◌, ◌|||◌
+
+pub simd_bitwise_exact :
+    (a b c d : V128)
+    → (eval_simd_binop SimdOp.v128_and a b ≡ a &&& b)
+      × (eval_simd_binop SimdOp.v128_or c d ≡ c ||| d)
+      × (eval_simd_binop SimdOp.v128_xor a d ≡ a ^^^ d)
+unfolding eval_simd_binop
+simd_bitwise_exact a b c d =
+    let masked : V128 = eval_simd_binop SimdOp.v128_and a b in
+    (refl, refl, refl)
+
+pub simd_i32x4_arith_exact :
+    (a b c d : V128)
+    → (eval_simd_binop SimdOp.i32x4_add a b
+        ≡ Bits.ofLanes 128 32 λ i. Bits.lane a 32 i + Bits.lane b 32 i)
+      × (eval_simd_binop SimdOp.i32x4_sub c d
+        ≡ Bits.ofLanes 128 32 λ i. Bits.lane c 32 i - Bits.lane d 32 i)
+      × (eval_simd_binop SimdOp.i32x4_mul a d
+        ≡ Bits.ofLanes 128 32 λ i. Bits.lane a 32 i * Bits.lane d 32 i)
+unfolding eval_simd_binop
+simd_i32x4_arith_exact a b c d =
+    let summed : V128 = eval_simd_binop SimdOp.i32x4_add a b in
+    (refl, refl, refl)
+
+pub simd_i64x2_arith_exact :
+    (a b c d : V128)
+    → (eval_simd_binop SimdOp.i64x2_add a b
+        ≡ Bits.ofLanes 128 64 λ i. Bits.lane a 64 i + Bits.lane b 64 i)
+      × (eval_simd_binop SimdOp.i64x2_sub c d
+        ≡ Bits.ofLanes 128 64 λ i. Bits.lane c 64 i - Bits.lane d 64 i)
+      × (eval_simd_binop SimdOp.v128_xor b c ≡ b ^^^ c)
+unfolding eval_simd_binop
+simd_i64x2_arith_exact a b c d =
+    let summed : V128 = eval_simd_binop SimdOp.i64x2_add a b in
+    (refl, refl, refl)
+
+pub simd_and_of_word :
+    (a b r : V128) → a &&& b ≡ r
+    → (eval_simd_binop SimdOp.v128_and a b ≡ r)
+      × (eval_simd_binop SimdOp.v128_or a b ≡ a ||| b)
+unfolding eval_simd_binop
+simd_and_of_word a b r h = rw h (refl, refl)
+
+pub simd_xor_of_word :
+    (a b r : V128) → a ^^^ b ≡ r
+    → (eval_simd_binop SimdOp.v128_xor a b ≡ r)
+      × (eval_simd_binop SimdOp.v128_and b a ≡ b &&& a)
+unfolding eval_simd_binop
+simd_xor_of_word a b r h = rw h (refl, refl)

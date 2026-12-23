@@ -1,0 +1,149 @@
+from X86.Init use Bool, Nat, false, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌||◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Stage-2 wide-arithmetic 192-bit comparison: ordering of
+-- 192-bit integers held as three i64 limbs (low, middle, high),
+-- the comparison companion of the carried three-limb add/sub
+-- chain. Unsigned comparison decides on the high limb first,
+-- then the middle limb only on high equality, then the low
+-- limb only on middle equality; signed comparison interprets
+-- the high limb as signed, so a high limb at or above 2^63 is
+-- negative and orders below every non-negative high limb.
+-- Equality is limb equality in all three limbs. Nat inputs are
+-- the unsigned magnitudes of the limbs. The width_valid_for
+-- conjunct pins the i64 limb width. Carried wide-arithmetic
+-- sockets compare two limbs and add/subtract three; none
+-- orders three limbs.
+
+pub lt192_u_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Bool
+lt192_u_of alo amid ahi blo bmid bhi =
+    width_valid_for ValType.i64 MemWidth.w64
+    && ((ahi <ᵇ bhi)
+        || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+            && ((amid <ᵇ bmid)
+                || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                    && (alo <ᵇ blo)))))
+
+pub lt192_s_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Bool
+lt192_s_of alo amid ahi blo bmid bhi =
+    width_valid_for ValType.i64 MemWidth.w64
+    && (if 9223372036854775808 ≤ᵇ ahi then
+          if 9223372036854775808 ≤ᵇ bhi then
+            (ahi <ᵇ bhi)
+            || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+                && ((amid <ᵇ bmid)
+                    || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                        && (alo <ᵇ blo))))
+          else true
+        else if 9223372036854775808 ≤ᵇ bhi then false
+        else (ahi <ᵇ bhi)
+             || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+                 && ((amid <ᵇ bmid)
+                     || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                         && (alo <ᵇ blo)))))
+
+pub eq192_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Bool
+eq192_of alo amid ahi blo bmid bhi =
+    width_valid_for ValType.i64 MemWidth.w64
+    && (alo ≤ᵇ blo) && (blo ≤ᵇ alo)
+    && (amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+    && (ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+
+pub record Stage2WideArithmeticCompare192ExtSocket : Type 0 where
+  pub lt_u : Nat → Nat → Nat → Nat → Nat → Nat → Bool
+  pub lt_s : Nat → Nat → Nat → Nat → Nat → Nat → Bool
+  pub eq192 : Nat → Nat → Nat → Nat → Nat → Nat → Bool
+  pub exact_lt_u : (alo amid ahi blo bmid bhi : Nat) →
+    lt_u alo amid ahi blo bmid bhi ≡
+      (width_valid_for ValType.i64 MemWidth.w64
+       && ((ahi <ᵇ bhi)
+           || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+               && ((amid <ᵇ bmid)
+                   || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                       && (alo <ᵇ blo))))))
+  pub exact_lt_s : (alo amid ahi blo bmid bhi : Nat) →
+    lt_s alo amid ahi blo bmid bhi ≡
+      (width_valid_for ValType.i64 MemWidth.w64
+       && (if 9223372036854775808 ≤ᵇ ahi then
+             if 9223372036854775808 ≤ᵇ bhi then
+               (ahi <ᵇ bhi)
+               || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+                   && ((amid <ᵇ bmid)
+                       || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                           && (alo <ᵇ blo))))
+             else true
+           else if 9223372036854775808 ≤ᵇ bhi then false
+           else (ahi <ᵇ bhi)
+                || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+                    && ((amid <ᵇ bmid)
+                        || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                            && (alo <ᵇ blo))))))
+  pub exact_eq192 : (alo amid ahi blo bmid bhi : Nat) →
+    eq192 alo amid ahi blo bmid bhi ≡
+      (width_valid_for ValType.i64 MemWidth.w64
+       && (alo ≤ᵇ blo) && (blo ≤ᵇ alo)
+       && (amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+       && (ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi))
+
+pub socket_witness : Stage2WideArithmeticCompare192ExtSocket
+unfolding lt192_u_of lt192_s_of eq192_of mem_byte_width
+socket_witness = record {
+  lt_u = lt192_u_of;
+  lt_s = lt192_s_of;
+  eq192 = eq192_of;
+  exact_lt_u = λ alo amid ahi blo bmid bhi. refl;
+  exact_lt_s = λ alo amid ahi blo bmid bhi. refl;
+  exact_eq192 = λ alo amid ahi blo bmid bhi. refl
+}
+
+-- The high limb decides over maximal lower limbs.
+pub lt192_high_decides :
+    lt192_u_of 18446744073709551615 18446744073709551615 0
+      0 0 1 ≡ true
+unfolding lt192_u_of width_valid_for
+lt192_high_decides = refl
+
+-- On high equality the middle limb decides over a maximal
+-- low limb.
+pub lt192_middle_decides :
+    lt192_u_of 18446744073709551615 3 7 0 4 7 ≡ true
+unfolding lt192_u_of width_valid_for
+lt192_middle_decides = refl
+
+-- On high and middle equality the low limb decides.
+pub lt192_low_decides :
+    lt192_u_of 5 7 9 6 7 9 ≡ true
+unfolding lt192_u_of width_valid_for
+lt192_low_decides = refl
+
+-- Signed: a negative high limb orders below zero however
+-- large the lower limbs are; unsigned it orders last.
+pub lt192_signed_negative_first :
+    lt192_s_of 18446744073709551615 18446744073709551615
+      18446744073709551615 0 0 0 ≡ true
+unfolding lt192_s_of width_valid_for
+lt192_signed_negative_first = refl
+
+pub lt192_unsigned_negative_last :
+    lt192_u_of 0 0 18446744073709551615 0 0 0 ≡ false
+unfolding lt192_u_of width_valid_for
+lt192_unsigned_negative_last = refl
+
+-- Equality needs all three limbs: a middle mismatch rejects
+-- even with equal low and high limbs.
+pub eq192_middle_mismatch_rejected :
+    eq192_of 5 7 9 5 8 9 ≡ false
+unfolding eq192_of width_valid_for
+eq192_middle_mismatch_rejected = refl
+
+pub eq192_refl_witness :
+    eq192_of 5 7 9 5 7 9 ≡ true
+unfolding eq192_of width_valid_for
+eq192_refl_witness = refl

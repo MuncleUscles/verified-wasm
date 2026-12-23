@@ -1,0 +1,187 @@
+-- Stage-1 custom-page-sizes bulk typing: memory.copy,
+-- memory.fill and memory.init on a memory whose page size
+-- is 1 byte or the Core 65536 bytes. The page size is part
+-- of the judgment: any other size is refused even on a
+-- polymorphic stack. Addressing stays i32 (custom page
+-- sizes does not change the address type), so each bulk
+-- instruction consumes the frozen step_sig triple
+-- [i32 i32 i32] into no results; memory.init additionally
+-- requires the data segment index to resolve. No carried
+-- socket states this: custom-page typing covers load,
+-- store, size and grow, and the s2 copy-fill and init
+-- sockets bound the ranges at runtime; none types the
+-- bulk instructions under the page-size gate.
+from X86.Init use Bool, List, Nat, [], false, none,
+    refl, some, true, if◌then◌else◌, ◌&&◌, ◌∷◌, ◌||◌, ◌≡◌
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, poly_stack, pop_list, pop_one,
+    push_list, step_sig
+
+pub cps_bulk_page_size_ok : Nat → Bool
+cps_bulk_page_size_ok ps = (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+    || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+
+pub cps_bulk_stack_ok : StackState → Bool
+cps_bulk_stack_ok st =
+    elim (step_sig
+        [ ValType.i32, ValType.i32, ValType.i32 ] [] st) [
+      | none ↦ false
+      | some _ ↦ true
+    ]
+
+pub cps_copy_typing_of : Nat → StackState → Bool
+cps_copy_typing_of ps st =
+    if cps_bulk_page_size_ok ps
+    then cps_bulk_stack_ok st
+    else false
+
+pub cps_fill_typing_of : Nat → StackState → Bool
+cps_fill_typing_of ps st =
+    if cps_bulk_page_size_ok ps
+    then cps_bulk_stack_ok st
+    else false
+
+pub cps_init_typing_of :
+    Nat → List Nat → Nat → StackState → Bool
+cps_init_typing_of ps seg_lens data_idx st =
+    if cps_bulk_page_size_ok ps
+    then elim (List.get? seg_lens data_idx) [
+      | none ↦ false
+      | some _ ↦ cps_bulk_stack_ok st
+    ]
+    else false
+
+pub record Stage1CustomPageBulkTypingExtSocket
+    : Type 0 where
+  pub copy_typing : Nat → StackState → Bool
+  pub fill_typing : Nat → StackState → Bool
+  pub init_typing :
+    Nat → List Nat → Nat → StackState → Bool
+  pub exact_copy_typing : (ps : Nat) →
+      (st : StackState) →
+      copy_typing ps st ≡
+        (if (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+            || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+         then elim (step_sig
+             [ ValType.i32, ValType.i32, ValType.i32 ]
+             [] st) [
+             | none ↦ false
+             | some _ ↦ true
+           ]
+         else false)
+  pub exact_fill_typing : (ps : Nat) →
+      (st : StackState) →
+      fill_typing ps st ≡
+        (if (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+            || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+         then elim (step_sig
+             [ ValType.i32, ValType.i32, ValType.i32 ]
+             [] st) [
+             | none ↦ false
+             | some _ ↦ true
+           ]
+         else false)
+  pub exact_init_typing : (ps : Nat) →
+      (seg_lens : List Nat) → (data_idx : Nat) →
+      (st : StackState) →
+      init_typing ps seg_lens data_idx st ≡
+        (if (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+            || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+         then elim (List.get? seg_lens data_idx) [
+           | none ↦ false
+           | some _ ↦ elim (step_sig
+               [ ValType.i32, ValType.i32, ValType.i32 ]
+               [] st) [
+               | none ↦ false
+               | some _ ↦ true
+             ]
+         ]
+         else false)
+
+pub socket_witness :
+    Stage1CustomPageBulkTypingExtSocket
+unfolding cps_copy_typing_of cps_fill_typing_of
+  cps_init_typing_of cps_bulk_page_size_ok
+  cps_bulk_stack_ok
+socket_witness = record {
+  copy_typing = cps_copy_typing_of;
+  fill_typing = cps_fill_typing_of;
+  init_typing = cps_init_typing_of;
+  exact_copy_typing = λ ps st. refl;
+  exact_fill_typing = λ ps st. refl;
+  exact_init_typing = λ ps seg_lens data_idx st. refl
+}
+
+-- One-byte and Core pages accept the exact i32 triple.
+pub cps_copy_one_byte_page_accepted :
+    cps_copy_typing_of 1
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack)
+      ≡ true
+unfolding cps_copy_typing_of cps_bulk_page_size_ok
+  cps_bulk_stack_ok step_sig pop_list pop_one push_list
+cps_copy_one_byte_page_accepted = refl
+
+pub cps_fill_core_page_accepted :
+    cps_fill_typing_of 65536
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack)
+      ≡ true
+unfolding cps_fill_typing_of cps_bulk_page_size_ok
+  cps_bulk_stack_ok step_sig pop_list pop_one push_list
+cps_fill_core_page_accepted = refl
+
+pub cps_init_one_byte_page_accepted :
+    cps_init_typing_of 1 (4 ∷ []) 0
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack)
+      ≡ true
+unfolding cps_init_typing_of cps_bulk_page_size_ok
+  cps_bulk_stack_ok step_sig pop_list pop_one push_list
+cps_init_one_byte_page_accepted = refl
+
+-- A bad page size rejects even on a polymorphic stack.
+pub cps_copy_bad_page_size_rejected :
+    cps_copy_typing_of 4096 poly_stack ≡ false
+unfolding cps_copy_typing_of cps_bulk_page_size_ok
+cps_copy_bad_page_size_rejected = refl
+
+pub cps_fill_bad_page_size_rejected :
+    cps_fill_typing_of 2 poly_stack ≡ false
+unfolding cps_fill_typing_of cps_bulk_page_size_ok
+cps_fill_bad_page_size_rejected = refl
+
+-- Unknown data index, missing operand and i64 length
+-- each reject on a valid page size.
+pub cps_init_unknown_data_rejected :
+    cps_init_typing_of 1 [] 0
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack)
+      ≡ false
+unfolding cps_init_typing_of cps_bulk_page_size_ok
+cps_init_unknown_data_rejected = refl
+
+pub cps_copy_missing_operand_rejected :
+    cps_copy_typing_of 1
+      (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ false
+unfolding cps_copy_typing_of cps_bulk_page_size_ok
+  cps_bulk_stack_ok step_sig pop_list pop_one push_list
+cps_copy_missing_operand_rejected = refl
+
+pub cps_fill_i64_length_rejected :
+    cps_fill_typing_of 65536
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i64 ]
+        empty_stack)
+      ≡ false
+unfolding cps_fill_typing_of cps_bulk_page_size_ok
+  cps_bulk_stack_ok step_sig pop_list pop_one push_list
+cps_fill_i64_length_rejected = refl

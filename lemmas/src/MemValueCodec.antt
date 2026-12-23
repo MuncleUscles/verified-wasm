@@ -1,0 +1,675 @@
+-- Shared memory value codec algebra for the frozen fuel-metered
+-- semantics: byte-width accounting, full-width store/load roundtrips,
+-- and sub-width truncation plus zero/sign extension laws for
+-- `mem_byte_width` / `encode_store_val` / `decode_load_val`.
+-- Downstream sub-width load/store and v128 memory socket proofs can
+-- cite these laws instead of re-expanding the `Bits.ofBytes` /
+-- `Bits.toBytes` / `Bits.zext` / `Bits.sext` encoding at every site.
+--
+-- Width discipline note: `mem_byte_width` has no 16-byte case, so a
+-- v128 store always emits 16 bytes while every `MemWidth` names at
+-- most 8; likewise an i32 store at `w64` (resp. an i64 store at
+-- `w32`) emits the value's own width, not `mem_byte_width`.  The
+-- length laws below state exactly the well-typed pairings.
+from VerifiedWasmSpec.Syntax use MemWidth, U32, U64, V128, ValType
+from VerifiedWasmSpec.Semantics use
+    WasmVal, decode_load_val, default_val, encode_store_val,
+    mem_byte_width, zero_bytes
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+from X86.Init use
+    List, Nat, addNat, divNat, inl, inr, modNat,
+    mulNat, refl, suc, zero,
+    ◌#◌, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌^◌, ◌⊎◌
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Proofs.Encode.Address use
+    length_toBytes, ofBytes_toBytes, zext_self
+from native.Nat use mod-eq_of_lt, mod-lt, pow-le-pow_right
+from std.Path use ap, sym, ◌∙◌
+
+-- The numeric value of a zero-extended (or truncated) word is the
+-- original value reduced modulo the target width.
+toNat_zext :
+    {n : Nat} (m : Nat) (x : Bits n)
+    → Bits.toNat (Bits.zext m x) ≡ Bits.toNat x % 2 ^ m
+unfolding Bits.zext BitVec.setWidth
+toNat_zext m x =
+    let e : Bits.toNat (Bits.zext m x) ≡ Bits.toNat x % 2 ^ m =
+        BitVec.toNat_ofNat m (Bits.toNat x) in
+    e
+
+-- Sign extension either preserves the numeric value (clear sign
+-- bit) or shifts it up by the full target range minus the source
+-- range (set sign bit), stated without subtraction.  Stated at the
+-- two concrete width pairs the codec uses, where the sign-bit
+-- arithmetic is decidable by the solver.
+toNat_sext32_8 :
+    (x : Bits 8)
+    → (Bits.toNat (Bits.sext 32 x) ≡ Bits.toNat x)
+      ⊎ (Bits.toNat (Bits.sext 32 x) + 2 ^ 8 ≡ Bits.toNat x + 2 ^ 32)
+unfolding Bits.sext BitVec.signExtend BitVec.ofInt BitVec.toInt
+    BitVec.toNat BitVec.ofNat
+toNat_sext32_8 x =
+    let bound : Bits.toNat x < 2 ^ 8 = BitVec.toNat_lt x in
+    grind_qf (bound)
+
+toNat_sext64_32 :
+    (x : Bits 32)
+    → (Bits.toNat (Bits.sext 64 x) ≡ Bits.toNat x)
+      ⊎ (Bits.toNat (Bits.sext 64 x) + 2 ^ 32
+         ≡ Bits.toNat x + 2 ^ 64)
+unfolding Bits.sext BitVec.signExtend BitVec.ofInt BitVec.toInt
+    BitVec.toNat BitVec.ofNat
+toNat_sext64_32 x =
+    let bound : Bits.toNat x < 2 ^ 32 = BitVec.toNat_lt x in
+    grind_qf (bound)
+
+-- Reading back exactly the bytes a word was written as returns the
+-- word itself, at any byte-multiple width.
+ofBytes_toBytes_self :
+    {n : Nat} (x : Bits n) → n % 8 ≡ 0
+    → Bits.ofBytes n (Bits.toBytes x) ≡ x
+ofBytes_toBytes_self {n} x h =
+    let step : Bits.ofBytes n (Bits.toBytes x) ≡ Bits.zext n x =
+        ofBytes_toBytes n h n x in
+    step ∙ zext_self n x
+
+-- The bytes of a truncated word read back as that truncated word:
+-- this is the inner step of every sub-width store/load roundtrip.
+ofBytes_encode_trunc :
+    {n : Nat} (k : Nat) (v : Bits n) → k % 8 ≡ 0
+    → Bits.ofBytes k (Bits.toBytes (Bits.zext k v)) ≡ Bits.zext k v
+ofBytes_encode_trunc k v h =
+    let step : Bits.ofBytes k (Bits.toBytes (Bits.zext k v))
+        ≡ Bits.zext k (Bits.zext k v) =
+        ofBytes_toBytes k h k (Bits.zext k v) in
+    step ∙ zext_self k (Bits.zext k v)
+
+-- The little-endian fold of a run of zero bytes is zero.
+foldr_zero_bytes :
+    (k : Nat)
+    → List.foldr (λ x v. Bits.toNat x + 2 ^ 8 * v) 0 (zero_bytes k) ≡ 0
+unfolding zero_bytes BitVec.toNat BitVec.ofNat
+foldr_zero_bytes zero =
+    let e : List.foldr (λ x v. Bits.toNat x + 2 ^ 8 * v) 0
+        (zero_bytes zero) ≡ 0 = refl in
+    e
+foldr_zero_bytes (suc k) =
+    let ih = foldr_zero_bytes k in
+    rw ih refl
+
+-- A run of zero bytes decodes to the zero word at any width.
+ofBytes_zero_bytes :
+    (n k : Nat) → Bits.ofBytes n (zero_bytes k) ≡ 0 # n
+unfolding Bits.ofBytes Bits.ofList
+ofBytes_zero_bytes n k =
+    let fold = foldr_zero_bytes k in
+    ap (Bits.ofNat n) fold
+
+-- Zero- and sign-extending the zero word both give the zero word.
+zext_zero_word :
+    {n : Nat} (m : Nat) → Bits.zext m (0 # n) ≡ 0 # m
+unfolding BitVec.toNat BitVec.ofNat
+zext_zero_word {n} m =
+    let value = toNat_zext m (0 # n) in
+    BitVec.ext _ _ (omega (value))
+
+sext_zero_word :
+    {n : Nat} (m : Nat) → n ≤ m → Bits.sext m (0 # n) ≡ 0 # m
+unfolding Bits.sext BitVec.signExtend BitVec.ofInt BitVec.toInt
+    BitVec.toNat BitVec.ofNat
+sext_zero_word {n} m le =
+    let bound : 0 < 2 ^ n = omega (pow-le-pow_right {n = 2} omega le) in
+    BitVec.ext _ _ (grind_qf (bound, le))
+
+-- Payload projections, so numeric laws can talk about the bits a
+-- load actually produced.
+unfoldable pub bits32_of : WasmVal → U32
+bits32_of (WasmVal.v32 v) = v
+bits32_of _ = 0 # 32
+
+unfoldable pub bits64_of : WasmVal → U64
+bits64_of (WasmVal.v64 v) = v
+bits64_of _ = 0 # 64
+
+-- Every memory width names 1, 2, 4 or 8 bytes; there is no
+-- 16-byte `MemWidth`, which is why v128 stores are special below.
+pub mem_byte_width_cases :
+    (w : MemWidth)
+    → (mem_byte_width w ≡ 1) ⊎ (mem_byte_width w ≡ 2)
+      ⊎ (mem_byte_width w ≡ 4) ⊎ (mem_byte_width w ≡ 8)
+unfolding mem_byte_width
+mem_byte_width_cases MemWidth.w8_u =
+    let e : mem_byte_width MemWidth.w8_u ≡ 1 = refl in
+    inl e
+mem_byte_width_cases MemWidth.w8_s =
+    let e : mem_byte_width MemWidth.w8_s ≡ 1 = refl in
+    inl e
+mem_byte_width_cases MemWidth.w16_u =
+    let e : mem_byte_width MemWidth.w16_u ≡ 2 = refl in
+    inr (inl e)
+mem_byte_width_cases MemWidth.w16_s =
+    let e : mem_byte_width MemWidth.w16_s ≡ 2 = refl in
+    inr (inl e)
+mem_byte_width_cases MemWidth.w32_u =
+    let e : mem_byte_width MemWidth.w32_u ≡ 4 = refl in
+    inr (inr (inl e))
+mem_byte_width_cases MemWidth.w32_s =
+    let e : mem_byte_width MemWidth.w32_s ≡ 4 = refl in
+    inr (inr (inl e))
+mem_byte_width_cases MemWidth.w32 =
+    let e : mem_byte_width MemWidth.w32 ≡ 4 = refl in
+    inr (inr (inl e))
+mem_byte_width_cases MemWidth.w64 =
+    let e : mem_byte_width MemWidth.w64 ≡ 8 = refl in
+    inr (inr (inr e))
+
+-- Consequently every named width lies between 1 and 8 bytes.
+pub mem_byte_width_bounds :
+    (w : MemWidth) → (1 ≤ mem_byte_width w) × (mem_byte_width w ≤ 8)
+mem_byte_width_bounds w =
+    let cases = mem_byte_width_cases w in
+    elim cases [
+      | inl e ↦ (rw e omega, rw e omega)
+      | inr (inl e) ↦ (rw e omega, rw e omega)
+      | inr (inr (inl e)) ↦ (rw e omega, rw e omega)
+      | inr (inr (inr e)) ↦ (rw e omega, rw e omega)
+    ]
+
+-- An i32 store emits exactly `mem_byte_width w` bytes at every
+-- width except `w64`, where it emits the value's own 4 bytes.
+pub encode_v32_length_mem_byte_width :
+    (w : MemWidth) (v : U32) → w ≢ MemWidth.w64
+    → List.length (encode_store_val w (WasmVal.v32 v))
+      ≡ mem_byte_width w
+unfolding encode_store_val mem_byte_width
+encode_v32_length_mem_byte_width MemWidth.w8_u v _ =
+    let len = length_toBytes 8 (Bits.zext 8 v) in
+    let width : mem_byte_width MemWidth.w8_u ≡ 1 = refl in
+    len ∙ sym width
+encode_v32_length_mem_byte_width MemWidth.w8_s v _ =
+    let len = length_toBytes 8 (Bits.zext 8 v) in
+    let width : mem_byte_width MemWidth.w8_s ≡ 1 = refl in
+    len ∙ sym width
+encode_v32_length_mem_byte_width MemWidth.w16_u v _ =
+    let len = length_toBytes 16 (Bits.zext 16 v) in
+    let width : mem_byte_width MemWidth.w16_u ≡ 2 = refl in
+    len ∙ sym width
+encode_v32_length_mem_byte_width MemWidth.w16_s v _ =
+    let len = length_toBytes 16 (Bits.zext 16 v) in
+    let width : mem_byte_width MemWidth.w16_s ≡ 2 = refl in
+    len ∙ sym width
+encode_v32_length_mem_byte_width MemWidth.w32_u v _ =
+    let len = length_toBytes 32 v in
+    let width : mem_byte_width MemWidth.w32_u ≡ 4 = refl in
+    len ∙ sym width
+encode_v32_length_mem_byte_width MemWidth.w32_s v _ =
+    let len = length_toBytes 32 v in
+    let width : mem_byte_width MemWidth.w32_s ≡ 4 = refl in
+    len ∙ sym width
+encode_v32_length_mem_byte_width MemWidth.w32 v _ =
+    let len = length_toBytes 32 v in
+    let width : mem_byte_width MemWidth.w32 ≡ 4 = refl in
+    len ∙ sym width
+encode_v32_length_mem_byte_width MemWidth.w64 v h =
+    let bad : MemWidth.w64 ≡ MemWidth.w64 = refl in
+    absurd (h bad)
+
+-- An i64 store emits exactly `mem_byte_width w` bytes at every
+-- width except `w32`, where it emits the value's own 8 bytes.
+pub encode_v64_length_mem_byte_width :
+    (w : MemWidth) (v : U64) → w ≢ MemWidth.w32
+    → List.length (encode_store_val w (WasmVal.v64 v))
+      ≡ mem_byte_width w
+unfolding encode_store_val mem_byte_width
+encode_v64_length_mem_byte_width MemWidth.w8_u v _ =
+    let len = length_toBytes 8 (Bits.zext 8 v) in
+    let width : mem_byte_width MemWidth.w8_u ≡ 1 = refl in
+    len ∙ sym width
+encode_v64_length_mem_byte_width MemWidth.w8_s v _ =
+    let len = length_toBytes 8 (Bits.zext 8 v) in
+    let width : mem_byte_width MemWidth.w8_s ≡ 1 = refl in
+    len ∙ sym width
+encode_v64_length_mem_byte_width MemWidth.w16_u v _ =
+    let len = length_toBytes 16 (Bits.zext 16 v) in
+    let width : mem_byte_width MemWidth.w16_u ≡ 2 = refl in
+    len ∙ sym width
+encode_v64_length_mem_byte_width MemWidth.w16_s v _ =
+    let len = length_toBytes 16 (Bits.zext 16 v) in
+    let width : mem_byte_width MemWidth.w16_s ≡ 2 = refl in
+    len ∙ sym width
+encode_v64_length_mem_byte_width MemWidth.w32_u v _ =
+    let len = length_toBytes 32 (Bits.zext 32 v) in
+    let width : mem_byte_width MemWidth.w32_u ≡ 4 = refl in
+    len ∙ sym width
+encode_v64_length_mem_byte_width MemWidth.w32_s v _ =
+    let len = length_toBytes 32 (Bits.zext 32 v) in
+    let width : mem_byte_width MemWidth.w32_s ≡ 4 = refl in
+    len ∙ sym width
+encode_v64_length_mem_byte_width MemWidth.w32 v h =
+    let bad : MemWidth.w32 ≡ MemWidth.w32 = refl in
+    absurd (h bad)
+encode_v64_length_mem_byte_width MemWidth.w64 v _ =
+    let len = length_toBytes 64 v in
+    let width : mem_byte_width MemWidth.w64 ≡ 8 = refl in
+    len ∙ sym width
+
+-- An f32 store ignores the width tag and always emits 4 bytes, so
+-- it matches `mem_byte_width` exactly at the 4-byte widths.
+pub encode_vf32_length_mem_byte_width :
+    (w : MemWidth) (v : U32) → mem_byte_width w ≡ 4
+    → List.length (encode_store_val w (WasmVal.vf32 v))
+      ≡ mem_byte_width w
+unfolding encode_store_val
+encode_vf32_length_mem_byte_width w v h =
+    let len : List.length (Bits.toBytes v) ≡ 4 = length_toBytes 32 v in
+    len ∙ sym h
+
+-- An f64 store likewise always emits 8 bytes, matching
+-- `mem_byte_width` exactly at `w64`.
+pub encode_vf64_length_mem_byte_width :
+    (w : MemWidth) (v : U64) → mem_byte_width w ≡ 8
+    → List.length (encode_store_val w (WasmVal.vf64 v))
+      ≡ mem_byte_width w
+unfolding encode_store_val
+encode_vf64_length_mem_byte_width w v h =
+    let len : List.length (Bits.toBytes v) ≡ 8 = length_toBytes 64 v in
+    len ∙ sym h
+
+-- A v128 store always emits 16 bytes, strictly more than any
+-- `MemWidth` names, so v128 memory traffic cannot be sized by
+-- `mem_byte_width` alone.
+pub encode_vv128_length :
+    (w : MemWidth) (v : V128)
+    → (List.length (encode_store_val w (WasmVal.vv128 v)) ≡ 16)
+      × (mem_byte_width w < 16)
+unfolding encode_store_val
+encode_vv128_length w v =
+    let len : List.length (Bits.toBytes v) ≡ 16 =
+        length_toBytes 128 v in
+    let bound = (mem_byte_width_bounds w).1 in
+    (len, omega (bound))
+
+-- Full-width i32 store then load is the identity at each of the
+-- three 4-byte width tags.
+pub decode_encode_i32_full :
+    (w : MemWidth) (v : U32)
+    → (w ≡ MemWidth.w32) ⊎ (w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s)
+    → decode_load_val ValType.i32 w
+        (encode_store_val w (WasmVal.v32 v)) ≡ WasmVal.v32 v
+unfolding decode_load_val encode_store_val
+decode_encode_i32_full w v h =
+    let back : Bits.ofBytes 32 (Bits.toBytes v) ≡ v =
+        ofBytes_toBytes_self v refl in
+    elim h [
+      | inl e ↦ rw e (ap WasmVal.v32 back)
+      | inr (inl e) ↦ rw e (ap WasmVal.v32 back)
+      | inr (inr e) ↦ rw e (ap WasmVal.v32 back)
+    ]
+
+-- Full-width i64 store then load is the identity at `w64`, and
+-- also at `w32`, where both sides fall through to the full word
+-- (even though `mem_byte_width w32` is only 4).
+pub decode_encode_i64_full :
+    (w : MemWidth) (v : U64)
+    → (w ≡ MemWidth.w64) ⊎ (w ≡ MemWidth.w32)
+    → decode_load_val ValType.i64 w
+        (encode_store_val w (WasmVal.v64 v)) ≡ WasmVal.v64 v
+unfolding decode_load_val encode_store_val
+decode_encode_i64_full w v h =
+    let back : Bits.ofBytes 64 (Bits.toBytes v) ≡ v =
+        ofBytes_toBytes_self v refl in
+    elim h [
+      | inl e ↦ rw e (ap WasmVal.v64 back)
+      | inr e ↦ rw e (ap WasmVal.v64 back)
+    ]
+
+-- Float and vector stores ignore the width tag on both sides, so
+-- their roundtrips hold at every width.
+pub decode_encode_f32 :
+    (w : MemWidth) (v : U32)
+    → decode_load_val ValType.f32 w
+        (encode_store_val w (WasmVal.vf32 v)) ≡ WasmVal.vf32 v
+unfolding decode_load_val encode_store_val
+decode_encode_f32 w v =
+    let back : Bits.ofBytes 32 (Bits.toBytes v) ≡ v =
+        ofBytes_toBytes_self v refl in
+    ap WasmVal.vf32 back
+
+pub decode_encode_f64 :
+    (w : MemWidth) (v : U64)
+    → decode_load_val ValType.f64 w
+        (encode_store_val w (WasmVal.vf64 v)) ≡ WasmVal.vf64 v
+unfolding decode_load_val encode_store_val
+decode_encode_f64 w v =
+    let back : Bits.ofBytes 64 (Bits.toBytes v) ≡ v =
+        ofBytes_toBytes_self v refl in
+    ap WasmVal.vf64 back
+
+pub decode_encode_v128 :
+    (w : MemWidth) (v : V128)
+    → decode_load_val ValType.v128 w
+        (encode_store_val w (WasmVal.vv128 v)) ≡ WasmVal.vv128 v
+unfolding decode_load_val encode_store_val
+decode_encode_v128 w v =
+    let back : Bits.ofBytes 128 (Bits.toBytes v) ≡ v =
+        ofBytes_toBytes_self v refl in
+    ap WasmVal.vv128 back
+
+-- Sub-width i32 roundtrips: an 8-bit store keeps the low byte,
+-- and the load zero- or sign-extends exactly that byte.
+pub decode_encode_i32_w8 :
+    (v : U32)
+    → (decode_load_val ValType.i32 MemWidth.w8_u
+         (encode_store_val MemWidth.w8_u (WasmVal.v32 v))
+       ≡ WasmVal.v32 (Bits.zext 32 (Bits.zext 8 v)))
+      × (decode_load_val ValType.i32 MemWidth.w8_s
+         (encode_store_val MemWidth.w8_s (WasmVal.v32 v))
+       ≡ WasmVal.v32 (Bits.sext 32 (Bits.zext 8 v)))
+unfolding decode_load_val encode_store_val
+decode_encode_i32_w8 v =
+    let inner : Bits.ofBytes 8 (Bits.toBytes (Bits.zext 8 v))
+        ≡ Bits.zext 8 v = ofBytes_encode_trunc 8 v refl in
+    (ap (λ b. WasmVal.v32 (Bits.zext 32 b)) inner,
+     ap (λ b. WasmVal.v32 (Bits.sext 32 b)) inner)
+
+-- Sub-width i32 roundtrips at 16 bits, same truncation shape.
+pub decode_encode_i32_w16 :
+    (v : U32)
+    → (decode_load_val ValType.i32 MemWidth.w16_u
+         (encode_store_val MemWidth.w16_u (WasmVal.v32 v))
+       ≡ WasmVal.v32 (Bits.zext 32 (Bits.zext 16 v)))
+      × (decode_load_val ValType.i32 MemWidth.w16_s
+         (encode_store_val MemWidth.w16_s (WasmVal.v32 v))
+       ≡ WasmVal.v32 (Bits.sext 32 (Bits.zext 16 v)))
+unfolding decode_load_val encode_store_val
+decode_encode_i32_w16 v =
+    let inner : Bits.ofBytes 16 (Bits.toBytes (Bits.zext 16 v))
+        ≡ Bits.zext 16 v = ofBytes_encode_trunc 16 v refl in
+    (ap (λ b. WasmVal.v32 (Bits.zext 32 b)) inner,
+     ap (λ b. WasmVal.v32 (Bits.sext 32 b)) inner)
+
+-- Sub-width i64 roundtrips at 8 bits.
+pub decode_encode_i64_w8 :
+    (v : U64)
+    → (decode_load_val ValType.i64 MemWidth.w8_u
+         (encode_store_val MemWidth.w8_u (WasmVal.v64 v))
+       ≡ WasmVal.v64 (Bits.zext 64 (Bits.zext 8 v)))
+      × (decode_load_val ValType.i64 MemWidth.w8_s
+         (encode_store_val MemWidth.w8_s (WasmVal.v64 v))
+       ≡ WasmVal.v64 (Bits.sext 64 (Bits.zext 8 v)))
+unfolding decode_load_val encode_store_val
+decode_encode_i64_w8 v =
+    let inner : Bits.ofBytes 8 (Bits.toBytes (Bits.zext 8 v))
+        ≡ Bits.zext 8 v = ofBytes_encode_trunc 8 v refl in
+    (ap (λ b. WasmVal.v64 (Bits.zext 64 b)) inner,
+     ap (λ b. WasmVal.v64 (Bits.sext 64 b)) inner)
+
+-- Sub-width i64 roundtrips at 16 bits.
+pub decode_encode_i64_w16 :
+    (v : U64)
+    → (decode_load_val ValType.i64 MemWidth.w16_u
+         (encode_store_val MemWidth.w16_u (WasmVal.v64 v))
+       ≡ WasmVal.v64 (Bits.zext 64 (Bits.zext 16 v)))
+      × (decode_load_val ValType.i64 MemWidth.w16_s
+         (encode_store_val MemWidth.w16_s (WasmVal.v64 v))
+       ≡ WasmVal.v64 (Bits.sext 64 (Bits.zext 16 v)))
+unfolding decode_load_val encode_store_val
+decode_encode_i64_w16 v =
+    let inner : Bits.ofBytes 16 (Bits.toBytes (Bits.zext 16 v))
+        ≡ Bits.zext 16 v = ofBytes_encode_trunc 16 v refl in
+    (ap (λ b. WasmVal.v64 (Bits.zext 64 b)) inner,
+     ap (λ b. WasmVal.v64 (Bits.sext 64 b)) inner)
+
+-- Sub-width i64 roundtrips at 32 bits.
+pub decode_encode_i64_w32 :
+    (v : U64)
+    → (decode_load_val ValType.i64 MemWidth.w32_u
+         (encode_store_val MemWidth.w32_u (WasmVal.v64 v))
+       ≡ WasmVal.v64 (Bits.zext 64 (Bits.zext 32 v)))
+      × (decode_load_val ValType.i64 MemWidth.w32_s
+         (encode_store_val MemWidth.w32_s (WasmVal.v64 v))
+       ≡ WasmVal.v64 (Bits.sext 64 (Bits.zext 32 v)))
+unfolding decode_load_val encode_store_val
+decode_encode_i64_w32 v =
+    let inner : Bits.ofBytes 32 (Bits.toBytes (Bits.zext 32 v))
+        ≡ Bits.zext 32 v = ofBytes_encode_trunc 32 v refl in
+    (ap (λ b. WasmVal.v64 (Bits.zext 64 b)) inner,
+     ap (λ b. WasmVal.v64 (Bits.sext 64 b)) inner)
+
+-- Numerically, an unsigned 8-bit i32 store/load keeps exactly the
+-- value modulo 256: all higher bits are discarded.
+pub decode_encode_i32_w8_u_toNat :
+    (v : U32)
+    → Bits.toNat (bits32_of
+        (decode_load_val ValType.i32 MemWidth.w8_u
+          (encode_store_val MemWidth.w8_u (WasmVal.v32 v))))
+      ≡ Bits.toNat v % 256
+unfolding bits32_of
+decode_encode_i32_w8_u_toNat v =
+    let rt = (decode_encode_i32_w8 v).0 in
+    rw rt
+      (toNat_zext 32 (Bits.zext 8 v)
+        ∙ ap (λ z. z % 2 ^ 32) (toNat_zext 8 v)
+        ∙ mod-eq_of_lt (omega (mod-lt (Bits.toNat v) {m = 256} omega)))
+
+-- Numerically, a signed 8-bit i32 store/load either keeps the low
+-- byte's value or sign-extends it by the full 32-bit range.
+pub decode_encode_i32_w8_s_toNat :
+    (v : U32)
+    → (Bits.toNat (bits32_of
+         (decode_load_val ValType.i32 MemWidth.w8_s
+           (encode_store_val MemWidth.w8_s (WasmVal.v32 v))))
+       ≡ Bits.toNat v % 256)
+      ⊎ (Bits.toNat (bits32_of
+           (decode_load_val ValType.i32 MemWidth.w8_s
+             (encode_store_val MemWidth.w8_s (WasmVal.v32 v))))
+         + 256 ≡ Bits.toNat v % 256 + 2 ^ 32)
+unfolding bits32_of
+decode_encode_i32_w8_s_toNat v =
+    let rt = (decode_encode_i32_w8 v).1 in
+    rw rt
+      (elim (toNat_sext32_8 (Bits.zext 8 v)) [
+        | inl e ↦ inl (e ∙ toNat_zext 8 v)
+        | inr e ↦ inr (rw (toNat_zext 8 v) at e)
+      ])
+
+-- Numerically, an unsigned 16-bit i32 store/load keeps exactly
+-- the value modulo 65536.
+pub decode_encode_i32_w16_u_toNat :
+    (v : U32)
+    → Bits.toNat (bits32_of
+        (decode_load_val ValType.i32 MemWidth.w16_u
+          (encode_store_val MemWidth.w16_u (WasmVal.v32 v))))
+      ≡ Bits.toNat v % 65536
+unfolding bits32_of
+decode_encode_i32_w16_u_toNat v =
+    let rt = (decode_encode_i32_w16 v).0 in
+    rw rt
+      (toNat_zext 32 (Bits.zext 16 v)
+        ∙ ap (λ z. z % 2 ^ 32) (toNat_zext 16 v)
+        ∙ mod-eq_of_lt (omega (mod-lt (Bits.toNat v) {m = 65536} omega)))
+
+-- Numerically, an unsigned 32-bit i64 store/load keeps exactly
+-- the value modulo 2^32.
+pub decode_encode_i64_w32_u_toNat :
+    (v : U64)
+    → Bits.toNat (bits64_of
+        (decode_load_val ValType.i64 MemWidth.w32_u
+          (encode_store_val MemWidth.w32_u (WasmVal.v64 v))))
+      ≡ Bits.toNat v % 2 ^ 32
+unfolding bits64_of
+decode_encode_i64_w32_u_toNat v =
+    let rt = (decode_encode_i64_w32 v).0 in
+    rw rt
+      (toNat_zext 64 (Bits.zext 32 v)
+        ∙ ap (λ z. z % 2 ^ 64) (toNat_zext 32 v)
+        ∙ mod-eq_of_lt (omega (mod-lt (Bits.toNat v) {m = 2 ^ 32} omega)))
+
+-- Numerically, a signed 32-bit i64 store/load either keeps the
+-- low word's value or sign-extends it by the full 64-bit range.
+pub decode_encode_i64_w32_s_toNat :
+    (v : U64)
+    → (Bits.toNat (bits64_of
+         (decode_load_val ValType.i64 MemWidth.w32_s
+           (encode_store_val MemWidth.w32_s (WasmVal.v64 v))))
+       ≡ Bits.toNat v % 2 ^ 32)
+      ⊎ (Bits.toNat (bits64_of
+           (decode_load_val ValType.i64 MemWidth.w32_s
+             (encode_store_val MemWidth.w32_s (WasmVal.v64 v))))
+         + 2 ^ 32 ≡ Bits.toNat v % 2 ^ 32 + 2 ^ 64)
+unfolding bits64_of
+decode_encode_i64_w32_s_toNat v =
+    let rt = (decode_encode_i64_w32 v).1 in
+    rw rt
+      (elim (toNat_sext64_32 (Bits.zext 32 v)) [
+        | inl e ↦ inl (e ∙ toNat_zext 32 v)
+        | inr e ↦ inr (rw (toNat_zext 32 v) at e)
+      ])
+
+-- Any bytes an unsigned 8-bit i32 load reads, however long the
+-- supplied slice, produce a value below 256.
+pub decode_load_val_i32_w8_u_toNat_lt :
+    (bs : List Byte)
+    → Bits.toNat (bits32_of
+        (decode_load_val ValType.i32 MemWidth.w8_u bs)) < 256
+unfolding decode_load_val bits32_of
+decode_load_val_i32_w8_u_toNat_lt bs =
+    let value = toNat_zext 32 (Bits.ofBytes 8 bs) in
+    rw value
+      (omega (mod-lt (Bits.toNat (Bits.ofBytes 8 bs)) {m = 2 ^ 32} omega,
+        BitVec.toNat_lt (Bits.ofBytes 8 bs)))
+
+-- Loading `mem_byte_width w` zero bytes as i32 gives the default
+-- value at every width, including the fall-through widths.
+pub decode_zero_bytes_i32 :
+    (w : MemWidth)
+    → decode_load_val ValType.i32 w (zero_bytes (mem_byte_width w))
+      ≡ default_val ValType.i32
+unfolding decode_load_val mem_byte_width default_val
+decode_zero_bytes_i32 MemWidth.w8_u =
+    let inner : Bits.ofBytes 8 (zero_bytes 1) ≡ 0 # 8 =
+        ofBytes_zero_bytes 8 1 in
+    ap (λ b. WasmVal.v32 (Bits.zext 32 b)) inner
+      ∙ ap WasmVal.v32 (zext_zero_word 32)
+decode_zero_bytes_i32 MemWidth.w8_s =
+    let inner : Bits.ofBytes 8 (zero_bytes 1) ≡ 0 # 8 =
+        ofBytes_zero_bytes 8 1 in
+    ap (λ b. WasmVal.v32 (Bits.sext 32 b)) inner
+      ∙ ap WasmVal.v32 (sext_zero_word 32 omega)
+decode_zero_bytes_i32 MemWidth.w16_u =
+    let inner : Bits.ofBytes 16 (zero_bytes 2) ≡ 0 # 16 =
+        ofBytes_zero_bytes 16 2 in
+    ap (λ b. WasmVal.v32 (Bits.zext 32 b)) inner
+      ∙ ap WasmVal.v32 (zext_zero_word 32)
+decode_zero_bytes_i32 MemWidth.w16_s =
+    let inner : Bits.ofBytes 16 (zero_bytes 2) ≡ 0 # 16 =
+        ofBytes_zero_bytes 16 2 in
+    ap (λ b. WasmVal.v32 (Bits.sext 32 b)) inner
+      ∙ ap WasmVal.v32 (sext_zero_word 32 omega)
+decode_zero_bytes_i32 MemWidth.w32_u =
+    let inner : Bits.ofBytes 32 (zero_bytes 4) ≡ 0 # 32 =
+        ofBytes_zero_bytes 32 4 in
+    ap WasmVal.v32 inner
+decode_zero_bytes_i32 MemWidth.w32_s =
+    let inner : Bits.ofBytes 32 (zero_bytes 4) ≡ 0 # 32 =
+        ofBytes_zero_bytes 32 4 in
+    ap WasmVal.v32 inner
+decode_zero_bytes_i32 MemWidth.w32 =
+    let inner : Bits.ofBytes 32 (zero_bytes 4) ≡ 0 # 32 =
+        ofBytes_zero_bytes 32 4 in
+    ap WasmVal.v32 inner
+decode_zero_bytes_i32 MemWidth.w64 =
+    let inner : Bits.ofBytes 32 (zero_bytes 8) ≡ 0 # 32 =
+        ofBytes_zero_bytes 32 8 in
+    ap WasmVal.v32 inner
+
+-- Loading `mem_byte_width w` zero bytes as i64 likewise gives
+-- the default value at every width.
+pub decode_zero_bytes_i64 :
+    (w : MemWidth)
+    → decode_load_val ValType.i64 w (zero_bytes (mem_byte_width w))
+      ≡ default_val ValType.i64
+unfolding decode_load_val mem_byte_width default_val
+decode_zero_bytes_i64 MemWidth.w8_u =
+    let inner : Bits.ofBytes 8 (zero_bytes 1) ≡ 0 # 8 =
+        ofBytes_zero_bytes 8 1 in
+    ap (λ b. WasmVal.v64 (Bits.zext 64 b)) inner
+      ∙ ap WasmVal.v64 (zext_zero_word 64)
+decode_zero_bytes_i64 MemWidth.w8_s =
+    let inner : Bits.ofBytes 8 (zero_bytes 1) ≡ 0 # 8 =
+        ofBytes_zero_bytes 8 1 in
+    ap (λ b. WasmVal.v64 (Bits.sext 64 b)) inner
+      ∙ ap WasmVal.v64 (sext_zero_word 64 omega)
+decode_zero_bytes_i64 MemWidth.w16_u =
+    let inner : Bits.ofBytes 16 (zero_bytes 2) ≡ 0 # 16 =
+        ofBytes_zero_bytes 16 2 in
+    ap (λ b. WasmVal.v64 (Bits.zext 64 b)) inner
+      ∙ ap WasmVal.v64 (zext_zero_word 64)
+decode_zero_bytes_i64 MemWidth.w16_s =
+    let inner : Bits.ofBytes 16 (zero_bytes 2) ≡ 0 # 16 =
+        ofBytes_zero_bytes 16 2 in
+    ap (λ b. WasmVal.v64 (Bits.sext 64 b)) inner
+      ∙ ap WasmVal.v64 (sext_zero_word 64 omega)
+decode_zero_bytes_i64 MemWidth.w32_u =
+    let inner : Bits.ofBytes 32 (zero_bytes 4) ≡ 0 # 32 =
+        ofBytes_zero_bytes 32 4 in
+    ap (λ b. WasmVal.v64 (Bits.zext 64 b)) inner
+      ∙ ap WasmVal.v64 (zext_zero_word 64)
+decode_zero_bytes_i64 MemWidth.w32_s =
+    let inner : Bits.ofBytes 32 (zero_bytes 4) ≡ 0 # 32 =
+        ofBytes_zero_bytes 32 4 in
+    ap (λ b. WasmVal.v64 (Bits.sext 64 b)) inner
+      ∙ ap WasmVal.v64 (sext_zero_word 64 omega)
+decode_zero_bytes_i64 MemWidth.w32 =
+    let inner : Bits.ofBytes 64 (zero_bytes 4) ≡ 0 # 64 =
+        ofBytes_zero_bytes 64 4 in
+    ap WasmVal.v64 inner
+decode_zero_bytes_i64 MemWidth.w64 =
+    let inner : Bits.ofBytes 64 (zero_bytes 8) ≡ 0 # 64 =
+        ofBytes_zero_bytes 64 8 in
+    ap WasmVal.v64 inner
+
+-- Zero bytes of each float/vector value's own size decode to its
+-- default value, at every width tag.
+pub decode_zero_bytes_float_v128 :
+    (w : MemWidth)
+    → (decode_load_val ValType.f32 w (zero_bytes 4)
+       ≡ default_val ValType.f32)
+      × (decode_load_val ValType.f64 w (zero_bytes 8)
+         ≡ default_val ValType.f64)
+      × (decode_load_val ValType.v128 w (zero_bytes 16)
+         ≡ default_val ValType.v128)
+unfolding decode_load_val default_val
+decode_zero_bytes_float_v128 w =
+    let inner32 : Bits.ofBytes 32 (zero_bytes 4) ≡ 0 # 32 =
+        ofBytes_zero_bytes 32 4 in
+    let inner64 : Bits.ofBytes 64 (zero_bytes 8) ≡ 0 # 64 =
+        ofBytes_zero_bytes 64 8 in
+    let inner128 : Bits.ofBytes 128 (zero_bytes 16) ≡ 0 # 128 =
+        ofBytes_zero_bytes 128 16 in
+    (ap WasmVal.vf32 inner32,
+     ap WasmVal.vf64 inner64,
+     ap WasmVal.vv128 inner128)
+
+-- A sub-width store depends only on the low bits it keeps: two
+-- values agreeing on those bits store to identical bytes, at
+-- 8/16 bits for i32 and 32 bits for i64.
+pub encode_subwidth_low_bits_only :
+    (v v' : U32) (u u' : U64)
+    → Bits.zext 8 v ≡ Bits.zext 8 v'
+    → Bits.zext 16 v ≡ Bits.zext 16 v'
+    → Bits.zext 32 u ≡ Bits.zext 32 u'
+    → (encode_store_val MemWidth.w8_u (WasmVal.v32 v)
+       ≡ encode_store_val MemWidth.w8_u (WasmVal.v32 v'))
+      × (encode_store_val MemWidth.w16_s (WasmVal.v32 v)
+         ≡ encode_store_val MemWidth.w16_s (WasmVal.v32 v'))
+      × (encode_store_val MemWidth.w32_u (WasmVal.v64 u)
+         ≡ encode_store_val MemWidth.w32_u (WasmVal.v64 u'))
+unfolding encode_store_val
+encode_subwidth_low_bits_only v v' u u' h8 h16 h32 =
+    let bytes8 = ap Bits.toBytes h8 in
+    let bytes16 = ap Bits.toBytes h16 in
+    let bytes32 = ap Bits.toBytes h32 in
+    (bytes8, bytes16, bytes32)

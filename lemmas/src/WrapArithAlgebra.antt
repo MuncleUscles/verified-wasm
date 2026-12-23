@@ -1,0 +1,320 @@
+-- Shared wrapping-arithmetic algebra for the frozen Wasm integer
+-- semantics: the `add` / `sub` / `mul` arms of `eval_i32_binop` and
+-- `eval_i64_binop` never trap (unlike division/remainder), and their
+-- results are the exact modular reductions of the unbounded integer
+-- operations.  Downstream i32/i64 add-sub-mul socket and lowering
+-- proofs can cite commutativity, associativity, distributivity,
+-- identity, cancellation and the `toNat` characterisations below
+-- instead of re-expanding the `BitVec` operations at each use site.
+-- Division, remainder, shifts and bitwise ops are deliberately
+-- excluded: they trap, reduce their count, or act bit-wise, and are
+-- covered by their own algebras.
+from VerifiedWasmSpec.Syntax use I32BinOp, I64BinOp, U32, U64
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, eval_i32_binop, eval_i64_binop
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use
+    Nat, addBits, addNat, modNat, mulBits, mulNat, refl, subBits, subNat,
+    ◌#◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌^◌
+use X86.Std.BitVec
+from native.Nat use
+    add-mod-mod, add_assoc, mod-add-mod, mod-mul-mod, mul-mod-mod, mul_assoc
+from std.Path use ap
+
+-- Numeric value of a wrapping sum: addition modulo the width.
+toNat_add_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x + y) ≡ (Bits.toNat x + Bits.toNat y) % 2 ^ n
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+toNat_add_bits x y = refl
+
+-- Numeric value of a wrapping difference: subtraction modulo the
+-- width, written with the width added once so the intermediate
+-- stays a natural number.
+toNat_sub_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x - y)
+      ≡ (Bits.toNat x + 2 ^ n - Bits.toNat y) % 2 ^ n
+unfolding BitVec.sub BitVec.toNat BitVec.ofNat
+toNat_sub_bits {n} x y =
+    let hx : Bits.toNat x < 2 ^ n = BitVec.toNat_lt x in
+    let hy : Bits.toNat y < 2 ^ n = BitVec.toNat_lt y in
+    grind (hx, hy)
+
+-- Numeric value of a wrapping product: multiplication modulo the
+-- width.
+toNat_mul_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x * y) ≡ (Bits.toNat x * Bits.toNat y) % 2 ^ n
+unfolding BitVec.mul BitVec.toNat BitVec.ofNat
+toNat_mul_bits x y = refl
+
+add_bits_comm :
+    {n : Nat} (x y : Bits n) → x + y ≡ y + x
+add_bits_comm x y =
+    BitVec.ext _ _ (grind (toNat_add_bits x y, toNat_add_bits y x))
+
+add_bits_assoc :
+    {n : Nat} (x y z : Bits n) → (x + y) + z ≡ x + (y + z)
+add_bits_assoc {n} x y z =
+    BitVec.ext _ _ (rw (toNat_add_bits (x + y) z, toNat_add_bits x y,
+        mod-add-mod (Bits.toNat x + Bits.toNat y) (2 ^ n) (Bits.toNat z),
+        toNat_add_bits x (y + z), toNat_add_bits y z,
+        add-mod-mod (Bits.toNat x) (Bits.toNat y + Bits.toNat z) (2 ^ n),
+        add_assoc (Bits.toNat x) (Bits.toNat y) (Bits.toNat z))
+      refl)
+
+mul_bits_comm :
+    {n : Nat} (x y : Bits n) → x * y ≡ y * x
+mul_bits_comm x y =
+    BitVec.ext _ _ (grind (toNat_mul_bits x y, toNat_mul_bits y x))
+
+mul_bits_assoc :
+    {n : Nat} (x y z : Bits n) → (x * y) * z ≡ x * (y * z)
+mul_bits_assoc {n} x y z =
+    BitVec.ext _ _ (rw (toNat_mul_bits (x * y) z, toNat_mul_bits x y,
+        mod-mul-mod (Bits.toNat x * Bits.toNat y) (Bits.toNat z) (2 ^ n),
+        toNat_mul_bits x (y * z), toNat_mul_bits y z,
+        mul-mod-mod (Bits.toNat x) (Bits.toNat y * Bits.toNat z) (2 ^ n),
+        mul_assoc (Bits.toNat x) (Bits.toNat y) (Bits.toNat z))
+      refl)
+
+mul_bits_distrib :
+    {n : Nat} (x y z : Bits n) → x * (y + z) ≡ x * y + x * z
+mul_bits_distrib {n} x y z =
+    let hdist : Bits.toNat x * (Bits.toNat y + Bits.toNat z)
+        ≡ Bits.toNat x * Bits.toNat y + Bits.toNat x * Bits.toNat z =
+        grind in
+    BitVec.ext _ _ (rw (toNat_mul_bits x (y + z), toNat_add_bits y z,
+        mul-mod-mod (Bits.toNat x) (Bits.toNat y + Bits.toNat z) (2 ^ n),
+        hdist,
+        toNat_add_bits (x * y) (x * z), toNat_mul_bits x y,
+        toNat_mul_bits x z,
+        mod-add-mod (Bits.toNat x * Bits.toNat y) (2 ^ n)
+          ((Bits.toNat x * Bits.toNat z) % 2 ^ n),
+        add-mod-mod (Bits.toNat x * Bits.toNat y)
+          (Bits.toNat x * Bits.toNat z) (2 ^ n))
+      refl)
+
+add_bits_zero :
+    {n : Nat} (x : Bits n) → x + 0 # n ≡ x
+unfolding BitVec.toNat BitVec.add BitVec.ofNat
+add_bits_zero {n} x =
+    BitVec.ext _ _ (grind (toNat_add_bits x (0 # n), BitVec.toNat_lt x))
+
+sub_bits_zero :
+    {n : Nat} (x : Bits n) → x - 0 # n ≡ x
+unfolding BitVec.toNat BitVec.sub BitVec.ofNat
+sub_bits_zero {n} x =
+    BitVec.ext _ _ (grind (toNat_sub_bits x (0 # n), BitVec.toNat_lt x))
+
+mul_bits_one :
+    {n : Nat} (x : Bits n) → x * 1 # n ≡ x
+unfolding BitVec.toNat BitVec.mul BitVec.ofNat
+mul_bits_one {n} x =
+    BitVec.ext _ _ (grind (toNat_mul_bits x (1 # n), BitVec.toNat_lt x))
+
+mul_bits_zero :
+    {n : Nat} (x : Bits n) → x * 0 # n ≡ 0 # n
+unfolding BitVec.toNat BitVec.ofNat BitVec.mul
+mul_bits_zero {n} x =
+    BitVec.ext _ _ (grind (toNat_mul_bits x (0 # n), BitVec.toNat_lt x))
+
+sub_bits_self :
+    {n : Nat} (x : Bits n) → x - x ≡ 0 # n
+unfolding BitVec.toNat BitVec.sub BitVec.ofNat
+sub_bits_self {n} x =
+    BitVec.ext _ _ (grind (toNat_sub_bits x x, BitVec.toNat_lt x))
+
+add_sub_bits_cancel :
+    {n : Nat} (x y : Bits n) → (x + y) - y ≡ x
+add_sub_bits_cancel x y =
+    BitVec.ext _ _ (grind (toNat_add_bits x y, toNat_sub_bits (x + y) y,
+      BitVec.toNat_lt x, BitVec.toNat_lt y))
+
+sub_add_bits_cancel :
+    {n : Nat} (x y : Bits n) → (x - y) + y ≡ x
+sub_add_bits_cancel x y =
+    BitVec.ext _ _ (grind (toNat_sub_bits x y, toNat_add_bits (x - y) y,
+      BitVec.toNat_lt x, BitVec.toNat_lt y))
+
+sub_bits_eq_zero :
+    {n : Nat} (x y : Bits n) → x - y ≡ 0 # n → x ≡ y
+unfolding BitVec.toNat BitVec.sub BitVec.ofNat
+sub_bits_eq_zero x y h =
+    BitVec.ext _ _ (grind (toNat_sub_bits x y, ap Bits.toNat h,
+      BitVec.toNat_lt x, BitVec.toNat_lt y))
+
+-- The three i32 wrapping operations never trap, for any operands:
+-- overflow wraps modulo 2^32 instead of faulting.
+pub i32_wrap_never_trap :
+    (a b : U32) (t : Trap)
+    → (eval_i32_binop I32BinOp.add a b ≢ Result.trap t)
+      × (eval_i32_binop I32BinOp.sub a b ≢ Result.trap t)
+      × (eval_i32_binop I32BinOp.mul a b ≢ Result.trap t)
+unfolding eval_i32_binop
+i32_wrap_never_trap a b t =
+    (λ h. absurd (cc only h), λ h. absurd (cc only h),
+     λ h. absurd (cc only h))
+
+-- The three i64 wrapping operations never trap, for any operands:
+-- overflow wraps modulo 2^64 instead of faulting.
+pub i64_wrap_never_trap :
+    (a b : U64) (t : Trap)
+    → (eval_i64_binop I64BinOp.add a b ≢ Result.trap t)
+      × (eval_i64_binop I64BinOp.sub a b ≢ Result.trap t)
+      × (eval_i64_binop I64BinOp.mul a b ≢ Result.trap t)
+unfolding eval_i64_binop
+i64_wrap_never_trap a b t =
+    (λ h. absurd (cc only h), λ h. absurd (cc only h),
+     λ h. absurd (cc only h))
+
+-- i32 wrapping addition and multiplication commute and associate,
+-- so operand order and grouping in an add/mul chain are immaterial
+-- even across the wrap boundary.
+pub i32_wrap_comm_assoc :
+    (a b c : U32)
+    → (eval_i32_binop I32BinOp.add a b ≡ eval_i32_binop I32BinOp.add b a)
+      × (eval_i32_binop I32BinOp.add (a + b) c
+         ≡ eval_i32_binop I32BinOp.add a (b + c))
+      × (eval_i32_binop I32BinOp.mul a b ≡ eval_i32_binop I32BinOp.mul b a)
+      × (eval_i32_binop I32BinOp.mul (a * b) c
+         ≡ eval_i32_binop I32BinOp.mul a (b * c))
+unfolding eval_i32_binop
+i32_wrap_comm_assoc a b c =
+    (ap Result.ok (add_bits_comm a b),
+     ap Result.ok (add_bits_assoc a b c),
+     ap Result.ok (mul_bits_comm a b),
+     ap Result.ok (mul_bits_assoc a b c))
+
+-- i64 wrapping addition and multiplication commute and associate,
+-- so operand order and grouping in an add/mul chain are immaterial
+-- even across the wrap boundary.
+pub i64_wrap_comm_assoc :
+    (a b c : U64)
+    → (eval_i64_binop I64BinOp.add a b ≡ eval_i64_binop I64BinOp.add b a)
+      × (eval_i64_binop I64BinOp.add (a + b) c
+         ≡ eval_i64_binop I64BinOp.add a (b + c))
+      × (eval_i64_binop I64BinOp.mul a b ≡ eval_i64_binop I64BinOp.mul b a)
+      × (eval_i64_binop I64BinOp.mul (a * b) c
+         ≡ eval_i64_binop I64BinOp.mul a (b * c))
+unfolding eval_i64_binop
+i64_wrap_comm_assoc a b c =
+    (ap Result.ok (add_bits_comm a b),
+     ap Result.ok (add_bits_assoc a b c),
+     ap Result.ok (mul_bits_comm a b),
+     ap Result.ok (mul_bits_assoc a b c))
+
+-- Multiplication distributes over wrapping addition at both
+-- widths, which is what address-scaling and polynomial-evaluation
+-- lowerings rewrite with.
+pub wrap_distrib :
+    (a b c : U32) (x y z : U64)
+    → (eval_i32_binop I32BinOp.mul a (b + c)
+       ≡ Result.ok (a * b + a * c))
+      × (eval_i64_binop I64BinOp.mul x (y + z)
+         ≡ Result.ok (x * y + x * z))
+unfolding eval_i32_binop eval_i64_binop
+wrap_distrib a b c x y z =
+    (ap Result.ok (mul_bits_distrib a b c),
+     ap Result.ok (mul_bits_distrib x y z))
+
+-- Identity and annihilator laws at both widths: adding or
+-- subtracting zero and multiplying by one are no-ops, multiplying
+-- by zero annihilates, and subtracting a word from itself yields
+-- zero, all through the evaluator rather than the raw operations.
+pub wrap_identity :
+    (a : U32) (x : U64)
+    → (eval_i32_binop I32BinOp.add a (0 # 32) ≡ Result.ok a)
+      × (eval_i32_binop I32BinOp.sub a (0 # 32) ≡ Result.ok a)
+      × (eval_i32_binop I32BinOp.mul a (1 # 32) ≡ Result.ok a)
+      × (eval_i32_binop I32BinOp.mul a (0 # 32) ≡ Result.ok (0 # 32))
+      × (eval_i32_binop I32BinOp.sub a a ≡ Result.ok (0 # 32))
+      × (eval_i64_binop I64BinOp.add x (0 # 64) ≡ Result.ok x)
+      × (eval_i64_binop I64BinOp.sub x (0 # 64) ≡ Result.ok x)
+      × (eval_i64_binop I64BinOp.mul x (1 # 64) ≡ Result.ok x)
+      × (eval_i64_binop I64BinOp.mul x (0 # 64) ≡ Result.ok (0 # 64))
+      × (eval_i64_binop I64BinOp.sub x x ≡ Result.ok (0 # 64))
+unfolding eval_i32_binop eval_i64_binop
+wrap_identity a x =
+    (ap Result.ok (add_bits_zero a), ap Result.ok (sub_bits_zero a),
+     ap Result.ok (mul_bits_one a), ap Result.ok (mul_bits_zero a),
+     ap Result.ok (sub_bits_self a),
+     ap Result.ok (add_bits_zero x), ap Result.ok (sub_bits_zero x),
+     ap Result.ok (mul_bits_one x), ap Result.ok (mul_bits_zero x),
+     ap Result.ok (sub_bits_self x))
+
+-- Addition and subtraction cancel each other at both widths, even
+-- when the intermediate sum or difference wraps: the wrapping
+-- operations form a group, so no information is lost.
+pub wrap_cancel :
+    (a b : U32) (x y : U64)
+    → (eval_i32_binop I32BinOp.sub (a + b) b ≡ Result.ok a)
+      × (eval_i32_binop I32BinOp.add (a - b) b ≡ Result.ok a)
+      × (eval_i64_binop I64BinOp.sub (x + y) y ≡ Result.ok x)
+      × (eval_i64_binop I64BinOp.add (x - y) y ≡ Result.ok x)
+unfolding eval_i32_binop eval_i64_binop
+wrap_cancel a b x y =
+    (ap Result.ok (add_sub_bits_cancel a b),
+     ap Result.ok (sub_add_bits_cancel a b),
+     ap Result.ok (add_sub_bits_cancel x y),
+     ap Result.ok (sub_add_bits_cancel x y))
+
+-- Exact numeric characterisation of the i32 wrapping results:
+-- whenever the evaluator returns a value, its `toNat` is the
+-- unbounded sum, difference or product reduced modulo 2^32.
+pub i32_wrap_toNat :
+    (a b v : U32)
+    → (eval_i32_binop I32BinOp.add a b ≡ Result.ok v
+       → Bits.toNat v ≡ (Bits.toNat a + Bits.toNat b) % 2 ^ 32)
+      × (eval_i32_binop I32BinOp.sub a b ≡ Result.ok v
+         → Bits.toNat v
+           ≡ (Bits.toNat a + 2 ^ 32 - Bits.toNat b) % 2 ^ 32)
+      × (eval_i32_binop I32BinOp.mul a b ≡ Result.ok v
+         → Bits.toNat v ≡ (Bits.toNat a * Bits.toNat b) % 2 ^ 32)
+unfolding eval_i32_binop
+i32_wrap_toNat a b v =
+    (λ h. let hv : v ≡ a + b = grind h in
+       rw hv (toNat_add_bits a b),
+     λ h. let hv : v ≡ a - b = grind h in
+       rw hv (toNat_sub_bits a b),
+     λ h. let hv : v ≡ a * b = grind h in
+       rw hv (toNat_mul_bits a b))
+
+-- Exact numeric characterisation of the i64 wrapping results:
+-- whenever the evaluator returns a value, its `toNat` is the
+-- unbounded sum, difference or product reduced modulo 2^64.
+pub i64_wrap_toNat :
+    (a b v : U64)
+    → (eval_i64_binop I64BinOp.add a b ≡ Result.ok v
+       → Bits.toNat v ≡ (Bits.toNat a + Bits.toNat b) % 2 ^ 64)
+      × (eval_i64_binop I64BinOp.sub a b ≡ Result.ok v
+         → Bits.toNat v
+           ≡ (Bits.toNat a + 2 ^ 64 - Bits.toNat b) % 2 ^ 64)
+      × (eval_i64_binop I64BinOp.mul a b ≡ Result.ok v
+         → Bits.toNat v ≡ (Bits.toNat a * Bits.toNat b) % 2 ^ 64)
+unfolding eval_i64_binop
+i64_wrap_toNat a b v =
+    (λ h. let hv : v ≡ a + b = grind h in
+       rw hv (toNat_add_bits a b),
+     λ h. let hv : v ≡ a - b = grind h in
+       rw hv (toNat_sub_bits a b),
+     λ h. let hv : v ≡ a * b = grind h in
+       rw hv (toNat_mul_bits a b))
+
+-- A wrapping difference is zero exactly when the operands agree,
+-- at both widths: the equality test downstream branches rely on
+-- when they compare by subtracting.
+pub wrap_sub_eq_zero_iff :
+    (a b : U32) (x y : U64)
+    → ((eval_i32_binop I32BinOp.sub a b ≡ Result.ok (0 # 32) → a ≡ b)
+       × (a ≡ b → eval_i32_binop I32BinOp.sub a b ≡ Result.ok (0 # 32)))
+      × ((eval_i64_binop I64BinOp.sub x y ≡ Result.ok (0 # 64) → x ≡ y)
+         × (x ≡ y → eval_i64_binop I64BinOp.sub x y ≡ Result.ok (0 # 64)))
+unfolding eval_i32_binop eval_i64_binop
+wrap_sub_eq_zero_iff a b x y =
+    ((λ h. sub_bits_eq_zero a b (grind h),
+      λ h. ap Result.ok (rw h (sub_bits_self b))),
+     (λ h. sub_bits_eq_zero x y (grind h),
+      λ h. ap Result.ok (rw h (sub_bits_self y))))

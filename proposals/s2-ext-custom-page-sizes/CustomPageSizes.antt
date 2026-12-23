@@ -1,0 +1,61 @@
+from X86.Init use Bool, Nat, Option, addNat, divNat, false, inl, inr, mulNat, none, refl, some, subNat, true, if◌then◌else◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use Limits
+from VerifiedWasmSpec.Validation use limits_valid
+from VerifiedWasmSpec.Semantics use Store, zero_bytes
+
+-- Natural numbers retain the exclusive endpoint 2^32 without wrapping.
+pub max_pages_for : Nat → Nat
+max_pages_for size = 4294967296 / size
+
+pub capacity_bound : (size pages : Nat) → (size ≡ 1) ⊎ (size ≡ 65536) →
+    pages ≤ max_pages_for size → pages * size ≤ 4294967296
+unfolding max_pages_for
+capacity_bound size pages (inl e) h = rw e (omega only (rw e at h))
+capacity_bound size pages (inr e) h = rw e (omega only (rw e at h))
+
+-- A successful grow with positive delta strictly extends the byte range.
+pub grow_strict : (size pages delta : Nat) → (size ≡ 1) ⊎ (size ≡ 65536) →
+    0 < delta → pages * size < (pages + delta) * size
+grow_strict size pages delta (inl e) pos = rw e (omega only pos)
+grow_strict size pages delta (inr e) pos = rw e (omega only pos)
+
+pub added_bytes : (size pages delta : Nat) → (size ≡ 1) ⊎ (size ≡ 65536) →
+    (pages + delta) * size - pages * size ≡ delta * size
+added_bytes size pages delta (inl e) = rw e omega
+added_bytes size pages delta (inr e) = rw e omega
+
+-- The decoder supplies the two valid sizes as a closed Boolean choice.
+-- Compute the allocation from the difference of the two capacities.
+pub grow_pages : Bool → Limits → Store → Nat → Option (Nat × Store)
+grow_pages small lim s delta =
+    let size = if small then 1 else 65536 in
+    let cur = if small then List.length s.mem else List.length s.mem / 65536 in
+    if limits_valid (max_pages_for size) lim && (cur + delta ≤ᵇ s.max_pages)
+    then some (cur, record s { mem = s.mem ++ zero_bytes ((cur + delta) * size - cur * size) })
+    else none
+
+pub record Stage2CustomPageSizesExtSocket : Type 0 where
+  pub grow : Bool → Limits → Store → Nat → Option (Nat × Store)
+  pub byte_exact : (lim : Limits) → (s : Store) → (delta : Nat) →
+    grow true lim s delta ≡
+      (if limits_valid 4294967296 lim && (List.length s.mem + delta ≤ᵇ s.max_pages)
+       then some (List.length s.mem, record s { mem = s.mem ++ zero_bytes delta })
+       else none)
+  pub core_exact : (lim : Limits) → (s : Store) → (delta : Nat) →
+    grow false lim s delta ≡
+      (if limits_valid 65536 lim && (List.length s.mem / 65536 + delta ≤ᵇ s.max_pages)
+       then some (List.length s.mem / 65536, record s { mem = s.mem ++ zero_bytes (delta * 65536) })
+       else none)
+
+pub single_bytes : (pages delta : Nat) → (pages + delta) * 1 - pages * 1 ≡ delta
+single_bytes pages delta = omega
+
+pub socket_witness : Stage2CustomPageSizesExtSocket
+unfolding grow_pages max_pages_for
+socket_witness = record {
+  grow = grow_pages;
+  byte_exact = λ lim s delta. rw (single_bytes (List.length s.mem) delta);
+  core_exact = λ lim s delta. rw (added_bytes 65536 (List.length s.mem / 65536) delta (inr refl))
+}

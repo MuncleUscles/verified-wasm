@@ -1,0 +1,174 @@
+from X86.Init use Bool, List, Nat, Option, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.List use reverse-cons
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, empty_stack, max_align_log2, poly_stack, pop_list,
+    pop_one, push_list, step_sig, width_valid_for
+
+-- Stage-1 multi-memory instruction typing: load, store,
+-- memory.size and memory.grow with an explicit memory index,
+-- against the frozen Core-2.0 validation context. The frozen
+-- check_instr memory cases require ctx.mems to be non-empty and
+-- then ignore which memory is addressed; multi-memory makes the
+-- index part of the judgment. Each step resolves the index in
+-- ctx.mems (an unknown index is refused even on a polymorphic
+-- stack), keeps the frozen width/align discipline for loads and
+-- stores, and otherwise is the frozen step_sig shape with i32
+-- addresses, since multi-memory does not change the address type.
+
+pub mm_load_step : ValCtx → Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+mm_load_step ctx memidx ty w arg st =
+    elim (List.get? ctx.mems memidx) [
+      | none ↦ none
+      | some _ ↦ if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+        then elim (pop_one ValType.i32 st) [
+          | none ↦ none
+          | some st1 ↦ some (push_list [ ty ] st1)
+        ]
+        else none
+    ]
+
+pub mm_store_step : ValCtx → Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+mm_store_step ctx memidx ty w arg st =
+    elim (List.get? ctx.mems memidx) [
+      | none ↦ none
+      | some _ ↦ if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+        then elim (pop_one ty st) [
+          | none ↦ none
+          | some st1 ↦ elim (pop_one ValType.i32 st1) [
+            | none ↦ none
+            | some st2 ↦ some st2
+          ]
+        ]
+        else none
+    ]
+
+pub mm_size_step : ValCtx → Nat → StackState → Option StackState
+mm_size_step ctx memidx st =
+    elim (List.get? ctx.mems memidx) [
+      | none ↦ none
+      | some _ ↦ some (push_list [ ValType.i32 ] st)
+    ]
+
+pub mm_grow_step : ValCtx → Nat → StackState → Option StackState
+mm_grow_step ctx memidx st =
+    elim (List.get? ctx.mems memidx) [
+      | none ↦ none
+      | some _ ↦ elim (pop_one ValType.i32 st) [
+        | none ↦ none
+        | some st1 ↦ some (push_list [ ValType.i32 ] st1)
+      ]
+    ]
+
+pub record Stage1MultiMemoryTypingExtSocket : Type 0 where
+  pub load_step : ValCtx → Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+  pub store_step : ValCtx → Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+  pub size_step : ValCtx → Nat → StackState → Option StackState
+  pub grow_step : ValCtx → Nat → StackState → Option StackState
+  pub exact_load : (ctx : ValCtx) → (memidx : Nat) → (ty : ValType) →
+    (w : MemWidth) → (arg : MemArg) → (st : StackState) →
+    load_step ctx memidx ty w arg st ≡
+      (elim (List.get? ctx.mems memidx) [
+        | none ↦ none
+        | some _ ↦ if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+          then step_sig [ ValType.i32 ] [ ty ] st
+          else none
+      ])
+  pub exact_store : (ctx : ValCtx) → (memidx : Nat) → (ty : ValType) →
+    (w : MemWidth) → (arg : MemArg) → (st : StackState) →
+    store_step ctx memidx ty w arg st ≡
+      (elim (List.get? ctx.mems memidx) [
+        | none ↦ none
+        | some _ ↦ if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+          then step_sig [ ValType.i32, ty ] [] st
+          else none
+      ])
+  pub exact_size : (ctx : ValCtx) → (memidx : Nat) →
+    (st : StackState) →
+    size_step ctx memidx st ≡
+      (elim (List.get? ctx.mems memidx) [
+        | none ↦ none
+        | some _ ↦ step_sig [] [ ValType.i32 ] st
+      ])
+  pub exact_grow : (ctx : ValCtx) → (memidx : Nat) →
+    (st : StackState) →
+    grow_step ctx memidx st ≡
+      (elim (List.get? ctx.mems memidx) [
+        | none ↦ none
+        | some _ ↦ step_sig [ ValType.i32 ] [ ValType.i32 ] st
+      ])
+
+pub socket_witness : Stage1MultiMemoryTypingExtSocket
+unfolding mm_load_step mm_store_step mm_size_step mm_grow_step
+    step_sig pop_list pop_one push_list
+socket_witness = record {
+  load_step = mm_load_step;
+  store_step = mm_store_step;
+  size_step = mm_size_step;
+  grow_step = mm_grow_step;
+  exact_load = λ ctx memidx ty w arg st.
+    grind_qf only (reverse-cons ValType.i32 []);
+  exact_store = λ ctx memidx ty w arg st.
+    grind_qf only (reverse-cons ValType.i32 [ ty ],
+                   reverse-cons ty []);
+  exact_size = λ ctx memidx st. refl;
+  exact_grow = λ ctx memidx st.
+    grind_qf only (reverse-cons ValType.i32 [])
+}
+
+pub mm_ctx : ValCtx
+mm_ctx = record {
+  types = []; funcs = []; tables = [];
+  mems = [ record { limits = record { min = 1; max = none } },
+           record { limits = record { min = 2; max = some 4 } } ];
+  globals = []; locals = []; labels = []; return_ty = none
+}
+
+pub mm_load_second_memory :
+    mm_load_step mm_ctx 1 ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (record { poly = false; stack = [ ValType.i32 ] }) ≡
+      some (record { poly = false; stack = [ ValType.i64 ] })
+unfolding mm_load_step mm_ctx pop_one push_list width_valid_for
+    max_align_log2
+mm_load_second_memory = refl
+
+pub mm_load_unknown_memory_rejected :
+    mm_load_step mm_ctx 2 ValType.i64 MemWidth.w64
+        (record { align = 0; offset = 0 }) poly_stack ≡ none
+unfolding mm_load_step mm_ctx
+mm_load_unknown_memory_rejected = refl
+
+pub mm_store_second_memory :
+    mm_store_step mm_ctx 1 ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (record { poly = false;
+                  stack = [ ValType.i32, ValType.i32 ] }) ≡
+      some empty_stack
+unfolding mm_store_step mm_ctx pop_one width_valid_for max_align_log2
+mm_store_second_memory = refl
+
+pub mm_size_second_memory :
+    mm_size_step mm_ctx 1 empty_stack ≡
+      some (record { poly = false; stack = [ ValType.i32 ] })
+unfolding mm_size_step mm_ctx push_list
+mm_size_second_memory = refl
+
+pub mm_grow_unknown_memory_rejected :
+    mm_grow_step mm_ctx 5
+        (record { poly = false; stack = [ ValType.i32 ] }) ≡ none
+unfolding mm_grow_step mm_ctx
+mm_grow_unknown_memory_rejected = refl
+
+pub mm_load_overaligned_rejected :
+    mm_load_step mm_ctx 0 ValType.i64 MemWidth.w8_u
+        (record { align = 1; offset = 0 }) poly_stack ≡ none
+unfolding mm_load_step mm_ctx width_valid_for max_align_log2
+mm_load_overaligned_rejected = refl

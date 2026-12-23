@@ -1,0 +1,145 @@
+-- The implementation pushes the same class of label for a block and
+-- either arm of an if. Relate the new top to the actual frame opened by
+-- exec_instr, and the slot shuffle at exit to step and unwind_branch.
+from RattleGenerated.Prelude use ThisTarget
+mod BlockCtrl {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌-◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use singleton
+from Rattle.verified_wasm_core.crate.proofs.StateModel use From, arguments, extended_from, take_is
+from Rattle.verified_wasm_core.specs.BlockCtrl use PushesBlockCtrl
+from Rattle.verified_wasm_core.types use callframe-RuntimeCtrl as Ctrl
+from RattleX86Words.Proofs.Words use beq-zero
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, WasmVal, exec_instr, step, unwind_branch
+from VerifiedWasmSpec.Syntax use BlockType, FuncType, Instr, InstrSeq, U32, WasmModule
+from VerifiedWasmSpec.Validation use resolve_block_type
+from X86.Init use List, Option, [], eqBits, false, none, some, true, if◌then◌else◌, ◌!=◌, ◌#◌, ◌++◌, ◌==◌, ◌∷◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.BitVec
+use X86.Std.List
+from native.Bool use eqb
+from native.List use drop, drop-length, get_elem?, length, take, take-append-drop
+from std.Bool use cond
+from std.List use append-nil, append_assoc, reverse, reverse-append
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub label : ℕ → List WasmVal → InstrSeq → CtrlFrame
+label n vals rest = record { kind = CtrlKind.block_k n; saved_stack = vals; rest_code = rest }
+
+-- Project only the newest label. An enclosing label may refer to a
+-- different activation even when its height and numeric PC coincide.
+abbrev pub head_frame : List Ctrl → (ℕ → List WasmVal) → (ℕ → InstrSeq) → Option CtrlFrame
+head_frame newest saved code = elim newest [
+  | Ctrl.Block count height pc ∷ _ ↦ some (label count (saved height) (code pc))
+  | _ ↦ none
+]
+
+appended : (old new : List Ctrl) (n b p : ℕ) → new ≡ old ++ [ Ctrl.Block n b p ] → PushesBlockCtrl old n b p new
+appended old new n b p pushed =
+    let entry = Ctrl.Block n b p in
+    let shape : reverse new ≡ entry ∷ reverse old = ap reverse pushed ∙ reverse-append old [ entry ] in
+    ap (λ cs. (cs, head_frame (reverse new))) pushed ∙ ap (λ cs. (old ++ [ entry ], head_frame cs)) shape
+
+pub callframe-enter_block-returns : needs.callframe-enter_block-returns-goal
+callframe-enter_block-returns it =
+    appended it.args.ctrls.old it.args.ctrls.new it.args.arity it.args.stack_base it.args.target_pc it.push.ensures.value
+
+pub newest_label : (old new : List Ctrl) (n b p : ℕ) (saved : ℕ → List WasmVal) (code : ℕ → InstrSeq)
+    → PushesBlockCtrl old n b p new → head_frame (reverse new) saved code ≡ some (label n (saved b) (code p))
+newest_label old new n b p saved code pushed =
+    ap (λ (z : List Ctrl × ((ℕ → List WasmVal) → (ℕ → InstrSeq) → Option CtrlFrame)). z.1 saved code) pushed
+
+pub block_entry : (m : WasmModule) (s : Store) (f : Frame) (bt : BlockType) (ft : FuncType) (body : InstrSeq)
+    (old new : List Ctrl) (b p : ℕ) (saved : ℕ → List WasmVal) (code : ℕ → InstrSeq)
+    → resolve_block_type m.types bt ≡ some ft → saved b ≡ List.drop (List.length ft.params) f.stack
+    → PushesBlockCtrl old (List.length ft.results) b p new
+    → (cf : CtrlFrame) × (head_frame (reverse new) saved code ≡ some cf)
+       × (exec_instr m (Instr.block bt body) (code p) s f ≡ InstrOutcome.Next s
+         (record f { stack = List.take (List.length ft.params) f.stack; ctrls = cf ∷ f.ctrls }) body)
+unfolding exec_instr
+block_entry m s f bt ft body old new b p saved code typed low pushed =
+    (label (List.length ft.results) (saved b) (code p), newest_label old new _ b p saved code pushed,
+      rw (typed, low) refl)
+
+-- The live selector observes the low 32 bits. The two PC interpretations
+-- need not differ, for example when both branches are empty.
+pub selects_arm : (c : U32) (code : ℕ → InstrSeq) (taken other_pc pc : ℕ)
+    → pc ≡ cond (eqb (BitVec.toNat c) 0) other_pc taken
+    → (if c != 0 # 32 then code taken else code other_pc) ≡ code pc
+selects_arm c code taken other_pc pc chosen =
+    by_cases (c == 0 # 32)
+      (λ z.
+        let skip : (c != 0 # 32) ≡ false = grind_qf only z in
+        let is_zero = sym (beq-zero c) ∙ z in
+        rw (chosen, is_zero, skip) refl)
+      (λ nz.
+        let take_it : (c != 0 # 32) ≡ true = grind_qf only nz in
+        let positive = sym (beq-zero c) ∙ nz in
+        rw (chosen, positive, take_it) refl)
+
+pub if_entry : (m : WasmModule) (s : Store) (f : Frame) (bt : BlockType) (ft : FuncType) (c : U32)
+    (old new : List Ctrl) (b p taken other_pc pc : ℕ) (saved : ℕ → List WasmVal) (code : ℕ → InstrSeq)
+    → resolve_block_type m.types bt ≡ some ft → saved b ≡ List.drop (List.length ft.params) f.stack
+    → PushesBlockCtrl old (List.length ft.results) b p new → pc ≡ cond (eqb (BitVec.toNat c) 0) other_pc taken
+    → (cf : CtrlFrame) × (head_frame (reverse new) saved code ≡ some cf)
+       × (exec_instr m (Instr.if_else bt (code taken) (code other_pc)) (code p) s (record f { stack = WasmVal.v32 c ∷ f.stack })
+         ≡ InstrOutcome.Next s (record f { stack = List.take (List.length ft.params) f.stack; ctrls = cf ∷ f.ctrls }) (code pc))
+unfolding exec_instr
+if_entry m s f bt ft c old new b p taken other_pc pc saved code typed low pushed chosen =
+    (label (List.length ft.results) (saved b) (code p), newest_label old new _ b p saved code pushed,
+      rw (typed, low, selects_arm c code taken other_pc pc chosen) refl)
+
+-- Even at zero fuel, the end of a control transfers to the continuation.
+-- A branch to its label restores precisely the same operands.
+pub exits : (m : WasmModule) (fuel : ℕ) (s : Store) (f : Frame) (n : ℕ) (low : List WasmVal) (rest : InstrSeq)
+    → (step m fuel s (record f { ctrls = label n low rest ∷ f.ctrls }) InstrSeq.snil
+        ≡ StepResult.Running fuel s (record f { stack = List.take n f.stack ++ low }) rest)
+      × (unwind_branch 0 f.stack (label n low rest ∷ f.ctrls) f.locals
+        ≡ some (f.locals, List.take n f.stack ++ low, f.ctrls, rest, 0))
+unfolding step unwind_branch
+exits m fuel s f n low rest = (refl, refl)
+
+-- Even with excess operands, the old stack below the label and the n
+-- top results represent the tagged result of the transition above.
+pub restore : (floor base n : ℕ) (before after : List ℕ) (stack saved low : List WasmVal)
+    → n ≤ length stack → From floor before (reverse (stack ++ (saved ++ low)))
+    → From floor (take base before) (reverse (saved ++ low))
+    → after ≡ take base before ++ drop (length before - n) before
+    → From floor after (reverse ((List.take n stack ++ saved) ++ low))
+restore floor base n before after stack saved low enough held prefix kept =
+    let (_, top) = arguments floor before stack (saved ++ low) n enough held in
+    rw (kept, take_is n stack, append_assoc (take n stack) saved low, reverse-append (take n stack) (saved ++ low))
+      (extended_from floor (take base before) (drop (length before - n) before)
+        (reverse (saved ++ low)) (reverse (take n stack)) prefix top)
+
+-- Fast path through continue_at: no writes are needed.
+pub balanced : (xs : List ℕ) (base n : ℕ) → length xs - base ≡ n → base ≤ length xs
+    → xs ≡ take base xs ++ drop (length xs - n) xs
+balanced xs base n same in_range =
+    let cut : length xs - n ≡ base = omega only (same, in_range) in
+    rw cut (sym (take-append-drop base xs))
+
+last_slot : (xs : List ℕ) (i x : ℕ) → length xs ≡ i + 1 → get_elem? xs i ≡ some x → drop i xs ≡ [ x ]
+last_slot xs zero x size found = singleton xs x size found
+last_slot [] (suc i) x size found = absurd (omega only size)
+last_slot (_ ∷ xs) (suc i) x size found = last_slot xs i x (omega only size) found
+
+pub callframe-retain_results-returns-then-arity-eq0 : needs.callframe-retain_results-returns-then-arity-eq0-goal
+callframe-retain_results-returns-then-arity-eq0 it =
+    let xs = it.args.stack.old in
+    let off : length xs - it.args.arity ≡ length xs = omega only it.if-arity-eq0.is in
+    rw (off, drop-length xs, append-nil (take it.args.base xs)) it.truncate.ensures.keeps
+
+pub callframe-retain_results-returns : needs.callframe-retain_results-returns-goal
+callframe-retain_results-returns it =
+    let xs = it.args.stack.old in
+    let last = it.last.result in
+    let size : length xs ≡ last + 1 =
+      omega only (it.requires.0, it.requires.1, it.if-arity-eq0.is, it.len.ensures.value, it.last.is) in
+    let off : length xs - it.args.arity ≡ last =
+      omega only (it.requires.0, it.if-arity-eq0.is, size) in
+    let tail = last_slot xs last it.element-value.value size
+      (cc only (it.deref-value.ensures.value, it.element-value.is)) in
+    rw (off, tail) (it.push.ensures.value ∙ ap (λ ys. ys ++ [ it.element-value.value ]) it.truncate-2.ensures.keeps)

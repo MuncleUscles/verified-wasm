@@ -1,0 +1,110 @@
+-- Exact algebra of value/type matching for JIT entry arguments:
+-- `val_has_type` assigns each value at most one type, `default_val`
+-- always inhabits its own type, and `vals_match_types` is exactly
+-- the pointwise matching of two equal-length lists, decomposing
+-- over cons and over appends.  Entry-signature proofs can therefore
+-- invert a successful match into length equality and per-slot
+-- typings, and build matches compositionally.
+from VerifiedWasmSpec.Semantics use WasmVal, default_val
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.X86JitSpec use val_has_type, vals_match_types
+from X86.Init use
+    Bool, List, [], false, refl, true,
+    ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+use X86.Std.List
+from std.Logic use ◌↔◌
+
+-- The default value of every type has that type: freshly allocated
+-- locals are always well-typed.
+pub default_val_has_type :
+    (t : ValType) → val_has_type (default_val t) t ≡ true
+unfolding default_val val_has_type
+default_val_has_type ValType.i32 = refl
+default_val_has_type ValType.i64 = refl
+default_val_has_type ValType.f32 = refl
+default_val_has_type ValType.f64 = refl
+default_val_has_type ValType.v128 = refl
+
+-- Hence a whole row of default locals matches its declared types.
+pub default_vals_match_types :
+    (ts : List ValType)
+    → vals_match_types (List.map default_val ts) ts ≡ true
+unfolding vals_match_types
+default_vals_match_types [] = refl
+default_vals_match_types (t ∷ ts) =
+    grind_qf (default_val_has_type t, default_vals_match_types ts)
+
+-- A value has at most one type: the five value constructors are
+-- typed disjointly, so two successful typings must agree.
+pub val_has_type_unique :
+    (v : WasmVal) (t1 t2 : ValType)
+    → val_has_type v t1 ≡ true
+    → val_has_type v t2 ≡ true
+    → t1 ≡ t2
+unfolding val_has_type
+val_has_type_unique v t1 t2 h1 h2 = grind_qf (h1, h2)
+
+-- Matching decomposes exactly at the head: a cons list matches a
+-- cons type list iff the head value has the head type and the tails
+-- match.
+pub vals_match_types_cons_iff :
+    (v : WasmVal) (vs : List WasmVal) (t : ValType) (ts : List ValType)
+    → (vals_match_types (v ∷ vs) (t ∷ ts) ≡ true)
+      ↔ ((val_has_type v t ≡ true) × (vals_match_types vs ts ≡ true))
+unfolding vals_match_types
+vals_match_types_cons_iff v vs t ts =
+    (λ h . grind_qf h, λ h . grind_qf h)
+
+-- Only the empty value list matches the empty type list.
+pub vals_match_types_nil_iff :
+    (vs : List WasmVal)
+    → (vals_match_types vs [] ≡ true) ↔ (vs ≡ [])
+unfolding vals_match_types
+vals_match_types_nil_iff [] = (λ _ . refl, λ _ . refl)
+vals_match_types_nil_iff (v ∷ vs) = (λ h . cc h, λ h . cc h)
+
+-- A successful match forces the two lists to have exactly the same
+-- length: no value is left untyped and no type is left unfilled.
+pub vals_match_types_length :
+    (vs : List WasmVal) (ts : List ValType)
+    → vals_match_types vs ts ≡ true
+    → List.length vs ≡ List.length ts
+unfolding vals_match_types
+vals_match_types_length [] [] _ = refl
+vals_match_types_length [] (t ∷ ts) h = cc h
+vals_match_types_length (v ∷ vs) [] h = cc h
+vals_match_types_length (v ∷ vs) (t ∷ ts) h =
+    grind_qf (h, vals_match_types_length vs ts)
+
+-- Conversely, lists of different lengths can never match.
+pub vals_match_types_length_mismatch :
+    (vs : List WasmVal) (ts : List ValType)
+    → List.length vs ≢ List.length ts
+    → vals_match_types vs ts ≡ false
+vals_match_types_length_mismatch vs ts hne =
+    go (vals_match_types vs ts) refl
+  where
+    go : (b : Bool) → vals_match_types vs ts ≡ b
+        → vals_match_types vs ts ≡ false
+    go true e = absurd (hne (vals_match_types_length vs ts e))
+    go false e = e
+
+-- Matching composes over appends, and (given the first segments have
+-- equal length, so the split point is aligned) a match of the
+-- concatenations splits back into matches of the segments.
+pub vals_match_types_append_iff :
+    (vs1 vs2 : List WasmVal) (ts1 ts2 : List ValType)
+    → List.length vs1 ≡ List.length ts1
+    → (vals_match_types (vs1 ++ vs2) (ts1 ++ ts2) ≡ true)
+      ↔ ((vals_match_types vs1 ts1 ≡ true)
+         × (vals_match_types vs2 ts2 ≡ true))
+unfolding vals_match_types
+vals_match_types_append_iff [] vs2 [] ts2 _ =
+    (λ h . (refl, h), λ h . h.1)
+vals_match_types_append_iff [] vs2 (t ∷ ts1) ts2 hlen = absurd (cc hlen)
+vals_match_types_append_iff (v ∷ vs1) vs2 [] ts2 hlen = absurd (cc hlen)
+vals_match_types_append_iff (v ∷ vs1) vs2 (t ∷ ts1) ts2 hlen =
+    (λ h . grind_qf (h, (vals_match_types_append_iff vs1 vs2 ts1 ts2
+                            (grind_qf hlen)).0),
+     λ h . grind_qf (h, (vals_match_types_append_iff vs1 vs2 ts1 ts2
+                            (grind_qf hlen)).1))

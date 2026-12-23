@@ -1,0 +1,49 @@
+-- Length algebra of JIT memory readback: reading `len` bytes yields
+-- exactly `len` bytes at any address, reading globals yields one value
+-- per declaration, and location-to-access expansion is width-preserving.
+-- Entry/exit marshalling sockets cite these exact lengths.
+from VerifiedWasmSpec.Syntax use GlobalType
+from VerifiedWasmSpec.X86JitSpec use
+    loc_to_accesses, read_bytes_mem, read_globals_mem
+from X86.Base.Address use Contents, Loc
+from X86.Base.Bits use Byte
+from X86.Init use Bool, List, Nat, [], addNat, refl, suc, zero, ◌+◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.Path use ap, ◌∙◌
+use X86.Base.Table
+from X86.Base.Table use get
+
+range'_length :
+    (addr len : Nat) → List.length (List.range' addr len) ≡ len
+range'_length addr zero = refl
+range'_length addr (suc len) = grind only (range'_length (suc addr) len)
+
+map_length_bytes :
+    (f : Nat → Byte) (xs : List Nat)
+    → List.length (List.map f xs) ≡ List.length xs
+map_length_bytes f [] = refl
+map_length_bytes f (_ ∷ xs) = ap suc (map_length_bytes f xs)
+
+pub read_bytes_mem_length :
+    (mem : Contents) (addr len : Nat)
+    → List.length (read_bytes_mem mem addr len) ≡ len
+unfolding read_bytes_mem
+read_bytes_mem_length mem addr len =
+    map_length_bytes (get mem) (List.range' addr len)
+      ∙ range'_length addr len
+
+pub read_globals_mem_length :
+    (mem : Contents) (base : Nat) (gts : List GlobalType)
+    → List.length (read_globals_mem mem base gts) ≡ List.length gts
+unfolding read_globals_mem
+read_globals_mem_length mem base [] = refl
+read_globals_mem_length mem base (_ ∷ gts) =
+    ap suc (read_globals_mem_length mem (base + 8) gts)
+
+pub loc_to_accesses_length :
+    (is_w : Bool) (loc : Loc)
+    → List.length (loc_to_accesses is_w loc) ≡ List.length loc
+unfolding loc_to_accesses
+loc_to_accesses_length is_w [] = refl
+loc_to_accesses_length is_w (_ ∷ loc) =
+    ap suc (loc_to_accesses_length is_w loc)

@@ -1,0 +1,227 @@
+-- Exact decomposition of the frozen limits validator: limits_valid holds
+-- exactly when the minimum fits under the bound and, whenever a maximum
+-- is declared, the minimum fits under it and it fits under the bound.
+-- Each clause can be extracted, assembled, or used alone to reject.
+from VerifiedWasmSpec.Syntax use Limits
+from VerifiedWasmSpec.Validation use limits_valid
+from X86.Init use
+    Bool, Nat, false, none, refl, some, true, ◌&&◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+
+and_true_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_true_left true _ _ = refl
+and_true_left false _ h = cc
+
+and_true_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_true_right true true _ = refl
+and_true_right true false h = cc
+and_true_right false _ h = cc
+
+and_intro : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and_intro true true _ _ = refl
+and_intro true false _ h = cc
+and_intro false _ h _ = cc
+
+and_false_of_left : (a b : Bool) → a ≡ false → (a && b) ≡ false
+and_false_of_left true _ h = cc
+and_false_of_left false _ _ = refl
+
+and_false_of_right : (a b : Bool) → b ≡ false → (a && b) ≡ false
+and_false_of_right true false _ = refl
+and_false_of_right true true h = cc
+and_false_of_right false _ _ = refl
+
+and_true_id_right : (a : Bool) → (a && true) ≡ a
+and_true_id_right true = refl
+and_true_id_right false = refl
+
+-- Defining equation for an arbitrary bound and record.
+limits_valid_eq : (bound : Nat) (lim : Limits) →
+    limits_valid bound lim ≡
+      (lim.min ≤ᵇ bound
+       && elim lim.max [
+            | none ↦ true
+            | some hi ↦ lim.min ≤ᵇ hi && hi ≤ᵇ bound
+          ])
+unfolding limits_valid
+limits_valid_eq bound lim = refl
+
+-- No declared maximum: a single minimum-versus-bound comparison.
+limits_valid_none_eq : (bound lo : Nat) →
+    limits_valid bound (record { min = lo; max = none })
+      ≡ (lo ≤ᵇ bound)
+unfolding limits_valid
+limits_valid_none_eq bound lo = and_true_id_right (lo ≤ᵇ bound)
+
+-- Declared maximum: the three-way conjunction of comparisons.
+limits_valid_some_eq : (bound lo hi : Nat) →
+    limits_valid bound (record { min = lo; max = some hi })
+      ≡ ((lo ≤ᵇ bound) && ((lo ≤ᵇ hi) && (hi ≤ᵇ bound)))
+unfolding limits_valid
+limits_valid_some_eq bound lo hi = refl
+
+-- General assembly: the minimum clause together with the optional
+-- maximum clause, in whichever shape the record carries it, suffices.
+pub limits_valid_intro :
+    (bound : Nat) (lim : Limits)
+    → (lim.min ≤ᵇ bound) ≡ true
+    → (elim lim.max [
+         | none ↦ true
+         | some hi ↦ lim.min ≤ᵇ hi && hi ≤ᵇ bound
+       ]) ≡ true
+    → limits_valid bound lim ≡ true
+limits_valid_intro bound lim min_ok max_ok =
+    rw (limits_valid_eq bound lim) (and_intro _ _ min_ok max_ok)
+
+-- General extraction: a validating record satisfies the minimum clause
+-- and the optional maximum clause separately.
+pub limits_valid_components :
+    (bound : Nat) (lim : Limits)
+    → limits_valid bound lim ≡ true
+    → ((lim.min ≤ᵇ bound) ≡ true)
+      × ((elim lim.max [
+            | none ↦ true
+            | some hi ↦ lim.min ≤ᵇ hi && hi ≤ᵇ bound
+          ]) ≡ true)
+limits_valid_components bound lim h =
+    let h2 = rw (limits_valid_eq bound lim) at h in
+    (and_true_left _ _ h2, and_true_right _ _ h2)
+
+-- In particular the declared minimum of validating limits never exceeds
+-- the bound it was checked against, whatever the maximum says.
+pub limits_valid_min_le_bound :
+    (bound : Nat) (lim : Limits)
+    → limits_valid bound lim ≡ true
+    → (lim.min ≤ᵇ bound) ≡ true
+limits_valid_min_le_bound bound lim h =
+    (limits_valid_components bound lim h).0
+
+-- Absent maximum, assembly: minimum under bound alone validates.
+pub limits_valid_none_intro :
+    (bound lo : Nat)
+    → (lo ≤ᵇ bound) ≡ true
+    → limits_valid bound (record { min = lo; max = none }) ≡ true
+limits_valid_none_intro bound lo min_ok =
+    rw (limits_valid_none_eq bound lo) min_ok
+
+-- Absent maximum, extraction: validation gives the comparison back.
+pub limits_valid_none_elim :
+    (bound lo : Nat)
+    → limits_valid bound (record { min = lo; max = none }) ≡ true
+    → (lo ≤ᵇ bound) ≡ true
+limits_valid_none_elim bound lo h =
+    rw (limits_valid_none_eq bound lo) at h
+
+-- The same absent-maximum assembly for a record named abstractly, once
+-- its maximum field is known to be absent.
+pub limits_valid_no_max_intro :
+    (bound : Nat) (lim : Limits)
+    → lim.max ≡ none
+    → (lim.min ≤ᵇ bound) ≡ true
+    → limits_valid bound lim ≡ true
+limits_valid_no_max_intro bound lim no_max min_ok =
+    let max_clause :
+          (elim lim.max [
+             | none ↦ true
+             | some hi ↦ lim.min ≤ᵇ hi && hi ≤ᵇ bound
+           ]) ≡ true =
+        rw no_max refl in
+    limits_valid_intro bound lim min_ok max_clause
+
+-- Present maximum, assembly: the three comparisons together validate.
+pub limits_valid_some_intro :
+    (bound lo hi : Nat)
+    → (lo ≤ᵇ bound) ≡ true
+    → (lo ≤ᵇ hi) ≡ true
+    → (hi ≤ᵇ bound) ≡ true
+    → limits_valid bound (record { min = lo; max = some hi }) ≡ true
+limits_valid_some_intro bound lo hi min_bound min_max max_bound =
+    rw (limits_valid_some_eq bound lo hi)
+      (and_intro _ _ min_bound (and_intro _ _ min_max max_bound))
+
+-- Present maximum, extraction: all three comparisons.
+pub limits_valid_some_components :
+    (bound lo hi : Nat)
+    → limits_valid bound (record { min = lo; max = some hi }) ≡ true
+    → ((lo ≤ᵇ bound) ≡ true)
+      × ((lo ≤ᵇ hi) ≡ true)
+      × ((hi ≤ᵇ bound) ≡ true)
+limits_valid_some_components bound lo hi h =
+    let h2 = rw (limits_valid_some_eq bound lo hi) at h in
+    let max_clause = and_true_right _ _ h2 in
+    (and_true_left _ _ h2,
+     and_true_left _ _ max_clause,
+     and_true_right _ _ max_clause)
+
+-- Present-maximum extraction for an abstract record.
+pub limits_valid_max_components :
+    (bound : Nat) (lim : Limits) (hi : Nat)
+    → lim.max ≡ some hi
+    → limits_valid bound lim ≡ true
+    → ((lim.min ≤ᵇ hi) ≡ true) × ((hi ≤ᵇ bound) ≡ true)
+limits_valid_max_components bound lim hi max_is h =
+    let clauses = limits_valid_components bound lim h in
+    let max_clause :
+          (lim.min ≤ᵇ hi && hi ≤ᵇ bound) ≡ true =
+        rw max_is at clauses.1 in
+    (and_true_left _ _ max_clause, and_true_right _ _ max_clause)
+
+-- Rejection by the minimum alone: a minimum above the bound rejects the
+-- limits whatever maximum is declared, including none at all.
+pub limits_valid_min_over_bound_rejected :
+    (bound : Nat) (lim : Limits)
+    → (lim.min ≤ᵇ bound) ≡ false
+    → limits_valid bound lim ≡ false
+limits_valid_min_over_bound_rejected bound lim bad =
+    rw (limits_valid_eq bound lim) (and_false_of_left _ _ bad)
+
+-- Rejection with no maximum: the single comparison failing is the whole
+-- story, so an over-bound minimum rejects absent-maximum limits.
+pub limits_valid_none_over_bound_rejected :
+    (bound lo : Nat)
+    → (lo ≤ᵇ bound) ≡ false
+    → limits_valid bound (record { min = lo; max = none }) ≡ false
+limits_valid_none_over_bound_rejected bound lo bad =
+    rw (limits_valid_none_eq bound lo) bad
+
+-- Rejection by an inverted range: a declared maximum below the declared
+-- minimum rejects the limits even when both fit under the bound.
+pub limits_valid_some_max_below_min_rejected :
+    (bound lo hi : Nat)
+    → (lo ≤ᵇ hi) ≡ false
+    → limits_valid bound (record { min = lo; max = some hi }) ≡ false
+limits_valid_some_max_below_min_rejected bound lo hi bad =
+    let max_clause_false =
+        and_false_of_left (lo ≤ᵇ hi) (hi ≤ᵇ bound) bad in
+    rw (limits_valid_some_eq bound lo hi)
+      (and_false_of_right _ _ max_clause_false)
+
+-- Rejection by an over-bound maximum: a declared maximum above the
+-- bound rejects the limits even when the minimum is in range.
+pub limits_valid_some_max_over_bound_rejected :
+    (bound lo hi : Nat)
+    → (hi ≤ᵇ bound) ≡ false
+    → limits_valid bound (record { min = lo; max = some hi }) ≡ false
+limits_valid_some_max_over_bound_rejected bound lo hi bad =
+    let max_clause_false =
+        and_false_of_right (lo ≤ᵇ hi) (hi ≤ᵇ bound) bad in
+    rw (limits_valid_some_eq bound lo hi)
+      (and_false_of_right _ _ max_clause_false)
+
+-- The over-bound-maximum rejection for an abstract record whose maximum
+-- field is known, mirroring the extraction law above.
+pub limits_valid_max_over_bound_rejected :
+    (bound : Nat) (lim : Limits) (hi : Nat)
+    → lim.max ≡ some hi
+    → (hi ≤ᵇ bound) ≡ false
+    → limits_valid bound lim ≡ false
+limits_valid_max_over_bound_rejected bound lim hi max_is bad =
+    let max_clause_false :
+          (elim lim.max [
+             | none ↦ true
+             | some top ↦ lim.min ≤ᵇ top && top ≤ᵇ bound
+           ]) ≡ false =
+        rw max_is
+          (and_false_of_right (lim.min ≤ᵇ hi) (hi ≤ᵇ bound) bad) in
+    rw (limits_valid_eq bound lim)
+      (and_false_of_right _ _ max_clause_false)

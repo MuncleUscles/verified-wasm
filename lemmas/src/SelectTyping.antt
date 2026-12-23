@@ -1,0 +1,98 @@
+-- Shared exact typing algebra for the untyped Wasm `select` instruction
+-- (`VerifiedWasmSpec.Validation.check_select`, W3C Core 2.0 section 3.3):
+-- condition-first operand order, equal-operand acceptance, mismatch and
+-- bad-condition rejection, stack-polymorphic bottom absorption after
+-- `unreachable`, and preservation of the polymorphism flag.
+from VerifiedWasmSpec.Syntax use ValType, eqValType
+from VerifiedWasmSpec.Validation use StackState, check_select, pop_any, pop_one, push_list
+from X86.Init use Bool, List, [], false, none, refl, some, true, if◌then◌else◌, ◌∷◌, ◌≡◌, ◌==◌
+from std.Logic use ◌≢◌
+from std.Path use sym
+
+beq_false_of_ne :
+    (a b : ValType) → a ≢ b → (a == b) ≡ false
+beq_false_of_ne a b h = split (a == b) refl
+  where
+    split : (q : Bool) → (a == b) ≡ q → q ≡ false
+    split false _ = refl
+    split true e = absurd (h (eqValType.eq_of_beq a b e))
+
+-- Two concrete operands of the same type above any frame: `select`
+-- consumes the i32 condition and one operand, preserving the frame
+-- and the polymorphism flag exactly.
+pub select_typed_frame :
+    (p : Bool) (t : ValType) (rest : List ValType)
+    → check_select (record { poly = p; stack = ValType.i32 ∷ t ∷ t ∷ rest })
+      ≡ some (record { poly = p; stack = t ∷ rest })
+unfolding check_select pop_one pop_any push_list
+select_typed_frame p t rest = rw (eqValType.beq_self t) refl
+
+-- Two concrete operands of different types are rejected outright,
+-- whatever frame or polymorphism flag sits below them.
+pub select_mismatch_rejected :
+    (p : Bool) (t1 t2 : ValType) (rest : List ValType)
+    → t1 ≢ t2
+    → check_select (record { poly = p; stack = ValType.i32 ∷ t1 ∷ t2 ∷ rest }) ≡ none
+unfolding check_select pop_one pop_any push_list
+select_mismatch_rejected p t1 t2 rest h = rw (beq_false_of_ne t2 t1 (λ e. h (sym e))) refl
+
+-- A non-i32 condition on a concrete stack is rejected before either
+-- operand is inspected, even when both operands agree.
+pub select_bad_cond_rejected :
+    (c t : ValType) (rest : List ValType)
+    → c ≢ ValType.i32
+    → check_select (record { poly = false; stack = c ∷ t ∷ t ∷ rest }) ≡ none
+unfolding check_select pop_one pop_any push_list
+select_bad_cond_rejected c t rest h = rw (beq_false_of_ne c ValType.i32 h) refl
+
+-- On a polymorphic bottom (after `unreachable`/`br`/`return`) every
+-- operand may be drawn from the unknown stack: `select` is accepted
+-- and the bottom stays polymorphic and empty.  The same empty stack
+-- without polymorphism is rejected: the flag alone decides.
+pub select_empty_iff_poly :
+    (p : Bool)
+    → check_select (record { poly = p; stack = [] })
+      ≡ (if p then some (record { poly = p; stack = [] }) else none)
+unfolding check_select pop_one pop_any push_list
+select_empty_iff_poly p = split p
+  where
+    split : (q : Bool)
+        → check_select (record { poly = q; stack = [] })
+          ≡ (if q then some (record { poly = q; stack = [] }) else none)
+    split true = refl
+    split false = refl
+
+-- One concrete operand above a polymorphic bottom fixes the result
+-- type: the unknown second operand is forced to that same type.
+-- Without polymorphism the identical stack is too short and rejected.
+pub select_one_known_iff_poly :
+    (p : Bool) (t : ValType)
+    → check_select (record { poly = p; stack = ValType.i32 ∷ t ∷ [] })
+      ≡ (if p then some (record { poly = p; stack = t ∷ [] }) else none)
+unfolding check_select pop_one pop_any push_list
+select_one_known_iff_poly p t = split p
+  where
+    split : (q : Bool)
+        → check_select (record { poly = q; stack = ValType.i32 ∷ t ∷ [] })
+          ≡ (if q then some (record { poly = q; stack = t ∷ [] }) else none)
+    split true = refl
+    split false = refl
+
+-- `select` never changes the polymorphism flag: an accepted select
+-- on a concrete stack stays concrete, and on a polymorphic stack
+-- stays polymorphic, in every operand-shape case.
+select_flag :
+    (p : Bool) (xs : List ValType) (out : StackState)
+    → check_select (record { poly = p; stack = xs }) ≡ some out
+    → out.poly ≡ p
+unfolding check_select pop_one pop_any push_list
+select_flag p [] out h = grind_qf
+select_flag p (a ∷ []) out h = grind_qf
+select_flag p (a ∷ b ∷ []) out h = grind_qf
+select_flag p (a ∷ b ∷ c ∷ rest) out h = grind_qf
+
+pub select_preserves_poly :
+    (st out : StackState)
+    → check_select st ≡ some out
+    → out.poly ≡ st.poly
+select_preserves_poly st out h = select_flag st.poly st.stack out h

@@ -1,0 +1,217 @@
+-- Branch-unwind invariant for the frozen small-step semantics.
+--
+-- Consumer: Stage-2 branch dispatch and Stage-3 branch lowering for
+-- `br` / `br_if`. A branch outcome of
+-- `VerifiedWasmSpec.Semantics.exec_instr` is governed entirely by
+-- `VerifiedWasmSpec.Semantics.unwind_branch`: success installs the
+-- unwind's locals, stack, residual control frames and target code and
+-- charges the call depth by exactly the unwind's pop count `p`;
+-- failure is exactly a fruitless unwind (`InvalidModule`, input
+-- store). `br_if` additionally has the zero-condition fallthrough
+-- (condition consumed, everything else untouched, continuation code)
+-- and fails on a missing or mistyped condition. This module states
+-- that frontier forwards and backwards so branch proofs cite it
+-- instead of re-unfolding the branch arms.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `CtrlUnwindAlgebra` proves algebra of `unwind_branch` itself
+--     (depth exhaustion, func-frame barrier, residual bounds); it
+--     never lifts an unwind result to the `br`/`br_if` instruction
+--     outcome, the depth charge, or the fallthrough.
+--   * `TrapUnwindAlgebra` proves trap terminality and the return/branch
+--     unwind append laws; it does not classify branch outcomes.
+--   * `CallDepthInvariant` accounts the pop count against the
+--     func-frame count to preserve its invariant; it does not pin the
+--     exact frame a branch installs or when a branch traps.
+--   * `TrapStoreInvariant` proves `Fail` carries the input store for
+--     every opcode; it does not say branch failure is exactly a
+--     fruitless unwind or a bad condition stack.
+--   * `StepClassificationInvariant` classifies `StepResult` sources
+--     generically, leaving the branch arms unopened.
+-- Here the instruction-level branch frontier is the theorem.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, Frame, InstrOutcome, Store, Trap, WasmVal, exec_instr,
+    unwind_branch
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, U64, WasmModule
+from X86.Init use
+    List, Nat, [], eqBits, false, none, refl, some, subNat,
+    ◌#◌, ◌-◌, ◌==◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+
+-- Branch success, exact installed frame: locals, stack, residual
+-- control frames and target code are the unwind's, and `call_depth`
+-- is charged by exactly the unwind pop count `p`.
+pub branch_unwind_br_next_exact :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (locs stk : List WasmVal) (cfs : List CtrlFrame)
+    (nxt : InstrSeq) (p : Nat)
+    → unwind_branch l fr.stack fr.ctrls fr.locals
+      ≡ some (locs, stk, cfs, nxt, p)
+    → exec_instr m (Instr.br l) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { locals = locs; stack = stk; ctrls = cfs;
+                       call_depth = fr.call_depth - p })
+          nxt
+unfolding exec_instr
+branch_unwind_br_next_exact m l rest s fr locs stk cfs nxt p h =
+    let key_fact : unwind_branch l fr.stack fr.ctrls fr.locals
+        ≡ some (locs, stk, cfs, nxt, p) = h in
+    rw key_fact refl
+
+-- Branch failure: a fruitless unwind traps `InvalidModule` with the
+-- input store; the continuation code is irrelevant.
+pub branch_unwind_br_none_fail_exact :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → unwind_branch l fr.stack fr.ctrls fr.locals ≡ none
+    → exec_instr m (Instr.br l) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+branch_unwind_br_none_fail_exact m l rest s fr h =
+    let key_fact : unwind_branch l fr.stack fr.ctrls fr.locals
+        ≡ none = h in
+    rw key_fact refl
+
+-- Backwards branch-failure classification: `br` traps exactly when
+-- the unwind is fruitless, with `InvalidModule` and the input store.
+pub branch_unwind_br_fail_classification :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s s' : Store)
+    (fr : Frame) (e : Trap)
+    → exec_instr m (Instr.br l) rest s fr ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (e ≡ Trap.InvalidModule)
+      × (unwind_branch l fr.stack fr.ctrls fr.locals ≡ none)
+unfolding exec_instr
+branch_unwind_br_fail_classification m l rest s s' fr e h =
+    let key_fact : exec_instr m (Instr.br l) rest s fr
+        ≡ InstrOutcome.Fail s' e = h in
+    grind (key_fact)
+
+-- Backwards branch-success classification: a continuing `br` outcome
+-- exhibits the exact unwind tuple that produced it and pins every
+-- installed field, including the depth charge `fr.call_depth - p`.
+pub branch_unwind_br_next_classification :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.br l) rest s fr
+      ≡ InstrOutcome.Next s' fr' code'
+    → (s' ≡ s)
+      × ((locs stk : List WasmVal) × (cfs : List CtrlFrame)
+         × (nxt : InstrSeq) × (p : Nat)
+         × (unwind_branch l fr.stack fr.ctrls fr.locals
+            ≡ some (locs, stk, cfs, nxt, p))
+         × (code' ≡ nxt)
+         × (fr'.locals ≡ locs) × (fr'.stack ≡ stk)
+         × (fr'.ctrls ≡ cfs)
+         × (fr'.call_depth ≡ fr.call_depth - p))
+unfolding exec_instr
+branch_unwind_br_next_classification m l rest s s' fr fr' code' h =
+    let key_fact : exec_instr m (Instr.br l) rest s fr
+        ≡ InstrOutcome.Next s' fr' code' = h in
+    grind (key_fact)
+
+-- Conditional-branch fallthrough: a zero condition is consumed and
+-- execution continues with the continuation code; locals, control
+-- frames, depth and store are exactly untouched (the record update
+-- changes only the stack).
+pub branch_unwind_br_if_zero_fallthrough_exact :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 (0 # 32) ∷ tl
+    → exec_instr m (Instr.br_if l) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = tl }) rest
+unfolding exec_instr X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+branch_unwind_br_if_zero_fallthrough_exact m l rest s fr tl h =
+    let key_fact : fr.stack ≡ WasmVal.v32 (0 # 32) ∷ tl = h in
+    rw key_fact refl
+
+-- Conditional-branch taken: a nonzero condition is consumed first,
+-- then the unwind runs on the remaining stack; success installs the
+-- unwind frame with the exact depth charge, as for `br`.
+pub branch_unwind_br_if_nonzero_next_exact :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (c : U32) (tl locs stk : List WasmVal)
+    (cfs : List CtrlFrame) (nxt : InstrSeq) (p : Nat)
+    → fr.stack ≡ WasmVal.v32 c ∷ tl
+    → (c == 0 # 32) ≡ false
+    → unwind_branch l tl fr.ctrls fr.locals
+      ≡ some (locs, stk, cfs, nxt, p)
+    → exec_instr m (Instr.br_if l) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { locals = locs; stack = stk; ctrls = cfs;
+                       call_depth = fr.call_depth - p })
+          nxt
+unfolding exec_instr
+branch_unwind_br_if_nonzero_next_exact m l rest s fr c tl locs stk cfs nxt p hstack hc hu =
+    let key_fact : (c == 0 # 32) ≡ false = hc in
+    rw (hstack, key_fact, hu) refl
+
+-- Conditional-branch failure, fruitless unwind: nonzero condition but
+-- no branch target traps `InvalidModule` with the input store.
+pub branch_unwind_br_if_none_fail_exact :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (c : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ tl
+    → (c == 0 # 32) ≡ false
+    → unwind_branch l tl fr.ctrls fr.locals ≡ none
+    → exec_instr m (Instr.br_if l) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+branch_unwind_br_if_none_fail_exact m l rest s fr c tl hstack hc hu =
+    let key_fact : (c == 0 # 32) ≡ false = hc in
+    rw (hstack, key_fact, hu) refl
+
+-- Conditional-branch failure, bad condition stack: an empty stack or
+-- a mistyped (`i64`) condition traps `InvalidModule` before any
+-- unwind is attempted.
+pub branch_unwind_br_if_bad_stack_fail_exact :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → (fr.stack ≡ [])
+      ⊎ ((x : U64) × (tl : List WasmVal)
+         × (fr.stack ≡ WasmVal.v64 x ∷ tl))
+    → exec_instr m (Instr.br_if l) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+branch_unwind_br_if_bad_stack_fail_exact m l rest s fr h =
+    let key_fact : exec_instr m (Instr.br_if l) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule = grind (h) in
+    key_fact
+
+-- Backwards conditional-branch failure classification: `br_if` traps
+-- exactly on a bad condition stack or on a nonzero condition whose
+-- unwind is fruitless; `InvalidModule` and the input store either
+-- way. In particular a zero condition never traps.
+pub branch_unwind_br_if_fail_classification :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s s' : Store)
+    (fr : Frame) (e : Trap)
+    → exec_instr m (Instr.br_if l) rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (e ≡ Trap.InvalidModule)
+      × (((c : U32) × (tl : List WasmVal)
+          × (fr.stack ≡ WasmVal.v32 c ∷ tl)
+          × ((c == 0 # 32) ≡ false)
+          × (unwind_branch l tl fr.ctrls fr.locals ≡ none))
+         ⊎ ((c : U32) → (tl : List WasmVal)
+            → fr.stack ≢ WasmVal.v32 c ∷ tl))
+unfolding exec_instr
+branch_unwind_br_if_fail_classification m l rest s s' fr e h =
+    let key_fact : exec_instr m (Instr.br_if l) rest s fr
+        ≡ InstrOutcome.Fail s' e = h in
+    grind (key_fact)
+
+-- Neither branch finishes the computation: `br` and `br_if` outcomes
+-- are `Next` or `Fail`, never `Done`.
+pub branch_unwind_never_done :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s s' : Store)
+    (fr : Frame) (vals : List WasmVal)
+    → (exec_instr m (Instr.br l) rest s fr
+       ≢ InstrOutcome.Done s' vals)
+      × (exec_instr m (Instr.br_if l) rest s fr
+         ≢ InstrOutcome.Done s' vals)
+unfolding exec_instr
+branch_unwind_never_done m l rest s s' fr vals =
+    let key_fact :
+        (exec_instr m (Instr.br l) rest s fr
+         ≢ InstrOutcome.Done s' vals)
+        × (exec_instr m (Instr.br_if l) rest s fr
+           ≢ InstrOutcome.Done s' vals) = grind in
+    key_fact

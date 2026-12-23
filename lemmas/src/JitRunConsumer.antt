@@ -1,0 +1,105 @@
+-- Downstream consumer: two-phase contained JIT runs and padded-budget
+-- run existence, assembled from ModelRunCompose, ModelWpBudget and
+-- FetchDecodeBounds.
+--
+-- This module is the socket-level consumer of the run-composition family.
+-- `Theorem1_SandboxContainment.every_run_contained_and_abi_safe` and the
+-- Stage3ChunkSimulationSocket contract quantify over a single
+-- `ExecutesOnModel` run and its `AllAccessesContained` trace; a JIT that
+-- lowers a function in two chunks (prologue then body, body then
+-- epilogue) instead holds two runs.  `contained_run_trans` joins them
+-- into the single contained run Theorem1 expects, with the concatenated
+-- trace.  `model_wp_padded_contained_run` is the existence half: a chunk
+-- WP proved for an exact step count, padded to any larger uniform budget,
+-- still yields a concrete contained run ending at the stop rip.
+-- `model_step_fetch_in_code` certifies that every decoded step of such a
+-- run fetches from inside the loaded code region.
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, ExecutesOnModel, MemoryAccess, ModelStep, ModelWp,
+    SandboxRegions, X86MachineState
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmJitProofs.LoweringProofs use model_wp_exists_exec
+from VerifiedWasmLemmas.ExecModelProps use all_accesses_contained_append
+from VerifiedWasmLemmas.FetchDecodeBounds use fetch_decode_some_in_range
+from VerifiedWasmLemmas.ModelRunCompose use
+    executes_on_model_final_rip, executes_on_model_trans,
+    executes_on_model_trans3
+from VerifiedWasmLemmas.ModelWpBudget use model_wp_budget_add
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use List, Nat, addNat, refl, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+use X86.Std.List
+
+-- Two contained chunk runs join into one contained run: the composed
+-- `ExecutesOnModel` run emits the concatenated trace, and containment of
+-- the parts gives containment of the whole -- exactly the single-run
+-- shape `Theorem1_SandboxContainment` consumes.
+pub contained_run_trans :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop : U64)
+    {a b c : X86MachineState} {xs ys : List MemoryAccess}
+    → ExecutesOnModel cpu sb bytes stop a b xs
+    → ExecutesOnModel cpu sb bytes stop b c ys
+    → AllAccessesContained sb xs
+    → AllAccessesContained sb ys
+    → ExecutesOnModel cpu sb bytes stop a c (xs ++ ys)
+      × AllAccessesContained sb (xs ++ ys)
+contained_run_trans cpu sb bytes stop {xs = xs} {ys = ys} run1 run2 safe1 safe2 =
+    (executes_on_model_trans cpu sb bytes stop run1 run2,
+     all_accesses_contained_append sb xs ys (xs ++ ys) refl safe1 safe2)
+
+-- Three contained chunk runs (prologue, body, epilogue) join into one
+-- contained run with the left-associated trace.
+pub contained_run_trans3 :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop : U64)
+    {a b c d : X86MachineState} {xs ys zs : List MemoryAccess}
+    → ExecutesOnModel cpu sb bytes stop a b xs
+    → ExecutesOnModel cpu sb bytes stop b c ys
+    → ExecutesOnModel cpu sb bytes stop c d zs
+    → AllAccessesContained sb xs
+    → AllAccessesContained sb ys
+    → AllAccessesContained sb zs
+    → ExecutesOnModel cpu sb bytes stop a d ((xs ++ ys) ++ zs)
+      × AllAccessesContained sb ((xs ++ ys) ++ zs)
+contained_run_trans3 cpu sb bytes stop {xs = xs} {ys = ys} {zs = zs}
+    run1 run2 run3 safe1 safe2 safe3 =
+    (executes_on_model_trans3 cpu sb bytes stop run1 run2 run3,
+     all_accesses_contained_append sb (xs ++ ys) zs ((xs ++ ys) ++ zs) refl
+       (all_accesses_contained_append sb xs ys (xs ++ ys) refl safe1 safe2)
+       safe3)
+
+-- Existence half for Theorem1: a chunk WP proved for exactly `k` steps
+-- with a containment postcondition, padded by any `n` extra steps of
+-- budget, yields a concrete run from the entry state to a final state at
+-- the stop rip whose every access is sandbox-contained.  Budget padding
+-- is `model_wp_budget_add`; the WP-to-run bridge is the baseline
+-- `model_wp_exists_exec`; the final-rip fact is
+-- `executes_on_model_final_rip`.
+pub model_wp_padded_contained_run :
+    (k n : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop : U64) (entry : X86MachineState)
+    → ModelWp k cpu sb bytes stop entry
+        (λ fin acc. AllAccessesContained sb acc)
+    → (final : X86MachineState) × (accesses : List MemoryAccess)
+      × ExecutesOnModel cpu sb bytes stop entry final accesses
+      × AllAccessesContained sb accesses
+      × (final.regs.rip ≡ stop)
+model_wp_padded_contained_run k n cpu sb bytes stop entry wp =
+    let padded = model_wp_budget_add k n cpu sb bytes stop entry wp in
+    let (final, accesses, run, safe) = model_wp_exists_exec (k + n) padded in
+    (final, accesses, run, safe,
+     executes_on_model_final_rip cpu sb bytes stop run)
+
+-- Every decoded step of a chunk run fetches from inside the loaded code
+-- region: the step's rip is at or above the code base and strictly below
+-- the end of the loaded bytes, so no step executes outside the sandbox
+-- code arena.
+pub model_step_fetch_in_code :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    {a b : X86MachineState} {xs : List MemoryAccess}
+    → ModelStep cpu sb bytes a b xs
+    → (sb.code_base ≤ Bits.toNat a.regs.rip)
+      × (Bits.toNat a.regs.rip < sb.code_base + List.length bytes)
+model_step_fetch_in_code cpu sb bytes {a = a} mstep =
+    fetch_decode_some_in_range cpu sb bytes a.regs mstep.ins mstep.step_len
+      mstep.fetched

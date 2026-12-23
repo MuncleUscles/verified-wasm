@@ -1,0 +1,366 @@
+//! Compile simple call operands directly into their destination registers.
+use crate::types::{IntBinKind, IntRelKind, VerifiedFunc, WasmOp};
+use crate::interp::{eval_i32_bin, eval_i64_bin, eval_i32_rel, eval_i64_rel};
+use crate::jit_emit::*;
+use crate::jit::CTX_OFF_GLOBALS_BASE;
+use crate::x86_enc_fast::*;
+
+pub fn uses_memory(funcs: &[VerifiedFunc]) -> bool {
+    let mut i: usize = 0;
+    while i < funcs.len() {
+        let mut j: usize = 0;
+        while j < funcs[i].ops.len() {
+            match funcs[i].ops[j] {
+                WasmOp::MemLoad { .. } | WasmOp::MemStore { .. }
+                | WasmOp::MemorySize | WasmOp::MemoryGrow => return true,
+                _ => {}
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+// A structural suffix needs no continuation. An explicit return still
+// owes one fuel tick at the caller's depth after a successful callee.
+pub fn tail_kind(func: &VerifiedFunc, pc: usize, results: u8) -> u8 {
+    if results != func.num_results { return 0; }
+    let mut i = if pc < func.ops.len() { pc + 1 } else { return 0; };
+    while i < func.ops.len() {
+        match func.ops[i] {
+            WasmOp::Return { .. } => return 2,
+            WasmOp::End => {}
+            WasmOp::ElseJump { end_pc } => {
+                if end_pc as usize <= i { return 0; }
+                i = end_pc as usize;
+                continue;
+            }
+            _ => return 0,
+        }
+        i += 1;
+    }
+    1
+}
+
+pub fn frame_bytes(func: &VerifiedFunc) -> i32 {
+    (((func.total_locals & 0x003f_ffff) + (func.max_stack & 0x003f_ffff) + 2) * 8).cast_signed()
+}
+
+fn slot(i: u32) -> i32 { ((i & 0x00ff_ffff) * 8).cast_signed() }
+
+fn source(op: WasmOp) -> bool {
+    match op {
+        WasmOp::LocalGet(_) | WasmOp::GlobalGet(_) | WasmOp::I32Const(_) => true,
+        _ => false,
+    }
+}
+
+// Find each argument independently, walking backwards through the prepaid
+// span. Accept a single read or a read followed by one nontrapping ALU op.
+fn argument(ops: &[WasmOp], start: usize, end: usize, rank: u32) -> usize {
+    let mut cur = end;
+    let mut left = rank;
+    while left > 0 && cur > start && cur <= ops.len() {
+        cur -= 1;
+        if let WasmOp::I32Bin(_) = ops[cur] {
+            if cur - start < 2 { return end; }
+            let form = immediate_form(ops[cur], 0);
+            if form == 0 || form == 0x69 { return end; }
+            match ops[cur - 1] {
+                WasmOp::I32Const(_) => {}
+                WasmOp::LocalGet(_) => { if form < 0x80 { return end; } }
+                _ => return end,
+            }
+            cur -= 2;
+        }
+        if !source(ops[cur]) { return end; }
+        left -= 1;
+    }
+    if left == 0 { cur } else { end }
+}
+
+// In a shallow entry arm the incoming arguments are saved in RSI, R9, R8
+// (last argument first). A zero count selects the ordinary frame ABI.
+fn saved_arg(code: &mut Vec<u8>, n: u32, i: u32, dst: Reg, opcode: u8) {
+    let rank = n.wrapping_sub(i);
+    let src: u8 = match rank { 1 => 6, 2 => 1, _ => 0 };
+    if opcode == 0x89 { put8(code, if rank == 1 { 0x48 } else { 0x4c }); }
+    else if rank != 1 { put8(code, 0x44); }
+    emit(code, &[opcode, modrm_checked(3, src & 7, dst.code() & 7)]);
+}
+
+fn read_arg(code: &mut Vec<u8>, op: WasmOp, dst: Reg, n: u32) {
+    match op {
+        WasmOp::LocalGet(i) => {
+            if n != 0 { saved_arg(code, n, i, dst, 0x89); }
+            else { emit_load64_disp8(code, dst, Reg::Rbp, slot(i)); }
+        }
+        WasmOp::GlobalGet(i) => {
+            emit_load64_disp8(code, Reg::Rdi, Reg::Rbx, CTX_OFF_GLOBALS_BASE);
+            emit_load64_disp8(code, dst, Reg::Rdi, slot(i));
+        }
+        WasmOp::I32Const(v) => mov32(code, dst, v),
+        _ => {}
+    }
+}
+
+fn apply_rhs(code: &mut Vec<u8>, dst: Reg, form: u8, rhs: WasmOp, n: u32) {
+    match rhs {
+        WasmOp::I32Const(v) => {
+            if form < 0x80 {
+                emit(code, &[0xc1, form | 0x80 | dst.code(), (v & 0xFF) as u8]);
+            } else {
+                emit(code, &[0x81, form | dst.code()]);
+                emit(code, &v.to_le_bytes());
+            }
+        }
+        WasmOp::LocalGet(i) => {
+            if n != 0 { saved_arg(code, n, i, dst, (form & 0x38) | 1); return; }
+            emit(code, &[(form & 0x38) | 3, modrm_checked(2, dst.code() & 7, 5)]);
+            emit(code, &slot(i).to_le_bytes());
+        }
+        _ => {}
+    }
+}
+
+fn load_expr(code: &mut Vec<u8>, ops: &[WasmOp], i: usize, end: usize, dst: Reg, n: u32) {
+    if i >= ops.len() || end > ops.len() { return; }
+    // Saved arguments occupy RSI, R9 and R8. None needs a displacement
+    // or the special no-index SIB encoding.
+    if n != 0 && end > i && end - i == 3 && ops[end - 1] == WasmOp::I32Bin(IntBinKind::Add) {
+        if let WasmOp::LocalGet(x) = ops[i] {
+            if let WasmOp::LocalGet(y) = ops[i + 1] {
+                let base: u8 = match n.wrapping_sub(x) { 1 => 6, 2 => 9, _ => 8 };
+                let index: u8 = match n.wrapping_sub(y) { 1 => 6, 2 => 9, _ => 8 };
+                let mut prefix: u8 = 0x40;
+                if base >= 8 { prefix |= 1; }
+                if index >= 8 { prefix |= 2; }
+                if prefix != 0x40 { put8(code, prefix); }
+                emit(code, &[0x8d, modrm_checked(0, dst.code() & 7, 4), modrm_checked(0, index & 7, base & 7)]);
+                return;
+            }
+        }
+    }
+    read_arg(code, ops[i], dst, n);
+    if end > i && end - i == 3 {
+        apply_rhs(code, dst, immediate_form(ops[end - 1], 0), ops[end - 2], n);
+    }
+}
+
+fn operand(i: u32) -> Reg {
+    match i { 0 => Reg::Rax, 1 => Reg::Rcx, 2 => Reg::Rdx, _ => Reg::Rdi }
+}
+
+// A small pure i32 expression can consume the caller's operands lazily.
+// Validate before emission so unsupported operations use the normal ABI.
+fn expression(leaf: &VerifiedFunc) -> bool {
+    if leaf.num_results != 1 || leaf.total_locals > 6 || leaf.ops.len() > 32 { return false; }
+    let mut depth: u32 = 0;
+    let mut i: usize = 0;
+    while i < leaf.ops.len() {
+        match leaf.ops[i] {
+            WasmOp::End => return depth == 1 && i + 1 == leaf.ops.len(),
+            WasmOp::LocalGet(x) => {
+                if x >= leaf.total_locals || depth >= 4 { return false; }
+                depth += 1;
+            }
+            WasmOp::I32Const(_) => {
+                if depth >= 4 { return false; }
+                depth += 1;
+            }
+            WasmOp::I32Bin(_) => {
+                let form = immediate_form(leaf.ops[i], 0);
+                if depth < 2 || form == 0 || form == 0x69 { return false; }
+                if form < 0x80 {
+                    if i == 0 { return false; }
+                    match leaf.ops[i - 1] { WasmOp::I32Const(_) => {}, _ => { return false; } }
+                }
+                depth -= 1;
+            }
+            _ => { return false; },
+        }
+        i += 1;
+    }
+    false
+}
+
+pub fn call_plan(ops: &[WasmOp], start: usize, end: usize, callee: &VerifiedFunc) -> u8 {
+    let n = callee.num_params;
+    if n == 0 || n > 6 || start >= end || argument(ops, start, end, n) != start { return 0; }
+    if expression(callee) { 1 } else if n <= 4 { 2 } else { 0 }
+}
+
+pub fn direct_args(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize, n: u32) {
+    let mut rank: u32 = 1;
+    while rank > 0 && rank <= n && rank <= 4 {
+        let i = argument(ops, start, end, rank);
+        load_expr(code, ops, i, argument(ops, start, end, rank - 1), operand(rank - 1), 0);
+        if rank == 4 { emit(code, &[0x49, 0x89, 0xf8]); } // r8 = rdi
+        rank += 1;
+    }
+}
+
+pub fn inline_expr(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize, leaf: &VerifiedFunc, n: u32) -> bool {
+    let mut globals = false;
+    let mut depth: u32 = 0;
+    let mut i: usize = 0;
+    while i < leaf.ops.len() && i < 32 {
+        let mut a = end;
+        let mut b = end;
+        let mut op = leaf.ops[i];
+        match op {
+            WasmOp::End => return globals,
+            WasmOp::LocalGet(x) => {
+                if x >= leaf.num_params { op = WasmOp::I32Const(0); } else {
+                    let rank = leaf.num_params - x;
+                    a = argument(ops, start, end, rank);
+                    b = argument(ops, start, end, rank - 1);
+                    if a >= ops.len() { return false; }
+                    op = ops[a];
+                }
+            }
+            WasmOp::I32Bin(_) => {
+                if depth < 2 { return false; }
+                emit_alu32_rr(code, (immediate_form(op, 0) & 0x38) | 1, operand(depth - 2), operand(depth - 1));
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth > 0 && i < leaf.ops.len() && i + 1 < leaf.ops.len() && (a == b || (a < b && b - a == 1)) {
+            if let WasmOp::I32Bin(_) = leaf.ops[i + 1] {
+                let simple = match op { WasmOp::I32Const(_) | WasmOp::LocalGet(_) => true, _ => false };
+                if simple {
+                    apply_rhs(code, operand(depth - 1), immediate_form(leaf.ops[i + 1], 0), op, n);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        // Operand four aliases the globals base. Earlier operands leave
+        // RDI intact after a global read, including a fused RHS.
+        if depth >= 3 { globals = false; }
+        else if let WasmOp::GlobalGet(_) = op { globals = true; }
+        if a == b { read_arg(code, op, operand(depth), n); }
+        else { load_expr(code, ops, a, b, operand(depth), n); }
+        if depth >= 4 { return false; }
+        depth += 1;
+        i += 1;
+    }
+    false
+}
+
+// Only the final instruction may trap, transfer control or write visible state.
+// Validated branches enter at End or immediately after Loop, ElseJump or End.
+pub fn fuel_span(func: &VerifiedFunc, pc: usize) -> u8 {
+    let mut count: u8 = 0;
+    let mut cur = pc;
+    while count < 127 && cur < func.ops.len() {
+        match func.ops[cur] {
+            WasmOp::End | WasmOp::ElseJump { .. } => return count,
+            WasmOp::Nop | WasmOp::Drop | WasmOp::Select | WasmOp::LocalGet(_)
+            | WasmOp::LocalSet(_) | WasmOp::LocalTee(_) | WasmOp::GlobalGet(_)
+            | WasmOp::I32Const(_) | WasmOp::I64Const(_) | WasmOp::F32Const(_)
+            | WasmOp::F64Const(_) | WasmOp::I32Rel(_) | WasmOp::I64Rel(_)
+            | WasmOp::I32Eqz | WasmOp::I64Eqz | WasmOp::I32Un(_) | WasmOp::I64Un(_)
+            | WasmOp::I32WrapI64 | WasmOp::I64ExtendI32U | WasmOp::I64ExtendI32S => {}
+            WasmOp::I32Bin(k) | WasmOp::I64Bin(k) => match k {
+                IntBinKind::DivU | IntBinKind::DivS | IntBinKind::RemU | IntBinKind::RemS => return count + 1,
+                _ => {}
+            },
+            _ => return count + 1,
+        }
+        cur += 1;
+        count += 1;
+    }
+    count
+}
+
+// Leave trapping operations intact so their original trap and fuel PC survive.
+pub fn fold(a: WasmOp, b: WasmOp, op: WasmOp) -> Option<WasmOp> {
+    match a {
+        WasmOp::I32Const(x) => if let WasmOp::I32Const(y) = b {
+            match op {
+                WasmOp::I32Bin(k) => if let Ok(v) = eval_i32_bin(k, x, y) { return Some(WasmOp::I32Const(v)); },
+                WasmOp::I32Rel(k) => return Some(WasmOp::I32Const(eval_i32_rel(k, x, y))),
+                _ => {}
+            }
+        },
+        WasmOp::I64Const(x) => if let WasmOp::I64Const(y) = b {
+            match op {
+                WasmOp::I64Bin(k) => if let Ok(v) = eval_i64_bin(k, x, y) { return Some(WasmOp::I64Const(v)); },
+                WasmOp::I64Rel(k) => return Some(WasmOp::I32Const(eval_i64_rel(k, x, y))),
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    None
+}
+
+pub fn rel_cond(kind: IntRelKind) -> CondCode {
+    match kind {
+        IntRelKind::Eq => CondCode::Eq,
+        IntRelKind::Ne => CondCode::Ne,
+        IntRelKind::LtS => CondCode::Less,
+        IntRelKind::LtU => CondCode::Below,
+        IntRelKind::GtS => CondCode::Greater,
+        IntRelKind::GtU => CondCode::Above,
+        IntRelKind::LeS => CondCode::LessEq,
+        IntRelKind::LeU => CondCode::BelowEq,
+        IntRelKind::GeS => CondCode::GreaterEq,
+        IntRelKind::GeU => CondCode::AboveEq,
+    }
+}
+
+// Unknown after joins until a structured header supplies an absolute height.
+pub fn height_after(h: i32, op: WasmOp) -> i32 {
+    match op {
+        WasmOp::Block { base_sp, .. } | WasmOp::Loop { base_sp, .. } | WasmOp::If { base_sp, .. } => {
+            if base_sp > 0x7fff_ffff { return -1; }
+            base_sp.cast_signed()
+        }
+        WasmOp::End | WasmOp::ElseJump { .. } | WasmOp::Call { .. } | WasmOp::Br { .. }
+        | WasmOp::Return { .. } | WasmOp::Unreachable => -1,
+        _ => {
+            if h < 0 || h >= 0x7fff_ffff { return -1; }
+            match op {
+                WasmOp::LocalGet(_) | WasmOp::GlobalGet(_) | WasmOp::MemorySize | WasmOp::I32Const(_)
+                | WasmOp::I64Const(_) | WasmOp::F32Const(_) | WasmOp::F64Const(_) => h + 1,
+                WasmOp::LocalSet(_) | WasmOp::GlobalSet(_) | WasmOp::Drop | WasmOp::BrIf { .. }
+                | WasmOp::I32Rel(_) | WasmOp::I64Rel(_) | WasmOp::I32Bin(_) | WasmOp::I64Bin(_) => h - 1,
+                WasmOp::MemStore { .. } | WasmOp::Select => h - 2,
+                _ => h,
+            }
+        }
+    }
+}
+
+// Compare untouched incoming parameters before the first conditional.
+pub fn entry_compare(func: &VerifiedFunc) -> bool {
+    if func.num_params > 3 || func.num_extra_locals != 0 || func.ops.len() < 4 { return false; }
+    match func.ops[0] { WasmOp::LocalGet(_) => {}, _ => { return false; } }
+    match func.ops[1] { WasmOp::LocalGet(_) => {}, _ => { return false; } }
+    match func.ops[2] { WasmOp::I32Rel(_) | WasmOp::I64Rel(_) => {}, _ => { return false; } }
+    match func.ops[3] { WasmOp::If { .. } => true, _ => false }
+}
+
+pub fn compare_args(code: &mut Vec<u8>, func: &VerifiedFunc) -> Option<CondCode> {
+    if func.ops.len() < 3 { return None; }
+    let n = func.num_params;
+    if let WasmOp::LocalGet(x) = func.ops[0] {
+        if let WasmOp::LocalGet(y) = func.ops[1] {
+            if x >= n || y >= n { return None; }
+            let a = operand(n - x - 1);
+            let b = operand(n - y - 1);
+            match func.ops[2] {
+                WasmOp::I32Rel(k) => { emit_cmp32(code, a, b); return Some(rel_cond(k)); }
+                WasmOp::I64Rel(k) => { emit_cmp64(code, a, b); return Some(rel_cond(k)); }
+                _ => {}
+            }
+        }
+    }
+    None
+}

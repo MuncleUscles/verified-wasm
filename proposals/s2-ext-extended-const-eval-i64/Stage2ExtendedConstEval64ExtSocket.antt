@@ -1,0 +1,142 @@
+-- Extended-const i64 constant-expression evaluation: an
+-- extended constant expression over i64 values built from
+-- i64.const, immutable global.get and the three extended
+-- operators i64.add, i64.sub and i64.mul evaluates with
+-- ordinary i64 wraparound modulo 2^64 and never traps,
+-- over the frozen I64BinOp operators; any other operator
+-- is not an extended-const operator and has no evaluation.
+-- Carried extended-const sockets state the i32 operator
+-- evaluation, whitelist validation and global initializer
+-- reading; none states the i64 evaluated value judgment
+-- over the frozen operator type.
+from X86.Init use Bool, Nat, Option, addNat, false, modNat,
+    mulNat, none, refl, some, subNat, true, ◌+◌, ◌-◌, ◌*◌,
+    ◌%◌, ◌≡◌
+from VerifiedWasmSpec.Syntax use I64BinOp, ValType
+
+pub extconst64_eval_of : I64BinOp → Nat → Nat → Option Nat
+extconst64_eval_of op a b =
+    elim op [
+      | I64BinOp.add ↦ some ((a + b) % 18446744073709551616)
+      | I64BinOp.sub ↦
+          some ((a + 18446744073709551616
+                 - (b % 18446744073709551616))
+                % 18446744073709551616)
+      | I64BinOp.mul ↦ some ((a * b) % 18446744073709551616)
+      | _ ↦ none
+    ]
+
+pub extconst64_is_operator : I64BinOp → Bool
+extconst64_is_operator op =
+    elim op [
+      | I64BinOp.add ↦ true
+      | I64BinOp.sub ↦ true
+      | I64BinOp.mul ↦ true
+      | _ ↦ false
+    ]
+
+pub extconst64_result_type : ValType
+extconst64_result_type = ValType.i64
+
+pub record Stage2ExtendedConstEval64ExtSocket
+    : Type 0 where
+  pub eval_op : I64BinOp → Nat → Nat → Option Nat
+  pub is_operator : I64BinOp → Bool
+  pub exact_eval : (op : I64BinOp) → (a b : Nat) →
+    eval_op op a b ≡
+      (elim op [
+         | I64BinOp.add ↦
+             some ((a + b) % 18446744073709551616)
+         | I64BinOp.sub ↦
+             some ((a + 18446744073709551616
+                    - (b % 18446744073709551616))
+                   % 18446744073709551616)
+         | I64BinOp.mul ↦
+             some ((a * b) % 18446744073709551616)
+         | _ ↦ none
+       ])
+  pub exact_operator : (op : I64BinOp) →
+    is_operator op ≡
+      (elim op [
+         | I64BinOp.add ↦ true
+         | I64BinOp.sub ↦ true
+         | I64BinOp.mul ↦ true
+         | _ ↦ false
+       ])
+
+pub socket_witness : Stage2ExtendedConstEval64ExtSocket
+unfolding extconst64_eval_of extconst64_is_operator
+  extconst64_result_type
+socket_witness = record {
+  eval_op = extconst64_eval_of;
+  is_operator = extconst64_is_operator;
+  exact_eval = λ op a b. refl;
+  exact_operator = λ op. refl
+}
+
+pub extconst64_add_plain :
+    extconst64_eval_of I64BinOp.add 40 2 ≡ some 42
+unfolding extconst64_eval_of
+extconst64_add_plain = refl
+
+pub extconst64_add_wraps :
+    extconst64_eval_of I64BinOp.add
+      18446744073709551615 1 ≡ some 0
+unfolding extconst64_eval_of
+extconst64_add_wraps = refl
+
+pub extconst64_add_past_i32 :
+    extconst64_eval_of I64BinOp.add 4294967295 1
+      ≡ some 4294967296
+unfolding extconst64_eval_of
+extconst64_add_past_i32 = refl
+
+pub extconst64_sub_plain :
+    extconst64_eval_of I64BinOp.sub 50 8 ≡ some 42
+unfolding extconst64_eval_of
+extconst64_sub_plain = refl
+
+pub extconst64_sub_wraps :
+    extconst64_eval_of I64BinOp.sub 0 1
+      ≡ some 18446744073709551615
+unfolding extconst64_eval_of
+extconst64_sub_wraps = refl
+
+pub extconst64_sub_equal :
+    extconst64_eval_of I64BinOp.sub 7 7 ≡ some 0
+unfolding extconst64_eval_of
+extconst64_sub_equal = refl
+
+pub extconst64_mul_plain :
+    extconst64_eval_of I64BinOp.mul 6 7 ≡ some 42
+unfolding extconst64_eval_of
+extconst64_mul_plain = refl
+
+pub extconst64_mul_wraps :
+    extconst64_eval_of I64BinOp.mul
+      4294967296 4294967296 ≡ some 0
+unfolding extconst64_eval_of
+extconst64_mul_wraps = refl
+
+pub extconst64_mul_negative_one :
+    extconst64_eval_of I64BinOp.mul
+      18446744073709551615 18446744073709551615
+      ≡ some 1
+unfolding extconst64_eval_of
+extconst64_mul_negative_one = refl
+
+pub extconst64_div_not_operator :
+    extconst64_eval_of I64BinOp.div_s 8 2 ≡ none
+unfolding extconst64_eval_of
+extconst64_div_not_operator = refl
+
+pub extconst64_and_not_operator :
+    extconst64_eval_of I64BinOp.and 8 2 ≡ none
+unfolding extconst64_eval_of
+extconst64_and_not_operator = refl
+
+pub extconst64_operator_bounds :
+    extconst64_is_operator I64BinOp.mul
+      ≡ extconst64_is_operator I64BinOp.add
+unfolding extconst64_is_operator
+extconst64_operator_bounds = refl

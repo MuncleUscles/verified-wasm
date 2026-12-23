@@ -1,0 +1,112 @@
+-- Generated goals for the read-only scope test, the checked scalar
+-- transfer, and the branch handler used by the interpreter.
+from RattleGenerated.Prelude use ThisTarget
+mod BranchGoals {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌≤◌
+use Rattle.verified_wasm_core.crate.needs {𝓁} as needs
+from Rattle.verified_wasm_core.crate.proofs.BranchRoute {𝓁} use
+    dispatch, past_end, split, stopped, within
+from Rattle.verified_wasm_core.crate.proofs.InitModel {𝓁} use empty, singleton
+from Rattle.verified_wasm_core.types use callframe-RuntimeCtrl as Ctrl
+from X86.Init use Bool, List, [], false, some, true
+from native.Bool use leb
+from native.List use drop, get_elem?, length, take
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub callframe-within_call-returns-then-n-eq0 : needs.callframe-within_call-returns-then-n-eq0-goal
+callframe-within_call-returns-then-n-eq0 it =
+    rw (empty it.args.rows.now (sym it.len-n.ensures.value ∙ it.if-n-eq0.is)) refl
+
+pub callframe-within_call-returns-in-Function : needs.callframe-within_call-returns-in-Function-goal
+callframe-within_call-returns-in-Function it =
+    rw (singleton it.args.rows.now it.element-rows.value
+      (sym it.len-n.ensures.value ∙ it.if-n-eq1.is) it.element-rows.is, it.in-Function.is) refl
+
+pub callframe-within_call-returns-in-Block : needs.callframe-within_call-returns-in-Block-goal
+callframe-within_call-returns-in-Block it =
+    rw (singleton it.args.rows.now it.element-rows.value
+      (sym it.len-n.ensures.value ∙ it.if-n-eq1.is) it.element-rows.is, it.in-Block.is) refl
+
+pub callframe-within_call-returns-in-Loop : needs.callframe-within_call-returns-in-Loop-goal
+callframe-within_call-returns-in-Loop it =
+    rw (singleton it.args.rows.now it.element-rows.value
+      (sym it.len-n.ensures.value ∙ it.if-n-eq1.is) it.element-rows.is, it.in-Loop.is) refl
+
+pub callframe-within_call-returns-then-not-within_call :
+    needs.callframe-within_call-returns-then-not-within_call-goal
+callframe-within_call-returns-then-not-within_call it =
+    let rejected : within (take it.cut.result it.args.rows.now) ≡ false =
+      sym (rw (it.index.ensures.value, it.if-not-within_call.is) at it.within_call.ensures.value) in
+    rw (split it.args.rows.now it.cut.result, rejected) refl
+
+pub callframe-within_call-returns : needs.callframe-within_call-returns-goal
+callframe-within_call-returns it =
+    let left : within (take it.cut.result it.args.rows.now) ≡ true =
+      sym (rw (it.index.ensures.value, it.if-not-within_call.is) at it.within_call.ensures.value) in
+    rw (split it.args.rows.now it.cut.result, left)
+      (rw it.index-2.ensures.value at it.within_call-2.ensures.value)
+
+pub callframe-transfer-returns-then-count-gt1 : needs.callframe-transfer-returns-then-count-gt1-goal
+callframe-transfer-returns-then-count-gt1 it =
+    let large : leb it.args.count 1 ≡ false = grind_qf only it.if-count-gt1.is in
+    rw (large, it.end-stack, it.end-ctrls) refl
+
+pub callframe-transfer-returns-then-base-height : needs.callframe-transfer-returns-then-base-height-goal
+callframe-transfer-returns-then-base-height it =
+    let scalar : leb it.args.count 1 ≡ true = grind_qf only it.if-count-gt1.is in
+    let bad : leb (it.args.base + it.args.count) (length it.args.stack.old) ≡ false =
+      grind_qf only (it.if-base-height.is, it.len-height.ensures.value) in
+    rw (scalar, bad, it.end-stack, it.end-ctrls) refl
+
+pub callframe-transfer-returns-then-count-room : needs.callframe-transfer-returns-then-count-room-goal
+callframe-transfer-returns-then-count-room it =
+    let scalar : leb it.args.count 1 ≡ true = grind_qf only it.if-count-gt1.is in
+    let bad : leb (it.args.base + it.args.count) (length it.args.stack.old) ≡ false =
+      grind_qf only (it.if-base-height.is, it.len-height.ensures.value, it.room.is, it.if-count-room.is) in
+    rw (scalar, bad, it.end-stack, it.end-ctrls) refl
+
+pub callframe-transfer-returns : needs.callframe-transfer-returns-goal
+callframe-transfer-returns it =
+    let scalar : leb it.args.count 1 ≡ true = grind_qf only it.if-count-gt1.is in
+    let ok : leb (it.args.base + it.args.count) (length it.args.stack.old) ≡ true =
+      grind_qf only (it.if-base-height.is, it.len-height.ensures.value, it.room.is, it.if-count-room.is) in
+    rw (scalar, ok, it.retain_results.ensures.value, it.truncate.ensures.keeps) refl
+
+pub callframe-unwind_br-returns-then-d-n : needs.callframe-unwind_br-returns-then-d-n-goal
+callframe-unwind_br-returns-then-d-n it =
+    rw (it.end-stack, it.end-ctrls)
+      (past_end it.args.depth it.args.stack.old it.args.ctrls.old
+        (omega only (it.d.is, it.len-n.ensures.value, it.if-d-n.is)))
+
+pub callframe-unwind_br-returns-then-not-within_call :
+    needs.callframe-unwind_br-returns-then-not-within_call-goal
+callframe-unwind_br-returns-then-not-within_call it =
+    let crossed : within (drop it.cut.result it.args.ctrls.old) ≡ false =
+      sym (rw (it.index.ensures.value, it.deref.ensures.value, it.if-not-within_call.is)
+        at it.within_call.ensures.value) in
+    rw (it.end-stack, it.end-ctrls)
+      (stopped it.args.depth it.cut.result it.args.stack.old it.args.ctrls.old
+        (omega only (it.d.is, it.len-n.ensures.value, it.if-d-n.is, it.cut.is)) crossed)
+
+pub callframe-unwind_br-returns : needs.callframe-unwind_br-returns-goal
+callframe-unwind_br-returns it =
+    let clear : within (drop it.cut.result it.args.ctrls.old) ≡ true =
+      sym (rw (it.index.ensures.value, it.deref.ensures.value, it.if-not-within_call.is)
+        at it.within_call.ensures.value) in
+    let row = it.element-value.value in
+    let found : get_elem? it.args.ctrls.old it.slot.result ≡ some row =
+      cc only (it.element-value.is, it.deref-2.ensures.value) in
+    dispatch it.args.depth it.cut.result it.slot.result row it.args.stack.old it.args.ctrls.old
+      it.args.stack.new it.args.ctrls.new it.match-deref.value
+      (omega only (it.d.is, it.len-n.ensures.value, it.if-d-n.is, it.cut.is))
+      (omega only (it.if-d-n.is, it.cut.is, it.slot.is)) clear found
+      (elim it.match-deref.branch [
+        | inl way ↦
+            rw (way.in-Block.is, way.value-is) way.transfer.ensures.value
+        | inr (inl way) ↦
+            rw (way.in-Function.is, way.value-is) way.transfer-in-Function.ensures.value
+        | inr (inr way) ↦
+            rw (way.in-Loop.is, way.value-is) way.transfer-in-Loop.ensures.value
+      ])

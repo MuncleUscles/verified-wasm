@@ -1,0 +1,300 @@
+-- Store frame conditions for the frozen small-step semantics: exactly
+-- which instructions may write which component of the `Store`.
+--
+-- Consumer: Stage-2 interpreter and Stage-3 JIT store-forwarding and
+-- frame proofs. Forwarding a loaded value (or a cached global) across
+-- an intervening instruction is sound only if that instruction cannot
+-- have written the component being forwarded, and a frame proof that
+-- carries a memory/global invariant across a step needs the same
+-- licence. This module supplies it at instruction granularity: the
+-- may-write classification below is exact (`mem_store`/`memory_grow`
+-- are the only memory writers, `global_set` the only globals writer,
+-- no instruction writes both, and `max_pages` is written by none),
+-- and every `exec_instr` outcome -- `Next`, `Done` or `Fail` -- as
+-- well as every `step` preserves each component its instruction does
+-- not write. A two-instruction composition corollary lets forwarding
+-- cross a pair of non-writing instructions without re-deriving the
+-- per-opcode case analysis.
+--
+-- Distinction from the nearest predecessors: the open
+-- StoreLoadForwarding work characterises, at byte level, what a
+-- single store writes and when a later load forwards it, and
+-- MemLoadStoreAlgebra pins the exact byte behaviour of one load or
+-- store; neither classifies the whole instruction set by store
+-- component. TrapStoreInvariant covers only the `Fail` outcome.
+-- Here the classification is over all instructions and all outcomes,
+-- which is the frame condition those byte-level results need as a
+-- hypothesis when an unrelated instruction sits between store and
+-- load.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, StepResult, Store, WasmVal,
+    apply_fuel, exec_instr, step
+from VerifiedWasmSpec.Syntax use
+    Instr, InstrSeq, MemArg, MemWidth, ValType, WasmModule
+from X86.Init use Bool, List, Nat, false, suc, true, zero, ◌≡◌, ◌⊎◌
+
+-- May-write classification, memory component: only a store or a
+-- successful grow can change `Store.mem`. (`memory_grow` is a
+-- may-write: on failure it leaves memory untouched, so the frame
+-- theorems below are stated for instructions outside this class.)
+abbrev pub may_write_mem : Instr → Bool
+may_write_mem (Instr.mem_store _ _ _) = true
+may_write_mem Instr.memory_grow = true
+may_write_mem _ = false
+
+-- May-write classification, globals component: only `global_set`
+-- can change `Store.globals`.
+abbrev pub may_write_globals : Instr → Bool
+may_write_globals (Instr.global_set _) = true
+may_write_globals _ = false
+
+-- The store carried by an instruction outcome, whichever it is.
+abbrev pub outcome_store : InstrOutcome → Store
+outcome_store (InstrOutcome.Next s _ _) = s
+outcome_store (InstrOutcome.Done s _) = s
+outcome_store (InstrOutcome.Fail s _) = s
+
+-- The store carried by a step result, whichever it is.
+abbrev pub step_store : StepResult → Store
+step_store (StepResult.Running _ s _ _) = s
+step_store (StepResult.Returned _ s _) = s
+step_store (StepResult.Trapped _ s _) = s
+
+-- Exactness of the memory classification: a may-write-memory
+-- instruction really is a store or a grow, so the predicate is not
+-- an over-approximation that forwarding would have to distrust.
+pub may_write_mem_exact_shape :
+    (ins : Instr)
+    → may_write_mem ins ≡ true
+    → ((ty : ValType) × (w : MemWidth) × (arg : MemArg)
+        × ins ≡ Instr.mem_store ty w arg)
+      ⊎ (ins ≡ Instr.memory_grow)
+may_write_mem_exact_shape ins h =
+    grind (h,
+           may_write_mem)
+
+-- Exactness of the globals classification.
+pub may_write_globals_exact_shape :
+    (ins : Instr)
+    → may_write_globals ins ≡ true
+    → (idx : Nat) × ins ≡ Instr.global_set idx
+may_write_globals_exact_shape ins h =
+    grind (h,
+           may_write_globals)
+
+-- The two writer classes are disjoint: no instruction writes both
+-- memory and globals, so at most one component is ever at risk in a
+-- single step.
+pub no_instr_writes_mem_and_globals :
+    (ins : Instr)
+    → may_write_mem ins ≡ true
+    → may_write_globals ins ≡ false
+no_instr_writes_mem_and_globals ins h =
+    grind (h,
+           may_write_mem,
+           may_write_globals)
+
+-- Frame condition, memory: an instruction that is neither
+-- `mem_store` nor `memory_grow` leaves `mem` unchanged in every
+-- outcome -- continuing, returning or trapping.
+pub exec_mem_unchanged_unless_store_or_grow :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → may_write_mem ins ≡ false
+    → (outcome_store (exec_instr m ins rest s fr)).mem ≡ s.mem
+unfolding exec_instr
+exec_mem_unchanged_unless_store_or_grow m ins rest s fr h =
+    grind (h,
+           exec_instr)
+
+-- Frame condition, globals: an instruction that is not
+-- `global_set` leaves `globals` unchanged in every outcome.
+pub exec_globals_unchanged_unless_global_set :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → may_write_globals ins ≡ false
+    → (outcome_store (exec_instr m ins rest s fr)).globals ≡ s.globals
+unfolding exec_instr
+exec_globals_unchanged_unless_global_set m ins rest s fr h =
+    grind (h,
+           exec_instr)
+
+-- Frame condition, page cap: no instruction writes `max_pages`;
+-- even a successful grow only extends `mem` under the existing cap.
+pub exec_max_pages_always_unchanged :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → (outcome_store (exec_instr m ins rest s fr)).max_pages
+      ≡ s.max_pages
+unfolding exec_instr
+exec_max_pages_always_unchanged m ins rest s fr =
+    grind (exec_instr,
+           outcome_store)
+
+-- A memory writer still frames the other components: a store or
+-- grow never clobbers `globals` or the page cap, so a cached global
+-- may be forwarded across it.
+pub exec_mem_writer_preserves_globals_and_cap :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → may_write_mem ins ≡ true
+    → ((outcome_store (exec_instr m ins rest s fr)).globals
+        ≡ s.globals)
+      × ((outcome_store (exec_instr m ins rest s fr)).max_pages
+        ≡ s.max_pages)
+unfolding exec_instr
+exec_mem_writer_preserves_globals_and_cap m ins rest s fr h =
+    grind (h,
+           exec_instr)
+
+-- Symmetrically, `global_set` never clobbers memory or the cap, so
+-- a loaded value may be forwarded across it.
+pub exec_globals_writer_preserves_mem_and_cap :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → may_write_globals ins ≡ true
+    → ((outcome_store (exec_instr m ins rest s fr)).mem ≡ s.mem)
+      × ((outcome_store (exec_instr m ins rest s fr)).max_pages
+        ≡ s.max_pages)
+unfolding exec_instr
+exec_globals_writer_preserves_mem_and_cap m ins rest s fr h =
+    grind (h,
+           exec_instr)
+
+-- Continuing-outcome form of the memory frame condition, the shape
+-- a forwarding proof threading `Next` stores consumes directly.
+pub exec_next_mem_unchanged_unless_store_or_grow :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → may_write_mem ins ≡ false
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → s'.mem ≡ s.mem
+unfolding exec_instr
+exec_next_mem_unchanged_unless_store_or_grow m ins rest s s' fr fr' code' hw h =
+    grind (hw,
+           h,
+           exec_instr)
+
+-- Continuing-outcome form of the globals frame condition.
+pub exec_next_globals_unchanged_unless_global_set :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → may_write_globals ins ≡ false
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → s'.globals ≡ s.globals
+unfolding exec_instr
+exec_next_globals_unchanged_unless_global_set m ins rest s s' fr fr' code' hw h =
+    grind (hw,
+           h,
+           exec_instr)
+
+-- Continuing-outcome form of the page-cap frame condition.
+pub exec_next_max_pages_always_unchanged :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → s'.max_pages ≡ s.max_pages
+unfolding exec_instr
+exec_next_max_pages_always_unchanged m ins rest s s' fr fr' code' h =
+    grind (h,
+           exec_instr)
+
+-- A finishing outcome carries the input store verbatim: the only
+-- `Done` producer is `return_instr`, which writes nothing.
+pub exec_done_store_unchanged :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (vals : List WasmVal)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals
+    → s' ≡ s
+unfolding exec_instr
+exec_done_store_unchanged m ins rest s s' fr vals h =
+    grind (h,
+           exec_instr)
+
+-- Fuel charging does not touch the store: the store a step reports
+-- is the store the instruction outcome carried.
+pub apply_fuel_store :
+    (f : Nat) (o : InstrOutcome)
+    → step_store (apply_fuel f o) ≡ outcome_store o
+unfolding apply_fuel
+apply_fuel_store f (InstrOutcome.Next _ _ _) = grind
+apply_fuel_store f (InstrOutcome.Done _ _) = grind
+apply_fuel_store f (InstrOutcome.Fail _ _) = grind
+
+-- Step-level memory frame condition: one fueled step of a
+-- non-store, non-grow instruction preserves `mem`, whether the step
+-- keeps running, returns or traps.
+pub step_mem_unchanged_unless_store_or_grow :
+    (m : WasmModule) (f : Nat) (ins : Instr) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → may_write_mem ins ≡ false
+    → (step_store (step m (suc f) s fr (InstrSeq.scons ins rest))).mem
+      ≡ s.mem
+unfolding step
+step_mem_unchanged_unless_store_or_grow m f ins rest s fr hw =
+    grind (apply_fuel_store f (exec_instr m ins rest s fr),
+           exec_mem_unchanged_unless_store_or_grow m ins rest s fr hw)
+
+-- Step-level globals frame condition.
+pub step_globals_unchanged_unless_global_set :
+    (m : WasmModule) (f : Nat) (ins : Instr) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → may_write_globals ins ≡ false
+    → (step_store (step m (suc f) s fr (InstrSeq.scons ins rest))).globals
+      ≡ s.globals
+unfolding step
+step_globals_unchanged_unless_global_set m f ins rest s fr hw =
+    grind (apply_fuel_store f (exec_instr m ins rest s fr),
+           exec_globals_unchanged_unless_global_set m ins rest s fr hw)
+
+-- Step-level page-cap frame condition: no fueled step changes
+-- `max_pages`, whatever instruction it runs.
+pub step_max_pages_always_unchanged :
+    (m : WasmModule) (f : Nat) (ins : Instr) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → (step_store (step m (suc f) s fr (InstrSeq.scons ins rest))).max_pages
+      ≡ s.max_pages
+unfolding step
+step_max_pages_always_unchanged m f ins rest s fr =
+    grind (apply_fuel_store f (exec_instr m ins rest s fr),
+           exec_max_pages_always_unchanged m ins rest s fr)
+
+-- The frame-exit step (`snil`, popping a control frame or returning)
+-- never writes the store at all, at any fuel.
+pub step_snil_store_unchanged :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    → step_store (step m fuel s fr InstrSeq.snil) ≡ s
+unfolding step
+step_snil_store_unchanged m zero s fr = grind
+step_snil_store_unchanged m (suc f) s fr = grind
+
+-- Composition: forwarding across two consecutive instructions that
+-- write neither memory nor globals. Both components -- and the page
+-- cap, unconditionally -- survive the pair, so a value loaded before
+-- the pair may be forwarded to after it.
+pub exec_two_next_frame_unchanged :
+    (m : WasmModule) (ins1 ins2 : Instr)
+    (rest1 rest2 : InstrSeq)
+    (s s1 s2 : Store) (fr fr1 fr2 : Frame)
+    (code1 code2 : InstrSeq)
+    → may_write_mem ins1 ≡ false
+    → may_write_globals ins1 ≡ false
+    → may_write_mem ins2 ≡ false
+    → may_write_globals ins2 ≡ false
+    → exec_instr m ins1 rest1 s fr ≡ InstrOutcome.Next s1 fr1 code1
+    → exec_instr m ins2 rest2 s1 fr1 ≡ InstrOutcome.Next s2 fr2 code2
+    → (s2.mem ≡ s.mem) × (s2.globals ≡ s.globals)
+      × (s2.max_pages ≡ s.max_pages)
+exec_two_next_frame_unchanged m ins1 ins2 rest1 rest2 s s1 s2 fr fr1 fr2 code1 code2 hm1 hg1 hm2 hg2 h1 h2 =
+    (grind (exec_next_mem_unchanged_unless_store_or_grow
+              m ins2 rest2 s1 s2 fr1 fr2 code2 hm2 h2,
+            exec_next_mem_unchanged_unless_store_or_grow
+              m ins1 rest1 s s1 fr fr1 code1 hm1 h1),
+     grind (exec_next_globals_unchanged_unless_global_set
+              m ins2 rest2 s1 s2 fr1 fr2 code2 hg2 h2,
+            exec_next_globals_unchanged_unless_global_set
+              m ins1 rest1 s s1 fr fr1 code1 hg1 h1),
+     grind (exec_next_max_pages_always_unchanged
+              m ins2 rest2 s1 s2 fr1 fr2 code2 h2,
+            exec_next_max_pages_always_unchanged
+              m ins1 rest1 s s1 fr fr1 code1 h1))

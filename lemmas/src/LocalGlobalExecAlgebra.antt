@@ -1,0 +1,219 @@
+-- Shared execution algebra for the local and global arms of
+-- `exec_instr`: `local_get` / `local_set` / `local_tee` and
+-- `global_get` / `global_set` in the frozen fuel-metered
+-- semantics.  Each arm either performs its exact frame or
+-- store update -- pushing the indexed value, replacing the
+-- indexed slot with `List.set`, or both for `local_tee` --
+-- preserving everything else, or fails with
+-- `Trap.InvalidModule` when the index is out of range or the
+-- operand stack is empty.  This module characterises the
+-- execution outcomes only: typing of these instructions
+-- belongs to the validation algebras and run-length local
+-- declarations to the syntax algebras.  Downstream locals,
+-- globals and frame socket proofs can cite these faces
+-- instead of re-expanding `exec_instr` at each use site.
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, InstrOutcome, Store, Trap, WasmVal, exec_instr
+from X86.Init use
+    List, Nat, [], none, refl, some, suc, zero, ◌∷◌, ◌≡◌
+use X86.Std.List
+from X86.Base.Bits use Byte
+from std.Path use ap
+
+-- Executing `local_get` at an in-range index pushes exactly
+-- the indexed local, preserving the store, the locals, the
+-- control frames, the call depth and the continuation, and
+-- growing the stack by exactly one.
+pub local_get_exec :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq) (s : Store)
+    (loc stk : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (v : WasmVal)
+    → List.get? loc idx ≡ some v
+    → (exec_instr m (Instr.local_get idx) rest s
+         (record { locals = loc; stack = stk;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc; stack = v ∷ stk;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length (v ∷ stk) ≡ suc (List.length stk))
+unfolding exec_instr
+local_get_exec m idx rest s loc stk ctrls depth v h =
+    (rw h, refl)
+
+-- Executing `local_get` at an out-of-range index fails with
+-- `Trap.InvalidModule` and leaves the store untouched, for
+-- every stack, frame list and call depth.
+pub local_get_invalid :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq) (s : Store)
+    (loc stk : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat)
+    → List.get? loc idx ≡ none
+    → exec_instr m (Instr.local_get idx) rest s
+        (record { locals = loc; stack = stk;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+local_get_invalid m idx rest s loc stk ctrls depth h = rw h
+
+-- Executing `local_set` pops the head value into exactly the
+-- indexed local slot via `List.set`, preserving the store,
+-- the rest of the stack, the control frames, the call depth
+-- and the continuation.  The locals list keeps its length,
+-- since `List.set` never grows a list.
+pub local_set_exec :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (v : WasmVal)
+    → (exec_instr m (Instr.local_set idx) rest s
+         (record { locals = loc; stack = v ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = List.set loc idx v; stack = tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length (List.set loc idx v)
+         ≡ List.length loc)
+unfolding exec_instr
+local_set_exec m idx rest s loc tl ctrls depth v =
+    (refl, set_length loc idx v)
+  where
+    set_length :
+        (xs : List WasmVal) (i : Nat) (x : WasmVal)
+        → List.length (List.set xs i x) ≡ List.length xs
+    set_length [] i x = refl
+    set_length (_ ∷ xs) zero x = refl
+    set_length (_ ∷ xs) (suc i) x =
+        ap suc (set_length xs i x)
+
+-- Executing `local_set` on an empty operand stack fails with
+-- `Trap.InvalidModule`, whatever the locals contain.
+local_set_invalid :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat)
+    → exec_instr m (Instr.local_set idx) rest s
+        (record { locals = loc; stack = [];
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+local_set_invalid m idx rest s loc ctrls depth = refl
+
+-- Executing `local_tee` copies the head value into exactly
+-- the indexed local slot while keeping it on the stack: the
+-- stack, store, control frames, call depth and continuation
+-- are all preserved, so a following `local_get` at the same
+-- index is the natural consumer of this face.
+pub local_tee_exec :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (v : WasmVal)
+    → (exec_instr m (Instr.local_tee idx) rest s
+         (record { locals = loc; stack = v ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = List.set loc idx v;
+                     stack = v ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length (v ∷ tl) ≡ suc (List.length tl))
+unfolding exec_instr
+local_tee_exec m idx rest s loc tl ctrls depth v =
+    (refl, refl)
+
+-- Executing `local_tee` on an empty operand stack fails with
+-- `Trap.InvalidModule`, whatever the locals contain.
+local_tee_invalid :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat)
+    → exec_instr m (Instr.local_tee idx) rest s
+        (record { locals = loc; stack = [];
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+local_tee_invalid m idx rest s loc ctrls depth = refl
+
+-- Executing `global_get` at an in-range index pushes exactly
+-- the indexed global, preserving the store (memory, capacity
+-- and globals), the locals, the control frames, the call
+-- depth and the continuation.
+pub global_get_exec :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (mem : List Byte) (mp : Nat) (gl : List WasmVal)
+    (loc stk : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (v : WasmVal)
+    → List.get? gl idx ≡ some v
+    → exec_instr m (Instr.global_get idx) rest
+        (record { mem = mem; max_pages = mp; globals = gl })
+        (record { locals = loc; stack = stk;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Next
+          (record { mem = mem; max_pages = mp; globals = gl })
+          (record { locals = loc; stack = v ∷ stk;
+                    ctrls = ctrls; call_depth = depth })
+          rest
+unfolding exec_instr
+global_get_exec m idx rest mem mp gl loc stk ctrls depth v h =
+    rw h
+
+-- Executing `global_get` at an out-of-range index fails with
+-- `Trap.InvalidModule` and leaves the store untouched.
+pub global_get_invalid :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq) (s : Store)
+    (loc stk : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat)
+    → List.get? s.globals idx ≡ none
+    → exec_instr m (Instr.global_get idx) rest s
+        (record { locals = loc; stack = stk;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+global_get_invalid m idx rest s loc stk ctrls depth h = rw h
+
+-- Executing `global_set` pops the head value into exactly
+-- the indexed global slot via `List.set`, preserving the
+-- memory, the capacity, the locals, the rest of the stack,
+-- the control frames, the call depth and the continuation.
+-- The globals list keeps its length.
+pub global_set_exec :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (mem : List Byte) (mp : Nat) (gl : List WasmVal)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (v : WasmVal)
+    → (exec_instr m (Instr.global_set idx) rest
+         (record { mem = mem; max_pages = mp; globals = gl })
+         (record { locals = loc; stack = v ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next
+           (record { mem = mem; max_pages = mp;
+                     globals = List.set gl idx v })
+           (record { locals = loc; stack = tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length (List.set gl idx v) ≡ List.length gl)
+unfolding exec_instr
+global_set_exec m idx rest mem mp gl loc tl ctrls depth v =
+    (refl, set_length gl idx v)
+  where
+    set_length :
+        (xs : List WasmVal) (i : Nat) (x : WasmVal)
+        → List.length (List.set xs i x) ≡ List.length xs
+    set_length [] i x = refl
+    set_length (_ ∷ xs) zero x = refl
+    set_length (_ ∷ xs) (suc i) x =
+        ap suc (set_length xs i x)
+
+-- Executing `global_set` on an empty operand stack fails
+-- with `Trap.InvalidModule`, whatever the globals contain.
+global_set_invalid :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat)
+    → exec_instr m (Instr.global_set idx) rest s
+        (record { locals = loc; stack = [];
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+global_set_invalid m idx rest s loc ctrls depth = refl

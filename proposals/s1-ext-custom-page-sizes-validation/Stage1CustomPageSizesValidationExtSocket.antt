@@ -1,0 +1,133 @@
+-- Custom page sizes module validation: a memory type carries a
+-- page size of 1 byte or the Core 65536 bytes, and its limits are
+-- page counts bounded so the byte capacity fits memory32. With
+-- one-byte pages the bound is 2^32 pages; with Core pages it is
+-- the frozen 65536. This socket fixes that Stage-1 judgment
+-- against the frozen validate_module: the single-memory cap, the
+-- export check, signature resolution and function-body checking
+-- are the frozen conjuncts verbatim, and only the per-memory
+-- limits bound varies with the declared page size. The Stage-2
+-- custom-page-sizes socket defines growth on the store, not this
+-- validation judgment.
+from X86.Init use
+    Bool, List, Nat, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use Limits, MemType, WasmModule
+from VerifiedWasmSpec.Validation use
+    export_valid, limits_valid, resolve_func_sigs, validate_func,
+    validate_module
+
+-- Page-count bound for a page size: 2^32 bytes of capacity.
+abbrev pub page_bound : Bool → Nat
+page_bound byte_pages = if byte_pages then 4294967296 else 65536
+
+pub validate_page_size_module : Bool → WasmModule → Bool
+validate_page_size_module byte_pages m =
+    List.length m.mems ≤ᵇ 1
+    && List.all m.mems
+         (λ mt. limits_valid (page_bound byte_pages) mt.limits)
+    && List.all m.exports (export_valid m)
+    && elim (resolve_func_sigs m.types m.funcs) [
+      | none ↦ false
+      | some sigs ↦ List.all m.funcs (validate_func m sigs)
+    ]
+
+pub record Stage1CustomPageSizesValidationExtSocket : Type 0 where
+  pub validate : Bool → WasmModule → Bool
+  pub exact_validation : (byte_pages : Bool) → (m : WasmModule) →
+    validate byte_pages m ≡
+      (List.length m.mems ≤ᵇ 1
+       && List.all m.mems
+            (λ mt. limits_valid (page_bound byte_pages) mt.limits)
+       && List.all m.exports (export_valid m)
+       && elim (resolve_func_sigs m.types m.funcs) [
+            | none ↦ false
+            | some sigs ↦ List.all m.funcs (validate_func m sigs)
+          ])
+
+pub socket_witness : Stage1CustomPageSizesValidationExtSocket
+unfolding validate_page_size_module
+socket_witness = record {
+  validate = validate_page_size_module;
+  exact_validation = λ byte_pages m. refl
+}
+
+-- Core page size: the judgment is exactly the frozen
+-- validate_module, conjunct for conjunct.
+pub core_agreement : (m : WasmModule) →
+    validate_page_size_module false m ≡ validate_module m
+unfolding validate_page_size_module validate_module
+core_agreement m = refl
+
+-- Bound monotonicity at the limits level: anything valid at the
+-- Core bound is valid at the one-byte-page bound.
+pub limits_bound_mono : (lim : Limits) →
+    limits_valid 65536 lim ≡ true →
+    limits_valid 4294967296 lim ≡ true
+unfolding limits_valid
+limits_bound_mono lim h = grind_qf only h
+
+pub memories_only_module : List MemType → WasmModule
+memories_only_module mems = record {
+  types = []; funcs = []; tables = []; mems = mems;
+  globals = []; exports = []; datas = []
+}
+
+pub byte_page_oversized_accepted :
+    validate_page_size_module true
+      (memories_only_module [
+        record { limits = record { min = 65537; max = some 4294967296 } }
+      ]) ≡ true
+unfolding validate_page_size_module memories_only_module
+  resolve_func_sigs limits_valid
+byte_page_oversized_accepted = refl
+
+pub core_page_oversized_rejected :
+    validate_page_size_module false
+      (memories_only_module [
+        record { limits = record { min = 65537; max = none } }
+      ]) ≡ false
+unfolding validate_page_size_module memories_only_module
+  resolve_func_sigs limits_valid
+core_page_oversized_rejected = refl
+
+pub byte_page_beyond_rejected :
+    validate_page_size_module true
+      (memories_only_module [
+        record { limits = record { min = 4294967297; max = none } }
+      ]) ≡ false
+unfolding validate_page_size_module memories_only_module
+  resolve_func_sigs limits_valid
+byte_page_beyond_rejected = refl
+
+pub byte_page_full_accepted :
+    validate_page_size_module true
+      (memories_only_module [
+        record { limits = record
+          { min = 4294967296; max = some 4294967296 } }
+      ]) ≡ true
+unfolding validate_page_size_module memories_only_module
+  resolve_func_sigs limits_valid
+byte_page_full_accepted = refl
+
+pub inverted_limits_rejected : (byte_pages : Bool) →
+    validate_page_size_module byte_pages
+      (memories_only_module [
+        record { limits = record { min = 3; max = some 2 } }
+      ]) ≡ false
+unfolding validate_page_size_module memories_only_module
+  resolve_func_sigs limits_valid
+inverted_limits_rejected byte_pages =
+    by_cases byte_pages (λ h. rw h) (λ h. rw h)
+
+pub two_memories_rejected : (byte_pages : Bool) →
+    validate_page_size_module byte_pages
+      (memories_only_module [
+        record { limits = record { min = 1; max = some 2 } },
+        record { limits = record { min = 0; max = none } }
+      ]) ≡ false
+unfolding validate_page_size_module memories_only_module
+two_memories_rejected byte_pages = refl

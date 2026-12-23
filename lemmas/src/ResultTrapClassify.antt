@@ -1,0 +1,47 @@
+-- ResultTrapClassify: classification algebra for the frozen
+-- `Result A` returned by integer division, memory access and whole
+-- runs. Downstream interpreter bricks case on ok/trap constantly;
+-- these lemmas pin that the two constructors are disjoint, each is
+-- injective, and every result is exactly one of them, so a trap
+-- reason can never be reclassified as a value or vice versa.
+from VerifiedWasmSpec.Semantics use Result, Trap
+from X86.Init use refl, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+
+-- Every result is a value or a trap, with the witness exposed.
+pub result_ok_or_trap :
+    {A : Type 0} → (r : Result A)
+    → ((v : A) × (r ≡ Result.ok v)) ⊎ ((e : Trap) × (r ≡ Result.trap e))
+result_ok_or_trap (Result.ok v) = inl (v, refl)
+result_ok_or_trap (Result.trap e) = inr (e, refl)
+
+-- The ok constructor is injective: equal ok results carry equal values.
+pub result_ok_injective :
+    {A : Type 0} → (v w : A) → Result.ok v ≡ Result.ok w → v ≡ w
+result_ok_injective v w h =
+    let key_fact = h in
+    grind_qf key_fact
+
+-- A trap result is never a value result, read in the other order.
+pub result_trap_ne_ok :
+    {A : Type 0} → (e : Trap) (v : A) → Result.trap e ≡ Result.ok v → ⊥
+result_trap_ne_ok e v h = absurd (cc only h)
+
+-- No value result equals a trap result, at any payload type.
+pub result_ok_ne_trap :
+    {A : Type 0} → (v : A) (e : Trap) → Result.ok v ≡ Result.trap e → ⊥
+result_ok_ne_trap v e h = absurd (cc only h)
+
+-- A trapped result determines its reason against any other reading.
+pub result_trap_reason_unique :
+    {A : Type 0} → (r : Result A) (e1 e2 : Trap)
+    → r ≡ Result.trap e1 → r ≡ Result.trap e2 → e1 ≡ e2
+result_trap_reason_unique {A = A} r e1 e2 h1 h2 =
+    grind_qf (h1, h2)
+
+-- An ok result determines its value against any other reading.
+pub result_ok_value_unique :
+    {A : Type 0} → (r : Result A) (v w : A)
+    → r ≡ Result.ok v → r ≡ Result.ok w → v ≡ w
+result_ok_value_unique {A = A} r v w h1 h2 =
+    result_ok_injective v w (grind (h1, h2))

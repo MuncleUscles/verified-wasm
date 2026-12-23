@@ -1,0 +1,187 @@
+-- Trap store invariance for the frozen small-step semantics.
+--
+-- Consumer: Stage-2 interpreter and Stage-3 JIT trap-landing proofs.
+-- When compiled or interpreted code traps, the landing pad must report
+-- (and, for resumable hosts, resume from) the store as it was before the
+-- trapping instruction: linear memory, globals and the page cap must be
+-- exactly the pre-instruction ones, with no partial store, global write
+-- or memory growth from the faulting instruction leaking through. This
+-- module proves that invariant once, for every opcode, so landing proofs
+-- cite it instead of re-deriving it per instruction.
+--
+-- Distinction from the nearest carried predecessors:
+--   * `TrapUnwindAlgebra` proves trap terminality and control-unwind
+--     algebra (`run_steps_trapped_terminal`, `step_fail_exact`,
+--     `unwind_return_append_none`, `unwind_branch_depth_none`). It
+--     transports whatever store a `Fail`/`Trapped` already carries; it
+--     never proves that store equals the input store.
+--   * `FuelTraceAlgebra.charged_trap_stable` replays a funded charged
+--     prefix and passes through the faulting instruction's post-store
+--     `s` unchanged under extra fuel. It assumes the `Fail s t` outcome
+--     and likewise never proves `s` is the store the instruction
+--     started from.
+-- Here the missing equality itself is the theorem: exhaustive case
+-- analysis over the frozen `exec_instr` shows every `Fail` branch --
+-- invalid module, out-of-bounds access, division trap, exhausted call
+-- stack, indirect-call mismatch -- returns the input store verbatim,
+-- and the invariant is then lifted through `step` (including the
+-- zero-fuel `OutOfFuel` trap; `snil` never traps) and through the
+-- first step of `run_steps`. Note the scope: only the trapping step
+-- itself is store-invariant. Earlier successful steps in a multi-step
+-- run may legitimately have mutated the store, so no claim is made
+-- that a multi-step trap reports the run's initial store.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Result, StepResult, Store, Trap,
+    apply_fuel, exec_instr, run_steps, step
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use Nat, refl, suc, zero, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+
+-- A failing instruction outcome carries exactly the input store, for
+-- every opcode and every trap reason. This is the core invariant: no
+-- `exec_instr` branch mutates memory, globals or the page cap before
+-- failing. Proved by exhaustive instruction case analysis.
+pub exec_fail_store_unchanged :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e
+    → s' ≡ s
+unfolding exec_instr
+exec_fail_store_unchanged m Instr.nop rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.unreachable rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.drop rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.select rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.i32_eqz rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.i64_eqz rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.i32_wrap_i64 rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.i64_extend_i32_s rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.i64_extend_i32_u rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.memory_size rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.memory_grow rest s s' fr e h = grind
+exec_fail_store_unchanged m Instr.return_instr rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.i32_const _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.i64_const _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.f32_const _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.f64_const _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.v128_const _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.i32_unop _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.i32_binop _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.i32_relop _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.i64_unop _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.i64_binop _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.i64_relop _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.f32_binop _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.f64_binop _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.simd_binop _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.local_get _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.local_set _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.local_tee _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.global_get _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.global_set _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.br l) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.br_if l) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.call _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.call_indirect _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.mem_load _ _ _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.mem_store _ _ _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.block _ _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.loop _ _) rest s s' fr e h = grind
+exec_fail_store_unchanged m (Instr.if_else _ _ _) rest s s' fr e h = grind
+
+-- Reverse crossing of the `step` boundary: a funded step that traps
+-- came from a failing instruction outcome with the exact same store
+-- and trap reason, charging precisely one fuel unit -- and by the
+-- core invariant that store is the input store. (The forward
+-- direction, `Fail` implies `Trapped`, is
+-- `TrapUnwindAlgebra.step_fail_exact`; this is its converse, which
+-- trap-landing proofs need to recover the faulting outcome.)
+pub exec_fail_exact_reason_store :
+    (m : WasmModule) (f rem : Nat) (s s' : Store) (fr : Frame)
+    (ins : Instr) (rest : InstrSeq) (e : Trap)
+    → step m (suc f) s fr (InstrSeq.scons ins rest)
+      ≡ StepResult.Trapped rem s' e
+    → (exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e)
+      × (rem ≡ f)
+      × (s' ≡ s)
+unfolding step apply_fuel
+exec_fail_exact_reason_store m f rem s s' fr ins rest e h =
+    let exact :
+        (exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e)
+        × (rem ≡ f) = grind in
+    (exact.0, exact.1,
+     exec_fail_store_unchanged m ins rest s s' fr e exact.0)
+
+-- Every trapping step carries exactly the input store: the zero-fuel
+-- `OutOfFuel` trap on `scons` code, and every funded instruction
+-- failure. (`snil` code only returns or unwinds a control frame; it
+-- never traps, so that case is vacuous.)
+pub step_trapped_store_unchanged :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr : Frame)
+    (code : InstrSeq) (e : Trap)
+    → step m fuel s fr code ≡ StepResult.Trapped rem s' e
+    → s' ≡ s
+unfolding step
+step_trapped_store_unchanged m fuel rem s s' fr InstrSeq.snil e h = grind
+step_trapped_store_unchanged m zero rem s s' fr
+    (InstrSeq.scons ins rest) e h = grind
+step_trapped_store_unchanged m (suc f) rem s s' fr
+    (InstrSeq.scons ins rest) e h =
+    (exec_fail_exact_reason_store m f rem s s' fr ins rest e h).2
+
+-- Component form for trap handlers that read the store piecewise:
+-- memory contents, globals and the page cap reported at a trap are
+-- exactly the pre-step ones.
+pub step_trapped_mem_globals_unchanged :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr : Frame)
+    (code : InstrSeq) (e : Trap)
+    → step m fuel s fr code ≡ StepResult.Trapped rem s' e
+    → (s'.mem ≡ s.mem)
+      × (s'.globals ≡ s.globals)
+      × (s'.max_pages ≡ s.max_pages)
+step_trapped_mem_globals_unchanged m fuel rem s s' fr code e h =
+    let hs : s' ≡ s = step_trapped_store_unchanged m fuel rem s s' fr code e h in
+    (rw hs refl, rw hs refl, rw hs refl)
+
+-- Exact classification of trap sources: a trapping step is either the
+-- zero-fuel `OutOfFuel` trap on nonempty code, or a funded failing
+-- instruction outcome with exact reason, exact remaining fuel and the
+-- input store. No other trap source exists -- in particular `snil`
+-- code and control-frame unwinding never trap. Landing proofs case
+-- split on this dichotomy instead of unfolding `step`.
+pub step_trapped_source_exact :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr : Frame)
+    (code : InstrSeq) (e : Trap)
+    → step m fuel s fr code ≡ StepResult.Trapped rem s' e
+    → ((ins : Instr) × (rest : InstrSeq)
+        × (fuel ≡ zero) × (rem ≡ zero) × (e ≡ Trap.OutOfFuel)
+        × (code ≡ InstrSeq.scons ins rest) × (s' ≡ s))
+      ⊎ ((f : Nat) × (ins : Instr) × (rest : InstrSeq)
+        × (fuel ≡ suc f) × (rem ≡ f)
+        × (code ≡ InstrSeq.scons ins rest)
+        × (exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e)
+        × (s' ≡ s))
+unfolding step
+step_trapped_source_exact m fuel rem s s' fr InstrSeq.snil e h = grind
+step_trapped_source_exact m zero rem s s' fr
+    (InstrSeq.scons ins rest) e h =
+    inl (ins, rest, refl, grind, grind, refl, grind)
+step_trapped_source_exact m (suc f) rem s s' fr
+    (InstrSeq.scons ins rest) e h =
+    let exact = exec_fail_exact_reason_store m f rem s s' fr ins rest e h in
+    inr (f, ins, rest, refl, exact.1, refl, exact.0, exact.2)
+
+-- First-step trap of a budgeted run: if the very first `step` traps,
+-- `run_steps` reports that exact trap reason and remaining fuel with
+-- the run's input store, whatever budget remains. (Only the first
+-- step: after successful steps the store may have changed, and only
+-- the trapping step itself is invariant, per
+-- `step_trapped_store_unchanged`.)
+pub run_steps_first_step_trap_store_unchanged :
+    (budget : Nat) (m : WasmModule) (fuel rem : Nat) (s s' : Store)
+    (fr : Frame) (code : InstrSeq) (e : Trap)
+    → step m fuel s fr code ≡ StepResult.Trapped rem s' e
+    → run_steps (suc budget) m fuel s fr code
+      ≡ record { result = Result.trap e; store = s; rem_fuel = rem }
+unfolding run_steps
+run_steps_first_step_trap_store_unchanged budget m fuel rem s s' fr code e h =
+    rw (h, step_trapped_store_unchanged m fuel rem s s' fr code e h) refl

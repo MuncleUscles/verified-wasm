@@ -1,0 +1,747 @@
+use crate::jit::CompiledJitImage;
+//! Stage 3 Bricks `s3-abi-vmctx-layout` .. `s3-jit-module-compiler`:
+//! Verified Single-Pass W3C WebAssembly -> x86-64 Baseline JIT Compiler.
+//!
+//! RBX holds JitVmCtx, RBP points into scratch locals, RSI tracks the operand stack.
+//! RSP stays separate with call depth bounded to 64. Charge fuel in bounded spans.
+//! Guest addresses zero-extend base and offset and check ea + width before access.
+
+use crate::types::{
+    IntBinKind, IntRelKind, IntUnKind, MemLoadKind, MemStoreKind, TrapCode, VerifiedFunc,
+    VerifiedModule, WasmOp,
+};
+use crate::packed_enc::*;
+use crate::straight_run::{SPAN_LIMIT, compile_straight_run, starts_run};
+use crate::x86_enc_fast::*;
+
+pub const CTX_OFF_MEM_BASE: i32 = 0;
+pub const CTX_OFF_MEM_LEN: i32 = 8;
+pub const CTX_OFF_SCRATCH_BASE: i32 = 16;
+pub const CTX_OFF_FUEL: i32 = 24;
+pub const CTX_OFF_CALL_DEPTH: i32 = 32;
+pub const CTX_OFF_RET_VAL: i32 = 40;
+pub const CTX_OFF_TRAP_CODE: i32 = 48;
+pub const CTX_OFF_GLOBALS_BASE: i32 = 56;
+pub const CTX_OFF_SCRATCH_CAP: i32 = 64;
+pub const CTX_OFF_MEM_CAP_PAGES: i32 = 72;
+
+#[derive(Clone, Drop)]
+struct UnusedCompiledJitImage {
+    pub code: Vec<u8>,
+    pub internal_func_offsets: Vec<u32>,
+    pub trampoline_offsets: Vec<u32>,
+}
+
+#[inline]
+fn record_pc(patches: &mut Vec<u32>, pos: usize, pc: usize) -> bool {
+    if pos > i32::MAX as usize || pc > u32::MAX as usize { return false; }
+    patches.extend_from_slice(&[pos as u32, pc as u32]);
+    true
+}
+
+// Where each kind of trap exits to. Every body shares these, since they use the same VM context and
+// return convention, and they come before the bodies, so each trap jump knows its distance.
+#[derive(Clone, Copy)]
+struct TrapPads {
+    unreachable: usize,
+    out_of_fuel: usize,
+    out_of_bounds: usize,
+    div_by_zero: usize,
+    int_overflow: usize,
+    call_depth: usize,
+    propagate: usize,
+}
+
+/// Record `reason` in the context and return zero to the caller.
+fn emit_trap_pad(code: &mut Vec<u8>, reason: TrapCode) -> usize {
+    let at = code.len();
+    if reason == TrapCode::OutOfFuel {
+        code.extend_from_slice(&[0x31,0xc0, 0x48,0x89,0x43,(CTX_OFF_FUEL & 0xFF) as u8]);
+    }
+    if reason != TrapCode::None {
+        let b = reason.to_u32().to_le_bytes();
+        code.extend_from_slice(&[0xb8,b[0],b[1],b[2],b[3], 0x48,0x89,0x43,(CTX_OFF_TRAP_CODE & 0xFF) as u8]);
+    }
+    code.extend_from_slice(&[0x31,0xc0,0xc3]);
+    at
+}
+
+fn emit_trap_pads(code: &mut Vec<u8>) -> TrapPads {
+    TrapPads {
+        unreachable: emit_trap_pad(code, TrapCode::Unreachable),
+        out_of_fuel: emit_trap_pad(code, TrapCode::OutOfFuel),
+        out_of_bounds: emit_trap_pad(code, TrapCode::OutOfBoundsMemory),
+        div_by_zero: emit_trap_pad(code, TrapCode::DivByZero),
+        int_overflow: emit_trap_pad(code, TrapCode::IntegerOverflow),
+        call_depth: emit_trap_pad(code, TrapCode::CallStackExhausted),
+        propagate: emit_trap_pad(code, TrapCode::None),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CallReloc {
+    patch_pos: usize,
+    callee_idx: usize,
+}
+
+// Label slots use the marker PC. A branch targets its successor.
+// Allocate label slots only for functions that need branch targets.
+fn mark(labels: &mut Vec<u32>, pc: usize, len: usize, offset: usize) -> bool {
+    if labels.len() < len { labels.resize(len, 0u32); }
+    if offset > i32::MAX as usize || pc >= labels.len() { return false; }
+    labels[pc] = offset as u32;
+    true
+}
+
+#[inline]
+fn alu_opcode(k: IntBinKind) -> u8 {
+    match k {
+        IntBinKind::Add => 0x01,
+        IntBinKind::Sub => 0x29,
+        IntBinKind::And => 0x21,
+        IntBinKind::Or => 0x09,
+        IntBinKind::Xor => 0x31,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn slot_disp32(slots: u32) -> i32 {
+    slots.wrapping_shl(3).cast_signed()
+}
+
+fn emit_reset_vstack(code: &mut Vec<u8>, total_locals: u32, target_base_sp: u32) {
+    let slots = total_locals.wrapping_add(target_base_sp);
+    if slots == 0 {
+        emit_mov64_rr(code, Reg::Rsi, Reg::Rbp);
+    } else {
+        // lea rsi, [rbp + 8 * slots]
+        emit_local(code, 0x8d48, 2, Reg::Rsi, slots);
+    }
+}
+
+fn rel_cond(kind: IntRelKind) -> CondCode {
+    match kind {
+        IntRelKind::Eq => CondCode::Eq,
+        IntRelKind::Ne => CondCode::Ne,
+        IntRelKind::LtS => CondCode::Less,
+        IntRelKind::LtU => CondCode::Below,
+        IntRelKind::GtS => CondCode::Greater,
+        IntRelKind::GtU => CondCode::Above,
+        IntRelKind::LeS => CondCode::LessEq,
+        IntRelKind::LeU => CondCode::BelowEq,
+        IntRelKind::GeS => CondCode::GreaterEq,
+        IntRelKind::GeU => CondCode::AboveEq,
+    }
+}
+
+fn emit_sfi_addr_check(code: &mut Vec<u8>, offset: u32, width: u8, pads: &TrapPads) {
+    // Zero-extended guest base plus unsigned offset. Large offsets need a register.
+    if offset != 0 {
+        if offset <= 0x7fff_ffff {
+            emit_packed(code, 0x0548 | (offset as u64).wrapping_shl(16), 6);
+        } else {
+            let b = offset.to_le_bytes();
+            code.extend_from_slice(&[0xba,b[0],b[1],b[2],b[3],0x48,0x01,0xd0]);
+        }
+    }
+    // lea rdi,[rax+width]; cmp rdi,[rbx+len]; ja trap; mov rdx,[rbx+base]
+    code.extend_from_slice(&[0x48,0x8d,0x78,width,0x48,0x3b,0x7b,(CTX_OFF_MEM_LEN & 0xFF) as u8]);
+    emit_trap_jcc(code, CondCode::Above, pads.out_of_bounds);
+    emit_packed(code, 0x538b48 | ((CTX_OFF_MEM_BASE & 0xFF) as u64).wrapping_shl(24), 4);
+}
+
+fn compile_internal_func(
+    mut code: Vec<u8>,
+    func: &VerifiedFunc,
+    ops: &[WasmOp],
+    all_funcs: &[VerifiedFunc],
+    call_relocs: &mut Vec<CallReloc>,
+    pc_relocs: &mut Vec<u32>,
+    labels: &mut Vec<u32>,
+    pads: &TrapPads,
+) -> Option<Vec<u8>> {
+    pc_relocs.clear();
+    labels.clear();
+    let body_start = code.len();
+
+    // The largest positive disp32 holds 0x0fff_ffff eight-byte slots.
+    if func.total_locals > 4096 || func.max_stack > 0x0fff_fffd - func.total_locals { return None; }
+    let needed_bytes = slot_disp32(func.total_locals + func.max_stack + 2);
+    // mov rax, rbp; load scratch base; sub; add frame size; cmp cap; ja trap
+    let n = needed_bytes.to_le_bytes();
+    code.extend_from_slice(&[
+        0x48,0x89,0xe8, 0x48,0x8b,0x4b,(CTX_OFF_SCRATCH_BASE & 0xFF) as u8,
+        0x48,0x29,0xc8, 0x48,0x05,n[0],n[1],n[2],n[3],
+        0x48,0x3b,0x43,(CTX_OFF_SCRATCH_CAP & 0xFF) as u8,
+    ]);
+    emit_trap_jcc(&mut code, CondCode::Above, pads.call_depth);
+
+    // Zero-initialize non-parameter locals `num_params .. total_locals`.
+    if func.num_extra_locals > 0 {
+        code = emit_zero_locals(code, func.num_params, func.total_locals);
+    }
+
+    emit_reset_vstack(&mut code, func.total_locals, 0);
+
+    let mut pc: usize = 0;
+    let mut fuel_pos: usize = 0;
+    let mut fuel: u8 = 0;
+    let mut cached = false;
+    while pc < ops.len() {
+        // RSI excludes a pending top. Spill before recording any join offset.
+        let tos = cached;
+        cached = false;
+        // Each iteration closes a full span, so entry fuel is at most 126.
+        // Structural markers cost nothing and separate runs at join points.
+        let mut finish = false;
+        match ops[pc] {
+            WasmOp::End | WasmOp::ElseJump { .. } => { finish = true; }
+            _ => {
+                if fuel == 0 {
+                    // sub qword [fuel], span; jb trap. The span is patched when it closes.
+                    fuel_pos = code.len().wrapping_add(4);
+                    emit_packed(&mut code, 0x6b8348 | ((CTX_OFF_FUEL & 0xFF) as u64).wrapping_shl(24), 5);
+                    emit_trap_jcc(&mut code, CondCode::Below, pads.out_of_fuel);
+                }
+                if fuel >= 127 { return None; }
+                fuel += 1;
+            }
+        }
+
+        let mut next = pc;
+        if starts_run(ops[pc]) {
+            let run = compile_straight_run(code, ops, pc, fuel.wrapping_sub(1), tos);
+            code = run.code;
+            next = run.pc;
+            if next > pc {
+                fuel = run.fuel;
+                cached = run.cached;
+            }
+        }
+        if next > pc {
+            pc = next - 1;
+        } else { match ops[pc] {
+            WasmOp::End => {
+                if tos { emit_vpush_rax(&mut code); }
+                if !pc_relocs.is_empty() && !mark(labels, pc, ops.len(), code.len()) { return None; }
+            }
+            WasmOp::ElseJump { end_pc } => {
+                if tos { emit_vpush_rax(&mut code); }
+                if end_pc as usize >= ops.len() { return None; }
+                code.extend_from_slice(&[0xe9,0,0,0,0]);
+                if code.len() < 4 { return None; }
+                if !record_pc(pc_relocs, code.len() - 4, (end_pc as usize) + 1) { return None; }
+                if !mark(labels, pc, ops.len(), code.len()) { return None; }
+            }
+            WasmOp::Unreachable => {
+                if tos { emit_vpush_rax(&mut code); }
+                finish = true;
+                emit_trap_jmp(&mut code, pads.unreachable);
+            }
+            WasmOp::Nop => { cached = tos; }
+            WasmOp::Block { .. } => {
+                if tos { emit_vpush_rax(&mut code); }
+                finish = true;
+            }
+            WasmOp::Loop { .. } => {
+                if tos { emit_vpush_rax(&mut code); }
+                finish = true;
+                if !mark(labels, pc, ops.len(), code.len()) { return None; }
+            }
+            WasmOp::Drop => {
+                if !tos { emit_sub64_imm32(&mut code, Reg::Rsi, 8); }
+            }
+            WasmOp::Select => {
+                if tos { emit_mov32_rr(&mut code, Reg::Rcx, Reg::Rax); } else { emit_vpop32_reg(&mut code, Reg::Rcx); }
+                // Pop both choices. A zero condition selects the higher slot.
+                code.extend_from_slice(&[0x48,0x83,0xee,16, 0x48,0x8b,0x06, 0x85,0xc9, 0x48,0x0f,0x44,0x46,8]);
+                cached = true;
+            }
+            WasmOp::F32Const(v) => {
+                if tos { emit_vpush_rax(&mut code); }
+                emit_word(&mut code, 0xb8, v);
+                cached = true;
+            }
+            WasmOp::F64Const(v) => {
+                if tos { emit_vpush_rax(&mut code); }
+                emit_mov_imm64(&mut code, Reg::Rax, v);
+                cached = true;
+            }
+            WasmOp::I32Eqz => {
+                if tos { emit_mov32_rr(&mut code, Reg::Rax, Reg::Rax); } else { emit_vpop32_reg(&mut code, Reg::Rax); }
+                code.extend_from_slice(&[0x85,0xc0,0x0f,0x94,0xc0,0x0f,0xb6,0xc0]);
+                cached = true;
+            }
+            WasmOp::I64Eqz => {
+                if !tos { emit_vpop_reg(&mut code, Reg::Rax); }
+                code.extend_from_slice(&[0x48,0x85,0xc0,0x0f,0x94,0xc0,0x0f,0xb6,0xc0]);
+                cached = true;
+            }
+            WasmOp::I32Un(kind) => {
+                if tos { emit_mov32_rr(&mut code, Reg::Rax, Reg::Rax); } else { emit_vpop32_reg(&mut code, Reg::Rax); }
+                match kind {
+                    // Skip the zero case on NZ. The zero path skips the bit scan and optional xor.
+                    IntUnKind::Clz => code.extend_from_slice(&[0x85,0xc0,0x0f,0x85,10,0,0,0,0xb8,32,0,0,0,
+                        0xe9,10,0,0,0,0x0f,0xbd,0xc0,0xb9,31,0,0,0,0x31,0xc8]),
+                    IntUnKind::Ctz => code.extend_from_slice(&[0x85,0xc0,0x0f,0x85,10,0,0,0,0xb8,32,0,0,0,
+                        0xe9,3,0,0,0,0x0f,0xbc,0xc0]),
+                    IntUnKind::Popcnt => code.extend_from_slice(&[0xf3,0x0f,0xb8,0xc0]),
+                }
+                cached = true;
+            }
+            WasmOp::I64Un(kind) => {
+                if !tos { emit_vpop_reg(&mut code, Reg::Rax); }
+                match kind {
+                    // Skip the zero case on NZ. The zero path skips the bit scan and optional xor.
+                    IntUnKind::Clz => code.extend_from_slice(&[0x48,0x85,0xc0,0x0f,0x85,10,0,0,0,0xb8,64,0,0,0,
+                        0xe9,12,0,0,0,0x48,0x0f,0xbd,0xc0,0xb9,63,0,0,0,0x48,0x31,0xc8]),
+                    IntUnKind::Ctz => code.extend_from_slice(&[0x48,0x85,0xc0,0x0f,0x85,10,0,0,0,0xb8,64,0,0,0,
+                        0xe9,4,0,0,0,0x48,0x0f,0xbc,0xc0]),
+                    IntUnKind::Popcnt => code.extend_from_slice(&[0xf3,0x48,0x0f,0xb8,0xc0]),
+                }
+                cached = true;
+            }
+            WasmOp::I32Bin(kind) => {
+                match kind {
+                    IntBinKind::Add | IntBinKind::Sub | IntBinKind::And | IntBinKind::Or | IntBinKind::Xor => {
+                        emit_binary32_pair(&mut code, tos, alu_opcode(kind), 0xc8);
+                    }
+                    IntBinKind::Shl => emit_binary32_pair(&mut code, tos, 0xd3, 0xe0),
+                    IntBinKind::ShrU => emit_binary32_pair(&mut code, tos, 0xd3, 0xe8),
+                    IntBinKind::Rotl => emit_binary32_pair(&mut code, tos, 0xd3, 0xc0),
+                    IntBinKind::Rotr => emit_binary32_pair(&mut code, tos, 0xd3, 0xc8),
+                    IntBinKind::Mul => {
+                        emit_binary32_inputs(&mut code, tos);
+                        emit_imul32(&mut code, Reg::Rax, Reg::Rcx);
+                    }
+                    IntBinKind::ShrS => {
+                        emit_binary32_inputs(&mut code, tos);
+                        emit_shift_cl32(&mut code, 7, Reg::Rax);
+                        emit_mov32_rr(&mut code, Reg::Rax, Reg::Rax); // zero upper 32 bits
+                    }
+                    IntBinKind::DivU | IntBinKind::RemU => {
+                        emit_binary32_inputs(&mut code, tos);
+                        finish = true;
+                        emit_test32(&mut code, Reg::Rcx, Reg::Rcx);
+                        emit_trap_jcc(&mut code, CondCode::Eq, pads.div_by_zero);
+                        emit_alu32_rr(&mut code, 0x31, Reg::Rdx, Reg::Rdx); // xor edx, edx
+                        emit_div32(&mut code, Reg::Rcx);
+                        if kind == IntBinKind::RemU {
+                            emit_mov32_rr(&mut code, Reg::Rax, Reg::Rdx);
+                        }
+                    }
+                    IntBinKind::DivS => {
+                        emit_binary32_inputs(&mut code, tos);
+                        finish = true;
+                        emit_test32(&mut code, Reg::Rcx, Reg::Rcx);
+                        emit_trap_jcc(&mut code, CondCode::Eq, pads.div_by_zero);
+                        // Guard `INT32_MIN / -1` before `idiv` so host CPU never raises `#DE` (`SIGFPE`)!
+                        emit_cmp32_imm32(&mut code, Reg::Rcx, 0xFFFF_FFFF);
+                        let p_not_neg1 = emit_jcc_rel32_placeholder(&mut code, CondCode::Ne);
+                        emit_cmp32_imm32(&mut code, Reg::Rax, 0x8000_0000);
+                        emit_trap_jcc(&mut code, CondCode::Eq, pads.int_overflow);
+                        let safe_pos = code.len();
+                        if !patch_rel32(&mut code, p_not_neg1, safe_pos) {
+                            return None;
+                        }
+                        emit_cdq(&mut code);
+                        emit_idiv32(&mut code, Reg::Rcx);
+                        emit_mov32_rr(&mut code, Reg::Rax, Reg::Rax);
+                    }
+                    IntBinKind::RemS => {
+                        emit_binary32_inputs(&mut code, tos);
+                        finish = true;
+                        emit_test32(&mut code, Reg::Rcx, Reg::Rcx);
+                        emit_trap_jcc(&mut code, CondCode::Eq, pads.div_by_zero);
+                        // `INT32_MIN % -1 == 0` without executing `idiv`!
+                        emit_cmp32_imm32(&mut code, Reg::Rcx, 0xFFFF_FFFF);
+                        let p_do_idiv = emit_jcc_rel32_placeholder(&mut code, CondCode::Ne);
+                        emit_alu32_rr(&mut code, 0x31, Reg::Rax, Reg::Rax); // rem is always 0 when rhs == -1!
+                        code.extend_from_slice(&[0xe9,0,0,0,0]);
+                        if code.len() < 4 { return None; }
+                        let p_done = code.len() - 4;
+                        let idiv_pos = code.len();
+                        emit_cdq(&mut code);
+                        emit_idiv32(&mut code, Reg::Rcx);
+                        emit_mov32_rr(&mut code, Reg::Rax, Reg::Rdx);
+                        let done_pos = code.len();
+                        if !patch_rel32(&mut code, p_do_idiv, idiv_pos)
+                            || !patch_rel32(&mut code, p_done, done_pos)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                cached = true;
+            }
+            WasmOp::I64Bin(kind) => {
+                emit_binary64_inputs(&mut code, tos);
+                match kind {
+                    IntBinKind::Add => emit_alu64_rr(&mut code, 0x01, Reg::Rax, Reg::Rcx),
+                    IntBinKind::Sub => emit_alu64_rr(&mut code, 0x29, Reg::Rax, Reg::Rcx),
+                    IntBinKind::Mul => emit_imul64(&mut code, Reg::Rax, Reg::Rcx),
+                    IntBinKind::And => emit_alu64_rr(&mut code, 0x21, Reg::Rax, Reg::Rcx),
+                    IntBinKind::Or => emit_alu64_rr(&mut code, 0x09, Reg::Rax, Reg::Rcx),
+                    IntBinKind::Xor => emit_alu64_rr(&mut code, 0x31, Reg::Rax, Reg::Rcx),
+                    IntBinKind::Shl => emit_shift_cl64(&mut code, 4, Reg::Rax),
+                    IntBinKind::ShrU => emit_shift_cl64(&mut code, 5, Reg::Rax),
+                    IntBinKind::ShrS => emit_shift_cl64(&mut code, 7, Reg::Rax),
+                    IntBinKind::Rotl => emit_shift_cl64(&mut code, 0, Reg::Rax),
+                    IntBinKind::Rotr => emit_shift_cl64(&mut code, 1, Reg::Rax),
+                    IntBinKind::DivU | IntBinKind::RemU => {
+                        finish = true;
+                        emit_test64(&mut code, Reg::Rcx, Reg::Rcx);
+                        emit_trap_jcc(&mut code, CondCode::Eq, pads.div_by_zero);
+                        emit_alu32_rr(&mut code, 0x31, Reg::Rdx, Reg::Rdx);
+                        emit_div64(&mut code, Reg::Rcx);
+                        if kind == IntBinKind::RemU {
+                            emit_mov64_rr(&mut code, Reg::Rax, Reg::Rdx);
+                        }
+                    }
+                    IntBinKind::DivS => {
+                        finish = true;
+                        emit_test64(&mut code, Reg::Rcx, Reg::Rcx);
+                        emit_trap_jcc(&mut code, CondCode::Eq, pads.div_by_zero);
+                        emit_cmp64_imm32(&mut code, Reg::Rcx, -1);
+                        let p_not_neg1 = emit_jcc_rel32_placeholder(&mut code, CondCode::Ne);
+                        emit_mov_imm64(&mut code, Reg::Rdx, 0x8000_0000_0000_0000);
+                        emit_cmp64(&mut code, Reg::Rax, Reg::Rdx);
+                        emit_trap_jcc(&mut code, CondCode::Eq, pads.int_overflow);
+                        let safe_pos = code.len();
+                        if !patch_rel32(&mut code, p_not_neg1, safe_pos) {
+                            return None;
+                        }
+                        emit_cqo(&mut code);
+                        emit_idiv64(&mut code, Reg::Rcx);
+                    }
+                    IntBinKind::RemS => {
+                        finish = true;
+                        emit_test64(&mut code, Reg::Rcx, Reg::Rcx);
+                        emit_trap_jcc(&mut code, CondCode::Eq, pads.div_by_zero);
+                        emit_cmp64_imm32(&mut code, Reg::Rcx, -1);
+                        let p_do_idiv = emit_jcc_rel32_placeholder(&mut code, CondCode::Ne);
+                        emit_alu32_rr(&mut code, 0x31, Reg::Rax, Reg::Rax);
+                        code.extend_from_slice(&[0xe9,0,0,0,0]);
+                        if code.len() < 4 { return None; }
+                        let p_done = code.len() - 4;
+                        let idiv_pos = code.len();
+                        emit_cqo(&mut code);
+                        emit_idiv64(&mut code, Reg::Rcx);
+                        emit_mov64_rr(&mut code, Reg::Rax, Reg::Rdx);
+                        let done_pos = code.len();
+                        if !patch_rel32(&mut code, p_do_idiv, idiv_pos)
+                            || !patch_rel32(&mut code, p_done, done_pos)
+                        {
+                            return None;
+                        }
+                    }
+                }
+                cached = true;
+            }
+            WasmOp::I32Rel(kind) => {
+                emit_rel32_result(&mut code, tos, rel_cond(kind));
+                cached = true;
+            }
+            WasmOp::I64Rel(kind) => {
+                emit_binary64_inputs(&mut code, tos);
+                let cc = 0x90 | (rel_cond(kind).nib() & 15);
+                code.extend_from_slice(&[0x48,0x39,0xc8,0x0f,cc,0xc0,0x0f,0xb6,0xc0]);
+                cached = true;
+            }
+            WasmOp::I32WrapI64 | WasmOp::I64ExtendI32U => {
+                if tos { emit_mov32_rr(&mut code, Reg::Rax, Reg::Rax); } else { emit_vpop32_reg(&mut code, Reg::Rax); }
+                cached = true;
+            }
+            WasmOp::I64ExtendI32S => {
+                if tos { emit_mov32_rr(&mut code, Reg::Rax, Reg::Rax); } else { emit_vpop32_reg(&mut code, Reg::Rax); }
+                emit_movsxd_64_32(&mut code, Reg::Rax, Reg::Rax);
+                cached = true;
+            }
+            WasmOp::LocalSet(idx) | WasmOp::LocalTee(idx) => {
+                let tee = if let WasmOp::LocalTee(_) = ops[pc] { true } else { false };
+                emit_stack_to_local(&mut code, slot_disp32(idx), tee);
+            }
+            WasmOp::GlobalGet(idx) => {
+                if tos { emit_vpush_rax(&mut code); }
+                emit_load64_disp32(&mut code, Reg::Rdx, Reg::Rbx, CTX_OFF_GLOBALS_BASE);
+                emit_load64_disp32(&mut code, Reg::Rax, Reg::Rdx, slot_disp32(idx));
+                cached = true;
+            }
+            WasmOp::GlobalSet(idx) => {
+                finish = true;
+                if !tos { emit_vpop_reg(&mut code, Reg::Rax); }
+                emit_load64_disp32(&mut code, Reg::Rdx, Reg::Rbx, CTX_OFF_GLOBALS_BASE);
+                emit_store64_disp32(&mut code, Reg::Rdx, slot_disp32(idx), Reg::Rax);
+            }
+            WasmOp::MemLoad { kind, offset } => {
+                finish = true;
+                if tos { emit_mov32_rr(&mut code, Reg::Rax, Reg::Rax); } else { emit_vpop32_reg(&mut code, Reg::Rax); } // zero-extended 32-bit guest base
+                let width: u8 = match kind {
+                    MemLoadKind::I32Load8S
+                    | MemLoadKind::I32Load8U
+                    | MemLoadKind::I64Load8S
+                    | MemLoadKind::I64Load8U => 1,
+                    MemLoadKind::I32Load16S
+                    | MemLoadKind::I32Load16U
+                    | MemLoadKind::I64Load16S
+                    | MemLoadKind::I64Load16U => 2,
+                    MemLoadKind::I32Load | MemLoadKind::I64Load32S | MemLoadKind::I64Load32U => 4,
+                    MemLoadKind::I64Load => 8,
+                };
+                emit_sfi_addr_check(&mut code, offset, width, pads);
+                match kind {
+                    MemLoadKind::I32Load8U | MemLoadKind::I64Load8U => emit_sfi_load8u_eax(&mut code),
+                    MemLoadKind::I32Load8S => code.extend_from_slice(&[0x0f,0xb6,4,2,0x0f,0xbe,0xc0,0x89,0xc0]),
+                    MemLoadKind::I64Load8S => code.extend_from_slice(&[0x0f,0xb6,4,2,0x48,0x0f,0xbe,0xc0]),
+                    MemLoadKind::I32Load16U | MemLoadKind::I64Load16U => emit_sfi_load16u_eax(&mut code),
+                    MemLoadKind::I32Load16S => code.extend_from_slice(&[0x0f,0xb7,4,2,0x0f,0xbf,0xc0,0x89,0xc0]),
+                    MemLoadKind::I64Load16S => code.extend_from_slice(&[0x0f,0xb7,4,2,0x48,0x0f,0xbf,0xc0]),
+                    MemLoadKind::I32Load | MemLoadKind::I64Load32U => emit_sfi_load32_eax(&mut code),
+                    MemLoadKind::I64Load32S => code.extend_from_slice(&[0x8b,4,2,0x48,0x63,0xc0]),
+                    MemLoadKind::I64Load => emit_sfi_load64_rax(&mut code),
+                }
+                cached = true;
+            }
+            WasmOp::MemStore { kind, offset } => {
+                finish = true;
+                if tos {
+                    code.extend_from_slice(&[0x48,0x89,0xc1,0x48,0x83,0xee,8,0x8b,6]);
+                } else {
+                    code.extend_from_slice(&[0x48,0x83,0xee,8,0x48,0x8b,0x0e,0x48,0x83,0xee,8,0x8b,6]);
+                }
+                let width: u8 = match kind {
+                    MemStoreKind::I32Store8 | MemStoreKind::I64Store8 => 1,
+                    MemStoreKind::I32Store16 | MemStoreKind::I64Store16 => 2,
+                    MemStoreKind::I32Store | MemStoreKind::I64Store32 => 4,
+                    MemStoreKind::I64Store => 8,
+                };
+                emit_sfi_addr_check(&mut code, offset, width, pads);
+                match kind {
+                    MemStoreKind::I32Store8 | MemStoreKind::I64Store8 => emit_sfi_store8_cl(&mut code),
+                    MemStoreKind::I32Store16 | MemStoreKind::I64Store16 => {
+                        emit_sfi_store16_cx(&mut code)
+                    }
+                    MemStoreKind::I32Store | MemStoreKind::I64Store32 => {
+                        emit_sfi_store32_ecx(&mut code)
+                    }
+                    MemStoreKind::I64Store => emit_sfi_store64_rcx(&mut code),
+                }
+            }
+            WasmOp::MemorySize => {
+                if tos { emit_vpush_rax(&mut code); }
+                finish = true;
+                emit_load64_disp32(&mut code, Reg::Rax, Reg::Rbx, CTX_OFF_MEM_LEN);
+                emit_shr64_imm8(&mut code, Reg::Rax, 16);
+                cached = true;
+            }
+            WasmOp::MemoryGrow => {
+                finish = true;
+                if tos { emit_mov32_rr(&mut code, Reg::Rcx, Reg::Rax); } else { emit_vpop32_reg(&mut code, Reg::Rcx); } // delta pages (zero-extended 32->64)
+                emit_load64_disp32(&mut code, Reg::Rax, Reg::Rbx, CTX_OFF_MEM_LEN);
+                emit_shr64_imm8(&mut code, Reg::Rax, 16); // cur_pages
+                emit_mov64_rr(&mut code, Reg::Rdi, Reg::Rax);
+                emit_alu64_rr(&mut code, 0x01, Reg::Rdi, Reg::Rcx); // new_pages = cur_pages + delta
+                emit_cmp64_disp32(&mut code, Reg::Rdi, Reg::Rbx, CTX_OFF_MEM_CAP_PAGES);
+                let p_fail = emit_jcc_rel32_placeholder(&mut code, CondCode::Above);
+                emit_shl64_imm8(&mut code, Reg::Rdi, 16);
+                emit_store64_disp32(&mut code, Reg::Rbx, CTX_OFF_MEM_LEN, Reg::Rdi);
+                code.extend_from_slice(&[0xe9,0,0,0,0]);
+                if code.len() < 4 { return None; }
+                let p_done = code.len() - 4;
+                let fail_pos = code.len();
+                emit_word(&mut code, 0xb8, 0xFFFF_FFFF);
+                let done_pos = code.len();
+                if !patch_rel32(&mut code, p_fail, fail_pos) || !patch_rel32(&mut code, p_done, done_pos) {
+                    return None;
+                }
+                cached = true;
+            }
+            WasmOp::If { false_pc, end_pc, .. } => {
+                finish = true;
+                if false_pc as usize >= ops.len() { return None; }
+                let target_pc = if false_pc == end_pc { (false_pc as usize) + 1 } else { false_pc as usize };
+                if !tos { emit_vpop32_reg(&mut code, Reg::Rax); }
+                code.extend_from_slice(&[0x85,0xc0,0x0f,0x84,0,0,0,0]);
+                if code.len() < 4 { return None; }
+                if !record_pc(pc_relocs, code.len() - 4, target_pc) { return None; }
+            }
+            WasmOp::Br { target_pc, target_base_sp, arity, .. } => {
+                finish = true;
+                if arity == 1 {
+                    if !tos { emit_load64_disp32(&mut code, Reg::Rax, Reg::Rsi, -8); }
+                    emit_reset_vstack(&mut code, func.total_locals, target_base_sp);
+                    emit_vpush_rax(&mut code);
+                } else {
+                    emit_reset_vstack(&mut code, func.total_locals, target_base_sp);
+                }
+                code.extend_from_slice(&[0xe9,0,0,0,0]);
+                if code.len() < 4 { return None; }
+                let p = code.len() - 4;
+                if !record_pc(pc_relocs, p, target_pc as usize) { return None; }
+            }
+            WasmOp::BrIf { target_pc, target_base_sp, arity, .. } => {
+                finish = true;
+                if tos {
+                    code.extend_from_slice(&[0x85,0xc0,0x0f,0x84,0,0,0,0]);
+                } else {
+                    code.extend_from_slice(&[0x48,0x83,0xee,8,0x8b,0x0e,0x85,0xc9,0x0f,0x84,0,0,0,0]);
+                }
+                if code.len() < 4 { return None; }
+                let p_skip = code.len() - 4;
+                if arity == 1 {
+                    emit_load64_disp32(&mut code, Reg::Rax, Reg::Rsi, -8);
+                    emit_reset_vstack(&mut code, func.total_locals, target_base_sp);
+                    emit_vpush_rax(&mut code);
+                } else {
+                    emit_reset_vstack(&mut code, func.total_locals, target_base_sp);
+                }
+                code.extend_from_slice(&[0xe9,0,0,0,0]);
+                if code.len() < 4 { return None; }
+                let p_br = code.len() - 4;
+                if !record_pc(pc_relocs, p_br, target_pc as usize) { return None; }
+                let skip_pos = code.len();
+                if !patch_rel32(&mut code, p_skip, skip_pos) {
+                    return None;
+                }
+            }
+            WasmOp::Return { arity } => {
+                finish = true;
+                if arity == 1 && tos {
+                    code.extend_from_slice(&[0xc3]);
+                } else if arity == 1 {
+                    code.extend_from_slice(&[0x48,0x8b,0x46,0xf8,0xc3]);
+                } else {
+                    code.extend_from_slice(&[0x31,0xc0,0xc3]);
+                }
+            }
+            WasmOp::Call { func_idx: c_u32 } => {
+                if tos { emit_vpush_rax(&mut code); }
+                finish = true;
+                let c_idx = c_u32 as usize;
+                if c_idx >= all_funcs.len() {
+                    return None;
+                }
+                let callee_params = all_funcs[c_idx].num_params;
+                let callee_results = all_funcs[c_idx].num_results;
+
+                // Call depth bound (`ctx.call_depth < 64`)
+                // cmp qword [depth], 64; jae trap; inc qword [depth]
+                code.extend_from_slice(&[0x48,0x83,0x7b,(CTX_OFF_CALL_DEPTH & 0xFF) as u8,64]);
+                emit_trap_jcc(&mut code, CondCode::AboveEq, pads.call_depth);
+                code.extend_from_slice(&[0x48,0xff,0x43,(CTX_OFF_CALL_DEPTH & 0xFF) as u8]);
+                // Pop callee args on virtual stack (`RSI -= 8 * callee_params`);
+                // those exact slots become callee's `locals[0..callee_params]` (`RBP = RSI`)!
+                if callee_params > 0 {
+                    emit_sub64_imm32(&mut code, Reg::Rsi, slot_disp32(callee_params));
+                }
+                // Save caller frame, call, restore and test for a propagated trap.
+                code.extend_from_slice(&[0x55,0x56,0x48,0x89,0xf5,0xe8,0,0,0,0,
+                    0x5e,0x5d,0x48,0x83,0x7b,(CTX_OFF_TRAP_CODE & 0xFF) as u8,0]);
+                if code.len() < 11 { return None; }
+                call_relocs.push(CallReloc { patch_pos: code.len() - 11, callee_idx: c_idx });
+                emit_trap_jcc(&mut code, CondCode::Ne, pads.propagate);
+
+                // Decrement call_depth & push return value if callee has 1 result
+                code.extend_from_slice(&[0x48,0xff,0x4b,(CTX_OFF_CALL_DEPTH & 0xFF) as u8]);
+
+                if callee_results == 1 {
+                    emit_vpush_rax(&mut code);
+                }
+            }
+            _ => { return None; }
+        } }
+        if pc >= ops.len() { return None; }
+        pc += 1;
+        if finish || fuel >= SPAN_LIMIT || pc == ops.len() {
+            if fuel != 0 {
+                if fuel_pos >= code.len() { return None; }
+                code[fuel_pos] = fuel;
+                fuel = 0;
+            }
+        }
+    }
+
+    if cached { emit_vpush_rax(&mut code); }
+    // Normal end-of-function return.
+    if func.num_results == 1 {
+        code.extend_from_slice(&[0x48,0x8b,0x46,0xf8,0xc3]);
+    } else {
+        code.extend_from_slice(&[0x31,0xc0,0xc3]);
+    }
+
+    // Patch intra-function PC relocations
+    let mut i: usize = 0;
+    while i < pc_relocs.len() {
+        if pc_relocs.len() - i < 2 { return None; }
+        let dest = pc_relocs[i + 1] as usize;
+        if dest == 0 || dest > labels.len() || dest > ops.len() { return None; }
+        let target = labels[dest - 1] as usize;
+        if target <= body_start || !patch_rel32(&mut code, pc_relocs[i] as usize, target) { return None; }
+        i += 2;
+    }
+
+    // Every trap jump and patch above relies on this bound, which no position in the code exceeds.
+    if code.len() > i32::MAX as usize { return None; }
+    Some(code)
+}
+
+pub fn compile_module_x86_64(module: &VerifiedModule) -> Option<CompiledJitImage> {
+    if module.globals.len() > 0x1000_0000 { return None; }
+    let total_ops = module.ops_arena.len();
+    let overhead = module.funcs.len().checked_mul(128)?.checked_add(128)?;
+    let capacity = total_ops.checked_mul(14)?.checked_add(overhead)?;
+    let mut code: Vec<u8> = Vec::with_capacity(capacity);
+    let mut internal_offsets: Vec<u32> = Vec::with_capacity(module.funcs.len());
+    let mut call_relocs: Vec<CallReloc> = Vec::new();
+    let mut pc_relocs = Vec::new();
+    let mut labels = Vec::new();
+    let pads = emit_trap_pads(&mut code);
+
+    let mut fi: usize = 0;
+    while fi < module.funcs.len() {
+        if code.len() >= 0x7FFF_0000 { return None; }
+        internal_offsets.push(code.len() as u32);
+        let func = &module.funcs[fi];
+        if func.ops_start > func.ops_end || func.ops_end > module.ops_arena.len() { return None; }
+        let ops = &module.ops_arena[func.ops_start..func.ops_end];
+        code = compile_internal_func(code, func, ops, &module.funcs, &mut call_relocs, &mut pc_relocs, &mut labels, &pads)?;
+        fi += 1;
+    }
+
+    // Emit System V entry trampolines.
+    let mut trampoline_offsets: Vec<u32> = Vec::with_capacity(module.funcs.len());
+    let mut ti: usize = 0;
+    while ti < internal_offsets.len() {
+        if code.len() >= 0x7FFF_0000 { return None; }
+        // The call ends 17 bytes into this trampoline. Both offsets fit i32.
+        let dest = internal_offsets[ti].cast_signed();
+        let rel = dest.wrapping_sub((code.len() + 17) as i32).to_le_bytes();
+        trampoline_offsets.push(code.len() as u32);
+        // Save frame, load scratch base, call the already compiled body, return trap status.
+        code.extend_from_slice(&[0x53,0x55,0x48,0x89,0xfb, 0x48,0x8b,0xab,(CTX_OFF_SCRATCH_BASE & 0xFF) as u8,0,0,0,
+            0xe8,rel[0],rel[1],rel[2],rel[3], 0x48,0x89,0x83,(CTX_OFF_RET_VAL & 0xFF) as u8,0,0,0,
+            0x48,0x8b,0x83,(CTX_OFF_TRAP_CODE & 0xFF) as u8,0,0,0, 0x5d,0x5b,0xc3]);
+        ti += 1;
+    }
+
+    // Patch all inter-function `call rel32` sites
+    let mut ci: usize = 0;
+    while ci < call_relocs.len() {
+        let cr = call_relocs[ci];
+        if cr.callee_idx >= internal_offsets.len() {
+            return None;
+        }
+        let target = internal_offsets[cr.callee_idx] as usize;
+        if !patch_rel32(&mut code, cr.patch_pos, target) {
+            return None;
+        }
+        ci += 1;
+    }
+
+    Some(CompiledJitImage {
+        code,
+        internal_func_offsets: internal_offsets,
+        trampoline_offsets,
+    })
+}

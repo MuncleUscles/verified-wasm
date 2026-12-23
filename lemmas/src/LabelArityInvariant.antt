@@ -1,0 +1,399 @@
+-- Label-arity invariant for the frozen small-step semantics.
+--
+-- Consumer: the Stage-2 `br` / `br_if` / block / loop sockets (and the
+-- Stage-3 branch lowering that must size the value stack after a jump)
+-- need to know exactly how many operand values a branch to a given
+-- control frame retains. The frozen semantics has no separate label
+-- table in `Frame`: the label arity lives inside `CtrlKind` itself --
+-- a block label keeps its result arity, a loop label keeps its
+-- parameter arity (not its result arity), and a function label keeps
+-- its result arity -- while fall-through exit from the same frame
+-- keeps the exit arity, which differs from the label arity exactly
+-- for loops. This module names both arities and proves the invariant
+-- the branch sockets rely on: a successful `unwind_branch` at depth
+-- `l` selects the frame at position `l`, retains exactly
+-- `min (label_arity target) (length stack)` values on top of that
+-- frame's saved stack (never padding a short stack), retains the
+-- target frame itself exactly for a loop, and charges one call depth
+-- exactly for a function frame. The same accounting is lifted to
+-- `exec_instr` branch outcomes and contrasted with the exit-arity
+-- accounting of the empty-code frame-exit step.
+--
+-- Distinction from the nearest carried predecessors: CtrlUnwindAlgebra
+-- proves selection-side facts (depth exhaustion, the function-frame
+-- barrier, charge classification, loop retention, residual-length
+-- bounds) but never states how many values the selected frame
+-- retains, and BranchCheckAlgebra is about the validator's label
+-- types, not the runtime stack. CallDepthInvariant counts function
+-- frames; it says nothing about retained operand counts. The
+-- target-decomposition and retained-height equations below are the
+-- missing arity half of the unwind contract.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, WasmVal, exec_instr, step,
+    unwind_branch, unwind_return
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use
+    List, Nat, [], addNat, inl, inr, refl, some, subNat, suc, zero, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
+use X86.Std.List
+use X86.Std.Nat
+
+-- Values retained by a branch to a frame of this kind: block and
+-- function labels keep the result arity; a loop label keeps the
+-- parameter arity, because branching to a loop re-enters its body.
+abbrev pub label_arity : CtrlKind → Nat
+label_arity (CtrlKind.block_k arity) = arity
+label_arity (CtrlKind.loop_k param_arity _ _) = param_arity
+label_arity (CtrlKind.func_k arity _) = arity
+
+-- Values retained by falling through the end of a frame of this
+-- kind: block and function exits keep the result arity; a loop exit
+-- keeps the result arity, which is in general different from the
+-- parameter arity its label keeps.
+abbrev pub exit_arity : CtrlKind → Nat
+exit_arity (CtrlKind.block_k arity) = arity
+exit_arity (CtrlKind.loop_k _ res_arity _) = res_arity
+exit_arity (CtrlKind.func_k arity _) = arity
+
+-- Length of a retained prefix over a saved stack: taking `a` values
+-- from a stack of length `n` retains `min a n` of them -- a short
+-- stack is retained whole, never padded -- plus the saved stack.
+take_append_length : (a : Nat) (xs ys : List WasmVal)
+    → List.length (List.take a xs ++ ys) ≡ Nat.min a (List.length xs) + List.length ys
+take_append_length zero xs ys =
+    grind
+take_append_length (suc a) [] ys =
+    grind
+take_append_length (suc a) (_ ∷ xs) ys =
+    grind (take_append_length a xs ys)
+
+-- Length of an appended frame list, for target-position accounting.
+ctrls_append_length :
+    (xs ys : List CtrlFrame) → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+ctrls_append_length [] ys =
+    grind
+ctrls_append_length (_ ∷ xs) ys =
+    grind (ctrls_append_length xs ys)
+
+-- Label and exit arity agree exactly off loops: a block or function
+-- frame retains the same count whether branched to or fallen
+-- through, while a loop retains its parameter count on a branch and
+-- its result count on exit. Branch lowering must not substitute one
+-- for the other.
+pub label_exit_arity_cases : (k : CtrlKind)
+    → ((label_arity k ≡ exit_arity k)
+        × (((arity : Nat) × k ≡ CtrlKind.block_k arity)
+            ⊎ ((arity : Nat) × (saved : List WasmVal) × k ≡ CtrlKind.func_k arity saved)))
+      ⊎ ((param_arity res_arity : Nat) × (body : InstrSeq) × k ≡ CtrlKind.loop_k param_arity
+              res_arity body
+          × (label_arity k ≡ param_arity)
+          × (exit_arity k ≡ res_arity))
+label_exit_arity_cases (CtrlKind.block_k arity) = inl (grind, inl (arity, refl))
+label_exit_arity_cases (CtrlKind.loop_k param_arity res_arity body) =
+    inr (param_arity, res_arity, body, refl, grind, grind)
+label_exit_arity_cases (CtrlKind.func_k arity saved) = inl (grind, inr (arity, saved, refl))
+
+-- Exact branch-target decomposition: a successful branch unwind at
+-- depth `l` selects the frame at position `l` of the control stack.
+-- The retained stack is exactly the label-arity prefix of the operand
+-- stack over the target's saved stack; the residual control stack
+-- drops the target except for a loop, which is retained and
+-- re-entered; the charge is one exactly for a function target, whose
+-- saved locals are restored. No other frame can be the target.
+pub unwind_branch_label_target_exact :
+    (l : Nat) (stack locals : List WasmVal) (ctrls : List CtrlFrame)
+    (out_locals out_stack : List WasmVal) (out_ctrls : List CtrlFrame) (code : InstrSeq)
+    (charge : Nat)
+    → unwind_branch l stack ctrls locals ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+    → (pre : List CtrlFrame) × (cf : CtrlFrame) × (rest : List CtrlFrame) × (ctrls ≡ pre
+          ++ cf ∷ rest)
+      × (List.length pre ≡ l)
+      × (out_stack ≡ List.take (label_arity cf.kind) stack ++ cf.saved_stack)
+      × (List.length out_stack
+          ≡ Nat.min (label_arity cf.kind) (List.length stack) + List.length cf.saved_stack)
+      × (((arity : Nat)
+            → cf.kind ≡ CtrlKind.block_k arity
+            → (out_ctrls ≡ rest) × (code ≡ cf.rest_code) × (charge ≡ zero) × (out_locals ≡ locals))
+          × ((param_arity res_arity : Nat) (body : InstrSeq)
+              → cf.kind ≡ CtrlKind.loop_k param_arity res_arity body
+              → (out_ctrls ≡ cf ∷ rest) × (code ≡ body) × (charge ≡ zero) × (out_locals ≡ locals))
+          × ((arity : Nat) (saved : List WasmVal)
+              → cf.kind ≡ CtrlKind.func_k arity saved
+              → (out_ctrls ≡ rest) × (code ≡ cf.rest_code) × (charge ≡ 1) × (out_locals ≡ saved)))
+unfolding unwind_branch
+unwind_branch_label_target_exact zero stack locals [] out_locals out_stack out_ctrls code charge h =
+    cc
+unwind_branch_label_target_exact zero stack locals (cf ∷ rest) out_locals out_stack out_ctrls code
+      charge h =
+    ([], cf, rest, grind, grind, grind h,
+      grind (h, take_append_length (label_arity cf.kind) stack cf.saved_stack),
+      (λ arity e. grind (e, h), λ param_arity res_arity body e. grind (e, h),
+      λ arity saved e. grind (e, h)))
+unwind_branch_label_target_exact (suc l) stack locals [] out_locals out_stack out_ctrls code charge
+      h =
+    cc
+unwind_branch_label_target_exact (suc l) stack locals (cf ∷ rest) out_locals out_stack out_ctrls
+      code charge h =
+    split cf.kind refl h (
+      unwind_branch_label_target_exact l stack locals rest out_locals out_stack out_ctrls code
+        charge)
+  where
+    split : (k : CtrlKind)
+        → cf.kind ≡ k
+        → unwind_branch (suc l) stack (cf ∷ rest) locals
+          ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+        → (unwind_branch l stack rest locals ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+            → (pre : List CtrlFrame) × (cf' : CtrlFrame) × (rest' : List CtrlFrame) × (rest ≡ pre
+                  ++ cf' ∷ rest')
+              × (List.length pre ≡ l)
+              × (out_stack ≡ List.take (label_arity cf'.kind) stack ++ cf'.saved_stack)
+              × (List.length out_stack
+                  ≡ Nat.min (label_arity cf'.kind) (List.length stack)
+                    + List.length cf'.saved_stack)
+              × (((arity : Nat)
+                    → cf'.kind ≡ CtrlKind.block_k arity
+                    → (out_ctrls ≡ rest')
+                      × (code ≡ cf'.rest_code)
+                      × (charge ≡ zero)
+                      × (out_locals ≡ locals))
+                  × ((param_arity res_arity : Nat) (body : InstrSeq)
+                      → cf'.kind ≡ CtrlKind.loop_k param_arity res_arity body
+                      → (out_ctrls ≡ cf' ∷ rest')
+                        × (code ≡ body)
+                        × (charge ≡ zero)
+                        × (out_locals ≡ locals))
+                  × ((arity : Nat) (saved : List WasmVal)
+                      → cf'.kind ≡ CtrlKind.func_k arity saved
+                      → (out_ctrls ≡ rest')
+                        × (code ≡ cf'.rest_code)
+                        × (charge ≡ 1)
+                        × (out_locals ≡ saved))))
+        → (pre : List CtrlFrame) × (cf' : CtrlFrame) × (rest' : List CtrlFrame) × (cf ∷ rest
+            ≡ pre ++ cf' ∷ rest')
+          × (List.length pre ≡ suc l)
+          × (out_stack ≡ List.take (label_arity cf'.kind) stack ++ cf'.saved_stack)
+          × (List.length out_stack
+              ≡ Nat.min (label_arity cf'.kind) (List.length stack) + List.length cf'.saved_stack)
+          × (((arity : Nat)
+                → cf'.kind ≡ CtrlKind.block_k arity
+                → (out_ctrls ≡ rest')
+                  × (code ≡ cf'.rest_code)
+                  × (charge ≡ zero)
+                  × (out_locals ≡ locals))
+              × ((param_arity res_arity : Nat) (body : InstrSeq)
+                  → cf'.kind ≡ CtrlKind.loop_k param_arity res_arity body
+                  → (out_ctrls ≡ cf' ∷ rest')
+                    × (code ≡ body)
+                    × (charge ≡ zero)
+                    × (out_locals ≡ locals))
+              × ((arity : Nat) (saved : List WasmVal)
+                  → cf'.kind ≡ CtrlKind.func_k arity saved
+                  → (out_ctrls ≡ rest')
+                    × (code ≡ cf'.rest_code)
+                    × (charge ≡ 1)
+                    × (out_locals ≡ saved)))
+    split (CtrlKind.func_k arity saved) e h ih =
+        absurd (cc (e, h))
+    split (CtrlKind.block_k arity) e h ih =
+        let (pre, cf', rest', hpre, hlen, hstack, hheight, hcases) = ih (grind (e, h)) in
+        (cf ∷ pre, cf', rest', grind hpre, grind hlen, hstack, hheight, hcases)
+    split (CtrlKind.loop_k param_arity res_arity body) e h ih =
+        let (pre, cf', rest', hpre, hlen, hstack, hheight, hcases) = ih (grind (e, h)) in
+        (cf ∷ pre, cf', rest', grind hpre, grind hlen, hstack, hheight, hcases)
+
+-- Exact return-target decomposition: a successful return unwind
+-- selects the nearest function frame; the retained stack is exactly
+-- its result-arity prefix over its saved stack, its saved locals are
+-- restored, and every frame above it is discarded. This is the
+-- return-side counterpart of the label-arity invariant.
+pub unwind_return_label_target_exact :
+    (stack : List WasmVal) (ctrls : List CtrlFrame) (out_locals out_stack : List WasmVal)
+    (out_ctrls : List CtrlFrame) (code : InstrSeq)
+    → unwind_return stack ctrls ≡ some (out_locals, out_stack, out_ctrls, code)
+    → (pre : List CtrlFrame) × (cf : CtrlFrame) × (rest : List CtrlFrame) × (arity : Nat)
+      × (saved : List WasmVal) × (ctrls ≡ pre ++ cf ∷ rest)
+      × (cf.kind ≡ CtrlKind.func_k arity saved)
+      × (out_stack ≡ List.take arity stack ++ cf.saved_stack)
+      × (List.length out_stack ≡ Nat.min arity (List.length stack) + List.length cf.saved_stack)
+      × (out_ctrls ≡ rest)
+      × (code ≡ cf.rest_code)
+      × (out_locals ≡ saved)
+unfolding unwind_return
+unwind_return_label_target_exact stack [] out_locals out_stack out_ctrls code h =
+    cc
+unwind_return_label_target_exact stack (cf ∷ rest) out_locals out_stack out_ctrls code h =
+    split cf.kind refl h
+      (unwind_return_label_target_exact stack rest out_locals out_stack out_ctrls code)
+  where
+    split : (k : CtrlKind)
+        → cf.kind ≡ k
+        → unwind_return stack (cf ∷ rest) ≡ some (out_locals, out_stack, out_ctrls, code)
+        → (unwind_return stack rest ≡ some (out_locals, out_stack, out_ctrls, code)
+            → (pre : List CtrlFrame) × (cf' : CtrlFrame) × (rest' : List CtrlFrame) × (arity : Nat)
+              × (saved : List WasmVal) × (rest ≡ pre ++ cf' ∷ rest')
+              × (cf'.kind ≡ CtrlKind.func_k arity saved)
+              × (out_stack ≡ List.take arity stack ++ cf'.saved_stack)
+              × (List.length out_stack
+                  ≡ Nat.min arity (List.length stack) + List.length cf'.saved_stack)
+              × (out_ctrls ≡ rest')
+              × (code ≡ cf'.rest_code)
+              × (out_locals ≡ saved))
+        → (pre : List CtrlFrame) × (cf' : CtrlFrame) × (rest' : List CtrlFrame) × (arity : Nat)
+          × (saved : List WasmVal) × (cf ∷ rest ≡ pre ++ cf' ∷ rest')
+          × (cf'.kind ≡ CtrlKind.func_k arity saved)
+          × (out_stack ≡ List.take arity stack ++ cf'.saved_stack)
+          × (List.length out_stack
+              ≡ Nat.min arity (List.length stack) + List.length cf'.saved_stack)
+          × (out_ctrls ≡ rest')
+          × (code ≡ cf'.rest_code)
+          × (out_locals ≡ saved)
+    split (CtrlKind.func_k arity saved) e h ih = ([], cf, rest, arity, saved, grind, e,
+        grind (e, h), grind (e, h, take_append_length arity stack cf.saved_stack), grind (e, h),
+        grind (e, h), grind (e, h))
+    split (CtrlKind.block_k arity) e h ih =
+        let (pre, cf', rest', a, saved, hpre, hkind, hstack, hlen, hctrls, hcode, hlocals) =
+          ih (grind (e, h)) in
+        (cf ∷ pre, cf', rest', a, saved, grind hpre, hkind, hstack, hlen, hctrls, hcode, hlocals)
+    split (CtrlKind.loop_k param_arity res_arity body) e h ih =
+        let (pre, cf', rest', a, saved, hpre, hkind, hstack, hlen, hctrls, hcode, hlocals) =
+          ih (grind (e, h)) in
+        (cf ∷ pre, cf', rest', a, saved, grind hpre, hkind, hstack, hlen, hctrls, hcode, hlocals)
+
+-- Retained-height dichotomy at depth zero: when the operand stack
+-- holds at least the label arity, the branch retains the full arity
+-- over the saved stack; when it holds strictly less, the whole stack
+-- is retained over the saved stack and nothing is fabricated. The
+-- two cases are exhaustive and exclusive, so a consumer can size the
+-- post-branch stack from the comparison alone.
+pub unwind_branch_zero_height_dichotomy :
+    (stack locals : List WasmVal) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (out_locals out_stack : List WasmVal) (out_ctrls : List CtrlFrame) (code : InstrSeq)
+    (charge : Nat)
+    → unwind_branch zero stack (cf ∷ rest) locals
+      ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+    → ((label_arity cf.kind ≤ List.length stack)
+        × (List.length out_stack ≡ label_arity cf.kind + List.length cf.saved_stack))
+      ⊎ ((List.length stack < label_arity cf.kind)
+          × (List.length out_stack ≡ List.length stack + List.length cf.saved_stack))
+unfolding unwind_branch
+unwind_branch_zero_height_dichotomy stack locals cf rest out_locals out_stack out_ctrls code charge h =
+    grind (take_append_length (label_arity cf.kind) stack cf.saved_stack,
+      unwind_branch_label_target_exact zero stack locals (cf ∷ rest) out_locals out_stack out_ctrls
+        code charge h)
+
+-- Branching to a loop retains the parameter arity, never the result
+-- arity: the retained stack, its exact height, the retained loop
+-- frame, and the re-entered body are all determined by the parameter
+-- count alone, whatever the result count is. This is the case where
+-- label arity and exit arity diverge, pinned separately because
+-- substituting the exit arity here is the natural lowering bug.
+pub unwind_branch_loop_param_height :
+    (stack locals : List WasmVal) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (param_arity res_arity : Nat) (body : InstrSeq) (out_locals out_stack : List WasmVal)
+    (out_ctrls : List CtrlFrame) (code : InstrSeq) (charge : Nat)
+    → cf.kind ≡ CtrlKind.loop_k param_arity res_arity body
+    → unwind_branch zero stack (cf ∷ rest) locals
+      ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+    → (out_stack ≡ List.take param_arity stack ++ cf.saved_stack)
+      × (List.length out_stack
+          ≡ Nat.min param_arity (List.length stack) + List.length cf.saved_stack)
+      × (out_ctrls ≡ cf ∷ rest)
+      × (code ≡ body)
+      × (charge ≡ zero)
+      × (out_locals ≡ locals)
+unfolding unwind_branch
+unwind_branch_loop_param_height stack locals cf rest param_arity res_arity body out_locals out_stack out_ctrls code charge hkind h =
+    grind (hkind, h, take_append_length param_arity stack cf.saved_stack)
+
+-- A `br` instruction that continues execution lands on the frame at
+-- the addressed label depth with exactly the label-arity retained
+-- height, and its call depth drops by exactly the unwind charge
+-- (one for a function target, zero otherwise). This is the form the
+-- `br` socket consumes.
+pub exec_br_label_height_exact :
+    (m : WasmModule) (l : Nat) (rest_code : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq)
+    → exec_instr m (Instr.br l) rest_code s fr ≡ InstrOutcome.Next s' fr' code'
+    → (pre : List CtrlFrame) × (cf : CtrlFrame) × (rest : List CtrlFrame) × (charge : Nat)
+      × (fr.ctrls ≡ pre ++ cf ∷ rest)
+      × (List.length pre ≡ l)
+      × (List.length fr'.stack
+          ≡ Nat.min (label_arity cf.kind) (List.length fr.stack) + List.length cf.saved_stack)
+      × ((fr'.ctrls ≡ rest) ⊎ (fr'.ctrls ≡ cf ∷ rest))
+      × (charge ≤ 1)
+      × (fr'.call_depth ≡ fr.call_depth - charge)
+      × (s' ≡ s)
+unfolding exec_instr
+exec_br_label_height_exact m l rest_code s s' fr fr' code' h =
+    let htarget = unwind_branch_label_target_exact l fr.stack fr.locals fr.ctrls in
+    let htake = take_append_length in
+    grind (h, htarget, htake)
+
+-- A `br_if` that continues execution either falls through with the
+-- condition popped and every control frame untouched, or branches to
+-- the addressed label with exactly the label-arity retained height
+-- computed from the stack below the condition. No third outcome
+-- exists, so the `br_if` socket's case split is complete.
+pub exec_br_if_label_height_exact :
+    (m : WasmModule) (l : Nat) (rest_code : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq)
+    → exec_instr m (Instr.br_if l) rest_code s fr ≡ InstrOutcome.Next s' fr' code'
+    → ((cond : WasmVal) × (tl : List WasmVal) × (fr.stack ≡ cond ∷ tl)
+        × (fr'.stack ≡ tl)
+        × (fr'.ctrls ≡ fr.ctrls)
+        × (fr'.call_depth ≡ fr.call_depth)
+        × (code' ≡ rest_code)
+        × (s' ≡ s))
+      ⊎ ((cond : WasmVal) × (tl : List WasmVal) × (pre : List CtrlFrame) × (cf : CtrlFrame)
+          × (rest : List CtrlFrame) × (charge : Nat) × (fr.stack ≡ cond ∷ tl)
+          × (fr.ctrls ≡ pre ++ cf ∷ rest)
+          × (List.length pre ≡ l)
+          × (List.length fr'.stack
+              ≡ Nat.min (label_arity cf.kind) (List.length tl) + List.length cf.saved_stack)
+          × ((fr'.ctrls ≡ rest) ⊎ (fr'.ctrls ≡ cf ∷ rest))
+          × (charge ≤ 1)
+          × (fr'.call_depth ≡ fr.call_depth - charge)
+          × (s' ≡ s))
+unfolding exec_instr
+exec_br_if_label_height_exact m l rest_code s s' fr fr' code' h =
+    let htarget = unwind_branch_label_target_exact l in
+    let htake = take_append_length in
+    grind (h, htarget, htake)
+
+-- Empty-code frame exit retains the exit arity, in contrast to a
+-- branch to the same frame: a running step from `snil` pops the head
+-- control frame and lands with exactly
+-- `min (exit_arity cf.kind) (length stack)` values over its saved
+-- stack at its continuation. For a loop head this is the result
+-- arity, where a branch would have kept the parameter arity.
+pub step_snil_exit_height_exact :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → step m fuel s fr InstrSeq.snil ≡ StepResult.Running rem s' fr' code'
+    → (cf : CtrlFrame) × (rest : List CtrlFrame) × (fr.ctrls ≡ cf ∷ rest)
+      × (List.length fr'.stack
+          ≡ Nat.min (exit_arity cf.kind) (List.length fr.stack) + List.length cf.saved_stack)
+      × (fr'.ctrls ≡ rest)
+      × (code' ≡ cf.rest_code)
+      × (rem ≡ fuel)
+      × (s' ≡ s)
+unfolding step
+step_snil_exit_height_exact m fuel rem s s' fr fr' code' h =
+    let htake = take_append_length in
+    grind (h, htake)
+
+-- Branching deeper than the control stack, or past a function
+-- frame, retains nothing because it cannot succeed: success at depth
+-- `l` forces at least `l + 1` control frames, so the addressed label
+-- always exists in a continuing execution. Consumers can therefore
+-- read the target decomposition above as total on `Next` outcomes.
+pub unwind_branch_success_depth_bound :
+    (l : Nat) (stack locals : List WasmVal) (ctrls : List CtrlFrame)
+    (out_locals out_stack : List WasmVal) (out_ctrls : List CtrlFrame) (code : InstrSeq)
+    (charge : Nat)
+    → unwind_branch l stack ctrls locals ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+    → suc l ≤ List.length ctrls
+unwind_branch_success_depth_bound l stack locals ctrls out_locals out_stack out_ctrls code charge h =
+    grind
+      (unwind_branch_label_target_exact l stack locals ctrls out_locals out_stack out_ctrls code
+          charge h,
+        ctrls_append_length)

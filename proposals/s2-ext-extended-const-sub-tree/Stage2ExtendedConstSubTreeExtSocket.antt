@@ -1,0 +1,308 @@
+-- Extended-const subtraction trees: nested i32.sub chains
+-- and mixed sub/add trees in a constant expression, evaluated
+-- inside-out with wraparound modulo 2^32 at every node
+-- through the frozen eval_i32_binop. The carried tree socket
+-- states single add/sub/mul nodes and a generic nested node;
+-- this socket states the subtraction shapes themselves: a
+-- left-associated sub chain (a - b) - c, a mixed tree
+-- (a - (b + c)) - d whose inner add wraps before the outer
+-- subtractions, and a sub tree whose left leaf is an
+-- immutable i32 global.get. It also states the typing face
+-- of such a tree as an instruction sequence: the frozen
+-- check_seq judgment from an empty stack must finish with
+-- exactly one i32 on the stack. Subtraction never traps, so
+-- every well-formed tree has a value; a mutable, mistyped or
+-- out-of-range global leaf has none.
+from X86.Init use
+    Bool, List, Nat, Option, [], false, none, refl, some,
+    true,
+    if◌then◌else◌, ◌#◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from VerifiedWasmSpec.Semantics use
+    Result, WasmVal, eval_i32_binop
+from VerifiedWasmSpec.Syntax use
+    GlobalType, I32BinOp, Instr, InstrSeq, U32, ValType
+from VerifiedWasmSpec.Validation use
+    ValCtx, check_instr, check_seq, empty_stack, finish_frame,
+    pop_list, pop_one, push_list, step_sig
+
+pub ecst_sub_chain_of :
+    U32 → U32 → U32 → Option U32
+ecst_sub_chain_of a b c =
+    elim (eval_i32_binop I32BinOp.sub a b) [
+      | Result.ok x ↦
+          elim (eval_i32_binop I32BinOp.sub x c) [
+            | Result.ok y ↦ some y
+            | Result.trap _ ↦ none
+          ]
+      | Result.trap _ ↦ none
+    ]
+
+pub ecst_mixed_tree_of :
+    U32 → U32 → U32 → U32 → Option U32
+ecst_mixed_tree_of a b c d =
+    elim (eval_i32_binop I32BinOp.add b c) [
+      | Result.ok s ↦
+          elim (eval_i32_binop I32BinOp.sub a s) [
+            | Result.ok t ↦
+                elim (eval_i32_binop I32BinOp.sub t d) [
+                  | Result.ok y ↦ some y
+                  | Result.trap _ ↦ none
+                ]
+            | Result.trap _ ↦ none
+          ]
+      | Result.trap _ ↦ none
+    ]
+
+pub ecst_global_sub_of :
+    List GlobalType → List WasmVal → Nat → U32 → Option U32
+ecst_global_sub_of tys vals idx c =
+    elim (List.get? tys idx) [
+      | none ↦ none
+      | some gt ↦
+          if gt.mutable then none
+          else elim gt.val_type [
+            | ValType.i32 ↦ elim (List.get? vals idx) [
+                | none ↦ none
+                | some v ↦ elim v [
+                    | WasmVal.v32 x ↦
+                        elim (eval_i32_binop I32BinOp.sub x c) [
+                          | Result.ok y ↦ some y
+                          | Result.trap _ ↦ none
+                        ]
+                    | _ ↦ none
+                  ]
+              ]
+            | _ ↦ none
+          ]
+    ]
+
+pub ecst_seq_ok_of :
+    ValCtx → InstrSeq → Bool
+ecst_seq_ok_of ctx code =
+    elim (check_seq ctx code empty_stack) [
+      | none ↦ false
+      | some out ↦ finish_frame [ ValType.i32 ] out
+    ]
+
+pub record Stage2ExtendedConstSubTreeExtSocket
+    : Type 0 where
+  pub eval_sub_chain :
+    U32 → U32 → U32 → Option U32
+  pub eval_mixed_tree :
+    U32 → U32 → U32 → U32 → Option U32
+  pub eval_global_sub :
+    List GlobalType → List WasmVal → Nat → U32 → Option U32
+  pub sub_tree_seq_ok :
+    ValCtx → InstrSeq → Bool
+  pub exact_sub_chain :
+    (a b c : U32)
+    → eval_sub_chain a b c ≡
+        (elim (eval_i32_binop I32BinOp.sub a b) [
+          | Result.ok x ↦
+              elim (eval_i32_binop I32BinOp.sub x c) [
+                | Result.ok y ↦ some y
+                | Result.trap _ ↦ none
+              ]
+          | Result.trap _ ↦ none
+        ])
+  pub exact_mixed_tree :
+    (a b c d : U32)
+    → eval_mixed_tree a b c d ≡
+        (elim (eval_i32_binop I32BinOp.add b c) [
+          | Result.ok s ↦
+              elim (eval_i32_binop I32BinOp.sub a s) [
+                | Result.ok t ↦
+                    elim (eval_i32_binop I32BinOp.sub t d) [
+                      | Result.ok y ↦ some y
+                      | Result.trap _ ↦ none
+                    ]
+                | Result.trap _ ↦ none
+              ]
+          | Result.trap _ ↦ none
+        ])
+  pub exact_global_sub :
+    (tys : List GlobalType) → (vals : List WasmVal)
+    → (idx : Nat) → (c : U32)
+    → eval_global_sub tys vals idx c ≡
+        (elim (List.get? tys idx) [
+          | none ↦ none
+          | some gt ↦
+              if gt.mutable then none
+              else elim gt.val_type [
+                | ValType.i32 ↦ elim (List.get? vals idx) [
+                    | none ↦ none
+                    | some v ↦ elim v [
+                        | WasmVal.v32 x ↦
+                            elim (eval_i32_binop I32BinOp.sub
+                                    x c) [
+                              | Result.ok y ↦ some y
+                              | Result.trap _ ↦ none
+                            ]
+                        | _ ↦ none
+                      ]
+                  ]
+                | _ ↦ none
+              ]
+        ])
+  pub exact_seq_ok :
+    (ctx : ValCtx) → (code : InstrSeq)
+    → sub_tree_seq_ok ctx code ≡
+        (elim (check_seq ctx code empty_stack) [
+          | none ↦ false
+          | some out ↦ finish_frame [ ValType.i32 ] out
+        ])
+
+pub socket_witness : Stage2ExtendedConstSubTreeExtSocket
+unfolding ecst_sub_chain_of ecst_mixed_tree_of
+  ecst_global_sub_of ecst_seq_ok_of
+socket_witness = record {
+  eval_sub_chain = ecst_sub_chain_of;
+  eval_mixed_tree = ecst_mixed_tree_of;
+  eval_global_sub = ecst_global_sub_of;
+  sub_tree_seq_ok = ecst_seq_ok_of;
+  exact_sub_chain = λ a b c. refl;
+  exact_mixed_tree = λ a b c d. refl;
+  exact_global_sub = λ tys vals idx c. refl;
+  exact_seq_ok = λ ctx code. refl
+}
+
+pub ecst_sub_chain_plain :
+    ecst_sub_chain_of (50 # 32) (8 # 32) (2 # 32)
+      ≡ some (40 # 32)
+unfolding ecst_sub_chain_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.sub
+  X86.Std.BitVec.toNat
+ecst_sub_chain_plain = refl
+
+-- Left association: (10 - 3) - 2 = 5, not 10 - (3 - 2) = 9.
+pub ecst_sub_chain_left_assoc :
+    ecst_sub_chain_of (10 # 32) (3 # 32) (2 # 32)
+      ≡ some (5 # 32)
+unfolding ecst_sub_chain_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.sub
+  X86.Std.BitVec.toNat
+ecst_sub_chain_left_assoc = refl
+
+pub ecst_sub_chain_wraps :
+    ecst_sub_chain_of (0 # 32) (1 # 32) (1 # 32)
+      ≡ some (4294967294 # 32)
+unfolding ecst_sub_chain_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.sub
+  X86.Std.BitVec.toNat
+ecst_sub_chain_wraps = refl
+
+pub ecst_sub_chain_equal_zero :
+    ecst_sub_chain_of (7 # 32) (7 # 32) (0 # 32)
+      ≡ some (0 # 32)
+unfolding ecst_sub_chain_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.sub
+  X86.Std.BitVec.toNat
+ecst_sub_chain_equal_zero = refl
+
+pub ecst_mixed_tree_plain :
+    ecst_mixed_tree_of (100 # 32) (10 # 32) (5 # 32) (3 # 32)
+      ≡ some (82 # 32)
+unfolding ecst_mixed_tree_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.add
+  X86.Std.BitVec.sub X86.Std.BitVec.toNat
+ecst_mixed_tree_plain = refl
+
+-- The inner add wraps to zero before the subtractions:
+-- (0 - (2^32 - 1 + 1)) - 0 = 0.
+pub ecst_mixed_tree_inner_add_wraps :
+    ecst_mixed_tree_of (0 # 32) (4294967295 # 32) (1 # 32)
+        (0 # 32)
+      ≡ some (0 # 32)
+unfolding ecst_mixed_tree_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.add
+  X86.Std.BitVec.sub X86.Std.BitVec.toNat
+ecst_mixed_tree_inner_add_wraps = refl
+
+pub ecst_mixed_tree_wraps_below_zero :
+    ecst_mixed_tree_of (5 # 32) (10 # 32) (10 # 32) (1 # 32)
+      ≡ some (4294967280 # 32)
+unfolding ecst_mixed_tree_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.add
+  X86.Std.BitVec.sub X86.Std.BitVec.toNat
+ecst_mixed_tree_wraps_below_zero = refl
+
+pub ecst_global_sub_plain :
+    ecst_global_sub_of
+        [ record { val_type = ValType.i32; mutable = false } ]
+        [ WasmVal.v32 (40 # 32) ] 0 (2 # 32)
+      ≡ some (38 # 32)
+unfolding ecst_global_sub_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.sub
+  X86.Std.BitVec.toNat
+ecst_global_sub_plain = refl
+
+pub ecst_global_sub_wraps :
+    ecst_global_sub_of
+        [ record { val_type = ValType.i32; mutable = false } ]
+        [ WasmVal.v32 (0 # 32) ] 0 (1 # 32)
+      ≡ some (4294967295 # 32)
+unfolding ecst_global_sub_of eval_i32_binop
+  X86.Std.BitVec.ofNat X86.Std.BitVec.sub
+  X86.Std.BitVec.toNat
+ecst_global_sub_wraps = refl
+
+pub ecst_global_sub_mutable_rejected :
+    ecst_global_sub_of
+        [ record { val_type = ValType.i32; mutable = true } ]
+        [ WasmVal.v32 (40 # 32) ] 0 (2 # 32)
+      ≡ none
+unfolding ecst_global_sub_of
+ecst_global_sub_mutable_rejected = refl
+
+pub ecst_global_sub_wrong_declared_type :
+    ecst_global_sub_of
+        [ record { val_type = ValType.i64; mutable = false } ]
+        [ WasmVal.v32 (40 # 32) ] 0 (2 # 32)
+      ≡ none
+unfolding ecst_global_sub_of
+ecst_global_sub_wrong_declared_type = refl
+
+pub ecst_global_sub_out_of_range :
+    ecst_global_sub_of
+        [ record { val_type = ValType.i32; mutable = false } ]
+        [ WasmVal.v32 (40 # 32) ] 1 (2 # 32)
+      ≡ none
+unfolding ecst_global_sub_of
+ecst_global_sub_out_of_range = refl
+
+pub ecst_empty_ctx :
+    ValCtx
+ecst_empty_ctx = record {
+  types = []; funcs = []; tables = []; mems = [];
+  globals = []; locals = []; labels = []; return_ty = none
+}
+
+-- The sub-chain sequence (50 - 8) - 2 finishes with one i32.
+pub ecst_seq_sub_chain_ok :
+    ecst_seq_ok_of ecst_empty_ctx
+        (InstrSeq.scons (Instr.i32_const (50 # 32))
+          (InstrSeq.scons (Instr.i32_const (8 # 32))
+            (InstrSeq.scons (Instr.i32_binop I32BinOp.sub)
+              (InstrSeq.scons (Instr.i32_const (2 # 32))
+                (InstrSeq.scons (Instr.i32_binop I32BinOp.sub)
+                  InstrSeq.snil)))))
+      ≡ true
+unfolding ecst_seq_ok_of ecst_empty_ctx check_seq check_instr
+  step_sig pop_list pop_one push_list finish_frame
+ecst_seq_sub_chain_ok = refl
+
+pub ecst_seq_empty_rejected :
+    ecst_seq_ok_of ecst_empty_ctx InstrSeq.snil ≡ false
+unfolding ecst_seq_ok_of ecst_empty_ctx check_seq
+  finish_frame pop_list pop_one
+ecst_seq_empty_rejected = refl
+
+pub ecst_seq_i64_result_rejected :
+    ecst_seq_ok_of ecst_empty_ctx
+        (InstrSeq.scons (Instr.i64_const (1 # 64))
+          InstrSeq.snil)
+      ≡ false
+unfolding ecst_seq_ok_of ecst_empty_ctx check_seq check_instr
+  push_list finish_frame pop_list pop_one
+ecst_seq_i64_result_rejected = refl

@@ -1,0 +1,395 @@
+//! Compact encodings for the baseline JIT. Memory bases exclude RSP.
+use crate::types::{IntBinKind, MemLoadKind, VerifiedFunc, WasmOp};
+use crate::x86_enc_fast::*;
+
+pub fn address(code: &mut Vec<u8>, field: u8, base: Reg, d: i32) {
+    let rm = base.code() & 7;
+    if d == 0 && base != Reg::Rbp {
+        put8(code, modrm_checked(0, field & 7, rm));
+    } else if d >= -128 && d <= 127 {
+        put8(code, modrm_checked(1, field & 7, rm));
+        put8(code, (d.cast_unsigned() & 0xFF) as u8);
+    } else {
+        put8(code, modrm_checked(2, field & 7, rm));
+        emit(code, &d.to_le_bytes());
+    }
+}
+
+pub fn emit_load64_disp8(code: &mut Vec<u8>, dst: Reg, base: Reg, d: i32) {
+    emit(code, &[REX_W, 0x8b]);
+    address(code, dst.code(), base, d);
+}
+
+pub fn emit_load32_disp8(code: &mut Vec<u8>, dst: Reg, base: Reg, d: i32) {
+    put8(code, 0x8b);
+    address(code, dst.code(), base, d);
+}
+
+pub fn emit_store64_disp8(code: &mut Vec<u8>, base: Reg, d: i32, src: Reg) {
+    emit(code, &[REX_W, 0x89]);
+    address(code, src.code(), base, d);
+}
+
+pub fn emit_cmp64_disp8(code: &mut Vec<u8>, dst: Reg, base: Reg, d: i32) {
+    emit(code, &[REX_W, 0x3b]);
+    address(code, dst.code(), base, d);
+}
+
+pub fn lea(code: &mut Vec<u8>, dst: Reg, base: Reg, d: i32) {
+    emit(code, &[REX_W, 0x8d]);
+    address(code, dst.code(), base, d);
+}
+
+pub fn mov32(code: &mut Vec<u8>, dst: Reg, v: u32) {
+    if v == 0 { emit_alu32_rr(code, 0x31, dst, dst); }
+    else { emit_mov_imm32(code, dst, v); }
+}
+
+pub fn mov64(code: &mut Vec<u8>, dst: Reg, v: u64) {
+    if v <= 0xffff_ffff { mov32(code, dst, v as u32); }
+    else { emit_mov_imm64(code, dst, v); }
+}
+
+fn short(v: u32) -> bool {
+    v <= 127 || v >= 0xffff_ff80
+}
+
+fn literal(code: &mut Vec<u8>, v: u32) {
+    if short(v) { put8(code, (v & 0xFF) as u8); }
+    else { emit(code, &v.to_le_bytes()); }
+}
+
+pub fn group64(code: &mut Vec<u8>, field: u8, dst: Reg, d: i32) {
+    put8(code, REX_W);
+    put8(code, if short(d.cast_unsigned()) { 0x83 } else { 0x81 });
+    put8(code, modrm_checked(3, field & 7, dst.code() & 7));
+    literal(code, d.cast_unsigned());
+}
+
+// Group 1 and 2 use register ModRM bytes. IMUL has its own opcode.
+pub fn immediate_form(op: WasmOp, v: u64) -> u8 {
+    let form: u8 = match op {
+        WasmOp::I32Rel(_) | WasmOp::I64Rel(_) => 0xf8,
+        WasmOp::I32Bin(k) | WasmOp::I64Bin(k) => match k {
+            IntBinKind::Add => 0xc0,
+            IntBinKind::Or => 0xc8,
+            IntBinKind::And => 0xe0,
+            IntBinKind::Sub => 0xe8,
+            IntBinKind::Xor => 0xf0,
+            IntBinKind::Mul => 0x69,
+            IntBinKind::Rotl => return 0x40,
+            IntBinKind::Rotr => return 0x48,
+            IntBinKind::Shl => return 0x60,
+            IntBinKind::ShrU => return 0x68,
+            IntBinKind::ShrS => return 0x78,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    match op {
+        WasmOp::I64Bin(_) | WasmOp::I64Rel(_) => {
+            if v > 0x7fff_ffff && v < 0xffff_ffff_8000_0000 { return 0; }
+        }
+        _ => {}
+    }
+    form
+}
+
+// Destination is EAX/RAX or a frame slot. Counts are masked by x86.
+pub fn immediate_alu(code: &mut Vec<u8>, form: u8, v: u32, wide: bool, local: bool, d: i32) {
+    if wide { put8(code, REX_W); }
+    if form == 0x69 {
+        put8(code, if short(v) { 0x6b } else { 0x69 });
+        put8(code, 0xc0);
+        literal(code, v);
+        return;
+    }
+    let shift = form < 0x80;
+    if shift { put8(code, 0xc1); }
+    else if short(v) { put8(code, 0x83); }
+    else if !local {
+        put8(code, (form & 0x38) | 5);
+        emit(code, &v.to_le_bytes());
+        return;
+    } else { put8(code, 0x81); }
+    if local { address(code, form >> 3, Reg::Rbp, d); }
+    else { put8(code, form | 0x80); }
+    if shift { put8(code, (v & 0xFF) as u8); } else { literal(code, v); }
+}
+
+// A frame slot can supply a non-destructive RHS without disturbing RCX.
+pub fn local_rhs(code: &mut Vec<u8>, op: WasmOp, disp: i32) -> bool {
+    let opcode: u8 = match op {
+        WasmOp::I32Rel(_) | WasmOp::I64Rel(_) => 0x3b,
+        WasmOp::I32Bin(k) | WasmOp::I64Bin(k) => match k {
+            IntBinKind::Add => 0x03,
+            IntBinKind::Sub => 0x2b,
+            IntBinKind::And => 0x23,
+            IntBinKind::Or => 0x0b,
+            IntBinKind::Xor => 0x33,
+            IntBinKind::Mul => 0xaf,
+            _ => { return false; },
+        },
+        _ => { return false; },
+    };
+    match op {
+        WasmOp::I64Rel(_) | WasmOp::I64Bin(_) => put8(code, REX_W),
+        _ => {}
+    }
+    if opcode == 0xaf { put8(code, 0x0f); }
+    put8(code, opcode);
+    address(code, 0, Reg::Rbp, disp);
+    true
+}
+
+pub fn inverse_jump(code: &mut Vec<u8>, cc: CondCode) -> usize {
+    emit(code, &[0x0f, 0x80 | (cc.nib() ^ 1)]);
+    let skip = code.len();
+    emit(code, &[0, 0, 0, 0]);
+    skip
+}
+
+// RSI points just past the materialized stack. The cache is RAX, RCX,
+// RDX, R8 from top down. Only a fifth push evicts the oldest slot.
+pub fn make_room(code: &mut Vec<u8>, depth: u8) -> u8 {
+    if depth == 4 {
+        emit(code, &[0x4c, 0x89, 0x06]); // [rsi] = r8
+        lea(code, Reg::Rsi, Reg::Rsi, 8);
+    }
+    if depth >= 3 { emit(code, &[0x49, 0x89, 0xd0]); } // r8 = rdx
+    if depth >= 2 { emit_mov64_rr(code, Reg::Rdx, Reg::Rcx); }
+    if depth < 4 { depth + 1 } else { 4 }
+}
+
+// Write bottom first. A call adjusts RSI itself after writing its arguments.
+// MOV and LEA preserve the condition flags of a fused comparison.
+pub fn spill_lower(code: &mut Vec<u8>, depth: u8, advance: bool) {
+    if depth == 4 { emit(code, &[0x4c, 0x89, 0x06]); }
+    if depth >= 3 { emit_store64_disp8(code, Reg::Rsi, if depth == 4 { 8 } else { 0 }, Reg::Rdx); }
+    if depth >= 2 {
+        let d = if depth == 4 { 16 } else if depth == 3 { 8 } else { 0 };
+        emit_store64_disp8(code, Reg::Rsi, d, Reg::Rcx);
+        if advance { lea(code, Reg::Rsi, Reg::Rsi, d + 8); }
+    }
+}
+
+pub fn divides(op: WasmOp) -> bool {
+    match op {
+        WasmOp::I32Bin(k) | WasmOp::I64Bin(k) => match k {
+            IntBinKind::DivU | IntBinKind::RemU | IntBinKind::DivS | IntBinKind::RemS => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Consume two operands. The result, if any, already occupies RAX.
+// Only division needs the copy of the old RDX parked in R9.
+pub fn finish_binary(code: &mut Vec<u8>, depth: u8, op: WasmOp) -> u8 {
+    if let WasmOp::MemStore { .. } = op {
+        if depth >= 3 { emit_mov64_rr(code, Reg::Rax, Reg::Rdx); }
+        if depth == 4 { emit(code, &[0x4c, 0x89, 0xc1]); }
+        return if depth >= 3 { depth - 2 } else { 0 };
+    }
+    if depth < 3 { return 1; }
+    if divides(op) { emit(code, &[0x4c, 0x89, 0xc9]); } // rcx = r9
+    else { emit_mov64_rr(code, Reg::Rcx, Reg::Rdx); }
+    if depth == 4 { emit(code, &[0x4c, 0x89, 0xc2]); } // rdx = r8
+    depth - 1
+}
+
+pub fn pop_cached(code: &mut Vec<u8>, depth: u8) -> u8 {
+    if depth < 2 { return 0; }
+    emit_mov64_rr(code, Reg::Rax, Reg::Rcx);
+    if depth >= 3 { emit_mov64_rr(code, Reg::Rcx, Reg::Rdx); }
+    if depth == 4 { emit(code, &[0x4c, 0x89, 0xc2]); }
+    depth - 1
+}
+
+// Internal calls share R14 (fixed allocation) and R15 (current byte length).
+pub fn enter_memory(code: &mut Vec<u8>) {
+    emit(code, &[0x41, 0x56, 0x41, 0x57]);
+    emit(code, &[0x49, 0x89, 0xc6, 0x49, 0x89, 0xcf]); // r14 = rax, r15 = rcx
+}
+
+pub fn leave_memory(code: &mut Vec<u8>) {
+    emit(code, &[0x41, 0x5f, 0x41, 0x5e]);
+}
+
+// SIB [r14 + rax]. Signed loads extend directly to the Wasm result width.
+pub fn guest_load(code: &mut Vec<u8>, kind: MemLoadKind) {
+    match kind {
+        MemLoadKind::I32Load8U | MemLoadKind::I64Load8U => emit(code, &[0x41, 0x0f, 0xb6]),
+        MemLoadKind::I32Load16U | MemLoadKind::I64Load16U => emit(code, &[0x41, 0x0f, 0xb7]),
+        MemLoadKind::I32Load8S => emit(code, &[0x41, 0x0f, 0xbe]),
+        MemLoadKind::I64Load8S => emit(code, &[0x49, 0x0f, 0xbe]),
+        MemLoadKind::I32Load16S => emit(code, &[0x41, 0x0f, 0xbf]),
+        MemLoadKind::I64Load16S => emit(code, &[0x49, 0x0f, 0xbf]),
+        MemLoadKind::I32Load | MemLoadKind::I64Load32U => emit(code, &[0x41, 0x8b]),
+        MemLoadKind::I64Load32S => emit(code, &[0x49, 0x63]),
+        MemLoadKind::I64Load => emit(code, &[0x49, 0x8b]),
+    }
+    emit(code, &[0x04, 0x06]);
+}
+
+pub fn guest_store(code: &mut Vec<u8>, width: i32) {
+    match width {
+        1 => emit(code, &[0x41, 0x88]),
+        2 => emit(code, &[0x66, 0x41, 0x89]),
+        4 => emit(code, &[0x41, 0x89]),
+        _ => emit(code, &[0x49, 0x89]),
+    }
+    emit(code, &[0x0c, 0x06]);
+}
+
+// RBX = context, R10 = remaining fuel, R11 = 65 minus depth, R12 = scratch end.
+// R13 points to the trampoline return address even during nested calls.
+pub fn enter_calls(code: &mut Vec<u8>, fuel: u8, depth: u8, cap: u8) {
+    emit(code, &[0x41, 0x54, 0x41, 0x55]);
+    emit(code, &[0x4c, 0x8b, 0x53, fuel, 0x41, 0xbb, 65, 0, 0, 0, 0x4c, 0x2b, 0x5b, depth]);
+    emit(code, &[0x4c, 0x8b, 0x63, cap, 0x49, 0x01, 0xec]);
+    emit(code, &[0x4c, 0x8d, 0x6c, 0x24, 0xf8]);
+}
+
+pub fn leave_calls(code: &mut Vec<u8>, fuel: u8) {
+    emit(code, &[0x4c, 0x89, 0x53, fuel]);
+    emit(code, &[0x41, 0x5d, 0x41, 0x5c]);
+}
+
+// The top argument stays in RAX. Only materialize operands below the
+// arguments, and load any missing arguments relative to the new frame.
+pub fn call_args(code: &mut Vec<u8>, n: u32, depth: u8) {
+    if n > 4 || n == 0 {
+        spill_lower(code, depth, false);
+        if depth != 0 {
+            let d = match depth { 4 => 24, 3 => 16, 2 => 8, _ => 0 };
+            emit_store64_disp8(code, Reg::Rsi, d, Reg::Rax);
+        }
+        return;
+    }
+    if depth == 4 && n < 4 { emit(code, &[0x4c, 0x89, 0x06]); }
+    if depth >= 3 && n < 3 { emit_store64_disp8(code, Reg::Rsi, if depth == 4 { 8 } else { 0 }, Reg::Rdx); }
+    if depth >= 2 && n == 1 {
+        let d = if depth == 4 { 16 } else if depth == 3 { 8 } else { 0 };
+        emit_store64_disp8(code, Reg::Rsi, d, Reg::Rcx);
+    }
+}
+
+pub fn fill_args(code: &mut Vec<u8>, n: u32, depth: u8) {
+    if n == 0 || n > 4 { return; }
+    if depth == 0 { emit_load64_disp8(code, Reg::Rax, Reg::Rbp, if n == 4 { 24 } else if n == 3 { 16 } else if n == 2 { 8 } else { 0 }); }
+    if depth < 2 && n >= 2 { emit_load64_disp8(code, Reg::Rcx, Reg::Rbp, if n == 4 { 16 } else if n == 3 { 8 } else { 0 }); }
+    if depth < 3 && n >= 3 { emit_load64_disp8(code, Reg::Rdx, Reg::Rbp, if n == 4 { 8 } else { 0 }); }
+    if depth < 4 && n == 4 { emit(code, &[0x4c, 0x8b, 0x45, 0]); }
+}
+
+// For an ordered, single-use parameter prefix the incoming cache already
+// represents the local.get sequence. Otherwise pin immutable leaf parameters
+// in R9 and RDI when the body leaves those temporaries free.
+pub fn param_plan(func: &VerifiedFunc) -> u8 {
+    let n = func.num_params;
+    if n == 0 || n > 4 { return 0; }
+    let mut ordered = func.num_extra_locals == 0 && func.ops.len() >= n as usize;
+    let mut pins: u8 = 3;
+    let mut loops = false;
+    let mut i: usize = 0;
+    while i < func.ops.len() {
+        let op = func.ops[i];
+        if i < n as usize {
+            match op {
+                WasmOp::LocalGet(x) => { if x as usize != i { ordered = false; } }
+                _ => ordered = false,
+            }
+        } else if let WasmOp::LocalGet(x) = op {
+            if x < n { ordered = false; }
+        }
+        match op {
+            WasmOp::LocalSet(x) | WasmOp::LocalTee(x) => {
+                if x < n { ordered = false; }
+                if x == 0 { pins = pins & 2; }
+                if x == 1 { pins = pins & 1; }
+            }
+            WasmOp::Call { .. } => pins = 0,
+            WasmOp::Loop { .. } => loops = true,
+            WasmOp::MemLoad { .. } | WasmOp::MemStore { .. } | WasmOp::MemoryGrow
+            | WasmOp::GlobalGet(_) | WasmOp::GlobalSet(_) => pins = pins & 1,
+            _ => { if divides(op) { pins = pins & 2; } }
+        }
+        i += 1;
+    }
+    if loops { 0 } else if ordered { 4 } else if n == 1 { pins & 1 } else { pins }
+}
+
+pub fn pinned(plan: u8, idx: u32) -> bool {
+    (idx == 0 && plan & 1 != 0) || (idx == 1 && plan & 2 != 0)
+}
+
+pub fn bind_args(code: &mut Vec<u8>, n: u32, plan: u8) {
+    if n > 4 || plan == 4 { return; }
+    let mut i: u32 = 0;
+    while i < n {
+        let rank = n - i;
+        let src: u8 = match rank { 1 => 0, 2 => 1, 3 => 2, _ => 0 };
+        let rex: u8 = if rank == 4 { 0x4c } else { 0x48 };
+        if pinned(plan, i) {
+            put8(code, if i == 0 { rex | 1 } else { rex });
+            put8(code, 0x89);
+            put8(code, modrm_checked(3, src, if i == 0 { 1 } else { 7 }));
+        } else {
+            emit(code, &[rex, 0x89]);
+            address(code, src, Reg::Rbp, ((i & 3) * 8).cast_signed());
+        }
+        i += 1;
+    }
+}
+
+// With at most four pushes and no joins or cache flushes, a validated
+// straight-line leaf never needs a materialized operand stack.
+pub fn register_leaf(func: &VerifiedFunc) -> bool {
+    let mut pushes: u8 = 0;
+    let mut i: usize = 0;
+    while i < func.ops.len() {
+        match func.ops[i] {
+            WasmOp::LocalGet(_) | WasmOp::GlobalGet(_) | WasmOp::MemorySize
+            | WasmOp::I32Const(_) | WasmOp::I64Const(_) | WasmOp::F32Const(_) | WasmOp::F64Const(_) => {
+                if pushes >= 4 { return false; }
+                pushes += 1;
+            }
+            WasmOp::End => return i + 1 == func.ops.len(),
+            WasmOp::I32Bin(_) | WasmOp::I64Bin(_) | WasmOp::I32Rel(_) | WasmOp::I64Rel(_)
+            | WasmOp::I32Un(_) | WasmOp::I64Un(_) | WasmOp::I32Eqz | WasmOp::I64Eqz
+            | WasmOp::LocalSet(_) | WasmOp::LocalTee(_) | WasmOp::GlobalSet(_) | WasmOp::Drop
+            | WasmOp::Select | WasmOp::Nop | WasmOp::MemLoad { .. } | WasmOp::MemStore { .. }
+            | WasmOp::I32WrapI64 | WasmOp::I64ExtendI32U | WasmOp::I64ExtendI32S => {}
+            _ => { return false; },
+        }
+        i += 1;
+    }
+    false
+}
+
+// Use the r/m destination form for register hits. A miss reads the frame.
+pub fn update_rhs(code: &mut Vec<u8>, op: u8, dst: u8, src: u8, disp: i32) {
+    if src >= 16 {
+        if dst >= 8 { put8(code, 0x44); }
+        put8(code, op);
+        address(code, dst, Reg::Rbp, disp);
+    } else {
+        let mut prefix: u8 = 0x40;
+        if src >= 8 { prefix |= 4; }
+        if dst >= 8 { prefix |= 1; }
+        if prefix != 0x40 { put8(code, prefix); }
+        put8(code, op & 0xfd);
+        put8(code, modrm_checked(3, src & 7, dst & 7));
+    }
+}
+
+pub fn loop_back(code: &mut Vec<u8>, top: usize) -> bool {
+    let here = code.len();
+    if here >= top && here - top <= 126 {
+        emit(code, &[0x72, ((254 - (here - top)) & 0xFF) as u8]);
+        return true;
+    }
+    let back = emit_jcc_rel32_placeholder(code, CondCode::Below);
+    patch_rel32(code, back, top)
+}

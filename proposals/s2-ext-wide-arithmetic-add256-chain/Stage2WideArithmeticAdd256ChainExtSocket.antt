@@ -1,0 +1,333 @@
+-- Wide-arithmetic carry chaining to 256 bits: `i64.add128`
+-- and `i64.sub128` each consume two limbs per operand and
+-- produce two limbs, with no carry-out limb exposed. A
+-- 256-bit add/sub is therefore a chain of two 128-bit
+-- operations: the low operation's outgoing carry (resp.
+-- borrow) must be detected and fed into the high 128-bit
+-- half, or the result is wrong exactly when the low half
+-- overflows. This socket states that four-limb chain as
+-- one exact judgment per operation: `plus256` is the sum
+-- of the two 256-bit values (four limbs each) reduced
+-- modulo 2^256, and `minus256` is their difference
+-- reduced modulo 2^256, both returned through the frozen
+-- `Result` vocabulary. The witness computes limb by limb,
+-- splitting each limb sum into its digit and its outgoing
+-- carry bit (and dually for borrow, by adding the
+-- complemented subtrahend), so the carry really is chained
+-- through every limb. Extra theorems pin every inhabitant:
+-- commutativity, zero identity on both operations,
+-- self-subtraction, the all-ones plus one wrap, and
+-- concrete carry/borrow propagation across the 128-bit
+-- seam between the two halves.
+from X86.Init use
+    List, Nat, Option, [], addNat, mulNat, subNat, none, some,
+    zero, suc, ◌#◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+use X86.Base.Bits
+use X86.Std.BitVec
+from std.Path use ap, sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.Semantics use Result
+
+abbrev pub limb_base256 : Nat
+limb_base256 = 18446744073709551616
+
+abbrev pub modulus128_seam : Nat
+modulus128_seam = 340282366920938463463374607431768211456
+
+abbrev pub modulus192_seam : Nat
+modulus192_seam =
+    6277101735386680763835789423207666416102355444464034512896
+
+abbrev pub modulus256 : Nat
+modulus256 =
+    115792089237316195423570985008687907853269984665640564039457584007913129639936
+
+-- Pack four limb digits into the 256-bit value they name.
+abbrev pub pack256_nat : Nat → Nat → Nat → Nat → Nat
+pack256_nat l m h t =
+    l + limb_base256 * m + modulus128_seam * h
+      + modulus192_seam * t
+
+abbrev pub unsigned256 : U64 → U64 → U64 → U64 → Nat
+unsigned256 a b c d =
+    pack256_nat (Bits.toNat a) (Bits.toNat b)
+      (Bits.toNat c) (Bits.toNat d)
+
+-- Truncated differences give the threshold bit [n >= m];
+-- only one subtraction of m is needed below 2 * m.
+abbrev pub chain256_threshold : Nat → Nat → Nat
+chain256_threshold m n = (n - (m - 1)) - (n - m)
+
+abbrev pub reduce256 : Nat → Nat
+reduce256 n =
+    n - modulus256 * chain256_threshold modulus256 n
+
+abbrev pub LimbSplit256 : Nat → Type 0
+LimbSplit256 n =
+    (d : Nat) × (k : Nat) × (d < limb_base256) × (k ≤ 1)
+      × (d + limb_base256 * k ≡ n)
+
+pub limb256_split :
+    (n : Nat) → n < 2 * limb_base256 → LimbSplit256 n
+limb256_split n bound =
+    let k = chain256_threshold limb_base256 n in
+    (n - limb_base256 * k, k, omega, omega, omega)
+
+pub limb256_carry :
+    (a b c : Nat) → a < limb_base256 → b < limb_base256
+    → c ≤ 1 → LimbSplit256 (a + b + c)
+limb256_carry a b c ha hb hc =
+    limb256_split (a + b + c) (omega only (ha, hb, hc))
+
+pub limb256_borrow :
+    (a b c : Nat) → a < limb_base256 → b < limb_base256
+    → c ≤ 1
+    → (d : Nat) × (k : Nat) × (d < limb_base256) × (k ≤ 1)
+        × (d + b + c ≡ a + limb_base256 * k)
+unfolding limb256_carry limb256_split
+limb256_borrow a b c ha hb hc =
+    let p = limb256_carry a (limb_base256 - 1 - b) (1 - c)
+        ha (omega) (omega) in
+    (p.0, 1 - p.1, p.2, omega, omega only (p.4, hb, hc))
+
+abbrev pub Wide256 : Nat → Type 0
+Wide256 n =
+    (l : Nat) × (m : Nat) × (h : Nat) × (t : Nat)
+      × (k : Nat)
+      × (l < limb_base256) × (m < limb_base256)
+      × (h < limb_base256) × (t < limb_base256)
+      × (k ≤ 1) × (pack256_nat l m h t + modulus256 * k ≡ n)
+
+pub add256_chain :
+    (a b c d x y z w : U64)
+    → Wide256 (unsigned256 a b c d + unsigned256 x y z w)
+add256_chain a b c d x y z w =
+    let lo = limb256_carry (Bits.toNat a) (Bits.toNat x) 0
+        (BitVec.toNat_lt a) (BitVec.toNat_lt x) (omega) in
+    let m1 = limb256_carry (Bits.toNat b) (Bits.toNat y) lo.1
+        (BitVec.toNat_lt b) (BitVec.toNat_lt y) lo.3 in
+    let m2 = limb256_carry (Bits.toNat c) (Bits.toNat z) m1.1
+        (BitVec.toNat_lt c) (BitVec.toNat_lt z) m1.3 in
+    let hi = limb256_carry (Bits.toNat d) (Bits.toNat w) m2.1
+        (BitVec.toNat_lt d) (BitVec.toNat_lt w) m2.3 in
+    (lo.0, m1.0, m2.0, hi.0, hi.1,
+     lo.2, m1.2, m2.2, hi.2, hi.3,
+     omega only (lo.4, m1.4, m2.4, hi.4))
+
+pub sub256_chain :
+    (a b c d x y z w : U64)
+    → (l : Nat) × (m : Nat) × (h : Nat) × (t : Nat)
+        × (k : Nat)
+        × (l < limb_base256) × (m < limb_base256)
+        × (h < limb_base256) × (t < limb_base256)
+        × (k ≤ 1)
+        × (pack256_nat l m h t + unsigned256 x y z w
+            ≡ unsigned256 a b c d + modulus256 * k)
+sub256_chain a b c d x y z w =
+    let lo = limb256_borrow (Bits.toNat a) (Bits.toNat x) 0
+        (BitVec.toNat_lt a) (BitVec.toNat_lt x) (omega) in
+    let m1 = limb256_borrow (Bits.toNat b) (Bits.toNat y) lo.1
+        (BitVec.toNat_lt b) (BitVec.toNat_lt y) lo.3 in
+    let m2 = limb256_borrow (Bits.toNat c) (Bits.toNat z) m1.1
+        (BitVec.toNat_lt c) (BitVec.toNat_lt z) m1.3 in
+    let hi = limb256_borrow (Bits.toNat d) (Bits.toNat w) m2.1
+        (BitVec.toNat_lt d) (BitVec.toNat_lt w) m2.3 in
+    (lo.0, m1.0, m2.0, hi.0, hi.1,
+     lo.2, m1.2, m2.2, hi.2, hi.3,
+     omega only (lo.4, m1.4, m2.4, hi.4))
+
+pub canonical256 :
+    (l m h t k n : Nat)
+    → l < limb_base256 → m < limb_base256
+    → h < limb_base256 → t < limb_base256 → k ≤ 1
+    → pack256_nat l m h t + modulus256 * k ≡ n
+    → pack256_nat l m h t ≡ reduce256 n
+canonical256 l m h t zero n hl hm hh ht hk e =
+    omega only (hl, hm, hh, ht, e)
+canonical256 l m h t (suc k) n hl hm hh ht hk e =
+    omega only (hl, hm, hh, ht, hk, e)
+
+pub sum256_exact :
+    (a b c d x y z w : U64)
+    → pack256_nat (add256_chain a b c d x y z w).0
+          (add256_chain a b c d x y z w).1
+          (add256_chain a b c d x y z w).2
+          (add256_chain a b c d x y z w).3
+        ≡ reduce256
+            (unsigned256 a b c d + unsigned256 x y z w)
+sum256_exact a b c d x y z w =
+    let p = add256_chain a b c d x y z w in
+    canonical256 p.0 p.1 p.2 p.3 p.4
+        (unsigned256 a b c d + unsigned256 x y z w)
+        p.5 p.6 p.7 p.8 p.9 p.10
+
+pub difference256_exact :
+    (a b c d x y z w : U64)
+    → pack256_nat (sub256_chain a b c d x y z w).0
+          (sub256_chain a b c d x y z w).1
+          (sub256_chain a b c d x y z w).2
+          (sub256_chain a b c d x y z w).3
+        ≡ reduce256
+            (unsigned256 a b c d + modulus256
+              - unsigned256 x y z w)
+difference256_exact a b c d x y z w =
+    let p = sub256_chain a b c d x y z w in
+    canonical256 p.0 p.1 p.2 p.3 (1 - p.4)
+        (unsigned256 a b c d + modulus256
+          - unsigned256 x y z w)
+        p.5 p.6 p.7 p.8 (omega) (omega only (p.9, p.10))
+
+pub record Stage2WideArithmeticAdd256ChainExtSocket
+    : Type 0 where
+  pub plus256 :
+    U64 → U64 → U64 → U64 → U64 → U64 → U64 → U64
+      → Result Nat
+  pub minus256 :
+    U64 → U64 → U64 → U64 → U64 → U64 → U64 → U64
+      → Result Nat
+  pub exact_plus256 :
+    (a b c d x y z w : U64)
+    → plus256 a b c d x y z w
+        ≡ Result.ok
+            (reduce256
+              (unsigned256 a b c d + unsigned256 x y z w))
+  pub exact_minus256 :
+    (a b c d x y z w : U64)
+    → minus256 a b c d x y z w
+        ≡ Result.ok
+            (reduce256
+              (unsigned256 a b c d + modulus256
+                - unsigned256 x y z w))
+
+pub socket_witness : Stage2WideArithmeticAdd256ChainExtSocket
+socket_witness = record {
+    plus256 = λ a b c d x y z w.
+        let p = add256_chain a b c d x y z w in
+        Result.ok (pack256_nat p.0 p.1 p.2 p.3);
+    minus256 = λ a b c d x y z w.
+        let p = sub256_chain a b c d x y z w in
+        Result.ok (pack256_nat p.0 p.1 p.2 p.3);
+    exact_plus256 = λ a b c d x y z w.
+        ap Result.ok (sum256_exact a b c d x y z w);
+    exact_minus256 = λ a b c d x y z w.
+        ap Result.ok (difference256_exact a b c d x y z w)
+}
+
+pub reduce256_small :
+    (n : Nat) → n < modulus256 → reduce256 n ≡ n
+unfolding reduce256 chain256_threshold
+reduce256_small n h = omega only h
+
+pub reduce256_at_modulus : reduce256 modulus256 ≡ 0
+unfolding reduce256 chain256_threshold
+reduce256_at_modulus = omega
+
+pub unsigned256_lt :
+    (a b c d : U64) → unsigned256 a b c d < modulus256
+unsigned256_lt a b c d =
+    omega only
+        (BitVec.toNat_lt a, BitVec.toNat_lt b,
+         BitVec.toNat_lt c, BitVec.toNat_lt d)
+
+pub plus256_commutes :
+    (s : Stage2WideArithmeticAdd256ChainExtSocket)
+    (a b c d x y z w : U64)
+    → s.plus256 a b c d x y z w
+        ≡ s.plus256 x y z w a b c d
+plus256_commutes s a b c d x y z w =
+    let swap :
+        unsigned256 a b c d + unsigned256 x y z w
+          ≡ unsigned256 x y z w + unsigned256 a b c d
+        = omega in
+    s.exact_plus256 a b c d x y z w
+      ∙ ap (λ n. Result.ok (reduce256 n)) swap
+      ∙ sym (s.exact_plus256 x y z w a b c d)
+
+pub plus256_zero_identity :
+    (s : Stage2WideArithmeticAdd256ChainExtSocket)
+    (a b c d : U64)
+    → s.plus256 a b c d (0 # 64) (0 # 64) (0 # 64) (0 # 64)
+        ≡ Result.ok (unsigned256 a b c d)
+unfolding BitVec.toNat BitVec.ofNat
+plus256_zero_identity s a b c d =
+    s.exact_plus256 a b c d (0 # 64) (0 # 64) (0 # 64)
+        (0 # 64)
+      ∙ ap Result.ok
+          (reduce256_small
+              (unsigned256 a b c d
+                + unsigned256 (0 # 64) (0 # 64) (0 # 64)
+                    (0 # 64))
+              (omega only (unsigned256_lt a b c d))
+            ∙ omega)
+
+pub minus256_self_zero :
+    (s : Stage2WideArithmeticAdd256ChainExtSocket)
+    (a b c d : U64)
+    → s.minus256 a b c d a b c d ≡ Result.ok 0
+minus256_self_zero s a b c d =
+    s.exact_minus256 a b c d a b c d
+      ∙ ap Result.ok
+          (omega only
+              (reduce256_at_modulus, unsigned256_lt a b c d))
+
+pub plus256_all_ones_wrap :
+    (s : Stage2WideArithmeticAdd256ChainExtSocket)
+    → s.plus256 (0xFFFFFFFFFFFFFFFF # 64)
+          (0xFFFFFFFFFFFFFFFF # 64)
+          (0xFFFFFFFFFFFFFFFF # 64)
+          (0xFFFFFFFFFFFFFFFF # 64)
+          (1 # 64) (0 # 64) (0 # 64) (0 # 64)
+        ≡ Result.ok 0
+unfolding BitVec.toNat BitVec.ofNat
+plus256_all_ones_wrap s =
+    s.exact_plus256 (0xFFFFFFFFFFFFFFFF # 64)
+        (0xFFFFFFFFFFFFFFFF # 64)
+        (0xFFFFFFFFFFFFFFFF # 64)
+        (0xFFFFFFFFFFFFFFFF # 64)
+        (1 # 64) (0 # 64) (0 # 64) (0 # 64)
+      ∙ ap Result.ok
+          (omega only reduce256_at_modulus)
+
+-- Concrete seam carry: the low 128-bit half all-ones plus
+-- one carries across the seam into the third limb: 2^128.
+pub plus256_seam_carry_concrete :
+    (s : Stage2WideArithmeticAdd256ChainExtSocket)
+    → s.plus256 (0xFFFFFFFFFFFFFFFF # 64)
+          (0xFFFFFFFFFFFFFFFF # 64) (0 # 64) (0 # 64)
+          (1 # 64) (0 # 64) (0 # 64) (0 # 64)
+        ≡ Result.ok
+            340282366920938463463374607431768211456
+unfolding BitVec.toNat BitVec.ofNat
+plus256_seam_carry_concrete s =
+    s.exact_plus256 (0xFFFFFFFFFFFFFFFF # 64)
+        (0xFFFFFFFFFFFFFFFF # 64) (0 # 64) (0 # 64)
+        (1 # 64) (0 # 64) (0 # 64) (0 # 64)
+      ∙ ap Result.ok
+          (reduce256_small
+              (unsigned256 (0xFFFFFFFFFFFFFFFF # 64)
+                  (0xFFFFFFFFFFFFFFFF # 64) (0 # 64) (0 # 64)
+                + unsigned256 (1 # 64) (0 # 64) (0 # 64)
+                    (0 # 64))
+              (omega)
+            ∙ omega)
+
+-- Concrete borrow: zero minus one borrows through every
+-- limb, giving 2^256 - 1.
+pub minus256_zero_minus_one_concrete :
+    (s : Stage2WideArithmeticAdd256ChainExtSocket)
+    → s.minus256 (0 # 64) (0 # 64) (0 # 64) (0 # 64)
+          (1 # 64) (0 # 64) (0 # 64) (0 # 64)
+        ≡ Result.ok
+            115792089237316195423570985008687907853269984665640564039457584007913129639935
+unfolding BitVec.toNat BitVec.ofNat
+minus256_zero_minus_one_concrete s =
+    s.exact_minus256 (0 # 64) (0 # 64) (0 # 64) (0 # 64)
+        (1 # 64) (0 # 64) (0 # 64) (0 # 64)
+      ∙ ap Result.ok
+          (reduce256_small
+              (unsigned256 (0 # 64) (0 # 64) (0 # 64) (0 # 64)
+                + modulus256
+                - unsigned256 (1 # 64) (0 # 64) (0 # 64)
+                    (0 # 64))
+              (omega)
+            ∙ omega)

@@ -1,0 +1,261 @@
+-- Composition algebra for the JIT spec's `SimulatesChunkOnModel`:
+-- the reusable per-chunk simulation step, which from a valid
+-- sandbox, code fitting the code region, a user-mode state and a
+-- `RelBefore` invariant produces both a terminating no-fault
+-- `ModelWp` proof and, for every actual run to the stop address,
+-- containment of its access trace together with a `RelAfter`
+-- invariant of the final state.
+--
+-- Consumer: whole-function JIT proofs assembled chunk by chunk
+-- (one compiled Wasm instruction sequence at a time), which must
+-- weaken the invariant they proved to the invariant the next
+-- chunk assumes, project the termination / containment / final-
+-- invariant components separately, and hand a proved chunk's
+-- `RelAfter` over as the next chunk's `RelBefore`.  The laws
+-- below are exactly those moves: monotonicity in both relations
+-- (and extensionality as its two-way form), the three projections
+-- in usable form, the trivial `Unit` post-invariant
+-- instantiation, and two-chunk composition through a middle
+-- relation -- stated in the weakened form the spec supports,
+-- since the two chunks have different code and stop addresses and
+-- the middle state needs its user-mode fact re-established before
+-- the second chunk applies.  The composite conclusion still
+-- carries containment of the concatenated trace.
+--
+-- Distinction from the nearest neighbours: `ExecutesOnModelAlgebra`
+-- composes two runs of the *same* code to the *same* stop address;
+-- here two *different* chunks compose through a relation, and the
+-- termination component is the universal `ModelWp` face, not a
+-- run.  `JitSfiCompose` splits and joins access traces for
+-- containment; the containment append below is a private step of
+-- chunk composition, not an exported trace law.  `JitRunConsumer`
+-- consumes a finished whole-function run at the entry/exit
+-- convention; this module never mentions entry states, exit
+-- decoding or Wasm semantics, only the chunk relation layer.
+-- `ModelWpStepInvariant` unfolds one `ModelWp` step; here
+-- `ModelWp` appears only as the termination projection.
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    AllAccessesContained, ExecutesOnModel, IsUserState64, MemoryAccess,
+    ModelWp, SandboxRegions, SimulatesChunkOnModel, ValidSandbox,
+    X86MachineState
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use List, Nat, [], ◌++◌, ◌∷◌, ◌≤◌
+use X86.Std.List
+from std.Logic use ◌↔◌
+
+-- Strengthening the assumed invariant: a chunk proved from
+-- `RelBefore` also simulates from any invariant that implies
+-- `RelBefore` pointwise.  This is how a caller whose state
+-- invariant is more precise than the chunk's stated one (extra
+-- register or memory facts) applies the chunk without reproving
+-- it.
+pub simulates_chunk_rel_before_weaken :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (RelBefore RelBefore' RelAfter : X86MachineState → Type 0)
+    → ((st : X86MachineState) → RelBefore' st → RelBefore st)
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore' stop_rip RelAfter
+simulates_chunk_rel_before_weaken sb chunk_bytes stop_rip RelBefore RelBefore' RelAfter himp h cpu st hvalid hfits huser hbefore =
+    h cpu st hvalid hfits huser (himp st hbefore)
+
+-- Weakening the guaranteed invariant: a chunk proved to establish
+-- `RelAfter` also simulates to any invariant `RelAfter` implies
+-- pointwise; termination and containment are untouched.  This is
+-- how a chunk's precise final invariant is spent as the coarser
+-- invariant the next chunk (or the exit convention) assumes.
+pub simulates_chunk_rel_after_weaken :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (RelBefore RelAfter RelAfter' : X86MachineState → Type 0)
+    → ((st : X86MachineState) → RelAfter st → RelAfter' st)
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter'
+simulates_chunk_rel_after_weaken sb chunk_bytes stop_rip RelBefore RelAfter RelAfter' himp h cpu st hvalid hfits huser hbefore =
+    let result = h cpu st hvalid hfits huser hbefore in
+    (result.0,
+     λ final accesses hrun.
+       let contained_after = result.1 final accesses hrun in
+       (contained_after.0, himp final contained_after.1))
+
+-- The assumed invariant is extensional: pointwise equivalent
+-- `RelBefore`s give equivalent chunk statements, by strengthening
+-- in both directions.  Rewriting an invariant into a more usable
+-- form (record fields split or joined) does not change the chunk.
+pub simulates_chunk_rel_before_ext_iff :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (RelBefore RelBefore' RelAfter : X86MachineState → Type 0)
+    → ((st : X86MachineState) → RelBefore st ↔ RelBefore' st)
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter
+      ↔ SimulatesChunkOnModel sb chunk_bytes RelBefore' stop_rip RelAfter
+simulates_chunk_rel_before_ext_iff sb chunk_bytes stop_rip RelBefore RelBefore' RelAfter hext =
+    (simulates_chunk_rel_before_weaken sb chunk_bytes stop_rip RelBefore RelBefore' RelAfter
+       (λ st h'. (hext st).1 h'),
+     simulates_chunk_rel_before_weaken sb chunk_bytes stop_rip RelBefore' RelBefore RelAfter
+       (λ st h. (hext st).0 h))
+
+-- The guaranteed invariant is likewise extensional, by weakening
+-- in both directions.
+pub simulates_chunk_rel_after_ext_iff :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (RelBefore RelAfter RelAfter' : X86MachineState → Type 0)
+    → ((st : X86MachineState) → RelAfter st ↔ RelAfter' st)
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter
+      ↔ SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter'
+simulates_chunk_rel_after_ext_iff sb chunk_bytes stop_rip RelBefore RelAfter RelAfter' hext =
+    (simulates_chunk_rel_after_weaken sb chunk_bytes stop_rip RelBefore RelAfter RelAfter'
+       (λ st h. (hext st).0 h),
+     simulates_chunk_rel_after_weaken sb chunk_bytes stop_rip RelBefore RelAfter' RelAfter
+       (λ st h'. (hext st).1 h'))
+
+-- Termination projection: from the chunk statement and its
+-- hypotheses, the existential fuel bound with the trivial
+-- postcondition -- the chunk runs to its stop address without
+-- faulting, whatever the final state and trace.
+pub simulates_chunk_termination :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (RelBefore RelAfter : X86MachineState → Type 0)
+    (cpu : CpuModel) (st : X86MachineState)
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter
+    → ValidSandbox sb
+    → List.length chunk_bytes ≤ sb.code_len
+    → IsUserState64 st.regs
+    → RelBefore st
+    → (steps : Nat) × ModelWp steps cpu sb chunk_bytes stop_rip st (λ _ _. Unit {0})
+simulates_chunk_termination sb chunk_bytes stop_rip RelBefore RelAfter cpu st h hvalid hfits huser hbefore =
+    (h cpu st hvalid hfits huser hbefore).0
+
+-- Containment projection: every actual run of the chunk to its
+-- stop address performs only sandbox-contained accesses.  The
+-- final invariant is projected away; this is the SFI half of the
+-- chunk statement in the form a containment audit consumes.
+pub simulates_chunk_contained :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (RelBefore RelAfter : X86MachineState → Type 0)
+    (cpu : CpuModel) (st final : X86MachineState) (accesses : List MemoryAccess)
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter
+    → ValidSandbox sb
+    → List.length chunk_bytes ≤ sb.code_len
+    → IsUserState64 st.regs
+    → RelBefore st
+    → ExecutesOnModel cpu sb chunk_bytes stop_rip st final accesses
+    → AllAccessesContained sb accesses
+simulates_chunk_contained sb chunk_bytes stop_rip RelBefore RelAfter cpu st final accesses h hvalid hfits huser hbefore hrun =
+    ((h cpu st hvalid hfits huser hbefore).1 final accesses hrun).0
+
+-- Final-invariant projection: every actual run of the chunk ends
+-- in a state satisfying `RelAfter`, with containment projected
+-- away -- the form the next chunk's `RelBefore` hypothesis is
+-- discharged from.
+pub simulates_chunk_rel_after :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (RelBefore RelAfter : X86MachineState → Type 0)
+    (cpu : CpuModel) (st final : X86MachineState) (accesses : List MemoryAccess)
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter
+    → ValidSandbox sb
+    → List.length chunk_bytes ≤ sb.code_len
+    → IsUserState64 st.regs
+    → RelBefore st
+    → ExecutesOnModel cpu sb chunk_bytes stop_rip st final accesses
+    → RelAfter final
+simulates_chunk_rel_after sb chunk_bytes stop_rip RelBefore RelAfter cpu st final accesses h hvalid hfits huser hbefore hrun =
+    ((h cpu st hvalid hfits huser hbefore).1 final accesses hrun).1
+
+-- Strengthening the guaranteed invariant by a fact derivable from
+-- containment and the invariant together: bookkeeping about the
+-- final state that needs the trace's containment (not just the
+-- invariant) can be folded into `RelAfter` without reproving the
+-- chunk.
+pub simulates_chunk_rel_after_conj_contained :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (RelBefore RelAfter Q : X86MachineState → Type 0)
+    → ((final : X86MachineState) (accesses : List MemoryAccess)
+       → AllAccessesContained sb accesses → RelAfter final → Q final)
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip
+        (λ st. RelAfter st × Q st)
+simulates_chunk_rel_after_conj_contained sb chunk_bytes stop_rip RelBefore RelAfter Q hq h cpu st hvalid hfits huser hbefore =
+    let result = h cpu st hvalid hfits huser hbefore in
+    (result.0,
+     λ final accesses hrun.
+       let contained_after = result.1 final accesses hrun in
+       (contained_after.0,
+        (contained_after.1, hq final accesses contained_after.0 contained_after.1)))
+
+-- The trivial post-invariant instantiation: any chunk simulates
+-- to `λ _. Unit {0}`, keeping termination and containment and
+-- forgetting the final invariant.  This is the form a chunk
+-- sequence ends in when only no-fault and containment are spent.
+pub simulates_chunk_unit_after :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (RelBefore RelAfter : X86MachineState → Type 0)
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip RelAfter
+    → SimulatesChunkOnModel sb chunk_bytes RelBefore stop_rip (λ _. Unit {0})
+simulates_chunk_unit_after sb chunk_bytes stop_rip RelBefore RelAfter h =
+    simulates_chunk_rel_after_weaken sb chunk_bytes stop_rip RelBefore RelAfter
+      (λ _. Unit {0}) (λ _ _. tt) h
+
+-- A chunk assumed from an impossible invariant simulates to
+-- anything: the `RelBefore` hypothesis is never satisfiable, so
+-- both components are vacuous.  The base case that lets a chunk
+-- table list unreachable chunks uniformly.
+pub simulates_chunk_vacuous_before :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (RelAfter : X86MachineState → Type 0)
+    → SimulatesChunkOnModel sb chunk_bytes (λ _. ⊥) stop_rip RelAfter
+simulates_chunk_vacuous_before sb chunk_bytes stop_rip RelAfter cpu st hvalid hfits huser hbefore =
+    absurd hbefore
+
+-- Containment of a concatenated trace from containment of the
+-- halves, by induction on the left trace.  Private step of the
+-- two-chunk composition below.
+contained_append :
+    (sb : SandboxRegions) (xs ys : List MemoryAccess)
+    → AllAccessesContained sb xs
+    → AllAccessesContained sb ys
+    → AllAccessesContained sb (xs ++ ys)
+contained_append sb [] ys _ hy = hy
+contained_append sb (_ ∷ xs) ys hx hy =
+    (hx.0, contained_append sb xs ys hx.1 hy)
+
+-- Two-chunk composition through a middle relation, in the
+-- weakened form the spec supports: the chunks have different code
+-- and stop addresses, so the composite is not itself a single
+-- `SimulatesChunkOnModel`, and the second chunk needs the middle
+-- state's user-mode fact, which `RelMid` must therefore imply
+-- (the explicit bridge hypothesis).  Given both chunks and that
+-- bridge, from `RelBefore` at the entry state: the first chunk
+-- terminates without faulting, and every pair of runs meeting at
+-- a middle state has a contained concatenated trace and ends in
+-- `RelAfter`, with the second chunk's own termination component
+-- available at the middle state.  The middle relation is the
+-- only interface between the chunks: neither chunk's proof is
+-- reopened.
+pub simulates_chunk_compose :
+    (sb : SandboxRegions) (bytes1 bytes2 : List Byte) (stop1 stop2 : U64)
+    (RelBefore RelMid RelAfter : X86MachineState → Type 0)
+    → SimulatesChunkOnModel sb bytes1 RelBefore stop1 RelMid
+    → SimulatesChunkOnModel sb bytes2 RelMid stop2 RelAfter
+    → ((st : X86MachineState) → RelMid st → IsUserState64 st.regs)
+    → (cpu : CpuModel) (st : X86MachineState)
+    → ValidSandbox sb
+    → List.length bytes1 ≤ sb.code_len
+    → List.length bytes2 ≤ sb.code_len
+    → IsUserState64 st.regs
+    → RelBefore st
+    → ((steps : Nat) × ModelWp steps cpu sb bytes1 stop1 st (λ _ _. Unit {0}))
+      × ((mid final : X86MachineState) (a1 a2 : List MemoryAccess)
+         → ExecutesOnModel cpu sb bytes1 stop1 st mid a1
+         → ExecutesOnModel cpu sb bytes2 stop2 mid final a2
+         → AllAccessesContained sb (a1 ++ a2) × RelAfter final
+           × ((steps : Nat) × ModelWp steps cpu sb bytes2 stop2 mid (λ _ _. Unit {0})))
+simulates_chunk_compose sb bytes1 bytes2 stop1 stop2 RelBefore RelMid RelAfter h1 h2 hbridge cpu st hvalid hfits1 hfits2 huser hbefore =
+    let first = h1 cpu st hvalid hfits1 huser hbefore in
+    (first.0,
+     λ mid final a1 a2 hrun1 hrun2.
+       let contained_mid = first.1 mid a1 hrun1 in
+       let second = h2 cpu mid hvalid hfits2 (hbridge mid contained_mid.1) contained_mid.1 in
+       let contained_after = second.1 final a2 hrun2 in
+       (contained_append sb a1 a2 contained_mid.0 contained_after.0,
+        contained_after.1,
+        second.0))

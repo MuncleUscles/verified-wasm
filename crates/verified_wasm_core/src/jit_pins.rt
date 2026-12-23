@@ -1,0 +1,399 @@
+//! Version straight-line loops at the Loop instruction. Backedges of the
+//! original lowering still land AFTER this code, at the checked header.
+use crate::types::{IntBinKind, IntRelKind, MemLoadKind, MemStoreKind, VerifiedFunc, WasmOp};
+use crate::jit_emit::*;
+use crate::x86_enc_fast::*;
+#[derive(Clone, Copy)]
+pub struct Pins {
+    index: u32,
+    limit: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+}
+fn pins(index: u32, limit: u32) -> Pins {
+    let n = u32::MAX;
+    Pins { index, limit, a: n, b: n, c: n, d: n, e: n, f: n }
+}
+#[inline(never)]
+pub fn reg(p: Pins, x: u32) -> u8 {
+    if x == p.index { 8 } else if x == p.limit { 9 }
+    else if x == p.a { 7 } else if x == p.b { 6 }
+    else if x == p.c { 11 } else if x == p.d { 12 }
+    else if x == p.e { 15 } else if x == p.f { 10 } else { 0 }
+}
+pub fn slot(x: u32) -> i32 { ((x & 0x00ff_ffff) * 8).cast_signed() }
+
+#[inline(never)]
+fn pin(p: &mut Pins, x: u32) {
+    if reg(*p, x) != 0 { return; }
+    if p.index == u32::MAX { p.index = x; }
+    else if p.limit == u32::MAX { p.limit = x; }
+    else if p.a == u32::MAX { p.a = x; }
+    else if p.b == u32::MAX { p.b = x; }
+    else if p.c == u32::MAX { p.c = x; }
+    else if p.d == u32::MAX { p.d = x; }
+    else if p.e == u32::MAX { p.e = x; }
+    else if p.f == u32::MAX { p.f = x; }
+}
+
+#[inline(never)]
+fn frame(code: &mut Vec<u8>, r: u8, x: u32, load: bool) {
+    if x == u32::MAX { return; }
+    put8(code, if r >= 8 { 0x4c } else { 0x48 });
+    put8(code, if load { 0x8b } else { 0x89 });
+    address(code, r, Reg::Rbp, slot(x));
+}
+
+// No calls or traps between transfers. Preserve RSI and R10-R13, R15.
+// R14 stays live for guarded accesses. R13 holds the fourth operand.
+#[inline(never)]
+fn transfer(code: &mut Vec<u8>, p: Pins, enter: bool) {
+    if enter { emit(code, &[0x56, 0x41, 0x52, 0x41, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x57]); }
+    frame(code, 8, p.index, enter);
+    frame(code, 9, p.limit, enter);
+    frame(code, 7, p.a, enter);
+    frame(code, 6, p.b, enter);
+    frame(code, 11, p.c, enter);
+    frame(code, 12, p.d, enter);
+    frame(code, 15, p.e, enter);
+    frame(code, 10, p.f, enter);
+    if !enter { emit(code, &[0x41, 0x5f, 0x41, 0x5d, 0x41, 0x5c, 0x41, 0x5b, 0x41, 0x5a, 0x5e]); }
+}
+
+// A fuel span ends at or before its first potentially trapping op.
+// Stop at the last complete assignment, excluding any terminal memory op.
+pub fn straight(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, mut end: usize) -> usize {
+    if end > ops.len() { return start; }
+    while end > start && end <= ops.len() {
+        if let WasmOp::LocalSet(_) = ops[end - 1] { break; }
+        end -= 1;
+    }
+    if end <= start || end - start < 16 { return start; }
+    let mut p = pins(u32::MAX, u32::MAX);
+    let mut k = start;
+    while k < end && k < ops.len() {
+        match ops[k] {
+            WasmOp::LocalSet(x) | WasmOp::LocalGet(x) => pin(&mut p, x),
+            WasmOp::MemLoad { .. } | WasmOp::MemStore { .. } => return start,
+            _ => {}
+        }
+        k += 1;
+    }
+    let before = code.len();
+    transfer(code, p, true);
+    if !crate::jit_loops::body(code, ops, start, end, p, 0) {
+        code.truncate(before);
+        return start;
+    }
+    transfer(code, p, false);
+    end
+}
+
+#[derive(Clone, Copy)]
+struct Range {
+    base: u32,
+    shift: u8,
+    extra: u32,
+}
+
+// Recover the complete address expression immediately before stop, optionally
+// through a dominating local.set. No other writers to the base are allowed.
+fn guard(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize,
+    stop: usize, index: u32, limit: u32, extra: u32, slow: usize, pending: &mut Range) -> bool {
+    if start >= stop || stop > ops.len() || end > ops.len() || stop > end { return false; }
+    let mut pos = stop;
+    if let WasmOp::LocalGet(tmp) = ops[stop - 1] {
+        let mut k = start;
+        while k < stop && k < ops.len() {
+            if let WasmOp::LocalSet(x) = ops[k] {
+                if x == tmp { pos = k; }
+            }
+            k += 1;
+        }
+    }
+    if pos > ops.len() || pos < start || pos - start < 3 { return false; }
+    if ops[pos - 1] != WasmOp::I32Bin(IntBinKind::Add) { return false; }
+    let scaled = ops[pos - 2] == WasmOp::I32Bin(IntBinKind::Shl);
+    let mut first = pos - 3;
+    let mut shift: u8 = 0;
+    if scaled {
+        if pos - start < 5 { return false; }
+        let WasmOp::I32Const(n) = ops[pos - 3] else { return false; };
+        if n > 3 { return false; }
+        shift = (n & 0xFF) as u8;
+        first = pos - 5;
+    }
+    if first >= ops.len() || first + 1 >= ops.len() { return false; }
+    let WasmOp::LocalGet(base) = ops[first] else { return false; };
+    if base == index || ops[first + 1] != WasmOp::LocalGet(index) { return false; }
+    let mut k = start;
+    while k < end && k < ops.len() {
+        if ops[k] == WasmOp::LocalSet(base) { return false; }
+        k += 1;
+    }
+    // One check covers all offsets with the same invariant base and scale.
+    if pending.base == base && pending.shift == shift {
+        if extra > pending.extra { pending.extra = extra; }
+    } else {
+        if !flush_range(code, *pending, limit, slow) { return false; }
+        *pending = Range { base, shift, extra };
+    }
+    true
+}
+
+fn flush_range(code: &mut Vec<u8>, range: Range, limit: u32, slow: usize) -> bool {
+    if range.extra == 0 { return true; }
+    let base = range.base;
+    let extra = range.extra;
+    // Bound the exclusive end in 64 bits. Reject even a potentially
+    // wrapping address before entering the unchecked instruction stream.
+    emit_load32_disp8(code, Reg::Rax, Reg::Rbp, slot(limit));
+    if range.shift != 0 { emit_shl64_imm8(code, Reg::Rax, range.shift); }
+    emit_load32_disp8(code, Reg::Rcx, Reg::Rbp, slot(base));
+    emit_alu64_rr(code, 0x01, Reg::Rax, Reg::Rcx);
+    let stride: i32 = match range.shift { 0 => 1, 1 => 2, 2 => 4, _ => 8 };
+    if extra > 0x7fff_ffff { return false; }
+    if extra.cast_signed() > stride { group64(code, 0, Reg::Rax, extra.cast_signed() - stride); }
+    emit_mov64_rr(code, Reg::Rcx, Reg::Rax);
+    emit(code, &[0x48, 0xc1, 0xe9, 32]);
+    let wrap = emit_jcc_rel32_placeholder(code, CondCode::Ne);
+    if !patch_rel32(code, wrap, slow) { return false; }
+    emit(code, &[0x4c, 0x39, 0xf8]);
+    let fail = emit_jcc_rel32_placeholder(code, CondCode::Above);
+    patch_rel32(code, fail, slow)
+}
+
+fn store_width(kind: MemStoreKind) -> u32 {
+    match kind {
+        MemStoreKind::I32Store8 | MemStoreKind::I64Store8 => 1,
+        MemStoreKind::I32Store16 | MemStoreKind::I64Store16 => 2,
+        MemStoreKind::I64Store => 8,
+        _ => 4,
+    }
+}
+
+fn load_width(kind: MemLoadKind) -> u32 {
+    match kind {
+        MemLoadKind::I32Load8S | MemLoadKind::I32Load8U | MemLoadKind::I64Load8S | MemLoadKind::I64Load8U => 1,
+        MemLoadKind::I32Load16S | MemLoadKind::I32Load16U | MemLoadKind::I64Load16S | MemLoadKind::I64Load16U => 2,
+        MemLoadKind::I64Load => 8,
+        _ => 4,
+    }
+}
+
+fn version(code: &mut Vec<u8>, f: &VerifiedFunc, head: usize, end: usize) -> bool {
+    let ops = &f.ops;
+    if end >= ops.len() || head >= end || end - head < 10 || end - head > 127 || f.total_locals > 0x007f_ffff { return false; }
+    let WasmOp::LocalGet(index) = ops[head] else { return false; };
+    let WasmOp::LocalGet(limit) = ops[head + 1] else { return false; };
+    if index == limit || ops[head + 2] != WasmOp::I32Rel(IntRelKind::GeU) { return false; }
+    let WasmOp::BrIf { target_pc, arity, .. } = ops[head + 3] else { return false; };
+    if target_pc as usize <= end || arity != 0 { return false; }
+    let WasmOp::Br { target_pc, target_base_sp: 0, arity: 0, .. } = ops[end - 1] else { return false; };
+    if target_pc as usize != head || ops[end - 2] != WasmOp::LocalSet(index)
+        || ops[end - 3] != WasmOp::I32Bin(IntBinKind::Add) || ops[end - 5] != WasmOp::LocalGet(index) { return false; }
+    let WasmOp::I32Const(step) = ops[end - 4] else { return false; };
+    let start = head + 4;
+    let tail = end - 5;
+    let mut p = pins(index, limit);
+    emit(code, &[0xeb, 5]);
+    let slow = code.len();
+    let skip = emit_jmp_rel32_placeholder(code);
+    // The maximum pre-increment index is limit - 1.
+    if step == 0 { return false; }
+    if step > 1 {
+        emit_load32_disp8(code, Reg::Rax, Reg::Rbp, slot(limit));
+        put8(code, 0x3d);
+        emit(code, &((u32::MAX - step) + 1).to_le_bytes());
+        let overflow = emit_jcc_rel32_placeholder(code, CondCode::Above);
+        if !patch_rel32(code, overflow, slow) { return false; }
+    }
+    let mut pending = Range { base: 0, shift: 0, extra: 0 };
+    let mut k = start;
+    while k < tail && k < ops.len() {
+        match ops[k] {
+            WasmOp::LocalSet(x) => {
+                if x == index || x == limit { return false; }
+                pin(&mut p, x);
+            }
+            WasmOp::MemLoad { kind, offset } => {
+                if offset > 0x7fff_fff0 { return false; }
+                let Some(extra) = offset.checked_add(load_width(kind)) else { return false; };
+                if !guard(code, ops, start, tail, k, index, limit, extra, slow, &mut pending) { return false; }
+            }
+            WasmOp::MemStore { kind, offset } => {
+                if offset > 0x7fff_fff0 || k <= start { return false; }
+                match ops[k - 1] {
+                    WasmOp::LocalGet(_) | WasmOp::I32Const(_) => {}
+                    _ => { return false; },
+                }
+                let Some(extra) = offset.checked_add(store_width(kind)) else { return false; };
+                if !guard(code, ops, start, tail, k - 1, index, limit, extra, slow, &mut pending) { return false; }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    if !flush_range(code, pending, limit, slow) { return false; }
+    let modulus = crate::jit_opt::reduction_guard(code, ops, start, tail, p, slow);
+    let mut literal: u64 = 0;
+    k = start;
+    while k < tail && k < ops.len() {
+        if let WasmOp::LocalGet(x) = ops[k] { pin(&mut p, x); }
+        if let WasmOp::I64Const(v) = ops[k] {
+            if pending.extra == 0 && v > 0x7fff_ffff && v < 0xffff_ffff_8000_0000 { literal = v; }
+        }
+        k += 1;
+    }
+    // Positive distance and no index wrap imply ceil(distance / step)
+    // trips. The product is below 2^39. Leave the final header unpaid.
+    emit_load32_disp8(code, Reg::Rax, Reg::Rbp, slot(limit));
+    emit_load32_disp8(code, Reg::Rcx, Reg::Rbp, slot(index));
+    emit(code, &[0x29, 0xc8]);
+    let empty = emit_jcc_rel32_placeholder(code, CondCode::BelowEq);
+    if !patch_rel32(code, empty, slow) { return false; }
+    if step != 1 {
+        mov32(code, Reg::Rcx, step);
+        emit(code, &[0xff, 0xc8, 0x31, 0xd2, 0xf7, 0xf1, 0xff, 0xc0]);
+    }
+    let cost = ((end - head) & 0xFF) as u8;
+    emit(code, &[0x48, 0x6b, 0xc8, cost, 0x49, 0x39, 0xca]);
+    let short = emit_jcc_rel32_placeholder(code, CondCode::Below);
+    if !patch_rel32(code, short, slow) { return false; }
+    emit(code, &[0x49, 0x29, 0xca]);
+    transfer(code, p, true);
+    if literal != 0 {
+        emit(code, &[0x41, 0x56, 0x49, 0xbe]);
+        emit(code, &literal.to_le_bytes());
+    }
+    if pending.extra != 0 && step <= 63 {
+        if !crate::jit_opt::paired(code, ops, start, tail, p, index, step, modulus) { return false; }
+    } else {
+        let top = code.len();
+        if !crate::jit_loops::body(code, ops, start, tail, p, literal) { return false; }
+        if step <= 127 { emit(code, &[0x41, 0x83, 0xc0, (step & 0xFF) as u8]); }
+        else {
+            emit(code, &[0x41, 0x81, 0xc0]);
+            emit(code, &step.to_le_bytes());
+        }
+        emit(code, &[0x45, 0x39, 0xc8]);
+        if !loop_back(code, top) { return false; }
+    }
+    if literal != 0 { emit(code, &[0x41, 0x5e]); }
+    p.limit = u32::MAX;
+    transfer(code, p, false);
+    let fallback = code.len();
+    patch_rel32(code, skip, fallback)
+}
+
+pub fn try_loop(code: &mut Vec<u8>, f: &VerifiedFunc, head: usize, end: usize) {
+    let before = code.len();
+    if !version(code, f, head, end) { code.truncate(before); }
+}
+
+// R14 is the guest memory base. Guarded addresses are zero-extended
+// results of i32.add, including the dominating local.set form.
+fn sib(code: &mut Vec<u8>, field: u8, index: u8, offset: u32) {
+    let mode: u8 = if offset == 0 { 0 } else if offset <= 127 { 1 } else { 2 };
+    put8(code, modrm_checked(mode & 3, field & 7, 4));
+    put8(code, modrm_checked(0, index & 7, 6));
+    if mode == 1 { put8(code, (offset & 0xFF) as u8); }
+    if mode == 2 { emit(code, &offset.to_le_bytes()); }
+}
+
+pub fn load(code: &mut Vec<u8>, dst: u8, index: u8, kind: MemLoadKind, offset: u32) {
+    let op: u8 = match kind {
+        MemLoadKind::I32Load8U | MemLoadKind::I64Load8U => 0xb6,
+        MemLoadKind::I32Load16U | MemLoadKind::I64Load16U => 0xb7,
+        MemLoadKind::I32Load8S | MemLoadKind::I64Load8S => 0xbe,
+        MemLoadKind::I32Load16S | MemLoadKind::I64Load16S => 0xbf,
+        MemLoadKind::I64Load32S => 0x63,
+        _ => 0x8b,
+    };
+    let mut rex: u8 = match kind {
+        MemLoadKind::I64Load | MemLoadKind::I64Load8S | MemLoadKind::I64Load16S | MemLoadKind::I64Load32S => 0x49,
+        _ => 0x41,
+    };
+    if index >= 8 { rex |= 2; }
+    if dst >= 8 { rex |= 4; }
+    put8(code, rex);
+    if op >= 0xb6 { put8(code, 0x0f); }
+    put8(code, op);
+    sib(code, dst, index, offset);
+}
+
+pub fn store(code: &mut Vec<u8>, src: u8, index: u8, kind: MemStoreKind, offset: u32) {
+    let n = store_width(kind);
+    if n == 2 { put8(code, 0x66); }
+    let mut rex: u8 = if n == 8 { 0x49 } else { 0x41 };
+    if index >= 8 { rex |= 2; }
+    if src >= 8 { rex |= 4; }
+    put8(code, rex);
+    put8(code, if n == 1 { 0x88 } else { 0x89 });
+    sib(code, src, index, offset);
+}
+// Only used with an empty operand cache and no pinned arguments.
+// The caller saves RSI and R10 through R15.
+#[derive(Clone, Copy)]
+pub struct Updates {
+    r10: u32, r0: u32, r1: u32, r2: u32, r7: u32, r8: u32, r9: u32, r6: u32, r11: u32, r12: u32, r13: u32, r14: u32, r15: u32,
+}
+pub fn empty_updates() -> Updates {
+    let n = u32::MAX;
+    Updates { r10: n, r0: n, r1: n, r2: n, r7: n, r8: n, r9: n, r6: n, r11: n, r12: n, r13: n, r14: n, r15: n }
+}
+
+#[inline(never)]
+pub fn update_reg(p: &Updates, x: u32) -> u8 {
+    if p.r0 == x { return 0; }
+    if p.r1 == x { return 1; }
+    if p.r2 == x { return 2; }
+    if p.r7 == x { return 7; }
+    if p.r8 == x { return 8; }
+    if p.r9 == x { return 9; }
+    if p.r6 == x { return 6; }
+    if p.r10 == x { return 10; }
+    if p.r11 == x { return 11; }
+    if p.r12 == x { return 12; }
+    if p.r13 == x { return 13; }
+    if p.r14 == x { return 14; }
+    if p.r15 == x { return 15; }
+    16
+}
+
+pub fn flush_updates(code: &mut Vec<u8>, p: Updates) {
+    frame(code, 0, p.r0, false); frame(code, 1, p.r1, false);
+    frame(code, 2, p.r2, false); frame(code, 7, p.r7, false);
+    frame(code, 10, p.r10, false); frame(code, 8, p.r8, false); frame(code, 9, p.r9, false);
+    frame(code, 6, p.r6, false); frame(code, 11, p.r11, false);
+    frame(code, 12, p.r12, false); frame(code, 13, p.r13, false);
+    frame(code, 14, p.r14, false); frame(code, 15, p.r15, false);
+}
+
+pub fn update_dst(code: &mut Vec<u8>, p: &mut Updates, x: u32, ops: &[WasmOp], i: usize, end: usize) -> u8 {
+    let hit = update_reg(p, x);
+    if hit < 16 { return hit; }
+    let r = crate::jit_loops::victim(p, ops, i, end);
+    let old = match r {
+        0 => { let previous = p.r0; p.r0 = x; previous }
+        1 => { let previous = p.r1; p.r1 = x; previous }
+        2 => { let previous = p.r2; p.r2 = x; previous }
+        7 => { let previous = p.r7; p.r7 = x; previous }
+        8 => { let previous = p.r8; p.r8 = x; previous }
+        9 => { let previous = p.r9; p.r9 = x; previous }
+        6 => { let previous = p.r6; p.r6 = x; previous }
+        10 => { let previous = p.r10; p.r10 = x; previous }
+        11 => { let previous = p.r11; p.r11 = x; previous }
+        12 => { let previous = p.r12; p.r12 = x; previous }
+        13 => { let previous = p.r13; p.r13 = x; previous }
+        14 => { let previous = p.r14; p.r14 = x; previous }
+        _ => { let previous = p.r15; p.r15 = x; previous }
+    };
+    frame(code, r, old, false);
+    frame(code, r, x, true);
+    r
+}

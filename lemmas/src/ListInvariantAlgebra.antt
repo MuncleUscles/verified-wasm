@@ -1,0 +1,67 @@
+-- ListInvariantAlgebra: structural invariants of the shared list
+-- operations. Append and reverse preserve length exactly, reverse
+-- distributes over append, and mapping preserves length, all by
+-- induction. Section, stack and memory assembly proofs consume
+-- these length laws without re-proving them per element type.
+from VerifiedWasmSpec.Syntax use ValType
+use X86.Std.List
+from X86.Init use
+    Add, List, Nat, addNat, refl, suc, zero, [], ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+from native.Nat use suc-add, zero-add
+from std.List use reverse, reverse-cons
+from std.Path use ap, sym, ◌∙◌
+
+pub length_append_any :
+    {A : Type 0} (xs ys : List A)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_any [] ys = simp zero-add refl
+length_append_any (x ∷ xs) ys =
+    simp suc-add (ap suc (length_append_any xs ys))
+
+pub length_reverse_any :
+    {A : Type 0} (xs : List A)
+    → List.length (reverse xs) ≡ List.length xs
+length_reverse_any [] = refl
+length_reverse_any (x ∷ xs) =
+    rw (reverse-cons x xs, length_append_any (reverse xs) [ x ],
+        length_reverse_any xs) omega
+
+pub append_assoc_any :
+    {A : Type 0} (xs ys zs : List A)
+    → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+append_assoc_any [] ys zs = refl
+append_assoc_any (x ∷ xs) ys zs =
+    let ih : (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs) =
+      append_assoc_any xs ys zs in
+    grind_qf
+
+append_nil_right :
+    {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+append_nil_right [] = refl
+append_nil_right (x ∷ xs) =
+    let ih : xs ++ [] ≡ xs = append_nil_right xs in
+    grind_qf
+
+pub reverse_append_any :
+    {A : Type 0} (xs ys : List A)
+    → reverse (xs ++ ys) ≡ reverse ys ++ reverse xs
+reverse_append_any [] ys =
+    let h : reverse ys ++ [] ≡ reverse ys =
+      append_nil_right (reverse ys) in
+    grind_qf
+reverse_append_any (x ∷ xs) ys =
+    let ih : reverse (xs ++ ys) ≡ reverse ys ++ reverse xs =
+      reverse_append_any xs ys in
+    let assoc : (reverse ys ++ reverse xs) ++ [ x ]
+        ≡ reverse ys ++ (reverse xs ++ [ x ]) =
+      append_assoc_any (reverse ys) (reverse xs) [ x ] in
+    rw (reverse-cons x (xs ++ ys), ih, reverse-cons x xs) grind_qf
+
+pub reverse_append_valtype :
+    (xs ys : List ValType)
+    → reverse (xs ++ ys) ≡ reverse ys ++ reverse xs
+reverse_append_valtype xs ys =
+    let distributed : reverse (xs ++ ys)
+        ≡ reverse ys ++ reverse xs =
+      reverse_append_any xs ys in
+    grind_qf

@@ -1,0 +1,23 @@
+from X86.Init use Bool, List, [], false, none, refl, some, ◌≡◌
+from VerifiedWasmSpec.Syntax use FuncType, ValType
+from VerifiedWasmSpec.Validation use StackState, empty_stack, finish_frame, push_list, step_sig
+
+-- Both call forms reach this check after target resolution. Only the callee's
+-- results reach the caller's continuation, so check them on a fresh stack.
+pub record Stage2TailCallDispatchExtSocket : Type 0 where
+  pub dispatch : FuncType → List ValType → StackState → Bool
+  pub exact_dispatch : (ft : FuncType) → (results : List ValType) → (st : StackState) →
+    dispatch ft results st ≡
+      (elim (step_sig ft.params [] st) [
+        | none ↦ false
+        | some _ ↦ finish_frame results (push_list ft.results empty_stack)
+      ])
+
+pub socket_witness : Stage2TailCallDispatchExtSocket
+socket_witness = record {
+  dispatch = λ ft results st. elim (step_sig ft.params [] st) [
+    | none ↦ false
+    | some _ ↦ finish_frame results (push_list ft.results empty_stack)
+  ];
+  exact_dispatch = λ ft results st. refl
+}

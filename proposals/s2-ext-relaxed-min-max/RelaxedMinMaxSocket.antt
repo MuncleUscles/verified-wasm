@@ -1,0 +1,239 @@
+-- Relaxed SIMD min/max leaves two choices open: a NaN lane may
+-- propagate or yield the other operand, and opposite-signed zero
+-- lanes may yield either zero. This socket commits to the Core 2.0
+-- choice on every lane: canonical NaN propagation and the
+-- signed-zero rule of f32.min/f32.max/f64.min/f64.max, lane by lane
+-- over the frozen scalar evaluator. The argument after the 0xfd
+-- prefix is the decoded unsigned subopcode.
+from VerifiedWasmSpec.Semantics use
+    CANON_F32_NAN, CANON_F64_NAN, eval_f32_binop, eval_f64_binop,
+    is_nan_f32, is_nan_f64
+from VerifiedWasmSpec.Syntax use FloatBinOp, U32, U64, V128
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Init use
+    List, Nat, refl, suc, zero, if◌then◌else◌,
+    ◌#◌, ◌<◌, ◌≤◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+from native.Bool use leb
+from std.Bool use true
+from std.List use map
+from std.Path use ap, sym, ◌∙◌
+
+pub record Stage2RelaxedMinMaxExtSocket : Type 0 where
+  pub select : Nat → V128 → V128 → V128
+  pub f32_min : (a b : V128) → select 269 a b ≡
+      Bits.ofLanes 128 32 λ i. eval_f32_binop FloatBinOp.min
+        (Bits.lane a 32 i) (Bits.lane b 32 i)
+  pub f32_max : (a b : V128) → select 270 a b ≡
+      Bits.ofLanes 128 32 λ i. eval_f32_binop FloatBinOp.max
+        (Bits.lane a 32 i) (Bits.lane b 32 i)
+  pub f64_min : (a b : V128) → select 271 a b ≡
+      Bits.ofLanes 128 64 λ i. eval_f64_binop FloatBinOp.min
+        (Bits.lane a 64 i) (Bits.lane b 64 i)
+  pub f64_max : (a b : V128) → select 272 a b ≡
+      Bits.ofLanes 128 64 λ i. eval_f64_binop FloatBinOp.max
+        (Bits.lane a 64 i) (Bits.lane b 64 i)
+
+abbrev reference32 : FloatBinOp → V128 → V128 → V128
+reference32 op a b =
+    Bits.ofLanes 128 32 λ i. eval_f32_binop op (Bits.lane a 32 i) (Bits.lane b 32 i)
+
+abbrev reference64 : FloatBinOp → V128 → V128 → V128
+reference64 op a b =
+    Bits.ofLanes 128 64 λ i. eval_f64_binop op (Bits.lane a 64 i) (Bits.lane b 64 i)
+
+abbrev dispatch : Nat → V128 → V128 → V128
+dispatch op a b =
+    if leb op 269 then reference32 FloatBinOp.min a b
+    else if leb op 270 then reference32 FloatBinOp.max a b
+    else if leb op 271 then reference64 FloatBinOp.min a b
+    else reference64 FloatBinOp.max a b
+
+pub socket_witness : Stage2RelaxedMinMaxExtSocket
+socket_witness = record {
+    select = dispatch;
+    f32_min = λ a b. refl;
+    f32_max = λ a b. refl;
+    f64_min = λ a b. refl;
+    f64_max = λ a b. refl
+}
+
+-- Assembling lanes and projecting an in-range lane returns exactly
+-- the assembled lane; no lane leaks into its neighbour.
+ofLanes32_lane : (f : Nat → U32) (i : Nat) → i < 4
+    → Bits.lane (Bits.ofLanes 128 32 f) 32 i ≡ f i
+unfolding Bits.lane Bits.slice Bits.zext Bits.ofLanes Bits.ofList
+    BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+ofLanes32_lane f zero _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes32_lane f (suc zero) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes32_lane f (suc (suc zero)) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes32_lane f (suc (suc (suc zero))) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes32_lane f (suc (suc (suc (suc i)))) h = absurd omega
+
+ofLanes64_lane : (f : Nat → U64) (i : Nat) → i < 2
+    → Bits.lane (Bits.ofLanes 128 64 f) 64 i ≡ f i
+unfolding Bits.lane Bits.slice Bits.zext Bits.ofLanes Bits.ofList
+    BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+ofLanes64_lane f zero _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1)))
+ofLanes64_lane f (suc zero) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1)))
+ofLanes64_lane f (suc (suc i)) h = absurd omega
+
+-- Lane projections for every inhabitant of the socket, including
+-- any later implementation.
+pub lane_f32_min : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 4
+    → Bits.lane (s.select 269 a b) 32 i ≡
+        eval_f32_binop FloatBinOp.min (Bits.lane a 32 i) (Bits.lane b 32 i)
+lane_f32_min s a b i h =
+    ap (λ x. Bits.lane x 32 i) (s.f32_min a b) ∙ ofLanes32_lane _ i h
+
+pub lane_f32_max : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 4
+    → Bits.lane (s.select 270 a b) 32 i ≡
+        eval_f32_binop FloatBinOp.max (Bits.lane a 32 i) (Bits.lane b 32 i)
+lane_f32_max s a b i h =
+    ap (λ x. Bits.lane x 32 i) (s.f32_max a b) ∙ ofLanes32_lane _ i h
+
+pub lane_f64_min : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 2
+    → Bits.lane (s.select 271 a b) 64 i ≡
+        eval_f64_binop FloatBinOp.min (Bits.lane a 64 i) (Bits.lane b 64 i)
+lane_f64_min s a b i h =
+    ap (λ x. Bits.lane x 64 i) (s.f64_min a b) ∙ ofLanes64_lane _ i h
+
+pub lane_f64_max : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 2
+    → Bits.lane (s.select 272 a b) 64 i ≡
+        eval_f64_binop FloatBinOp.max (Bits.lane a 64 i) (Bits.lane b 64 i)
+lane_f64_max s a b i h =
+    ap (λ x. Bits.lane x 64 i) (s.f64_max a b) ∙ ofLanes64_lane _ i h
+
+-- The committed NaN choice: a NaN lane on either side yields the
+-- canonical NaN in that lane, for min and max at both widths.
+eval_f32_min_nan : (x y : U32) → is_nan_f32 x ≡ true
+    → eval_f32_binop FloatBinOp.min x y ≡ CANON_F32_NAN
+unfolding eval_f32_binop
+eval_f32_min_nan x y h = rw h
+
+eval_f32_max_nan : (x y : U32) → is_nan_f32 y ≡ true
+    → eval_f32_binop FloatBinOp.max x y ≡ CANON_F32_NAN
+unfolding eval_f32_binop
+eval_f32_max_nan x y h =
+    by_cases (is_nan_f32 x) (λ hx. rw hx) (λ hx. rw (hx, h))
+
+eval_f64_min_nan : (x y : U64) → is_nan_f64 x ≡ true
+    → eval_f64_binop FloatBinOp.min x y ≡ CANON_F64_NAN
+unfolding eval_f64_binop
+eval_f64_min_nan x y h = rw h
+
+eval_f64_max_nan : (x y : U64) → is_nan_f64 y ≡ true
+    → eval_f64_binop FloatBinOp.max x y ≡ CANON_F64_NAN
+unfolding eval_f64_binop
+eval_f64_max_nan x y h =
+    by_cases (is_nan_f64 x) (λ hx. rw hx) (λ hx. rw (hx, h))
+
+pub nan_lane_f32_min : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 4 → is_nan_f32 (Bits.lane a 32 i) ≡ true
+    → Bits.lane (s.select 269 a b) 32 i ≡ CANON_F32_NAN
+nan_lane_f32_min s a b i h nan =
+    lane_f32_min s a b i h ∙ eval_f32_min_nan _ _ nan
+
+pub nan_lane_f32_max : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 4 → is_nan_f32 (Bits.lane b 32 i) ≡ true
+    → Bits.lane (s.select 270 a b) 32 i ≡ CANON_F32_NAN
+nan_lane_f32_max s a b i h nan =
+    lane_f32_max s a b i h ∙ eval_f32_max_nan _ _ nan
+
+pub nan_lane_f64_min : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 2 → is_nan_f64 (Bits.lane a 64 i) ≡ true
+    → Bits.lane (s.select 271 a b) 64 i ≡ CANON_F64_NAN
+nan_lane_f64_min s a b i h nan =
+    lane_f64_min s a b i h ∙ eval_f64_min_nan _ _ nan
+
+pub nan_lane_f64_max : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 2 → is_nan_f64 (Bits.lane b 64 i) ≡ true
+    → Bits.lane (s.select 272 a b) 64 i ≡ CANON_F64_NAN
+nan_lane_f64_max s a b i h nan =
+    lane_f64_max s a b i h ∙ eval_f64_max_nan _ _ nan
+
+-- The committed signed-zero choice: min of +0 and -0 lanes is -0,
+-- max is +0, matching Core 2.0 scalar min/max.
+pub zero_lane_f32_min : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 4 → Bits.lane a 32 i ≡ (0 # 32)
+    → Bits.lane b 32 i ≡ (0x80000000 # 32)
+    → Bits.lane (s.select 269 a b) 32 i ≡ (0x80000000 # 32)
+unfolding eval_f32_binop BitVec.ofNat is_nan_f32 Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+zero_lane_f32_min s a b i h ha hb =
+    lane_f32_min s a b i h ∙ rw (ha, hb)
+
+pub zero_lane_f32_max : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 4 → Bits.lane a 32 i ≡ (0x80000000 # 32)
+    → Bits.lane b 32 i ≡ (0 # 32)
+    → Bits.lane (s.select 270 a b) 32 i ≡ (0 # 32)
+unfolding eval_f32_binop BitVec.ofNat is_nan_f32 Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+zero_lane_f32_max s a b i h ha hb =
+    lane_f32_max s a b i h ∙ rw (ha, hb)
+
+pub zero_lane_f64_min : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 2 → Bits.lane a 64 i ≡ (0 # 64)
+    → Bits.lane b 64 i ≡ (0x8000000000000000 # 64)
+    → Bits.lane (s.select 271 a b) 64 i ≡ (0x8000000000000000 # 64)
+unfolding eval_f64_binop BitVec.ofNat is_nan_f64 Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+zero_lane_f64_min s a b i h ha hb =
+    lane_f64_min s a b i h ∙ rw (ha, hb)
+
+pub zero_lane_f64_max : (s : Stage2RelaxedMinMaxExtSocket) (a b : V128) (i : Nat)
+    → i < 2 → Bits.lane a 64 i ≡ (0x8000000000000000 # 64)
+    → Bits.lane b 64 i ≡ (0 # 64)
+    → Bits.lane (s.select 272 a b) 64 i ≡ (0 # 64)
+unfolding eval_f64_binop BitVec.ofNat is_nan_f64 Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+zero_lane_f64_max s a b i h ha hb =
+    lane_f64_max s a b i h ∙ rw (ha, hb)
+
+-- Every inhabitant agrees with the dispatch reference on the whole
+-- decoded subopcode interval.
+dispatch_agrees : (s : Stage2RelaxedMinMaxExtSocket) (op : Nat) (a b : V128)
+    → 269 ≤ op → op ≤ 272 → s.select op a b ≡ dispatch op a b
+dispatch_agrees s op a b lo hi =
+    by_cases (leb op 269)
+      (λ first. let at269 : op ≡ 269 = grind_qf only (lo, first) in
+        rw at269 (s.f32_min a b))
+      (λ later. by_cases (leb op 270)
+        (λ second. let at270 : op ≡ 270 = grind_qf only (later, second) in
+          rw at270 (s.f32_max a b))
+        (λ tail. by_cases (leb op 271)
+          (λ third. let at271 : op ≡ 271 = grind_qf only (tail, third) in
+            rw at271 (s.f64_min a b))
+          (λ last. let at272 : op ≡ 272 = grind_qf only (tail, last, hi) in
+            rw at272 (s.f64_max a b))))
+
+-- Byte-array interface of the proposed Rattle helper, in Wasm byte
+-- order. The fixed array type supplies lengths and u8 bounds.
+abbrev pack : List Nat → V128
+pack bytes = Bits.ofBytes 128 (map (λ x. x # 8) bytes)
+
+abbrev unpack : V128 → List Nat
+unpack x = map (λ byte. Bits.toNat byte) (Bits.toBytes x)
+
+abbrev pub MatchesRelaxedMinMax : Nat → List Nat → List Nat → List Nat → Type 0
+MatchesRelaxedMinMax op a b result =
+    (s : Stage2RelaxedMinMaxExtSocket) →
+      result ≡ unpack (s.select op (pack a) (pack b))
+
+pub matches_of_dispatch : (op : Nat) (a b result : List Nat)
+    → 269 ≤ op → op ≤ 272
+    → result ≡ unpack (dispatch op (pack a) (pack b))
+    → MatchesRelaxedMinMax op a b result
+matches_of_dispatch op a b result lo hi exact s =
+    exact ∙ ap unpack (sym (dispatch_agrees s op (pack a) (pack b) lo hi))

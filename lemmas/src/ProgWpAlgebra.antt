@@ -1,0 +1,316 @@
+-- Weakest-precondition algebra for the JIT spec's `ProgWp`: the total
+-- no-fault precondition of one instruction's `Prog` computation,
+-- universally quantifying the model's nondeterminism and requiring
+-- every request to be answerable inside the sandbox.
+--
+-- Consumer: the `ModelWp` multi-step proof, whose successor case
+-- must discharge `ProgWp` of a dispatched instruction request by
+-- request, and any chunk-simulation brick that proves a `ProgWp` by
+-- assembling it from a continuation precondition.  The laws below
+-- are therefore two-way (iff) unfoldings per request: exit and
+-- unanswerable fetch are exactly impossible, pure requests pass the
+-- postcondition through unchanged, nondeterminism requests quantify
+-- over every answer, and load/store/rmw prepend their byte accesses
+-- to the postcondition's trace (a store additionally requiring
+-- orderedness, so a non-temporal store has no precondition at all).
+-- Either direction can be applied without unfolding `ProgWp` at the
+-- use site.
+--
+-- Distinction from the nearest neighbours: `ProgStepAlgebra` is the
+-- single answered execution of the same requests, with an explicit
+-- trace decomposition; `ProgWp` here is the all-executions face, so
+-- `any`/`choice` appear as universal quantification over answers
+-- rather than an existential answer, and the trace appears inside
+-- the postcondition rather than as a step index.  `ModelWp` itself
+-- is the fuel-indexed multi-step precondition over whole machine
+-- states; this module is the one-instruction `Prog` layer it
+-- consumes.  `ModelStepAlgebra` characterises fetch/decode
+-- determinism, not preconditions.
+from VerifiedWasmSpec.X86JitSpec use
+    IsOrderedStore, MemoryAccess, ProgWp, SandboxRegions,
+    bytes_to_accesses, flat_translate, loc_to_accesses, read_code_loc
+from X86.Base.Address use Bytes, Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-place
+from X86.Base.Bits use Bits, Byte
+from X86.Config.Choice use Choice
+from X86.Init use
+    Bool, List, Nat, Option, [], false, mulNat, none, some, true,
+    ◌++◌, ◌*◌, ◌≡◌, ◌≤◌
+from X86.Machine.Memory use Fence, RmwKind, StoreKind
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, Translation
+use X86.Std.List
+from std.Logic use ◌↔◌
+from std.Path use sym
+
+-- A returned computation's precondition is exactly the postcondition
+-- at the returned registers, the unchanged memory and an empty trace.
+pub prog_wp_ret :
+    (sb : SandboxRegions) (code_bytes : List Byte) (r : Regs) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ProgWp sb code_bytes (Prog.ret (tt, r)) mem Post
+      ↔ Post r mem []
+unfolding ProgWp
+prog_wp_ret sb code_bytes r mem Post =
+    (λ h. let post : Post r mem [] = h in post,
+     λ h. let wp : ProgWp sb code_bytes (Prog.ret (tt, r)) mem Post = h in wp)
+
+-- Return introduction from any empty-trace instance of the
+-- postcondition: the trace in the hypothesis need only be equal to
+-- `[]`, not syntactically `[]`, so a caller holding the postcondition
+-- at a computed-but-empty trace can still close the return case.
+pub prog_wp_ret_intro :
+    (sb : SandboxRegions) (code_bytes : List Byte) (r : Regs) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    (acc : List MemoryAccess)
+    → acc ≡ []
+    → Post r mem acc
+    → ProgWp sb code_bytes (Prog.ret (tt, r)) mem Post
+unfolding ProgWp
+prog_wp_ret_intro sb code_bytes r mem Post acc hacc h =
+    let post : Post r mem acc = h in
+    rw (sym hacc) post
+
+-- An exiting computation (fault, stop, stuck) has no precondition:
+-- `ProgWp` is total no-fault, so its precondition is exactly `⊥`,
+-- unprovable under any postcondition.
+pub prog_wp_exit_absurd :
+    (sb : SandboxRegions) (code_bytes : List Byte) (x : Exit) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ProgWp sb code_bytes (Prog.exit x) mem Post
+      ↔ ⊥
+unfolding ProgWp
+prog_wp_exit_absurd sb code_bytes x mem Post =
+    (λ h. let impossible : ⊥ = h in impossible,
+     λ h. let wp : ProgWp sb code_bytes (Prog.exit x) mem Post = absurd h in wp)
+
+-- An `any` request requires the continuation's precondition at every
+-- in-bound answer, and that universal statement is the whole
+-- precondition: instantiating at one answer is sound, and assembling
+-- from all answers is complete.
+pub prog_wp_ask_any :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (bound : Nat) (k : Nat → Prog (Unit {0} × Regs)) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ProgWp sb code_bytes (Prog.ask (Req.any bound) k) mem Post
+      ↔ ((n : Nat) → n ≤ bound
+        → ProgWp sb code_bytes (k n) mem Post)
+unfolding ProgWp
+prog_wp_ask_any sb code_bytes bound k mem Post =
+    (λ h n hn.
+       let cont : ProgWp sb code_bytes (k n) mem Post = h n hn in cont,
+     λ h n hn.
+       let cont : ProgWp sb code_bytes (k n) mem Post = h n hn in cont)
+
+-- A `choice` request requires both branches, and the two branch
+-- preconditions together are the whole precondition.
+pub prog_wp_ask_choice :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (d : Choice) (k : Bool → Prog (Unit {0} × Regs)) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ProgWp sb code_bytes (Prog.ask (Req.choice d) k) mem Post
+      ↔ ((b : Bool) → ProgWp sb code_bytes (k b) mem Post)
+unfolding ProgWp
+prog_wp_ask_choice sb code_bytes d k mem Post =
+    (λ h b.
+       let cont : ProgWp sb code_bytes (k b) mem Post = h b in cont,
+     λ h b.
+       let cont : ProgWp sb code_bytes (k b) mem Post = h b in cont)
+
+-- Translation is answered deterministically by the flat sandbox
+-- translation: the precondition is exactly the continuation's at
+-- that answer, with memory and postcondition unchanged.
+pub prog_wp_ask_translate :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (la : Bits 64) (a : Access) (k : Translation → Prog (Unit {0} × Regs))
+    (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ProgWp sb code_bytes (Prog.ask (Req.translate la a) k) mem Post
+      ↔ ProgWp sb code_bytes
+          (k (flat_translate sb (List.length code_bytes) la a)) mem Post
+unfolding ProgWp
+prog_wp_ask_translate sb code_bytes la a k mem Post =
+    (λ h.
+       let cont : ProgWp sb code_bytes
+           (k (flat_translate sb (List.length code_bytes) la a)) mem Post = h in
+       cont,
+     λ h.
+       let cont : ProgWp sb code_bytes
+           (k (flat_translate sb (List.length code_bytes) la a)) mem Post = h in
+       cont)
+
+-- Fetch outside the code region is unanswerable: if `read_code_loc`
+-- finds no bytes for the location, the fetch precondition is absurd.
+pub prog_wp_ask_fetch_none_absurd :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (loc : Loc) (k : Option (List Byte) → Prog (Unit {0} × Regs))
+    (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → read_code_loc sb code_bytes loc ≡ none
+    → ProgWp sb code_bytes (Prog.ask (Req.fetch loc) k) mem Post
+    → ⊥
+unfolding ProgWp
+prog_wp_ask_fetch_none_absurd _ _ _ _ _ _ hfetch h = grind (hfetch, h)
+
+-- Fetch inside the code region continues with exactly the fetched
+-- bytes and the postcondition unchanged.
+pub prog_wp_ask_fetch_some :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (loc : Loc) (k : Option (List Byte) → Prog (Unit {0} × Regs))
+    (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    (fetched : List Byte)
+    → read_code_loc sb code_bytes loc ≡ some fetched
+    → ProgWp sb code_bytes (Prog.ask (Req.fetch loc) k) mem Post
+    → ProgWp sb code_bytes (k (some fetched)) mem Post
+unfolding ProgWp
+prog_wp_ask_fetch_some _ _ _ _ _ _ _ hfetch h = grind (hfetch, h)
+
+-- A load's precondition is exactly the continuation's at the loaded
+-- value, with the postcondition's trace prefixed by one read access
+-- per location byte and memory unchanged.
+pub prog_wp_ask_load :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (loc : Loc) (k : Loc-Value loc → Prog (Unit {0} × Regs))
+    (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ProgWp sb code_bytes (Prog.ask (Req.load loc) k) mem Post
+      ↔ ProgWp sb code_bytes
+          (k (Contents-read mem (8 * List.length loc) loc)) mem
+          (λ r' m' acc. Post r' m' (loc_to_accesses false loc ++ acc))
+unfolding ProgWp
+prog_wp_ask_load sb code_bytes loc k mem Post =
+    (λ h.
+       let cont : ProgWp sb code_bytes
+           (k (Contents-read mem (8 * List.length loc) loc)) mem
+           (λ r' m' acc. Post r' m' (loc_to_accesses false loc ++ acc)) = h in
+       cont,
+     λ h.
+       let cont : ProgWp sb code_bytes
+           (k (Contents-read mem (8 * List.length loc) loc)) mem
+           (λ r' m' acc. Post r' m' (loc_to_accesses false loc ++ acc)) = h in
+       cont)
+
+-- A non-temporal store can never satisfy `ProgWp`, whatever the
+-- continuation and postcondition: orderedness is a genuine side
+-- condition of the store precondition, not a convention.
+pub prog_wp_ask_store_ordered :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (kind : StoreKind) (bs : Bytes)
+    (k : Unit {0} → Prog (Unit {0} × Regs)) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → kind ≡ StoreKind.nonTemporal
+    → ProgWp sb code_bytes (Prog.ask (Req.store kind bs) k) mem Post
+    → ⊥
+unfolding ProgWp
+prog_wp_ask_store_ordered sb code_bytes StoreKind.nonTemporal bs k mem Post hkind h =
+    let ordered : IsOrderedStore StoreKind.nonTemporal = h.0 in
+    ordered
+prog_wp_ask_store_ordered sb code_bytes StoreKind.plain bs k mem Post hkind h =
+    grind hkind
+prog_wp_ask_store_ordered sb code_bytes StoreKind.string bs k mem Post hkind h =
+    grind hkind
+
+-- A store's precondition is exactly orderedness together with the
+-- continuation's precondition on the written memory, with the
+-- postcondition's trace prefixed by one write access per payload
+-- byte.
+pub prog_wp_ask_store_cont :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (kind : StoreKind) (bs : Bytes)
+    (k : Unit {0} → Prog (Unit {0} × Regs)) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ProgWp sb code_bytes (Prog.ask (Req.store kind bs) k) mem Post
+      ↔ IsOrderedStore kind
+        × ProgWp sb code_bytes (k tt) (Contents-write mem bs)
+            (λ r' m' acc. Post r' m' (bytes_to_accesses bs ++ acc))
+unfolding ProgWp
+prog_wp_ask_store_cont sb code_bytes kind bs k mem Post =
+    (λ h.
+       let ordered : IsOrderedStore kind = h.0 in
+       let cont : ProgWp sb code_bytes (k tt) (Contents-write mem bs)
+           (λ r' m' acc. Post r' m' (bytes_to_accesses bs ++ acc)) = h.1 in
+       (ordered, cont),
+     λ (ordered, cont).
+       let wp : ProgWp sb code_bytes (Prog.ask (Req.store kind bs) k) mem Post =
+           (ordered, cont) in
+       wp)
+
+-- A read-modify-write continues at the old value on the updated
+-- memory, with both the read and write accesses prefixed to the
+-- postcondition's trace; that continuation precondition is the whole
+-- rmw precondition.
+pub prog_wp_ask_rmw :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (who : RmwKind) (loc : Loc)
+    (upd : Loc-Value loc → Loc-Value loc)
+    (k : Loc-Value loc → Prog (Unit {0} × Regs)) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ProgWp sb code_bytes (Prog.ask (Req.rmw who loc upd) k) mem Post
+      ↔ ProgWp sb code_bytes
+          (k (Contents-read mem (8 * List.length loc) loc))
+          (Contents-write mem
+            (Loc-place loc (upd (Contents-read mem (8 * List.length loc) loc))))
+          (λ r' m' acc.
+            Post r' m' ((loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc))
+unfolding ProgWp
+prog_wp_ask_rmw sb code_bytes who loc upd k mem Post =
+    (λ h.
+       let old = Contents-read mem (8 * List.length loc) loc in
+       let cont : ProgWp sb code_bytes (k old)
+           (Contents-write mem (Loc-place loc (upd old)))
+           (λ r' m' acc.
+             Post r' m' ((loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc)) = h in
+       cont,
+     λ h.
+       let old = Contents-read mem (8 * List.length loc) loc in
+       let cont : ProgWp sb code_bytes (k old)
+           (Contents-write mem (Loc-place loc (upd old)))
+           (λ r' m' acc.
+             Post r' m' ((loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc)) = h in
+       cont)
+
+-- Fences pass the precondition through unchanged: a fence records no
+-- access and changes no memory, so its precondition is exactly the
+-- continuation's.
+pub prog_wp_ask_fence :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (f : Fence) (k : Unit {0} → Prog (Unit {0} × Regs)) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ProgWp sb code_bytes (Prog.ask (Req.fence f) k) mem Post
+      ↔ ProgWp sb code_bytes (k tt) mem Post
+unfolding ProgWp
+prog_wp_ask_fence sb code_bytes f k mem Post =
+    (λ h.
+       let cont : ProgWp sb code_bytes (k tt) mem Post = h in cont,
+     λ h.
+       let cont : ProgWp sb code_bytes (k tt) mem Post = h in cont)
+
+-- Persist requests likewise pass the precondition through unchanged.
+pub prog_wp_ask_persist :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (fn : Regs → Regs) (k : Unit {0} → Prog (Unit {0} × Regs)) (mem : Contents)
+    (Post : Regs → Contents → List MemoryAccess → Type 0)
+    → ProgWp sb code_bytes (Prog.ask (Req.persist fn) k) mem Post
+      ↔ ProgWp sb code_bytes (k tt) mem Post
+unfolding ProgWp
+prog_wp_ask_persist sb code_bytes fn k mem Post =
+    (λ h.
+       let cont : ProgWp sb code_bytes (k tt) mem Post = h in cont,
+     λ h.
+       let cont : ProgWp sb code_bytes (k tt) mem Post = h in cont)
+
+-- Postcondition weakening at a return: if the postcondition holds of
+-- the returned state it can be weakened pointwise before the return
+-- is discharged.  (The general weakening for arbitrary computations
+-- follows by induction on the request structure these laws expose.)
+pub prog_wp_ret_weaken :
+    (sb : SandboxRegions) (code_bytes : List Byte) (r : Regs) (mem : Contents)
+    (Post Q : Regs → Contents → List MemoryAccess → Type 0)
+    → ((r' : Regs) (m' : Contents) (acc : List MemoryAccess)
+       → Post r' m' acc → Q r' m' acc)
+    → ProgWp sb code_bytes (Prog.ret (tt, r)) mem Post
+    → ProgWp sb code_bytes (Prog.ret (tt, r)) mem Q
+unfolding ProgWp
+prog_wp_ret_weaken _ _ r mem _ _ hweak h = hweak r mem [] h

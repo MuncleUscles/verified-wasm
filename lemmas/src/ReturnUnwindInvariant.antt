@@ -1,0 +1,168 @@
+-- Return-unwind invariant for the frozen small-step semantics.
+--
+-- Consumer: Stage-2 return dispatch and Stage-3 return lowering. The
+-- `return_instr` arm of `VerifiedWasmSpec.Semantics.exec_instr` has
+-- exactly three cases, governed by the control stack and by
+-- `VerifiedWasmSpec.Semantics.unwind_return`: no control frames
+-- finishes with the reversed stack; control frames but no function
+-- frame among them also finishes with the reversed stack; a found
+-- function frame resumes the caller with the unwind's locals, stack,
+-- residual control frames and continuation, charging `call_depth` by
+-- exactly one. `return_instr` never traps. This module states the
+-- three cases exactly, their backwards classifications, and the lift
+-- through one funded `step`.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `TrapUnwindAlgebra` proves `unwind_return` append algebra and
+--     `Done`-to-`Returned` pass-through; it never states the three
+--     instruction-level return cases or that return cannot trap.
+--   * `CtrlUnwindAlgebra` proves return-search algebra (skipping
+--     non-function frames, residual bounds); it does not lift a
+--     search result to the installed caller frame or the depth charge.
+--   * `CallDepthInvariant` accounts the depth decrement against the
+--     func-frame count; the exact resumed frame is not pinned there.
+--   * `TrapStoreInvariant` classifies `Fail` stores; return has no
+--     `Fail` case for it to speak about.
+--   * `StepClassificationInvariant` classifies `StepResult` sources
+--     generically, leaving the return arm unopened.
+-- Here the return arm itself is the theorem.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, Frame, InstrOutcome, StepResult, Store, Trap, WasmVal,
+    apply_fuel, exec_instr, step, unwind_return
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+use X86.Std.List
+from X86.Init use
+    List, Nat, [], none, refl, some, subNat, suc,
+    ◌-◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+
+-- Case 1, no control frames: return finishes with the reversed
+-- operand stack and the input store, whatever the continuation code.
+pub return_unwind_empty_ctrls_done_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → fr.ctrls ≡ []
+    → exec_instr m Instr.return_instr rest s fr
+      ≡ InstrOutcome.Done s (List.reverse fr.stack)
+unfolding exec_instr
+return_unwind_empty_ctrls_done_exact m rest s fr h =
+    let key_fact : fr.ctrls ≡ [] = h in
+    rw key_fact refl
+
+-- Case 2, frames but no function frame: the fruitless return search
+-- also finishes with the reversed stack instead of resuming a caller
+-- that does not exist.
+pub return_unwind_no_func_frame_done_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (cf : CtrlFrame) (rest_cfs : List CtrlFrame)
+    → fr.ctrls ≡ cf ∷ rest_cfs
+    → unwind_return fr.stack fr.ctrls ≡ none
+    → exec_instr m Instr.return_instr rest s fr
+      ≡ InstrOutcome.Done s (List.reverse fr.stack)
+unfolding exec_instr unwind_return
+return_unwind_no_func_frame_done_exact m rest s fr cf rest_cfs hc hu =
+    let key_fact : exec_instr m Instr.return_instr rest s fr
+        ≡ InstrOutcome.Done s (List.reverse fr.stack) = grind (hc, hu) in
+    key_fact
+
+-- Case 3, function frame found: return resumes the caller with the
+-- unwind's saved locals, result stack and residual control frames at
+-- the saved continuation, charging `call_depth` by exactly one; the
+-- store is unchanged. (A successful search already implies control
+-- frames are present.)
+pub return_unwind_some_next_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame) (nxt : InstrSeq)
+    → unwind_return fr.stack fr.ctrls ≡ some (locs, stk, cfs, nxt)
+    → exec_instr m Instr.return_instr rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { locals = locs; stack = stk; ctrls = cfs;
+                       call_depth = fr.call_depth - 1 })
+          nxt
+unfolding exec_instr unwind_return
+return_unwind_some_next_exact m rest s fr locs stk cfs nxt h =
+    let key_fact : unwind_return fr.stack fr.ctrls
+        ≡ some (locs, stk, cfs, nxt) = h in
+    grind (key_fact)
+
+-- Return never traps: there is no `Fail` case in the return arm, at
+-- any control-stack shape.
+pub return_unwind_never_fail :
+    (m : WasmModule) (rest : InstrSeq) (s s' : Store) (fr : Frame)
+    (e : Trap)
+    → exec_instr m Instr.return_instr rest s fr
+      ≢ InstrOutcome.Fail s' e
+unfolding exec_instr
+return_unwind_never_fail m rest s s' fr e =
+    let key_fact : exec_instr m Instr.return_instr rest s fr
+        ≢ InstrOutcome.Fail s' e = grind in
+    key_fact
+
+-- Backwards finishing classification: a `Done` return outcome carries
+-- the input store and reversed stack and certifies case 1 or case 2
+-- (no control frames, or a fruitless search).
+pub return_unwind_done_classification :
+    (m : WasmModule) (rest : InstrSeq) (s s' : Store) (fr : Frame)
+    (vals : List WasmVal)
+    → exec_instr m Instr.return_instr rest s fr
+      ≡ InstrOutcome.Done s' vals
+    → (s' ≡ s) × (vals ≡ List.reverse fr.stack)
+      × ((fr.ctrls ≡ [])
+         ⊎ (unwind_return fr.stack fr.ctrls ≡ none))
+unfolding exec_instr unwind_return
+return_unwind_done_classification m rest s s' fr vals h =
+    let key_fact : exec_instr m Instr.return_instr rest s fr
+        ≡ InstrOutcome.Done s' vals = h in
+    grind (key_fact)
+
+-- Backwards resuming classification: a `Next` return outcome exhibits
+-- the exact unwind tuple and pins the resumed caller frame, including
+-- the single depth charge.
+pub return_unwind_next_classification :
+    (m : WasmModule) (rest : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m Instr.return_instr rest s fr
+      ≡ InstrOutcome.Next s' fr' code'
+    → (s' ≡ s)
+      × ((locs stk : List WasmVal) × (cfs : List CtrlFrame)
+         × (nxt : InstrSeq)
+         × (unwind_return fr.stack fr.ctrls
+            ≡ some (locs, stk, cfs, nxt))
+         × (code' ≡ nxt)
+         × (fr'.locals ≡ locs) × (fr'.stack ≡ stk)
+         × (fr'.ctrls ≡ cfs)
+         × (fr'.call_depth ≡ fr.call_depth - 1))
+unfolding exec_instr unwind_return
+return_unwind_next_classification m rest s s' fr fr' code' h =
+    let key_fact : exec_instr m Instr.return_instr rest s fr
+        ≡ InstrOutcome.Next s' fr' code' = h in
+    grind (key_fact)
+
+-- Lift of case 1 through one funded step: return with no control
+-- frames is a `Returned` step charging exactly one fuel unit.
+pub return_unwind_step_returned_exact :
+    (m : WasmModule) (f : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → fr.ctrls ≡ []
+    → step m (suc f) s fr (InstrSeq.scons Instr.return_instr rest)
+      ≡ StepResult.Returned f s (List.reverse fr.stack)
+unfolding step apply_fuel
+return_unwind_step_returned_exact m f rest s fr h =
+    let hexec = return_unwind_empty_ctrls_done_exact m rest s fr h in
+    rw hexec refl
+
+-- Lift of case 3 through one funded step: return into a caller is a
+-- `Running` step charging exactly one fuel unit, resuming at the
+-- saved continuation with the exact caller frame.
+pub return_unwind_step_running_exact :
+    (m : WasmModule) (f : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (locs stk : List WasmVal) (cfs : List CtrlFrame)
+    (nxt : InstrSeq)
+    → unwind_return fr.stack fr.ctrls ≡ some (locs, stk, cfs, nxt)
+    → step m (suc f) s fr (InstrSeq.scons Instr.return_instr rest)
+      ≡ StepResult.Running f s
+          (record fr { locals = locs; stack = stk; ctrls = cfs;
+                       call_depth = fr.call_depth - 1 })
+          nxt
+unfolding step apply_fuel
+return_unwind_step_running_exact m f rest s fr locs stk cfs nxt h =
+    let hexec = return_unwind_some_next_exact m rest s fr locs stk cfs nxt h in
+    rw hexec refl

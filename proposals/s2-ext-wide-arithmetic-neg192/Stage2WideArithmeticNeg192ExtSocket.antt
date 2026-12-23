@@ -1,0 +1,107 @@
+from X86.Init use Nat, addNat, modNat, mulNat, refl, subNat,
+    if◌then◌else◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Stage-2 wide-arithmetic 192-bit negation: the two's
+-- complement of a three-limb integer. Each limb is
+-- complemented against 2^64 - 1 and one is added at the low
+-- limb; that addition carries into the middle limb exactly
+-- when the low limb is zero, and into the high limb exactly
+-- when low and middle are both zero. Zero therefore negates
+-- to zero, one negates to all-ones in every limb, and the
+-- all-ones value (minus one) negates to one. Nat inputs are
+-- the unsigned magnitudes of the limbs and every result limb
+-- is reduced modulo 2^64. The width_valid_for conjunct pins
+-- the i64 limb width. Carried wide-arithmetic sockets add,
+-- subtract, compare and shift three limbs; none negates
+-- three limbs.
+
+pub neg192_lo_of : Nat → Nat
+neg192_lo_of alo =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then (18446744073709551615 - alo + 1) % 18446744073709551616
+    else 0
+
+pub neg192_mid_of : Nat → Nat → Nat
+neg192_mid_of alo amid =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then (18446744073709551615 - amid
+          + (if alo ≤ᵇ 0 then 1 else 0)) % 18446744073709551616
+    else 0
+
+pub neg192_hi_of : Nat → Nat → Nat → Nat
+neg192_hi_of alo amid ahi =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then (18446744073709551615 - ahi
+          + (if alo ≤ᵇ 0 then
+               if amid ≤ᵇ 0 then 1 else 0
+             else 0)) % 18446744073709551616
+    else 0
+
+pub record Stage2WideArithmeticNeg192ExtSocket : Type 0 where
+  pub neg_lo : Nat → Nat
+  pub neg_mid : Nat → Nat → Nat
+  pub neg_hi : Nat → Nat → Nat → Nat
+  pub exact_neg_lo : (alo : Nat) →
+    neg_lo alo ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then (18446744073709551615 - alo + 1) % 18446744073709551616
+       else 0)
+  pub exact_neg_mid : (alo amid : Nat) →
+    neg_mid alo amid ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then (18446744073709551615 - amid
+             + (if alo ≤ᵇ 0 then 1 else 0)) % 18446744073709551616
+       else 0)
+  pub exact_neg_hi : (alo amid ahi : Nat) →
+    neg_hi alo amid ahi ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then (18446744073709551615 - ahi
+             + (if alo ≤ᵇ 0 then
+                  if amid ≤ᵇ 0 then 1 else 0
+                else 0)) % 18446744073709551616
+       else 0)
+
+pub socket_witness : Stage2WideArithmeticNeg192ExtSocket
+unfolding neg192_lo_of neg192_mid_of neg192_hi_of
+socket_witness = record {
+  neg_lo = neg192_lo_of;
+  neg_mid = neg192_mid_of;
+  neg_hi = neg192_hi_of;
+  exact_neg_lo = λ alo. refl;
+  exact_neg_mid = λ alo amid. refl;
+  exact_neg_hi = λ alo amid ahi. refl
+}
+
+-- One negates to all-ones in every limb: no carry past the
+-- low limb is needed because it is nonzero.
+pub neg192_one : (neg192_lo_of 1 ≡ 18446744073709551615)
+    × (neg192_mid_of 1 0 ≡ 18446744073709551615)
+    × (neg192_hi_of 1 0 0 ≡ 18446744073709551615)
+unfolding neg192_lo_of neg192_mid_of neg192_hi_of width_valid_for
+neg192_one = (refl, refl, refl)
+
+-- Zero negates to zero: the added one carries through all
+-- three complemented limbs and wraps away.
+pub neg192_zero : (neg192_lo_of 0 ≡ 0)
+    × (neg192_mid_of 0 0 ≡ 0)
+    × (neg192_hi_of 0 0 0 ≡ 0)
+unfolding neg192_lo_of neg192_mid_of neg192_hi_of width_valid_for
+neg192_zero = (refl, refl, refl)
+
+-- A zero low limb carries into the middle, but a nonzero
+-- middle limb stops the carry before the high limb.
+pub neg192_carry_to_mid : (neg192_lo_of 0 ≡ 0)
+    × (neg192_mid_of 0 1 ≡ 18446744073709551615)
+    × (neg192_hi_of 0 1 0 ≡ 18446744073709551615)
+unfolding neg192_lo_of neg192_mid_of neg192_hi_of width_valid_for
+neg192_carry_to_mid = (refl, refl, refl)
+
+-- Minus one (all limbs maximal) negates to one.
+pub neg192_minus_one : (neg192_lo_of 18446744073709551615 ≡ 1)
+    × (neg192_mid_of 18446744073709551615 18446744073709551615 ≡ 0)
+    × (neg192_hi_of 18446744073709551615 18446744073709551615 18446744073709551615 ≡ 0)
+unfolding neg192_lo_of neg192_mid_of neg192_hi_of width_valid_for
+neg192_minus_one = (refl, refl, refl)

@@ -1,0 +1,379 @@
+-- Entry/exit round-trip invariant algebra for the JIT spec's
+-- `JitEntryState` and `DecodeJitExit`: what the exit decoder,
+-- reading a final machine state back into a Wasm `ExecOutcome`,
+-- guarantees in terms of the entry state that started the call.
+--
+-- Consumer: Stage-3 JIT entry/exit bricks proving the
+-- whole-function theorems. They must connect the two ends of a
+-- call: the decoder finds the VM-context block through the entry
+-- state's `rdi`, so its slot reads are reads at the entry
+-- layout's `ctx_addr`; if the final state is the entry state
+-- (zero-step/immediate return) or leaves the accounting slots
+-- unchanged, the decoded store, fuel and page cap are exactly
+-- the initial ones; and the decoded result's trap classification
+-- is decided by the trap slots against the entry context, with
+-- no runtime trap possible at entry itself. Those bricks cite
+-- the round-trip laws here instead of unfolding `DecodeJitExit`'s
+-- let-bound slot reads and re-deriving the canonical bounds that
+-- make `rdi` decode back to `ctx_addr` at every use site.
+--
+-- Distinction from the nearest predecessors: entry-layout
+-- results order the scratch sub-regions but never read them
+-- back; exit-store results characterise the decoded store in
+-- terms of the decoder's raw slot expressions (`Bits.toNat (get
+-- entry.regs.gpr Gpr.rdi) + 24` and friends) without identifying
+-- that address with the entry layout. This module is the
+-- identification layer: the layout chain plus sandbox
+-- canonicity bounds every entry address below `2 ^ 47`, so `u64`
+-- slots round-trip through `Bits.ofNat`/`Bits.toNat` exactly,
+-- the decoder's context address *is* `ctx_addr`, and entry facts
+-- (initial memory, globals typing, fuel, page cap, zeroed trap
+-- slot) transfer to exit facts. Partial round-trips are stated
+-- partial: globals round-trip in length, not value, because the
+-- 64-bit slot encoding truncates `v128`.
+from VerifiedWasmSpec.Semantics use Result, Store, Trap, WasmVal
+from VerifiedWasmSpec.Syntax use GlobalType, U64, ValType, WasmModule
+from VerifiedWasmSpec.X86JitSpec use
+    DecodeJitExit, IsUserState64, JitEntryState, SandboxRegions,
+    ValidSandbox, X86MachineState, decode_trap_code, read_bytes_mem,
+    read_globals_mem, read_u64_mem, vals_match_types
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Table use get
+from X86.Init use List, Nat, [], addNat, eqNat, inl, inr, modNat, mulNat, refl,
+    suc, true, zero, if◌then◌else◌, ◌#◌, ◌%◌, ◌*◌, ◌+◌, ◌<◌,
+    ◌==◌, ◌≡◌, ◌≤◌, ◌^◌, ◌∷◌
+from X86.State.Regs use Gpr
+use X86.Std.BitVec
+use X86.Std.List
+from std.Path use ap
+
+-- A natural below the slot width round-trips through `u64`
+-- encoding; entry addresses are below `2 ^ 47`, well inside.
+toNat_ofNat64 : (k : Nat) → k < 2 ^ 64 → Bits.toNat (Bits.ofNat 64 k) ≡ k
+toNat_ofNat64 k h =
+    let reduced = BitVec.toNat_ofNat 64 k in
+    let trimmed : k % 2 ^ 64 ≡ k = omega only h in
+    rw reduced trimmed
+
+read_bytes_length : (mem : Contents) (addr len : Nat)
+    → List.length (read_bytes_mem mem addr len) ≡ len
+unfolding read_bytes_mem
+read_bytes_length _ _ zero = refl
+read_bytes_length mem addr (suc len) = ap suc (read_bytes_length mem (suc addr) len)
+
+read_globals_length : (mem : Contents) (base : Nat) (gts : List GlobalType)
+    → List.length (read_globals_mem mem base gts) ≡ List.length gts
+unfolding read_globals_mem
+read_globals_length _ _ [] = refl
+read_globals_length mem base (_ ∷ gts) =
+    ap suc (read_globals_length mem (base + 8) gts)
+
+length_map : {A B : Type 0} (f : A → B) (xs : List A)
+    → List.length (List.map f xs) ≡ List.length xs
+length_map _ [] = refl
+length_map f (_ ∷ xs) = ap suc (length_map f xs)
+
+-- Globals typing is length-exact: matched values and types come
+-- in equal numbers, so the entry globals count is the declared
+-- count the exit decoder reproduces.
+vals_match_length : (vs : List WasmVal) (ts : List ValType)
+    → vals_match_types vs ts ≡ true → List.length vs ≡ List.length ts
+unfolding vals_match_types
+vals_match_length [] [] _ = refl
+vals_match_length [] (_ ∷ _) h = grind h
+vals_match_length (_ ∷ _) [] h = grind h
+vals_match_length (_ ∷ vs) (_ ∷ ts) h = ap suc (vals_match_length vs ts (grind h))
+
+-- The layout chain bounds every entry address canonically:
+-- context, globals, frames and initial stack pointer lie below
+-- the scratch end, which a valid sandbox bounds by `2 ^ 47`.
+-- Hence `rdi`/`rsp` decode back to exactly the layout addresses
+-- -- the identification the exit decoder relies on, since it
+-- finds the context block through entry `rdi` alone.
+pub jit_entry_ctx_rsp_addrs :
+    {m : WasmModule} {func_idx : Nat} {sb : SandboxRegions}
+    {bytes : List Byte} {ret_rip : U64} {fuel : Nat}
+    {args : List WasmVal} {init_store : Store} {entry : X86MachineState}
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → (Bits.toNat (get entry.regs.gpr Gpr.rdi) ≡ h.ctx_addr)
+      × (Bits.toNat (get entry.regs.gpr Gpr.rsp) ≡ h.rsp0_nat)
+      × (h.ctx_addr < 2 ^ 47) × (h.globals_addr < 2 ^ 47)
+      × (h.frames_addr < 2 ^ 47) × (h.rsp0_nat < 2 ^ 47)
+jit_entry_ctx_rsp_addrs {sb = sb} {entry = entry} h =
+    let hscratch : sb.scratch_base + sb.scratch_cap < 2 ^ 47 =
+        h.valid_sandbox.scratch_canonical in
+    let hctx_lt : h.ctx_addr < 2 ^ 47 = omega only (h.layout_ctx_before_globals,
+                    h.layout_globals_before_frames, h.layout_frames_before_stack,
+                    h.layout_stack_reserve, h.layout_rsp_in_scratch, hscratch) in
+    let hglobals_lt : h.globals_addr < 2 ^ 47 =
+        omega only (h.layout_globals_before_frames, h.layout_frames_before_stack,
+                    h.layout_stack_reserve, h.layout_rsp_in_scratch, hscratch) in
+    let hframes_lt : h.frames_addr < 2 ^ 47 =
+        omega only (h.layout_frames_before_stack, h.layout_stack_reserve,
+                    h.layout_rsp_in_scratch, hscratch) in
+    let hrsp_lt : h.rsp0_nat < 2 ^ 47 =
+        omega only (h.layout_rsp_in_scratch, hscratch) in
+    let hrdi : Bits.toNat (get entry.regs.gpr Gpr.rdi) ≡ h.ctx_addr =
+        grind (h.rdi_is_ctx, toNat_ofNat64 h.ctx_addr (omega only hctx_lt)) in
+    let hrsp : Bits.toNat (get entry.regs.gpr Gpr.rsp) ≡ h.rsp0_nat =
+        grind (h.rsp_is_rsp0, toNat_ofNat64 h.rsp0_nat (omega only hrsp_lt)) in
+    (hrdi, hrsp, hctx_lt, hglobals_lt, hframes_lt, hrsp_lt)
+
+-- The entry precondition decomposed into the groups an exit
+-- argument consumes -- sandbox/code fit, user-mode registers,
+-- entry/return pointers, and the memory accounting (length,
+-- page cap, fuel) the decoder reads back -- with the canonical
+-- bounds on memory length, page cap and code base.
+pub jit_entry_core_projections :
+    {m : WasmModule} {func_idx : Nat} {sb : SandboxRegions}
+    {bytes : List Byte} {ret_rip : U64} {fuel : Nat}
+    {args : List WasmVal} {init_store : Store} {entry : X86MachineState}
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → ValidSandbox sb × (List.length bytes ≤ sb.code_len) × IsUserState64 entry.regs
+      × (entry.regs.rip ≡ Bits.ofNat 64 sb.code_base)
+      × (Bits.toNat ret_rip < 2 ^ 47) × (fuel < 2 ^ 64)
+      × (sb.mem_len ≡ List.length init_store.mem)
+      × (init_store.max_pages * 65536 ≤ sb.mem_cap)
+      × (sb.mem_len < 2 ^ 47) × (init_store.max_pages < 2 ^ 47)
+      × (sb.code_base < 2 ^ 47)
+jit_entry_core_projections {sb = sb} {init_store = init_store} h =
+    let hmem_lt : sb.mem_len < 2 ^ 47 = omega only (h.valid_sandbox.mem_bounded,
+                    h.valid_sandbox.mem_canonical) in
+    let hpages_lt : init_store.max_pages < 2 ^ 47 = omega only (h.mem_cap_pages_ok,
+                    h.valid_sandbox.mem_canonical) in
+    let hcode_lt : sb.code_base < 2 ^ 47 =
+        omega only h.valid_sandbox.code_canonical in
+    (h.valid_sandbox, h.code_fits, h.user_mode64, h.entry_rip,
+     h.ret_rip_canonical, h.fuel_u64, h.mem_len_eq,
+     h.mem_cap_pages_ok, hmem_lt, hpages_lt, hcode_lt)
+
+-- The ten VM-context slots at entry as one conjunction anchored
+-- at `ctx_addr`. Exit arguments compare final slots against
+-- exactly these values; the zeroed depth/return/trap slots are
+-- what make the entry state itself decode trap-free.
+pub jit_entry_vmctx_slots : {m : WasmModule} {func_idx : Nat} {sb : SandboxRegions}
+    {bytes : List Byte} {ret_rip : U64} {fuel : Nat}
+    {args : List WasmVal} {init_store : Store} {entry : X86MachineState}
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → (read_u64_mem entry.mem h.ctx_addr ≡ Bits.ofNat 64 sb.mem_base)
+      × (read_u64_mem entry.mem (h.ctx_addr + 8) ≡ Bits.ofNat 64 sb.mem_len)
+      × (read_u64_mem entry.mem (h.ctx_addr + 16) ≡ Bits.ofNat 64 h.frames_addr)
+      × (read_u64_mem entry.mem (h.ctx_addr + 24) ≡ Bits.ofNat 64 fuel)
+      × (read_u64_mem entry.mem (h.ctx_addr + 32) ≡ 0 # 64)
+      × (read_u64_mem entry.mem (h.ctx_addr + 40) ≡ 0 # 64)
+      × (read_u64_mem entry.mem (h.ctx_addr + 48) ≡ 0 # 64)
+      × (read_u64_mem entry.mem (h.ctx_addr + 56) ≡ Bits.ofNat 64 h.globals_addr)
+      × (read_u64_mem entry.mem (h.ctx_addr + 64) ≡ Bits.ofNat 64 h.frames_cap)
+      × (read_u64_mem entry.mem (h.ctx_addr + 72)
+         ≡ Bits.ofNat 64 init_store.max_pages)
+jit_entry_vmctx_slots h = (h.vmctx_mem_base, h.vmctx_mem_len, h.vmctx_scratch_base,
+     h.vmctx_fuel, h.vmctx_call_depth, h.vmctx_ret_val,
+     h.vmctx_trap_code, h.vmctx_globals_base, h.vmctx_scratch_cap,
+     h.vmctx_mem_cap_pages)
+
+-- The decoder's accounting reads re-anchored at the entry
+-- layout: remaining fuel, page cap and decoded memory length
+-- are the final-state slots at `ctx_addr + 24/72/8`, not at the
+-- decoder's raw `rdi` expression -- the bridge every entry/exit
+-- comparison crosses.
+pub jit_entry_exit_slots_ctx :
+    {m : WasmModule} {func_idx : Nat} {sb : SandboxRegions}
+    {bytes : List Byte} {ret_rip : U64} {fuel : Nat}
+    {args : List WasmVal} {init_store : Store} {entry : X86MachineState}
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    (final : X86MachineState) → ((DecodeJitExit m func_idx sb entry final).rem_fuel
+       ≡ Bits.toNat (read_u64_mem final.mem (h.ctx_addr + 24)))
+      × ((DecodeJitExit m func_idx sb entry final).store.max_pages
+         ≡ Bits.toNat (read_u64_mem final.mem (h.ctx_addr + 72))) × (List.length
+           (DecodeJitExit m func_idx sb entry final).store.mem
+         ≡ Bits.toNat (read_u64_mem final.mem (h.ctx_addr + 8)))
+unfolding DecodeJitExit
+jit_entry_exit_slots_ctx {m = m} {func_idx = func_idx} {sb = sb} {entry = entry} h final =
+    let haddrs = jit_entry_ctx_rsp_addrs h in
+    let hf : (DecodeJitExit m func_idx sb entry final).rem_fuel
+             ≡ Bits.toNat (read_u64_mem final.mem (h.ctx_addr + 24)) =
+        grind haddrs.0 in
+    let hp : (DecodeJitExit m func_idx sb entry final).store.max_pages
+             ≡ Bits.toNat (read_u64_mem final.mem (h.ctx_addr + 72)) =
+        grind haddrs.0 in
+    let hm : List.length (DecodeJitExit m func_idx sb entry final).store.mem
+             ≡ Bits.toNat (read_u64_mem final.mem (h.ctx_addr + 8)) =
+        grind (haddrs.0, read_bytes_length final.mem sb.mem_base
+                 (Bits.toNat (read_u64_mem final.mem (h.ctx_addr + 8)))) in
+    (hf, hp, hm)
+
+-- The identity round-trip: decoding the entry state itself
+-- returns the initial memory and page cap, the initial fuel,
+-- and as many globals as the initial store has -- the zero-step
+-- case of semantic equivalence, and the base case multi-step
+-- exit arguments induct from. Globals round-trip in length
+-- (values do not: the slot encoding truncates `v128`).
+pub jit_entry_exit_roundtrip :
+    {m : WasmModule} {func_idx : Nat} {sb : SandboxRegions}
+    {bytes : List Byte} {ret_rip : U64} {fuel : Nat}
+    {args : List WasmVal} {init_store : Store} {entry : X86MachineState}
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → ((DecodeJitExit m func_idx sb entry entry).store.mem ≡ init_store.mem)
+      × ((DecodeJitExit m func_idx sb entry entry).store.max_pages
+         ≡ init_store.max_pages)
+      × ((DecodeJitExit m func_idx sb entry entry).rem_fuel ≡ fuel) × (List.length
+           (DecodeJitExit m func_idx sb entry entry).store.globals
+         ≡ List.length init_store.globals)
+unfolding DecodeJitExit
+jit_entry_exit_roundtrip {m = m} {func_idx = func_idx} {sb = sb}
+    {fuel = fuel} {init_store = init_store} {entry = entry} h =
+    let haddrs = jit_entry_ctx_rsp_addrs h in
+    let hcore = jit_entry_core_projections h in
+    let hmem : (DecodeJitExit m func_idx sb entry entry).store.mem
+               ≡ init_store.mem = grind (haddrs.0, h.vmctx_mem_len,
+               toNat_ofNat64 sb.mem_len (omega only hcore.8),
+               h.linear_mem_holds_store) in
+    let hpages : (DecodeJitExit m func_idx sb entry entry).store.max_pages
+                 ≡ init_store.max_pages = grind (haddrs.0, h.vmctx_mem_cap_pages,
+               toNat_ofNat64 init_store.max_pages (omega only hcore.9)) in
+    let hfuel : (DecodeJitExit m func_idx sb entry entry).rem_fuel ≡ fuel =
+        grind (haddrs.0, h.vmctx_fuel, toNat_ofNat64 fuel h.fuel_u64) in
+    let hglobals : List.length
+                     (DecodeJitExit m func_idx sb entry entry).store.globals
+                   ≡ List.length init_store.globals =
+        grind (read_globals_length entry.mem (Bits.toNat (read_u64_mem entry.mem
+                                (Bits.toNat (get entry.regs.gpr Gpr.rdi) + 56)))
+                 m.globals, vals_match_length init_store.globals
+                 (List.map (λ g. g.val_type) m.globals) h.globals_typed,
+               length_map (λ g. g.val_type) m.globals) in
+    (hmem, hpages, hfuel, hglobals)
+
+-- Unchanged accounting slots: if the final state leaves the
+-- memory-length, fuel and page-cap slots as entry wrote them --
+-- whatever else execution did -- the decoded memory length,
+-- remaining fuel and page cap are the initial ones. The
+-- slot-wise round-trip, for executions that provably do not
+-- grow memory or burn fuel accounting.
+pub jit_entry_exit_unchanged_slots :
+    {m : WasmModule} {func_idx : Nat} {sb : SandboxRegions}
+    {bytes : List Byte} {ret_rip : U64} {fuel : Nat}
+    {args : List WasmVal} {init_store : Store} {entry : X86MachineState}
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    (final : X86MachineState) → read_u64_mem final.mem (h.ctx_addr + 8)
+      ≡ read_u64_mem entry.mem (h.ctx_addr + 8)
+    → read_u64_mem final.mem (h.ctx_addr + 24)
+      ≡ read_u64_mem entry.mem (h.ctx_addr + 24)
+    → read_u64_mem final.mem (h.ctx_addr + 72)
+      ≡ read_u64_mem entry.mem (h.ctx_addr + 72) → (List.length
+         (DecodeJitExit m func_idx sb entry final).store.mem
+       ≡ List.length init_store.mem)
+      × ((DecodeJitExit m func_idx sb entry final).rem_fuel ≡ fuel)
+      × ((DecodeJitExit m func_idx sb entry final).store.max_pages
+         ≡ init_store.max_pages)
+jit_entry_exit_unchanged_slots {m = m} {func_idx = func_idx} {sb = sb}
+    {fuel = fuel} {init_store = init_store} {entry = entry}
+    h final hlen hfuel hpages =
+    let hcore = jit_entry_core_projections h in
+    let hslots = jit_entry_exit_slots_ctx h final in
+    let hm : List.length (DecodeJitExit m func_idx sb entry final).store.mem
+             ≡ List.length init_store.mem = grind (hslots.2, hlen, h.vmctx_mem_len,
+               toNat_ofNat64 sb.mem_len (omega only hcore.8), h.mem_len_eq) in
+    let hf : (DecodeJitExit m func_idx sb entry final).rem_fuel ≡ fuel =
+        grind (hslots.0, hfuel, h.vmctx_fuel, toNat_ofNat64 fuel h.fuel_u64) in
+    let hp : (DecodeJitExit m func_idx sb entry final).store.max_pages
+             ≡ init_store.max_pages =
+        grind (hslots.1, hpages, h.vmctx_mem_cap_pages,
+               toNat_ofNat64 init_store.max_pages (omega only hcore.9)) in
+    (hm, hf, hp)
+
+-- Trap classification at the entry context: the decoded result
+-- is a trap exactly when the effective trap number -- the `rax`
+-- low word if nonzero, else the trap slot at `ctx_addr + 48` --
+-- is nonzero; at zero the only trap still producible is
+-- `InvalidModule` (missing/multi-result type), never a runtime
+-- trap. Both directions, against the entry layout address.
+pub jit_entry_exit_trap_classification :
+    {m : WasmModule} {func_idx : Nat} {sb : SandboxRegions}
+    {bytes : List Byte} {ret_rip : U64} {fuel : Nat}
+    {args : List WasmVal} {init_store : Store} {entry : X86MachineState}
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    (final : X86MachineState) → (let trap_num =
+         if (Bits.toNat (Bits.zext 32 (get final.regs.gpr Gpr.rax)) == 0)
+         then Bits.toNat (read_u64_mem final.mem (h.ctx_addr + 48))
+         else Bits.toNat (Bits.zext 32 (get final.regs.gpr Gpr.rax))
+       in (trap_num ≡ 0 → (tr : Trap)
+             → (DecodeJitExit m func_idx sb entry final).result ≡ Result.trap tr
+             → tr ≡ Trap.InvalidModule) × ((trap_num ≡ 0 → ⊥) → (tr : Trap)
+               × ((DecodeJitExit m func_idx sb entry final).result
+                  ≡ Result.trap tr)))
+unfolding DecodeJitExit decode_trap_code
+jit_entry_exit_trap_classification h final =
+    let haddrs = jit_entry_ctx_rsp_addrs h in
+    (λ hzero tr hres. grind (haddrs.0, hzero, hres),
+     λ hnonzero. grind (haddrs.0, hnonzero))
+
+-- No runtime trap at entry: decoding the entry state, whose
+-- trap slot entry zeroed, produces no trap other than
+-- `InvalidModule`, provided the `rax` low word is zero (the one
+-- register the entry convention leaves unconstrained).
+pub jit_entry_exit_no_trap_at_entry :
+    {m : WasmModule} {func_idx : Nat} {sb : SandboxRegions}
+    {bytes : List Byte} {ret_rip : U64} {fuel : Nat}
+    {args : List WasmVal} {init_store : Store} {entry : X86MachineState}
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → Bits.zext 32 (get entry.regs.gpr Gpr.rax) ≡ 0 # 32 → (tr : Trap)
+      → (DecodeJitExit m func_idx sb entry entry).result ≡ Result.trap tr
+      → tr ≡ Trap.InvalidModule
+unfolding BitVec.toNat Bits.zext get BitVec.setWidth read_u64_mem
+  BitVec.ofNat
+jit_entry_exit_no_trap_at_entry {entry = entry} h hrax tr hres =
+    let hclass = jit_entry_exit_trap_classification h entry in
+    let hzero : (if (Bits.toNat (Bits.zext 32 (get entry.regs.gpr Gpr.rax)) == 0)
+                 then Bits.toNat (read_u64_mem entry.mem (h.ctx_addr + 48))
+                 else Bits.toNat (Bits.zext 32 (get entry.regs.gpr Gpr.rax))) ≡ 0 =
+        grind (hrax, h.vmctx_trap_code) in
+    hclass.0 hzero tr hres
+
+-- Entry does not start at the return address: the entry pointer
+-- is the code base numerically, and with a nonempty code region
+-- it differs from `ret_rip`, which lies outside the code. The
+-- first execution step is therefore a real step, never at-exit.
+pub jit_entry_rip_ne_ret : {m : WasmModule} {func_idx : Nat} {sb : SandboxRegions}
+    {bytes : List Byte} {ret_rip : U64} {fuel : Nat}
+    {args : List WasmVal} {init_store : Store} {entry : X86MachineState}
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → 0 < sb.code_len → (Bits.toNat entry.regs.rip ≡ sb.code_base)
+      × (entry.regs.rip ≡ ret_rip → ⊥)
+jit_entry_rip_ne_ret {sb = sb} {ret_rip = ret_rip} {entry = entry} h hcode =
+    let hcore = jit_entry_core_projections h in
+    let hrip : Bits.toNat entry.regs.rip ≡ sb.code_base = grind (h.entry_rip,
+               toNat_ofNat64 sb.code_base (omega only hcore.10)) in
+    let hne : entry.regs.rip ≡ ret_rip → ⊥ = λ heq.
+          let hnum : Bits.toNat ret_rip ≡ sb.code_base = grind (hrip, heq) in
+          elim h.ret_rip_outside_code [ inl hl ↦ omega only (hl, hnum)
+            | inr hr ↦ omega only (hr, hnum, hcode) ] in
+    (hrip, hne)
+
+-- The decoder depends on the entry state only through `rdi`:
+-- entry states agreeing on `rdi` decode any final state
+-- identically, hence with identical result, store and remaining
+-- fuel; entry facts beyond `rdi` do not affect the read-back.
+pub decode_jit_exit_entry_rdi_only :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (entry entry' final : X86MachineState)
+    → get entry.regs.gpr Gpr.rdi ≡ get entry'.regs.gpr Gpr.rdi
+    → (DecodeJitExit m func_idx sb entry final
+       ≡ DecodeJitExit m func_idx sb entry' final)
+      × ((DecodeJitExit m func_idx sb entry final).result
+         ≡ (DecodeJitExit m func_idx sb entry' final).result)
+      × ((DecodeJitExit m func_idx sb entry final).store
+         ≡ (DecodeJitExit m func_idx sb entry' final).store)
+      × ((DecodeJitExit m func_idx sb entry final).rem_fuel
+         ≡ (DecodeJitExit m func_idx sb entry' final).rem_fuel)
+unfolding DecodeJitExit
+decode_jit_exit_entry_rdi_only m func_idx sb entry entry' final hrdi =
+    let hrdi_nat : Bits.toNat (get entry.regs.gpr Gpr.rdi)
+                   ≡ Bits.toNat (get entry'.regs.gpr Gpr.rdi) =
+        ap Bits.toNat hrdi in
+    let heq : DecodeJitExit m func_idx sb entry final
+              ≡ DecodeJitExit m func_idx sb entry' final =
+        grind (hrdi, hrdi_nat) in
+    (heq, ap (λ d. d.result) heq, ap (λ d. d.store) heq,
+     ap (λ d. d.rem_fuel) heq)

@@ -1,0 +1,157 @@
+//! s2-call-frame-stack. The root frame has depth zero.
+use crate::interp::MAX_CALL_DEPTH;
+use crate::types::TrapCode;
+use crate::state::WasmRuntimeVal;
+
+ghost { from Rattle.verified_wasm_core.specs.BranchRoute use MatchesSpecUnwindBranch };
+ghost { from Rattle.verified_wasm_core.types use callframe-RuntimeCtrl as Ctrl };
+ghost { from native.Bool use leb };
+ghost { from std.List use foldr };
+
+ghost { from Rattle.verified_wasm_core.specs.BlockCtrl use PushesBlockCtrl };
+ghost { from native.Bool use eqb };
+ghost { from std.Bool use cond };
+
+ghost { from Rattle.verified_wasm_core.specs.CallFrame use MatchesCallDepth };
+
+#[total]
+pub fn push_call_frame(depth: usize) -> Result<usize, TrapCode>
+    ensures { MatchesCallDepth depth result }
+{
+    if depth >= MAX_CALL_DEPTH {
+        return Err(TrapCode::CallStackExhausted);
+    }
+    Ok(depth + 1)
+}
+
+// PCs name the continuation after a block, the loop header, or
+// the function's return point. Bases are absolute operand heights.
+#[derive(Clone, Copy)]
+pub enum RuntimeCtrl {
+    Block(usize, usize, usize),
+    Loop(usize, usize),
+    Function(usize, usize, usize),
+}
+
+/// Both block and if save the stack after removing any condition.
+/// Bases count absolute u64 slots, including both slots per saved v128.
+/// Label results remain scalar. Target PCs are local to the function.
+pub fn enter_block(ctrls: &mut Vec<RuntimeCtrl>, arity: usize, stack_base: usize, target_pc: usize)
+    ensures { PushesBlockCtrl ctrls.old arity stack_base target_pc ctrls.new }
+{
+    ctrls.push(RuntimeCtrl::Block(arity, stack_base, target_pc));
+}
+
+#[total]
+pub fn if_pc(condition: u32, yes: usize, no: usize) -> usize
+    ensures { result ≡ cond (eqb condition 0) no yes }
+{
+    if condition == 0 { no } else { yes }
+}
+
+// The scalar-result profile has arity zero or one. Preserve the saved
+// prefix and move exactly the requested suffix above it, without allocating.
+#[total]
+fn retain_results(stack: &mut Vec<u64>, base: usize, arity: usize)
+    requires { (arity ≤ 1) × (base + arity ≤ length stack.old) }
+    ensures { stack.new ≡ take base stack.old ++ drop (length stack.old - arity) stack.old }
+{
+    if arity == 0 {
+        stack.truncate(base);
+        return;
+    }
+    let last = stack.len() - 1;
+    let value = stack[last];
+    stack.truncate(base);
+    stack.push(value);
+}
+
+fn continue_at(stack: &mut Vec<u64>, arity: usize, base: usize, pc: usize) -> Result<usize, TrapCode> {
+    let n = stack.len();
+    if base > n || arity > 1 || arity > n - base {
+        return Err(TrapCode::InvalidModule);
+    }
+    if n - base != arity {
+        retain_results(stack, base, arity);
+    }
+    Ok(pc)
+}
+
+// A completed then arm skips the else and its End marker in one
+// structural, zero-fuel transition. A loop falls through its End normally.
+pub fn leave_label(ctrls: &mut Vec<RuntimeCtrl>, stack: &mut Vec<u64>, next: usize) -> Result<usize, TrapCode> {
+    let Some(label) = ctrls.pop() else { return Err(TrapCode::InvalidModule); };
+    match label {
+        RuntimeCtrl::Block(arity, base, pc) => {
+            if pc != next { return Err(TrapCode::InvalidModule); }
+            continue_at(stack, arity, base, pc)
+        }
+        RuntimeCtrl::Loop(_, _) => Ok(next),
+        RuntimeCtrl::Function(_, _, _) => Err(TrapCode::InvalidModule),
+    }
+}
+
+// Check exactly the intervening labels. Balanced splitting bounds host
+// recursion by the number of bits in the depth. A failed transfer leaves
+// both vectors unchanged, even if it runs into a caller at the far end.
+fn within_call(rows: &[RuntimeCtrl]) -> bool
+    ensures {
+        result ≡ foldr (λ row ok. elim row [
+          | Ctrl.Function _ _ _ ↦ false
+          | _ ↦ ok
+        ]) true rows.now
+    }
+{
+    let n = rows.len();
+    if n == 0 { return true; }
+    if n == 1 {
+        match rows[0] {
+            RuntimeCtrl::Function(_, _, _) => return false,
+            RuntimeCtrl::Block(_, _, _) => return true,
+            RuntimeCtrl::Loop(_, _) => return true,
+        }
+    }
+    let cut = n / 2;
+    if !within_call(&rows[0..cut]) { return false; }
+    within_call(&rows[cut..])
+}
+
+fn transfer(stack: &mut Vec<WasmRuntimeVal>, ctrls: &mut Vec<RuntimeCtrl>,
+    keep: usize, count: usize, base: usize, pc: usize) -> Option<usize>
+    ensures {
+        let observed : (Option ℕ × List ℕ × List Ctrl) = (result, stack.new, ctrls.new) in
+        observed ≡
+          cond (leb count 1)
+            (cond (leb (base + count) (length stack.old))
+              (Some pc, take base stack.old ++ drop (length stack.old - count) stack.old, take keep ctrls.old)
+              (None, stack.old, ctrls.old))
+            (None, stack.old, ctrls.old)
+    }
+{
+    if count > 1 { return None; }
+    let height = stack.len();
+    if base > height { return None; }
+    let room = height - base;
+    if count > room { return None; }
+    retain_results(stack, base, count);
+    ctrls.truncate(keep);
+    Some(pc)
+}
+
+/// A block or function exits; a loop keeps its own header. In the
+/// validated scalar profile all loop parameter lists are empty.
+pub fn unwind_br(depth: u32, stack: &mut Vec<WasmRuntimeVal>, ctrls: &mut Vec<RuntimeCtrl>) -> Option<usize>
+    ensures { MatchesSpecUnwindBranch depth stack.old ctrls.old stack.new ctrls.new result }
+{
+    let d = depth as usize;
+    let n = ctrls.len();
+    if d >= n { return None; }
+    let cut = n - d;
+    if !within_call(&ctrls[cut..]) { return None; }
+    let slot = cut - 1;
+    match ctrls[slot] {
+        RuntimeCtrl::Block(nr, base, pc) => transfer(stack, ctrls, slot, nr, base, pc),
+        RuntimeCtrl::Function(nr, base, pc) => transfer(stack, ctrls, slot, nr, base, pc),
+        RuntimeCtrl::Loop(base, pc) => transfer(stack, ctrls, cut, 0, base, pc),
+    }
+}

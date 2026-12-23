@@ -1,0 +1,165 @@
+-- Relaxed-SIMD relaxed truncation, committed to the saturating
+-- deterministic refinement the proposal permits: each f32 lane
+-- of i32x4.relaxed_trunc_f32x4_s / _u truncates toward zero,
+-- NaN lanes become 0, and out-of-range lanes saturate to the
+-- signed/unsigned endpoint instead of the x86 indefinite value.
+-- The lane magnitude is decoded exactly from the frozen f32
+-- fields (sign, biased exponent, fraction) with NaN classified
+-- by the frozen is_nan_f32; subnormal and below-one lanes
+-- truncate to zero. No carried relaxed socket states a
+-- truncation: laneselect, min/max, madd and swizzle are the
+-- existing relaxed definitions.
+from X86.Init use Nat, addNat, divNat, mulNat, subNat, refl,
+    if◌then◌else◌, ◌#◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+use X86.Base.Bits
+use X86.Std.BitVec
+from VerifiedWasmSpec.Syntax use U32
+from VerifiedWasmSpec.Semantics use is_nan_f32
+
+-- Exact truncated magnitude of a non-NaN f32 lane. An exponent
+-- field of 255 is infinity here (NaN is handled by callers via
+-- is_nan_f32) and is given a magnitude past both endpoints.
+pub f32_trunc_magnitude : U32 → Nat
+f32_trunc_magnitude bits =
+    let exp = Bits.field bits 23 8 in
+    let frac = Bits.field bits 0 23 in
+    if 255 ≤ᵇ exp then 4294967296
+    else if exp <ᵇ 127 then 0
+    else if 150 ≤ᵇ exp then (8388608 + frac) * 2 ^ (exp - 150)
+    else (8388608 + frac) / 2 ^ (150 - exp)
+
+pub relaxed_trunc_f32_s_lane : U32 → U32
+relaxed_trunc_f32_s_lane bits =
+    if is_nan_f32 bits then 0 # 32
+    else if Bits.msb bits then
+      if 2147483648 ≤ᵇ f32_trunc_magnitude bits then 2147483648 # 32
+      else Bits.ofNat 32 (4294967296 - f32_trunc_magnitude bits)
+    else if 2147483647 <ᵇ f32_trunc_magnitude bits then 2147483647 # 32
+    else Bits.ofNat 32 (f32_trunc_magnitude bits)
+
+pub relaxed_trunc_f32_u_lane : U32 → U32
+relaxed_trunc_f32_u_lane bits =
+    if is_nan_f32 bits then 0 # 32
+    else if Bits.msb bits then 0 # 32
+    else if 4294967295 <ᵇ f32_trunc_magnitude bits then 4294967295 # 32
+    else Bits.ofNat 32 (f32_trunc_magnitude bits)
+
+pub record Stage2RelaxedTruncExtSocket : Type 0 where
+  pub trunc_s : U32 → U32
+  pub trunc_u : U32 → U32
+  pub exact_s : (bits : U32) →
+    trunc_s bits ≡
+      (if is_nan_f32 bits then 0 # 32
+       else if Bits.msb bits then
+         if 2147483648 ≤ᵇ f32_trunc_magnitude bits then 2147483648 # 32
+         else Bits.ofNat 32 (4294967296 - f32_trunc_magnitude bits)
+       else if 2147483647 <ᵇ f32_trunc_magnitude bits then 2147483647 # 32
+       else Bits.ofNat 32 (f32_trunc_magnitude bits))
+  pub exact_u : (bits : U32) →
+    trunc_u bits ≡
+      (if is_nan_f32 bits then 0 # 32
+       else if Bits.msb bits then 0 # 32
+       else if 4294967295 <ᵇ f32_trunc_magnitude bits then 4294967295 # 32
+       else Bits.ofNat 32 (f32_trunc_magnitude bits))
+
+pub socket_witness : Stage2RelaxedTruncExtSocket
+unfolding relaxed_trunc_f32_s_lane relaxed_trunc_f32_u_lane
+socket_witness = record {
+  trunc_s = relaxed_trunc_f32_s_lane;
+  trunc_u = relaxed_trunc_f32_u_lane;
+  exact_s = λ bits. refl;
+  exact_u = λ bits. refl
+}
+
+pub trunc_s_one_point_five :
+    relaxed_trunc_f32_s_lane (0x3FC00000 # 32) ≡ 1 # 32
+unfolding relaxed_trunc_f32_s_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_s_one_point_five = refl
+
+pub trunc_s_negative_one_point_five :
+    relaxed_trunc_f32_s_lane (0xBFC00000 # 32) ≡ 4294967295 # 32
+unfolding relaxed_trunc_f32_s_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_s_negative_one_point_five = refl
+
+pub trunc_s_nan_zero :
+    relaxed_trunc_f32_s_lane (0x7FC00000 # 32) ≡ 0 # 32
+unfolding relaxed_trunc_f32_s_lane is_nan_f32 Bits.field
+  BitVec.toNat BitVec.ofNat Bits.slice Bits.zext BitVec.setWidth
+  BitVec.◌>>>◌
+trunc_s_nan_zero = refl
+
+pub trunc_u_nan_zero :
+    relaxed_trunc_f32_u_lane (0xFFC00000 # 32) ≡ 0 # 32
+unfolding relaxed_trunc_f32_u_lane is_nan_f32 Bits.field
+  BitVec.toNat BitVec.ofNat Bits.slice Bits.zext BitVec.setWidth
+  BitVec.◌>>>◌
+trunc_u_nan_zero = refl
+
+pub trunc_s_pos_inf_saturates :
+    relaxed_trunc_f32_s_lane (0x7F800000 # 32) ≡ 2147483647 # 32
+unfolding relaxed_trunc_f32_s_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_s_pos_inf_saturates = refl
+
+pub trunc_s_neg_inf_saturates :
+    relaxed_trunc_f32_s_lane (0xFF800000 # 32) ≡ 2147483648 # 32
+unfolding relaxed_trunc_f32_s_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_s_neg_inf_saturates = refl
+
+pub trunc_u_pos_inf_saturates :
+    relaxed_trunc_f32_u_lane (0x7F800000 # 32) ≡ 4294967295 # 32
+unfolding relaxed_trunc_f32_u_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_u_pos_inf_saturates = refl
+
+pub trunc_u_negative_zero :
+    relaxed_trunc_f32_u_lane (0xC0000000 # 32) ≡ 0 # 32
+unfolding relaxed_trunc_f32_u_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_u_negative_zero = refl
+
+-- 2^31 exactly: signed saturates, unsigned keeps the value.
+pub trunc_s_two_pow_31_saturates :
+    relaxed_trunc_f32_s_lane (0x4F000000 # 32) ≡ 2147483647 # 32
+unfolding relaxed_trunc_f32_s_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_s_two_pow_31_saturates = refl
+
+pub trunc_u_two_pow_31_exact :
+    relaxed_trunc_f32_u_lane (0x4F000000 # 32) ≡ 2147483648 # 32
+unfolding relaxed_trunc_f32_u_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_u_two_pow_31_exact = refl
+
+pub trunc_s_subnormal_zero :
+    relaxed_trunc_f32_s_lane (0x00000001 # 32) ≡ 0 # 32
+unfolding relaxed_trunc_f32_s_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_s_subnormal_zero = refl
+
+pub trunc_s_negative_half_zero :
+    relaxed_trunc_f32_s_lane (0xBF000000 # 32) ≡ 0 # 32
+unfolding relaxed_trunc_f32_s_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_s_negative_half_zero = refl
+
+pub trunc_u_large_exact :
+    relaxed_trunc_f32_u_lane (0x4EFFFFFF # 32) ≡ 2147483520 # 32
+unfolding relaxed_trunc_f32_u_lane f32_trunc_magnitude is_nan_f32
+  Bits.field Bits.msb BitVec.toNat BitVec.ofNat Bits.slice
+  Bits.zext BitVec.setWidth BitVec.◌>>>◌ Bits.bit BitVec.getLsbD
+trunc_u_large_exact = refl

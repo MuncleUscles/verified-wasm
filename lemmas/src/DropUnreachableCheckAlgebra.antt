@@ -1,0 +1,62 @@
+-- Exact typing rules for `drop` and its interaction with the
+-- polymorphic stack: drop removes exactly the top slot of any
+-- type, rejects only on an empty non-polymorphic stack, and after
+-- `unreachable` the stack stays polymorphic under drop. Validator
+-- sockets cite these instead of unfolding `pop_any` per use.
+from VerifiedWasmSpec.Syntax use Instr, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, empty_stack, poly_stack, pop_any
+from X86.Init use List, false, none, refl, some, ◌∷◌, ◌≡◌
+
+pub check_drop_some :
+    (ctx : ValCtx) (st st1 : StackState) (t : ValType)
+    → pop_any st ≡ some (some t, st1)
+    → check_instr ctx Instr.drop st ≡ some st1
+unfolding check_instr
+check_drop_some ctx st st1 t h = rw h refl
+
+pub check_drop_poly_pop :
+    (ctx : ValCtx) (st st1 : StackState)
+    → pop_any st ≡ some (none, st1)
+    → check_instr ctx Instr.drop st ≡ some st1
+unfolding check_instr
+check_drop_poly_pop ctx st st1 h = rw h refl
+
+pub check_drop_none :
+    (ctx : ValCtx) (st : StackState)
+    → pop_any st ≡ none
+    → check_instr ctx Instr.drop st ≡ none
+unfolding check_instr
+check_drop_none ctx st h = rw h refl
+
+-- Concrete stack: drop removes the top slot whatever its type and
+-- preserves the remainder and the non-polymorphic flag exactly.
+pub check_drop_concrete :
+    (ctx : ValCtx) (t : ValType) (rest : List ValType) (st : StackState)
+    → st ≡ record { poly = false; stack = t ∷ rest }
+    → check_instr ctx Instr.drop st
+      ≡ some (record { poly = false; stack = rest })
+unfolding check_instr pop_any
+check_drop_concrete ctx t rest st h = rw h refl
+
+-- The empty non-polymorphic stack is the one rejecting case; the
+-- polymorphic stack drops to itself.
+pub check_drop_empty_vs_poly :
+    (ctx : ValCtx) (st : StackState)
+    → st ≡ empty_stack
+    → (check_instr ctx Instr.drop st ≡ none)
+      × (check_instr ctx Instr.drop poly_stack ≡ some poly_stack)
+      × (check_instr ctx Instr.unreachable st ≡ some poly_stack)
+unfolding check_instr pop_any
+check_drop_empty_vs_poly ctx st h = rw h (refl, refl, refl)
+
+-- After `unreachable`, drop keeps the stack polymorphic, and a
+-- second unreachable is equally absorbing from any stack.
+pub check_unreachable_drop_absorb :
+    (ctx : ValCtx) (st : StackState)
+    → st ≡ poly_stack
+    → (check_instr ctx Instr.drop st ≡ some poly_stack)
+      × (check_instr ctx Instr.unreachable st ≡ some poly_stack)
+      × (check_instr ctx Instr.nop st ≡ some poly_stack)
+unfolding check_instr pop_any
+check_unreachable_drop_absorb ctx st h = rw h (refl, refl, refl)

@@ -1,0 +1,79 @@
+-- Typing algebra of runtime values: default values have their declared
+-- type, a value's type is unique, value/type lists match exactly when
+-- they align elementwise (append splits), and globals read back from
+-- JIT memory are typed by their declarations. Entry/exit sockets cite
+-- these for argument and global marshalling.
+from VerifiedWasmSpec.Semantics use WasmVal, default_val
+from VerifiedWasmSpec.Syntax use GlobalType, U64, ValType
+from X86.Base.Address use Contents
+from VerifiedWasmSpec.X86JitSpec use
+    decode_wasm_val64, read_globals_mem, val_has_type, vals_match_types
+from X86.Init use List, Nat, [], addNat, refl, suc, true, ◌++◌, ◌+◌, ◌&&◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.Path use ap
+
+pub default_val_has_type :
+    (t : ValType) → val_has_type (default_val t) t ≡ true
+unfolding default_val val_has_type
+default_val_has_type ValType.i32 = refl
+default_val_has_type ValType.i64 = refl
+default_val_has_type ValType.f32 = refl
+default_val_has_type ValType.f64 = refl
+default_val_has_type ValType.v128 = refl
+
+pub decode_wasm_val64_has_type :
+    (t : ValType) (raw : U64)
+    → val_has_type (decode_wasm_val64 t raw) t ≡ true
+unfolding decode_wasm_val64 val_has_type
+decode_wasm_val64_has_type ValType.i32 raw = refl
+decode_wasm_val64_has_type ValType.i64 raw = refl
+decode_wasm_val64_has_type ValType.f32 raw = refl
+decode_wasm_val64_has_type ValType.f64 raw = refl
+decode_wasm_val64_has_type ValType.v128 raw = refl
+
+-- A value has at most one type.
+pub val_has_type_unique :
+    (v : WasmVal) (t t' : ValType)
+    → val_has_type v t ≡ true → val_has_type v t' ≡ true → t ≡ t'
+unfolding val_has_type
+val_has_type_unique (WasmVal.v32 _) t t' h h' = grind_qf
+val_has_type_unique (WasmVal.v64 _) t t' h h' = grind_qf
+val_has_type_unique (WasmVal.vf32 _) t t' h h' = grind_qf
+val_has_type_unique (WasmVal.vf64 _) t t' h h' = grind_qf
+val_has_type_unique (WasmVal.vv128 _) t t' h h' = grind_qf
+
+-- Matching lists have the same length.
+pub vals_match_types_length :
+    (vs : List WasmVal) (ts : List ValType)
+    → vals_match_types vs ts ≡ true
+    → List.length vs ≡ List.length ts
+unfolding vals_match_types
+vals_match_types_length [] [] h = refl
+vals_match_types_length [] (_ ∷ _) h = grind_qf
+vals_match_types_length (_ ∷ _) [] h = grind_qf
+vals_match_types_length (v ∷ vs) (t ∷ ts) h =
+    ap suc (vals_match_types_length vs ts (grind only h))
+
+-- Matching splits over append when the first segments align.
+pub vals_match_types_append :
+    (vs ws : List WasmVal) (ts us : List ValType)
+    → List.length vs ≡ List.length ts
+    → vals_match_types (vs ++ ws) (ts ++ us)
+      ≡ (vals_match_types vs ts && vals_match_types ws us)
+unfolding vals_match_types
+vals_match_types_append [] ws [] us h = grind
+vals_match_types_append [] ws (t ∷ ts) us h = grind_qf
+vals_match_types_append (v ∷ vs) ws [] us h = grind_qf
+vals_match_types_append (v ∷ vs) ws (t ∷ ts) us h =
+    grind only (vals_match_types_append vs ws ts us (grind only h))
+
+-- Globals read from JIT memory match their declared types, in order.
+pub read_globals_mem_typed :
+    (mem : Contents) (base : Nat) (gts : List GlobalType)
+    → vals_match_types (read_globals_mem mem base gts)
+        (List.map (λ g. g.val_type) gts) ≡ true
+unfolding read_globals_mem vals_match_types
+read_globals_mem_typed mem base [] = refl
+read_globals_mem_typed mem base (gt ∷ gts) =
+    grind only (read_globals_mem_typed mem (base + 8) gts,
+                decode_wasm_val64_has_type gt.val_type)

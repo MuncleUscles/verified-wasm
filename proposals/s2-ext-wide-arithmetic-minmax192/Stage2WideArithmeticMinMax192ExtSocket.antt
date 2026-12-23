@@ -1,0 +1,159 @@
+from X86.Init use Bool, Nat, false, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌||◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Stage-2 wide-arithmetic 192-bit minimum and maximum: whole
+-- operand selection under the unsigned three-limb ordering,
+-- which decides on the high limb, then the middle on high
+-- equality, then the low on middle equality. The minimum is
+-- every limb of the smaller operand and the maximum every
+-- limb of the larger; no limb is ever taken from the other
+-- operand, so a maximal low limb cannot leak into a minimum
+-- decided by the high limb. Equal operands give that value
+-- for both selections. Nat inputs are the unsigned
+-- magnitudes of the limbs; the width_valid_for conjunct in
+-- the ordering pins the i64 limb width. Carried
+-- wide-arithmetic sockets compare three limbs and take
+-- scalar relaxed min/max; none selects a whole 192-bit
+-- operand.
+
+pub minmax192_lt_u_of :
+    Nat → Nat → Nat → Nat → Nat → Nat → Bool
+minmax192_lt_u_of alo amid ahi blo bmid bhi =
+    width_valid_for ValType.i64 MemWidth.w64
+    && ((ahi <ᵇ bhi)
+        || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+            && ((amid <ᵇ bmid)
+                || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                    && (alo <ᵇ blo)))))
+
+pub min192_lo_of : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+min192_lo_of alo amid ahi blo bmid bhi =
+    if minmax192_lt_u_of alo amid ahi blo bmid bhi
+    then alo else blo
+
+pub min192_mid_of : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+min192_mid_of alo amid ahi blo bmid bhi =
+    if minmax192_lt_u_of alo amid ahi blo bmid bhi
+    then amid else bmid
+
+pub min192_hi_of : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+min192_hi_of alo amid ahi blo bmid bhi =
+    if minmax192_lt_u_of alo amid ahi blo bmid bhi
+    then ahi else bhi
+
+pub max192_lo_of : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+max192_lo_of alo amid ahi blo bmid bhi =
+    if minmax192_lt_u_of alo amid ahi blo bmid bhi
+    then blo else alo
+
+pub max192_mid_of : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+max192_mid_of alo amid ahi blo bmid bhi =
+    if minmax192_lt_u_of alo amid ahi blo bmid bhi
+    then bmid else amid
+
+pub max192_hi_of : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+max192_hi_of alo amid ahi blo bmid bhi =
+    if minmax192_lt_u_of alo amid ahi blo bmid bhi
+    then bhi else ahi
+
+pub record Stage2WideArithmeticMinMax192ExtSocket : Type 0 where
+  pub min_lo : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub min_hi : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub max_lo : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub max_hi : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub exact_min_lo :
+    (alo amid ahi blo bmid bhi : Nat) →
+    min_lo alo amid ahi blo bmid bhi ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((ahi <ᵇ bhi)
+            || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+                && ((amid <ᵇ bmid)
+                    || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                        && (alo <ᵇ blo))))))
+       then alo else blo)
+  pub exact_min_hi :
+    (alo amid ahi blo bmid bhi : Nat) →
+    min_hi alo amid ahi blo bmid bhi ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((ahi <ᵇ bhi)
+            || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+                && ((amid <ᵇ bmid)
+                    || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                        && (alo <ᵇ blo))))))
+       then ahi else bhi)
+  pub exact_max_lo :
+    (alo amid ahi blo bmid bhi : Nat) →
+    max_lo alo amid ahi blo bmid bhi ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((ahi <ᵇ bhi)
+            || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+                && ((amid <ᵇ bmid)
+                    || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                        && (alo <ᵇ blo))))))
+       then blo else alo)
+  pub exact_max_hi :
+    (alo amid ahi blo bmid bhi : Nat) →
+    max_hi alo amid ahi blo bmid bhi ≡
+      (if (width_valid_for ValType.i64 MemWidth.w64
+        && ((ahi <ᵇ bhi)
+            || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+                && ((amid <ᵇ bmid)
+                    || ((amid ≤ᵇ bmid) && (bmid ≤ᵇ amid)
+                        && (alo <ᵇ blo))))))
+       then bhi else ahi)
+
+pub socket_witness : Stage2WideArithmeticMinMax192ExtSocket
+unfolding min192_lo_of min192_hi_of max192_lo_of max192_hi_of
+  minmax192_lt_u_of
+socket_witness = record {
+  min_lo = min192_lo_of;
+  min_hi = min192_hi_of;
+  max_lo = max192_lo_of;
+  max_hi = max192_hi_of;
+  exact_min_lo = λ alo amid ahi blo bmid bhi. refl;
+  exact_min_hi = λ alo amid ahi blo bmid bhi. refl;
+  exact_max_lo = λ alo amid ahi blo bmid bhi. refl;
+  exact_max_hi = λ alo amid ahi blo bmid bhi. refl
+}
+
+-- The high limb decides: maximal lower limbs stay with the
+-- minimum and never leak into the maximum.
+pub minmax192_high_decides :
+    (min192_lo_of 18446744073709551615 18446744073709551615 0 0 0 1 ≡ 18446744073709551615)
+    × (min192_hi_of 18446744073709551615 18446744073709551615 0 0 0 1 ≡ 0)
+    × (max192_lo_of 18446744073709551615 18446744073709551615 0 0 0 1 ≡ 0)
+    × (max192_hi_of 18446744073709551615 18446744073709551615 0 0 0 1 ≡ 1)
+unfolding min192_lo_of min192_hi_of max192_lo_of max192_hi_of
+  minmax192_lt_u_of width_valid_for
+minmax192_high_decides = (refl, refl, refl, refl)
+
+-- On high equality the middle limb decides the selection.
+pub minmax192_middle_decides :
+    (min192_mid_of 18446744073709551615 3 7 0 4 7 ≡ 3)
+    × (max192_mid_of 18446744073709551615 3 7 0 4 7 ≡ 4)
+    × (max192_lo_of 18446744073709551615 3 7 0 4 7 ≡ 0)
+unfolding min192_mid_of max192_mid_of max192_lo_of
+  minmax192_lt_u_of width_valid_for
+minmax192_middle_decides = (refl, refl, refl)
+
+-- On high and middle equality the low limb decides.
+pub minmax192_low_decides :
+    (min192_lo_of 5 7 9 6 7 9 ≡ 5)
+    × (max192_lo_of 5 7 9 6 7 9 ≡ 6)
+unfolding min192_lo_of max192_lo_of minmax192_lt_u_of
+  width_valid_for
+minmax192_low_decides = (refl, refl)
+
+-- Equal operands select that value for both minimum and
+-- maximum, in every limb.
+pub minmax192_equal :
+    (min192_lo_of 5 7 9 5 7 9 ≡ 5)
+    × (min192_hi_of 5 7 9 5 7 9 ≡ 9)
+    × (max192_lo_of 5 7 9 5 7 9 ≡ 5)
+    × (max192_hi_of 5 7 9 5 7 9 ≡ 9)
+unfolding min192_lo_of min192_hi_of max192_lo_of max192_hi_of
+  minmax192_lt_u_of width_valid_for
+minmax192_equal = (refl, refl, refl, refl)

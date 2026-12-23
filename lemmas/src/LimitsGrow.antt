@@ -1,0 +1,96 @@
+-- Shared memory/table grow algebra for Wasm limits.
+-- Raising the minimum of valid limits (memory.grow / table.grow) up to
+-- the declared maximum or ambient bound preserves validity, and the
+-- grown minimum stays ordered below both.
+from VerifiedWasmSpec.Syntax use Limits
+from VerifiedWasmSpec.Validation use limits_valid
+from VerifiedWasmLemmas.LimitsAlgebra use
+    limits_valid_max_le_bound, limits_valid_min_le_bound, limits_valid_none_of_le,
+    limits_valid_some_of_le
+from X86.Init use Nat, Option, none, refl, some, true, ◌≤◌, ◌≡◌
+
+-- Case-split core: growing an unbounded-max minimum within the bound.
+grow_none :
+    (bound min new : Nat)
+    → limits_valid bound (record { min = min; max = none }) ≡ true
+    → min ≤ new
+    → new ≤ bound
+    → limits_valid bound (record { min = new; max = none }) ≡ true
+grow_none bound min new h hle hbound = limits_valid_none_of_le bound new hbound
+
+-- Case-split core: growing a bounded-max minimum up to the maximum.
+grow_some :
+    (bound min hi new : Nat)
+    → limits_valid bound (record { min = min; max = some hi }) ≡ true
+    → min ≤ new
+    → new ≤ hi
+    → limits_valid bound (record { min = new; max = some hi }) ≡ true
+grow_some bound min hi new h hle hhi =
+    let hi_le : hi ≤ bound =
+        limits_valid_max_le_bound bound hi (record { min = min; max = some hi }) refl h in
+    limits_valid_some_of_le bound new hi hhi hi_le
+
+-- Growing the minimum of unbounded-max limits within the ambient bound
+-- preserves validity.
+pub limits_valid_grow_none :
+    (bound new : Nat) (lim : Limits)
+    → lim.max ≡ none
+    → limits_valid bound lim ≡ true
+    → lim.min ≤ new
+    → new ≤ bound
+    → limits_valid bound (record { min = new; max = none }) ≡ true
+limits_valid_grow_none bound new lim hm h hle hbound =
+    split lim.max hm h
+  where
+    split : (m : Option Nat) → m ≡ none
+        → limits_valid bound (record { min = lim.min; max = m }) ≡ true
+        → limits_valid bound (record { min = new; max = none }) ≡ true
+    split none e h' = grow_none bound lim.min new h' hle hbound
+    split (some hi) e h' = grind (e)
+
+-- Growing the minimum of bounded-max limits up to the declared maximum
+-- preserves validity.
+pub limits_valid_grow_some :
+    (bound hi new : Nat) (lim : Limits)
+    → lim.max ≡ some hi
+    → limits_valid bound lim ≡ true
+    → lim.min ≤ new
+    → new ≤ hi
+    → limits_valid bound (record { min = new; max = some hi }) ≡ true
+limits_valid_grow_some bound hi new lim hm h hle hhi =
+    split lim.max hm h
+  where
+    split : (m : Option Nat) → m ≡ some hi
+        → limits_valid bound (record { min = lim.min; max = m }) ≡ true
+        → limits_valid bound (record { min = new; max = some hi }) ≡ true
+    split (some hi') e h' =
+        let new_le : new ≤ hi' = grind (e, hhi) in
+        grind (e, grow_some bound lim.min hi' new h' hle new_le)
+    split none e h' = grind (e)
+
+-- A grown minimum that stays within the ambient bound is itself bounded
+-- by that bound whenever the original limits were valid.
+pub limits_valid_grow_min_le_bound :
+    (bound new : Nat) (lim : Limits)
+    → limits_valid bound lim ≡ true
+    → lim.min ≤ new
+    → new ≤ bound
+    → new ≤ bound
+limits_valid_grow_min_le_bound bound new lim h hle hbound =
+    let min_le : lim.min ≤ bound = limits_valid_min_le_bound bound lim h in
+    omega only (hle, hbound, min_le)
+
+-- Growing twice in succession equals growing once to the final minimum:
+-- validity of the twice-grown unbounded-max limits from the original.
+pub limits_valid_grow_none_twice :
+    (bound mid new : Nat) (lim : Limits)
+    → lim.max ≡ none
+    → limits_valid bound lim ≡ true
+    → lim.min ≤ mid
+    → mid ≤ new
+    → new ≤ bound
+    → limits_valid bound (record { min = new; max = none }) ≡ true
+limits_valid_grow_none_twice bound mid new lim hm h h1 h2 hbound =
+    let step1 : limits_valid bound (record { min = mid; max = none }) ≡ true =
+        limits_valid_grow_none bound mid lim hm h h1 (omega only (h2, hbound)) in
+    limits_valid_grow_none bound new (record { min = mid; max = none }) refl step1 h2 hbound

@@ -1,0 +1,130 @@
+-- Relaxed-SIMD i16x8.relaxed_q15mulr_s, committed to one
+-- deterministic refinement of the rounding the proposal leaves
+-- open: each i16 lane computes round((a * b) / 2^15) to nearest,
+-- ties away from zero, with saturation. The only overflowing
+-- product, (-32768) * (-32768), saturates to 32767 instead of
+-- wrapping to -32768; every other rounded magnitude fits i16.
+-- Lanes are modelled as raw 16-bit patterns (Nat in [0, 65536)):
+-- patterns at or above 32768 are negative with magnitude
+-- 65536 - pattern. The vector operation acts on the frozen
+-- WasmVal.vv128 payload lane by lane; a non-v128 operand (which
+-- validation excludes) yields the frozen default v128 value.
+from X86.Init use Nat, addNat, divNat, mulNat, refl, subNat,
+    if◌then◌else◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+use X86.Base.Bits
+from VerifiedWasmSpec.Syntax use U32, V128, ValType
+from VerifiedWasmSpec.Semantics use WasmVal, default_val
+
+-- Magnitude of a raw i16 lane pattern.
+pub q15_mag : Nat → Nat
+q15_mag x = if 32768 ≤ᵇ x then 65536 - x else x
+
+-- Rounded product magnitude: adding half of 2^15 before the
+-- truncating division rounds to nearest, ties away from zero
+-- once the sign is reapplied by q15_lane below.
+pub q15_rounded_mag : Nat → Nat → Nat
+q15_rounded_mag a b = (q15_mag a * q15_mag b + 16384) / 32768
+
+-- One raw lane of the deterministic refinement. Positive results
+-- saturate at 32767 (only (-32768)*(-32768) reaches it);
+-- negative results encode as 65536 - magnitude, with a zero
+-- magnitude staying the all-zero pattern.
+pub q15_lane : Nat → Nat → Nat
+q15_lane a b =
+    let r = q15_rounded_mag a b in
+    let pos = if 32767 <ᵇ r then 32767 else r in
+    let neg = if r ≤ᵇ 0 then 0
+              else 65536 - (if 32768 <ᵇ r then 32768 else r) in
+    if 32768 ≤ᵇ a then (if 32768 ≤ᵇ b then pos else neg)
+    else if 32768 ≤ᵇ b then neg else pos
+
+pub q15_val : WasmVal → WasmVal → WasmVal
+q15_val (WasmVal.vv128 a) (WasmVal.vv128 b) =
+    WasmVal.vv128 (Bits.ofLanes 128 16 λ i.
+      Bits.ofNat 16 (q15_lane (Bits.toNat (Bits.lane a 16 i))
+        (Bits.toNat (Bits.lane b 16 i))))
+q15_val _ _ = default_val ValType.v128
+
+pub record Stage2RelaxedQ15MulrExtSocket : Type 0 where
+  pub q15mulr : WasmVal → WasmVal → WasmVal
+  pub exact_q15mulr : (a b : V128) →
+    q15mulr (WasmVal.vv128 a) (WasmVal.vv128 b) ≡
+      WasmVal.vv128 (Bits.ofLanes 128 16 λ i.
+        Bits.ofNat 16 (q15_lane (Bits.toNat (Bits.lane a 16 i))
+          (Bits.toNat (Bits.lane b 16 i))))
+
+pub socket_witness : Stage2RelaxedQ15MulrExtSocket
+unfolding q15_val
+socket_witness = record {
+  q15mulr = q15_val;
+  exact_q15mulr = λ a b. refl
+}
+
+-- Face theorems on raw lane patterns. Negative values appear in
+-- two's-complement pattern form: -32768 is 32768, -16384 is
+-- 49152, -8192 is 57344, -1 is 65535.
+
+pub q15_zero_lane : q15_lane 0 32767 ≡ 0
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_zero_lane = refl
+
+pub q15_half_times_half : q15_lane 16384 16384 ≡ 8192
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_half_times_half = refl
+
+pub q15_max_times_max : q15_lane 32767 32767 ≡ 32766
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_max_times_max = refl
+
+-- The saturating corner: (-32768) * (-32768) would round to
+-- 32768, one past the i16 maximum, and saturates to 32767.
+pub q15_min_times_min_saturates : q15_lane 32768 32768 ≡ 32767
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_min_times_min_saturates = refl
+
+pub q15_min_times_half : q15_lane 32768 16384 ≡ 49152
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_min_times_half = refl
+
+pub q15_min_times_max : q15_lane 32768 32767 ≡ 32769
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_min_times_max = refl
+
+pub q15_neg_half_times_neg_half : q15_lane 49152 49152 ≡ 8192
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_neg_half_times_neg_half = refl
+
+-- Exact tie at one half: rounds away from zero, both signs.
+pub q15_tie_rounds_up : q15_lane 1 16384 ≡ 1
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_tie_rounds_up = refl
+
+pub q15_tie_rounds_away_negative : q15_lane 65535 16384 ≡ 65535
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_tie_rounds_away_negative = refl
+
+-- Just below the tie the lane rounds to zero; just above, to one.
+pub q15_below_tie_rounds_zero : q15_lane 1 16383 ≡ 0
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_below_tie_rounds_zero = refl
+
+pub q15_above_tie_rounds_one : q15_lane 1 16385 ≡ 1
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_above_tie_rounds_one = refl
+
+-- 32767 * 16384 / 32768 = 16383.5 exactly, tie rounds up.
+pub q15_max_times_half_tie : q15_lane 32767 16384 ≡ 16384
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_max_times_half_tie = refl
+
+-- Mixed signs with a non-trivial rounding: 1000 * -2000 / 32768
+-- is -61.03..., rounding to -61, pattern 65475.
+pub q15_mixed_sign_rounds : q15_lane 1000 63536 ≡ 65475
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_mixed_sign_rounds = refl
+
+pub q15_min_times_one : q15_lane 32768 1 ≡ 65535
+unfolding q15_lane q15_rounded_mag q15_mag
+q15_min_times_one = refl

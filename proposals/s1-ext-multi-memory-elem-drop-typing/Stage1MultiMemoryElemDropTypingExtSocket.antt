@@ -1,0 +1,84 @@
+-- Multi-memory elem.drop typing: the instruction is
+-- well typed exactly when the elem segment index resolves
+-- in declaration order; it consumes and produces no stack
+-- operands, so the frozen step_sig with empty input and
+-- output accepts every stack state, including a polymorphic
+-- one. An unknown elem index rejects for every stack.
+-- No carried socket states this: multi-memory typing and
+-- bulk typing cover load/store/grow/size and indexed
+-- init/fill/copy, and none types elem.drop index
+-- resolution against step_sig.
+from X86.Init use
+    Bool, List, Nat, [], false, none, refl, some, true,
+    ◌≡◌, ◌∷◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, poly_stack, pop_list, pop_one,
+    push_list, step_sig
+
+pub mm_elem_drop_stack_ok : StackState → Bool
+mm_elem_drop_stack_ok st =
+    elim (step_sig [] [] st) [
+      | none ↦ false
+      | some _ ↦ true
+    ]
+
+pub mm_elem_drop_typing_of :
+    List Nat → Nat → StackState → Bool
+mm_elem_drop_typing_of elem_lens idx st =
+    elim (List.get? elem_lens idx) [
+      | none ↦ false
+      | some _ ↦ mm_elem_drop_stack_ok st
+    ]
+
+pub record Stage1MultiMemoryElemDropTypingExtSocket
+    : Type 0 where
+  pub drop_typing :
+    List Nat → Nat → StackState → Bool
+  pub exact_drop_typing : (elem_lens : List Nat) →
+      (idx : Nat) → (st : StackState) →
+      drop_typing elem_lens idx st ≡
+        (elim (List.get? elem_lens idx) [
+          | none ↦ false
+          | some _ ↦ elim (step_sig [] [] st) [
+              | none ↦ false
+              | some _ ↦ true
+            ]
+        ])
+
+pub socket_witness :
+    Stage1MultiMemoryElemDropTypingExtSocket
+unfolding mm_elem_drop_typing_of mm_elem_drop_stack_ok
+socket_witness = record {
+  drop_typing = mm_elem_drop_typing_of;
+  exact_drop_typing =
+    λ elem_lens idx st. refl
+}
+
+pub mm_elem_drop_unknown_rejected :
+    (st : StackState) →
+    mm_elem_drop_typing_of [] 0 st ≡ false
+unfolding mm_elem_drop_typing_of
+mm_elem_drop_unknown_rejected st = refl
+
+pub mm_elem_drop_second_accepted :
+    mm_elem_drop_typing_of (4 ∷ 2 ∷ []) 1 empty_stack
+      ≡ true
+unfolding mm_elem_drop_typing_of mm_elem_drop_stack_ok step_sig
+  pop_list pop_one push_list
+mm_elem_drop_second_accepted = refl
+
+pub mm_elem_drop_extra_stack_accepted :
+    mm_elem_drop_typing_of (4 ∷ []) 0
+      (push_list [ ValType.f64 ] empty_stack)
+      ≡ true
+unfolding mm_elem_drop_typing_of mm_elem_drop_stack_ok step_sig
+  pop_list pop_one push_list
+mm_elem_drop_extra_stack_accepted = refl
+
+pub mm_elem_drop_poly_accepted :
+    mm_elem_drop_typing_of (4 ∷ []) 0 poly_stack ≡ true
+unfolding mm_elem_drop_typing_of mm_elem_drop_stack_ok step_sig
+  pop_list pop_one push_list
+mm_elem_drop_poly_accepted = refl

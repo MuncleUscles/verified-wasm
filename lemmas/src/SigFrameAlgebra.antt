@@ -1,0 +1,122 @@
+-- Signature-step and frame-finish algebra for the W3C stack-typing judgment.
+-- step_sig / finish_frame are the two consumers every check_instr arm and every
+-- structured-control frame exit goes through; these lemmas let downstream
+-- socket proofs compose signature steps and discharge frame exits without
+-- unfolding the pop/push machinery each time.
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, poly_stack, pop_list, push_list, step_sig, finish_frame
+from VerifiedWasmLemmas.StackPolyAlgebra use
+    pop_list_reverse_push_list, pop_list_on_poly_empty, pop_list_preserves_poly
+from X86.Init use List, Option, [], false, none, refl, some, true, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.List use reverse
+from std.Path use ◌∙◌
+
+-- Pushing never changes the polymorphism flag.
+push_list_poly :
+    (ts : List ValType) (st : StackState) → (push_list ts st).poly ≡ st.poly
+unfolding push_list
+push_list_poly [] st = refl
+push_list_poly (t ∷ ts) st =
+    push_list_poly ts (record st { stack = t ∷ st.stack })
+
+-- A signature step with no inputs is a pure push.
+pub step_sig_nil_ins :
+    (outs : List ValType) (st : StackState)
+    → step_sig [] outs st ≡ some (push_list outs st)
+unfolding step_sig pop_list
+step_sig_nil_ins outs st =
+    let h : step_sig [] outs st ≡ some (push_list outs st) = refl in
+    h
+
+-- Consuming exactly what was just pushed is the identity step: the
+-- local_tee / br_if shape [t] -> [t] generalized to whole signatures.
+pub step_sig_self_on_push :
+    (ts : List ValType) (st : StackState)
+    → step_sig ts ts (push_list ts st) ≡ some (push_list ts st)
+unfolding step_sig
+step_sig_self_on_push ts st =
+    rw (pop_list_reverse_push_list ts st) refl
+
+-- Signature steps compose: stepping a -> b then b -> c is stepping a -> c,
+-- whenever the first step succeeds. This is the call/call_indirect chaining
+-- law for sequencing typed instructions at signature granularity.
+pub step_sig_compose :
+    (a b c : List ValType) (st mid : StackState)
+    → step_sig a b st ≡ some mid → step_sig b c mid ≡ step_sig a c st
+unfolding step_sig
+step_sig_compose a b c st mid h =
+    split (pop_list (reverse a) st) refl h
+  where
+    split : (r : Option StackState) → pop_list (reverse a) st ≡ r
+        → (elim r [ none ↦ none | some s1 ↦ some (push_list b s1) ]) ≡ some mid
+        → (elim (pop_list (reverse b) mid)
+              [ none ↦ none | some s2 ↦ some (push_list c s2) ])
+          ≡ elim r [ none ↦ none | some s1 ↦ some (push_list c s1) ]
+    split none _ bad = cc
+    split (some s1) _ e =
+        let e2 : mid ≡ push_list b s1 = cc in
+        rw (e2, pop_list_reverse_push_list b s1) refl
+
+-- A signature step preserves the polymorphism flag of the incoming stack.
+pub step_sig_preserves_poly :
+    (ins outs : List ValType) (st mid : StackState)
+    → step_sig ins outs st ≡ some mid → mid.poly ≡ st.poly
+unfolding step_sig
+step_sig_preserves_poly ins outs st mid h =
+    split (pop_list (reverse ins) st) refl h
+  where
+    split : (r : Option StackState) → pop_list (reverse ins) st ≡ r
+        → (elim r [ none ↦ none | some s1 ↦ some (push_list outs s1) ]) ≡ some mid
+        → mid.poly ≡ st.poly
+    split none _ bad = cc
+    split (some s1) e h1 =
+        let e2 : mid ≡ push_list outs s1 = cc in
+        rw e2 (push_list_poly outs s1
+          ∙ pop_list_preserves_poly (reverse ins) st s1 e)
+
+-- After unreachable, any signature step succeeds and lands on the pushed
+-- outputs above the polymorphic base.
+pub step_sig_on_poly :
+    (ins outs : List ValType)
+    → step_sig ins outs poly_stack ≡ some (push_list outs poly_stack)
+unfolding step_sig
+step_sig_on_poly ins outs =
+    rw (pop_list_on_poly_empty (reverse ins)) refl
+
+-- Finishing a frame whose results were just pushed reduces to the
+-- emptiness of the stack underneath.
+pub finish_frame_push :
+    (ts : List ValType) (st : StackState)
+    → finish_frame ts (push_list ts st) ≡ List.isEmpty st.stack
+unfolding finish_frame
+finish_frame_push ts st =
+    rw (pop_list_reverse_push_list ts st) refl
+
+-- A polymorphic stack finishes any frame: the unreachable/br/return exit law.
+pub finish_frame_poly :
+    (ts : List ValType) → finish_frame ts poly_stack ≡ true
+unfolding finish_frame
+finish_frame_poly ts =
+    rw (pop_list_on_poly_empty (reverse ts)) refl
+
+-- Frame exit after a signature step is frame exit before it, with the
+-- input signature in place of the output signature.
+pub finish_frame_step_sig :
+    (ins outs : List ValType) (st mid : StackState)
+    → step_sig ins outs st ≡ some mid
+    → finish_frame outs mid ≡ finish_frame ins st
+unfolding step_sig finish_frame
+finish_frame_step_sig ins outs st mid h =
+    split (pop_list (reverse ins) st) refl h
+  where
+    split : (r : Option StackState) → pop_list (reverse ins) st ≡ r
+        → (elim r [ none ↦ none | some s1 ↦ some (push_list outs s1) ]) ≡ some mid
+        → (elim (pop_list (reverse outs) mid)
+              [ none ↦ false | some rem ↦ List.isEmpty rem.stack ])
+          ≡ elim r [ none ↦ false | some rem ↦ List.isEmpty rem.stack ]
+    split none _ bad = cc
+    split (some s1) _ e =
+        let e2 : mid ≡ push_list outs s1 = cc in
+        rw (e2, pop_list_reverse_push_list outs s1) refl

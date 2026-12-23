@@ -1,0 +1,129 @@
+-- Shared limits-validation algebra for Wasm memory/table limits.
+-- Characterization of VerifiedWasmSpec.Validation.limits_valid by max case,
+-- bound monotonicity (including inductive slack addition), and
+-- max-dropping/tightening laws reusable by memory/table validation and
+-- memory.grow / table.grow proofs.
+from VerifiedWasmSpec.Syntax use Limits
+from VerifiedWasmSpec.Validation use limits_valid
+from X86.Init use Nat, Option, none, some, suc, true, zero, ◌+◌, ◌≤◌, ◌≡◌
+
+-- Case-split core: validity in each max case bounds the minimum.
+valid_min_le :
+    (bound min : Nat) (m : Option Nat)
+    → limits_valid bound (record { min = min; max = m }) ≡ true
+    → min ≤ bound
+unfolding limits_valid
+valid_min_le bound min none h = grind_qf
+valid_min_le bound min (some hi) h = grind_qf
+
+-- Case-split core: validity with a declared maximum bounds that maximum.
+valid_max_le :
+    (bound min hi : Nat)
+    → limits_valid bound (record { min = min; max = some hi }) ≡ true
+    → hi ≤ bound
+unfolding limits_valid
+valid_max_le bound min hi h = grind_qf
+
+-- Case-split core: validity orders minimum below a declared maximum.
+valid_min_le_max :
+    (bound min hi : Nat)
+    → limits_valid bound (record { min = min; max = some hi }) ≡ true
+    → min ≤ hi
+unfolding limits_valid
+valid_min_le_max bound min hi h = grind_qf
+
+-- Case-split core: widening the ambient bound preserves validity.
+valid_bound_mono :
+    (bound bound' min : Nat) (m : Option Nat)
+    → bound ≤ bound'
+    → limits_valid bound (record { min = min; max = m }) ≡ true
+    → limits_valid bound' (record { min = min; max = m }) ≡ true
+unfolding limits_valid
+valid_bound_mono bound bound' min none hb h = grind_qf
+valid_bound_mono bound bound' min (some hi) hb h = grind_qf
+
+-- Unbounded-max limits are valid whenever the minimum fits the bound.
+pub limits_valid_none_of_le :
+    (bound min : Nat)
+    → min ≤ bound
+    → limits_valid bound (record { min = min; max = none }) ≡ true
+unfolding limits_valid
+limits_valid_none_of_le bound min h = grind_qf (h)
+
+-- Bounded-max limits are valid whenever min <= hi <= bound.
+pub limits_valid_some_of_le :
+    (bound min hi : Nat)
+    → min ≤ hi
+    → hi ≤ bound
+    → limits_valid bound (record { min = min; max = some hi }) ≡ true
+unfolding limits_valid
+limits_valid_some_of_le bound min hi h1 h2 = grind_qf (h1, h2)
+
+-- Validity always bounds the minimum.
+pub limits_valid_min_le_bound :
+    (bound : Nat) (lim : Limits)
+    → limits_valid bound lim ≡ true
+    → lim.min ≤ bound
+limits_valid_min_le_bound bound lim h = valid_min_le bound lim.min lim.max h
+
+-- Validity always bounds a declared maximum.
+pub limits_valid_max_le_bound :
+    (bound hi : Nat) (lim : Limits)
+    → lim.max ≡ some hi
+    → limits_valid bound lim ≡ true
+    → hi ≤ bound
+limits_valid_max_le_bound bound hi lim hm h =
+    split lim.max hm h
+  where
+    split : (m : Option Nat) → m ≡ some hi
+        → limits_valid bound (record { min = lim.min; max = m }) ≡ true
+        → hi ≤ bound
+    split (some hi') e h' = grind_qf (e, valid_max_le bound lim.min hi' h')
+    split none e h' = grind (e)
+
+-- Validity always orders the minimum below a declared maximum.
+pub limits_valid_min_le_max :
+    (bound hi : Nat) (lim : Limits)
+    → lim.max ≡ some hi
+    → limits_valid bound lim ≡ true
+    → lim.min ≤ hi
+limits_valid_min_le_max bound hi lim hm h =
+    split lim.max hm h
+  where
+    split : (m : Option Nat) → m ≡ some hi
+        → limits_valid bound (record { min = lim.min; max = m }) ≡ true
+        → lim.min ≤ hi
+    split (some hi') e h' = grind_qf (e, valid_min_le_max bound lim.min hi' h')
+    split none e h' = grind (e)
+
+-- Widening the ambient bound preserves validity (engine-config relaxation).
+pub limits_valid_bound_mono :
+    (bound bound' : Nat) (lim : Limits)
+    → bound ≤ bound'
+    → limits_valid bound lim ≡ true
+    → limits_valid bound' lim ≡ true
+limits_valid_bound_mono bound bound' lim hb h =
+    valid_bound_mono bound bound' lim.min lim.max hb h
+
+-- Dropping a declared maximum preserves validity at the same bound:
+-- extract the minimum bound, then rebuild the unbounded-max limits.
+pub limits_valid_drop_max :
+    (bound : Nat) (lim : Limits)
+    → limits_valid bound lim ≡ true
+    → limits_valid bound (record { min = lim.min; max = none }) ≡ true
+limits_valid_drop_max bound lim h =
+    limits_valid_none_of_le bound lim.min (limits_valid_min_le_bound bound lim h)
+
+-- Tightening a declared maximum down to any value still above the
+-- minimum preserves validity: chain hi' <= hi <= bound, then rebuild.
+pub limits_valid_tighten_max :
+    (bound hi hi' : Nat) (lim : Limits)
+    → lim.max ≡ some hi
+    → lim.min ≤ hi'
+    → hi' ≤ hi
+    → limits_valid bound lim ≡ true
+    → limits_valid bound (record { min = lim.min; max = some hi' }) ≡ true
+limits_valid_tighten_max bound hi hi' lim hm hmin hle h =
+    let hi_le : hi ≤ bound = limits_valid_max_le_bound bound hi lim hm h in
+    let hi'_le : hi' ≤ bound = omega only (hle, hi_le) in
+    limits_valid_some_of_le bound lim.min hi' hmin hi'_le

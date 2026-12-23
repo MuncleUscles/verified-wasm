@@ -1,0 +1,100 @@
+from X86.Init use Bool, Nat, addNat, false, modNat, mulNat, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌%◌, ◌*◌, ◌+◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use max_align_log2, width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Stage-2 custom-page-sizes atomic access bounds: an atomic
+-- load, store or read-modify-write on a memory whose page size
+-- is 1 byte or the Core 65536 bytes traps unless the effective
+-- address is naturally aligned to the access width and the
+-- whole access fits pages * page_size bytes, with mathematical
+-- exclusive ends. On a one-byte-page memory the capacity is the
+-- page count itself, so an aligned eight-byte access that fits
+-- a Core memory of the same page count traps. Alignment is
+-- decided by the frozen max_align_log2 discipline: the address
+-- must be a multiple of mem_byte_width w. Carried custom-page
+-- sockets bound scalar load/store ends, copy/fill and init
+-- ranges and type the bulk instructions, but none requires
+-- natural alignment; the carried memory64 atomic-bounds socket
+-- fixes alignment against pages * 65536 only.
+
+pub cps_atomic_page_size_ok : Nat → Bool
+cps_atomic_page_size_ok size =
+    if size ≤ᵇ 1 then 1 ≤ᵇ size
+    else (65536 ≤ᵇ size) && (size ≤ᵇ 65536)
+
+pub cps_atomic_ok_of : Nat → Nat → MemWidth → Nat → Nat → Bool
+cps_atomic_ok_of pages size w addr offset =
+    cps_atomic_page_size_ok size
+    && width_valid_for ValType.i32 MemWidth.w32
+    && ((addr + offset) % mem_byte_width w ≤ᵇ 0)
+    && (addr + offset + mem_byte_width w ≤ᵇ pages * size)
+    && (max_align_log2 w ≤ᵇ 3)
+
+pub record Stage2CustomPageAtomicBoundsExtSocket : Type 0 where
+  pub atomic_ok : Nat → Nat → MemWidth → Nat → Nat → Bool
+  pub exact_atomic_ok : (pages : Nat) → (size : Nat) →
+    (w : MemWidth) → (addr : Nat) → (offset : Nat) →
+    atomic_ok pages size w addr offset ≡
+      ((if size ≤ᵇ 1 then 1 ≤ᵇ size
+        else (65536 ≤ᵇ size) && (size ≤ᵇ 65536))
+       && width_valid_for ValType.i32 MemWidth.w32
+       && ((addr + offset) % mem_byte_width w ≤ᵇ 0)
+       && (addr + offset + mem_byte_width w ≤ᵇ pages * size)
+       && (max_align_log2 w ≤ᵇ 3))
+
+pub socket_witness : Stage2CustomPageAtomicBoundsExtSocket
+unfolding cps_atomic_ok_of cps_atomic_page_size_ok
+socket_witness = record {
+  atomic_ok = cps_atomic_ok_of;
+  exact_atomic_ok = λ pages size w addr offset. refl
+}
+
+-- Sixteen one-byte pages: an aligned four-byte access ending
+-- flush at the capacity is accepted.
+pub cps_atomic_aligned_flush_accepted :
+    cps_atomic_ok_of 16 1 MemWidth.w32 12 0 ≡ true
+unfolding cps_atomic_ok_of cps_atomic_page_size_ok
+  mem_byte_width width_valid_for max_align_log2
+cps_atomic_aligned_flush_accepted = refl
+
+-- The same access one byte later is both misaligned and past
+-- the one-byte-page capacity, and rejects.
+pub cps_atomic_misaligned_rejected :
+    cps_atomic_ok_of 16 1 MemWidth.w32 13 0 ≡ false
+unfolding cps_atomic_ok_of cps_atomic_page_size_ok
+  mem_byte_width width_valid_for max_align_log2
+cps_atomic_misaligned_rejected = refl
+
+-- Alignment is on the effective address: addr 8 plus offset 4
+-- is the aligned flush access again.
+pub cps_atomic_offset_alignment_accepted :
+    cps_atomic_ok_of 16 1 MemWidth.w32 8 4 ≡ true
+unfolding cps_atomic_ok_of cps_atomic_page_size_ok
+  mem_byte_width width_valid_for max_align_log2
+cps_atomic_offset_alignment_accepted = refl
+
+-- A page size of 2 is not a custom page size and rejects even
+-- for a byte access well inside the nominal capacity.
+pub cps_atomic_bad_page_size_rejected :
+    cps_atomic_ok_of 16 2 MemWidth.w8_u 0 0 ≡ false
+unfolding cps_atomic_ok_of cps_atomic_page_size_ok
+  mem_byte_width width_valid_for max_align_log2
+cps_atomic_bad_page_size_rejected = refl
+
+-- The Core page size keeps the usual boundary: an aligned
+-- eight-byte access flush at 65536 accepts, one byte later
+-- is misaligned and rejects.
+pub cps_atomic_core_flush_accepted :
+    cps_atomic_ok_of 1 65536 MemWidth.w64 65528 0 ≡ true
+unfolding cps_atomic_ok_of cps_atomic_page_size_ok
+  mem_byte_width width_valid_for max_align_log2
+cps_atomic_core_flush_accepted = refl
+
+pub cps_atomic_core_misaligned_rejected :
+    cps_atomic_ok_of 1 65536 MemWidth.w64 65529 0 ≡ false
+unfolding cps_atomic_ok_of cps_atomic_page_size_ok
+  mem_byte_width width_valid_for max_align_log2
+cps_atomic_core_misaligned_rejected = refl

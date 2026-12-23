@@ -1,0 +1,153 @@
+-- Relaxed-SIMD relaxed dot product, committed to the exact
+-- signed deterministic refinement the proposal permits: each
+-- i32 lane of i32x4.relaxed_dot_i8x16_i7x16_s is the exact sum
+-- of the four signed-byte products in its group, with both
+-- operands read as signed 8-bit lanes (the i7x16 operand's
+-- eighth bit sign-extended), and the _add_s form adds the
+-- accumulator lane with i32 wraparound. Byte lanes are given
+-- as their unsigned magnitudes 0..255 and the i32 result as
+-- its unsigned magnitude modulo 2^32. No carried relaxed
+-- socket states a dot product: laneselect, min/max, madd,
+-- swizzle, q15mulr and truncation are the existing relaxed
+-- definitions.
+from X86.Init use Nat, addNat, mulNat, subNat, refl,
+    if◌then◌else◌, ◌*◌, ◌+◌, ◌-◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Signed-byte decoding of one lane magnitude.
+pub byte_neg : Nat → Nat
+byte_neg b = if 128 ≤ᵇ b then 1 else 0
+
+pub byte_mag : Nat → Nat
+byte_mag b = if 128 ≤ᵇ b then 256 - b else b
+
+-- Positive and negative parts of one signed product, kept
+-- separate so the lane sum is exact Nat arithmetic.
+pub dot_pos_part : Nat → Nat → Nat
+dot_pos_part a b =
+    if 128 ≤ᵇ a then
+      if 128 ≤ᵇ b then byte_mag a * byte_mag b else 0
+    else if 128 ≤ᵇ b then 0 else byte_mag a * byte_mag b
+
+pub dot_neg_part : Nat → Nat → Nat
+dot_neg_part a b =
+    if 128 ≤ᵇ a then
+      if 128 ≤ᵇ b then 0 else byte_mag a * byte_mag b
+    else if 128 ≤ᵇ b then byte_mag a * byte_mag b else 0
+
+-- One i32 lane: four byte pairs, exact signed sum encoded
+-- modulo 2^32.
+pub relaxed_dot_lane : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+relaxed_dot_lane a0 a1 a2 a3 b0 b1 b2 b3 =
+    if width_valid_for ValType.i32 MemWidth.w32 then
+    (let pos = dot_pos_part a0 b0 + dot_pos_part a1 b1
+        + dot_pos_part a2 b2 + dot_pos_part a3 b3 in
+    let neg = dot_neg_part a0 b0 + dot_neg_part a1 b1
+        + dot_neg_part a2 b2 + dot_neg_part a3 b3 in
+    if neg ≤ᵇ pos then pos - neg else 4294967296 - (neg - pos))
+    else 0
+
+-- The _add_s form: accumulator lane added with i32 wrap.
+pub relaxed_dot_add_lane : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+relaxed_dot_add_lane acc a0 a1 a2 a3 b0 b1 b2 b3 =
+    if width_valid_for ValType.i32 MemWidth.w32 then
+    (let total = acc + relaxed_dot_lane a0 a1 a2 a3 b0 b1 b2 b3 in
+    if 4294967296 ≤ᵇ total then total - 4294967296 else total)
+    else 0
+
+pub record Stage2RelaxedDotExtSocket : Type 0 where
+  pub dot : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub dot_add : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  pub exact_dot : (a0 a1 a2 a3 b0 b1 b2 b3 : Nat) →
+    dot a0 a1 a2 a3 b0 b1 b2 b3 ≡
+      (if width_valid_for ValType.i32 MemWidth.w32 then
+       (let pos = dot_pos_part a0 b0 + dot_pos_part a1 b1
+          + dot_pos_part a2 b2 + dot_pos_part a3 b3 in
+       let neg = dot_neg_part a0 b0 + dot_neg_part a1 b1
+          + dot_neg_part a2 b2 + dot_neg_part a3 b3 in
+       if neg ≤ᵇ pos then pos - neg else 4294967296 - (neg - pos))
+       else 0)
+  pub exact_dot_add : (acc a0 a1 a2 a3 b0 b1 b2 b3 : Nat) →
+    dot_add acc a0 a1 a2 a3 b0 b1 b2 b3 ≡
+      (if width_valid_for ValType.i32 MemWidth.w32 then
+       (let total = acc + relaxed_dot_lane a0 a1 a2 a3 b0 b1 b2 b3 in
+       if 4294967296 ≤ᵇ total then total - 4294967296 else total)
+       else 0)
+
+pub socket_witness : Stage2RelaxedDotExtSocket
+unfolding relaxed_dot_lane relaxed_dot_add_lane width_valid_for
+socket_witness = record {
+  dot = relaxed_dot_lane;
+  dot_add = relaxed_dot_add_lane;
+  exact_dot = λ a0 a1 a2 a3 b0 b1 b2 b3. refl;
+  exact_dot_add = λ acc a0 a1 a2 a3 b0 b1 b2 b3. refl
+}
+
+pub dot_small_positive :
+    relaxed_dot_lane 1 2 3 4 5 6 7 8 ≡ 70
+unfolding relaxed_dot_lane dot_pos_part dot_neg_part byte_mag width_valid_for
+dot_small_positive = refl
+
+pub dot_negative_first :
+    relaxed_dot_lane 255 0 0 0 2 0 0 0 ≡ 4294967294
+unfolding relaxed_dot_lane dot_pos_part dot_neg_part byte_mag width_valid_for
+dot_negative_first = refl
+
+pub dot_both_negative :
+    relaxed_dot_lane 255 254 0 0 3 4 0 0 ≡ 4294967285
+unfolding relaxed_dot_lane dot_pos_part dot_neg_part byte_mag width_valid_for
+dot_both_negative = refl
+
+-- (-128)*(-128) four times: the largest lane magnitude.
+pub dot_min_bytes :
+    relaxed_dot_lane 128 128 128 128 128 128 128 128 ≡ 65536
+unfolding relaxed_dot_lane dot_pos_part dot_neg_part byte_mag width_valid_for
+dot_min_bytes = refl
+
+pub dot_max_bytes :
+    relaxed_dot_lane 127 127 127 127 127 127 127 127 ≡ 64516
+unfolding relaxed_dot_lane dot_pos_part dot_neg_part byte_mag width_valid_for
+dot_max_bytes = refl
+
+-- Mixed signs cancel exactly to zero.
+pub dot_cancels :
+    relaxed_dot_lane 10 246 10 246 3 3 3 3 ≡ 0
+unfolding relaxed_dot_lane dot_pos_part dot_neg_part byte_mag width_valid_for
+dot_cancels = refl
+
+pub dot_zero_operand :
+    relaxed_dot_lane 200 201 202 203 0 0 0 0 ≡ 0
+unfolding relaxed_dot_lane dot_pos_part dot_neg_part byte_mag width_valid_for
+dot_zero_operand = refl
+
+-- i7x16 boundary: 63 and -64 lanes stay exact.
+pub dot_i7_boundary :
+    relaxed_dot_lane 63 192 63 192 2 2 2 2 ≡ 4294967292
+unfolding relaxed_dot_lane dot_pos_part dot_neg_part byte_mag width_valid_for
+dot_i7_boundary = refl
+
+pub dot_add_plain :
+    relaxed_dot_add_lane 1000 1 2 3 4 5 6 7 8 ≡ 1070
+unfolding relaxed_dot_add_lane relaxed_dot_lane dot_pos_part
+  dot_neg_part byte_mag width_valid_for
+dot_add_plain = refl
+
+pub dot_add_wraps :
+    relaxed_dot_add_lane 4294967295 1 2 3 4 5 6 7 8 ≡ 69
+unfolding relaxed_dot_add_lane relaxed_dot_lane dot_pos_part
+  dot_neg_part byte_mag width_valid_for
+dot_add_wraps = refl
+
+pub dot_add_negative :
+    relaxed_dot_add_lane 0 255 0 0 0 2 0 0 0 ≡ 4294967294
+unfolding relaxed_dot_add_lane relaxed_dot_lane dot_pos_part
+  dot_neg_part byte_mag width_valid_for
+dot_add_negative = refl
+
+pub dot_add_negative_wraps :
+    relaxed_dot_add_lane 1 255 0 0 0 2 0 0 0 ≡ 4294967295
+unfolding relaxed_dot_add_lane relaxed_dot_lane dot_pos_part
+  dot_neg_part byte_mag width_valid_for
+dot_add_negative_wraps = refl

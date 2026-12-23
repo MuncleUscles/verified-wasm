@@ -1,0 +1,84 @@
+from X86.Init use Bool, List, Option, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.List use reverse-cons
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, poly_stack, pop_list, pop_one, push_list,
+    step_sig, width_valid_for
+
+-- Stage-1 wide-arithmetic comparison typing: a 128-bit compare
+-- consumes two limb pairs (four i64 operands, low below high,
+-- first operand below second) and pushes one i32 boolean. The
+-- step is built from pop_one / push_list and proved equal to the
+-- frozen step_sig form; the width_valid_for conjunct pins the
+-- i64 limb width. This is the typing layer under the Stage-2
+-- comparison semantics.
+
+pub lt128_typing_step : StackState → Option StackState
+lt128_typing_step st =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then elim (pop_one ValType.i64 st) [
+      | none ↦ none
+      | some st1 ↦ elim (pop_one ValType.i64 st1) [
+        | none ↦ none
+        | some st2 ↦ elim (pop_one ValType.i64 st2) [
+          | none ↦ none
+          | some st3 ↦ elim (pop_one ValType.i64 st3) [
+            | none ↦ none
+            | some st4 ↦ some (push_list [ ValType.i32 ] st4)
+          ]
+        ]
+      ]
+    ]
+    else none
+
+pub record Stage1WideArithmeticCompareTypingExtSocket : Type 0 where
+  pub compare_step : StackState → Option StackState
+  pub exact_compare : (st : StackState) →
+    compare_step st ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then step_sig
+         [ ValType.i64, ValType.i64, ValType.i64, ValType.i64 ]
+         [ ValType.i32 ] st
+       else none)
+
+pub socket_witness : Stage1WideArithmeticCompareTypingExtSocket
+unfolding lt128_typing_step step_sig pop_list pop_one push_list
+socket_witness = record {
+  compare_step = lt128_typing_step;
+  exact_compare = λ st. grind_qf only
+    (reverse-cons ValType.i64 [ ValType.i64, ValType.i64, ValType.i64 ],
+     reverse-cons ValType.i64 [ ValType.i64, ValType.i64 ],
+     reverse-cons ValType.i64 [ ValType.i64 ],
+     reverse-cons ValType.i64 [])
+}
+
+pub lt128_typing_accepted :
+    lt128_typing_step (record { poly = false;
+        stack = [ ValType.i64, ValType.i64, ValType.i64, ValType.i64,
+                  ValType.f32 ] }) ≡
+      some (record { poly = false;
+                     stack = [ ValType.i32, ValType.f32 ] })
+unfolding lt128_typing_step pop_one push_list width_valid_for
+lt128_typing_accepted = refl
+
+pub lt128_typing_poly_accepted :
+    lt128_typing_step poly_stack ≡
+      some (record { poly = true; stack = [ ValType.i32 ] })
+unfolding lt128_typing_step pop_one push_list width_valid_for
+lt128_typing_poly_accepted = refl
+
+pub lt128_typing_three_limbs_rejected :
+    lt128_typing_step (record { poly = false;
+        stack = [ ValType.i64, ValType.i64, ValType.i64 ] }) ≡ none
+unfolding lt128_typing_step pop_one width_valid_for
+lt128_typing_three_limbs_rejected = refl
+
+pub lt128_typing_wrong_limb_rejected :
+    lt128_typing_step (record { poly = false;
+        stack = [ ValType.i64, ValType.i32, ValType.i64, ValType.i64 ] }) ≡
+      none
+unfolding lt128_typing_step pop_one width_valid_for
+lt128_typing_wrong_limb_rejected = refl

@@ -1,0 +1,180 @@
+-- Memory64 memory.grow / memory.size at i64 width. The memory is
+-- described by its frozen MemType (whose Limits carry the optional
+-- declared maximum) and its current size in 65536-byte pages.
+-- Growing by delta pages succeeds exactly when the limits are
+-- valid at the memory64 bound of 2^48 pages and the grown size
+-- fits the declared maximum (or the whole 2^48-page space when no
+-- maximum is declared); success returns the old page count as an
+-- i64 and installs the grown size, failure returns -1 (modelled
+-- as none) and leaves the size unchanged. A zero delta therefore
+-- always succeeds on a valid memory and returns its size, and a
+-- delta that would pass the maximum fails even by one page.
+-- No carried socket states this: the memory64 base socket checks
+-- scalar accesses, the copy-fill socket checks bulk ranges, and
+-- the multi-memory grow socket grows memory32 slots at the
+-- 65536-page bound.
+from X86.Init use Bool, Nat, Option, addNat, none, refl, some,
+    true, if◌then◌else◌, ◌&&◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+
+-- The page cap of a memory64 memory: its declared maximum when
+-- the Limits carry one, otherwise the 2^48-page address space.
+pub cap64_of : MemType → Nat
+cap64_of mt = elim mt.limits.max
+  [ none ↦ 281474976710656 | some hi ↦ hi ]
+
+pub grow64_cond : MemType → Nat → Nat → Bool
+grow64_cond mt pages delta =
+    limits_valid 281474976710656 mt.limits
+    && ((pages + delta) ≤ᵇ cap64_of mt)
+
+-- some old_pages on success, none for the -1 failure return.
+pub grow64_result_of : MemType → Nat → Nat → Option Nat
+grow64_result_of mt pages delta =
+    if grow64_cond mt pages delta then some pages else none
+
+pub grow64_pages_of : MemType → Nat → Nat → Nat
+grow64_pages_of mt pages delta =
+    if grow64_cond mt pages delta then pages + delta else pages
+
+pub record Stage2Memory64GrowExtSocket : Type 0 where
+  pub grow_result : MemType → Nat → Nat → Option Nat
+  pub grow_pages : MemType → Nat → Nat → Nat
+  pub exact_grow_result : (mt : MemType) → (pages : Nat) →
+      (delta : Nat) →
+      grow_result mt pages delta ≡
+        (if (limits_valid 281474976710656 mt.limits
+             && ((pages + delta) ≤ᵇ elim mt.limits.max
+                   [ none ↦ 281474976710656 | some hi ↦ hi ]))
+         then some pages else none)
+  pub exact_grow_pages : (mt : MemType) → (pages : Nat) →
+      (delta : Nat) →
+      grow_pages mt pages delta ≡
+        (if (limits_valid 281474976710656 mt.limits
+             && ((pages + delta) ≤ᵇ elim mt.limits.max
+                   [ none ↦ 281474976710656 | some hi ↦ hi ]))
+         then pages + delta else pages)
+
+pub socket_witness : Stage2Memory64GrowExtSocket
+unfolding grow64_result_of grow64_pages_of grow64_cond cap64_of
+socket_witness = record {
+  grow_result = grow64_result_of;
+  grow_pages = grow64_pages_of;
+  exact_grow_result = λ mt pages delta. refl;
+  exact_grow_pages = λ mt pages delta. refl
+}
+
+-- Face theorems. The declared-maximum memory of the wast oracle
+-- starts at one page with maximum three.
+pub grow64_to_max : (grow64_result_of
+    (record { limits = record { min = 1; max = some 3 } }) 1 2
+    ≡ some 1)
+    × (grow64_pages_of
+    (record { limits = record { min = 1; max = some 3 } }) 1 2 ≡ 3)
+unfolding grow64_result_of grow64_pages_of grow64_cond cap64_of
+  limits_valid
+grow64_to_max = (refl, refl)
+
+pub grow64_past_max_fails : (grow64_result_of
+    (record { limits = record { min = 1; max = some 3 } }) 3 1
+    ≡ none)
+    × (grow64_pages_of
+    (record { limits = record { min = 1; max = some 3 } }) 3 1 ≡ 3)
+unfolding grow64_result_of grow64_pages_of grow64_cond cap64_of
+  limits_valid
+grow64_past_max_fails = (refl, refl)
+
+pub grow64_zero_delta : (grow64_result_of
+    (record { limits = record { min = 1; max = some 3 } }) 3 0
+    ≡ some 3)
+    × (grow64_pages_of
+    (record { limits = record { min = 1; max = some 3 } }) 3 0 ≡ 3)
+unfolding grow64_result_of grow64_pages_of grow64_cond cap64_of
+  limits_valid
+grow64_zero_delta = (refl, refl)
+
+-- Past the memory32 page bound: a memory64 memory may already
+-- hold more than 65536 pages and still grow, which no memory32
+-- grow socket admits.
+pub grow64_past_memory32_bound : (grow64_result_of
+    (record { limits = record { min = 70000; max = none } })
+    70000 5000 ≡ some 70000)
+    × (grow64_pages_of
+    (record { limits = record { min = 70000; max = none } })
+    70000 5000 ≡ 75000)
+unfolding grow64_result_of grow64_pages_of grow64_cond cap64_of
+  limits_valid
+grow64_past_memory32_bound = (refl, refl)
+
+-- At the 2^48-page ceiling one more page fails, zero succeeds.
+pub grow64_at_ceiling : (grow64_result_of
+    (record { limits = record
+      { min = 281474976710656; max = none } })
+    281474976710656 1 ≡ none)
+    × (grow64_result_of
+    (record { limits = record
+      { min = 281474976710656; max = none } })
+    281474976710656 0 ≡ some 281474976710656)
+unfolding grow64_result_of grow64_pages_of grow64_cond cap64_of
+  limits_valid
+grow64_at_ceiling = (refl, refl)
+
+-- Invalid limits (minimum past the declared maximum) never grow,
+-- not even by zero.
+pub grow64_invalid_limits : (grow64_result_of
+    (record { limits = record { min = 3; max = some 2 } }) 3 0
+    ≡ none)
+    × (grow64_pages_of
+    (record { limits = record { min = 3; max = some 2 } }) 3 0 ≡ 3)
+unfolding grow64_result_of grow64_pages_of grow64_cond cap64_of
+  limits_valid
+grow64_invalid_limits = (refl, refl)
+
+-- A huge delta (the i64 -1 operand read unsigned) fails and
+-- leaves the size unchanged instead of wrapping.
+pub grow64_huge_delta_fails : (grow64_result_of
+    (record { limits = record { min = 1; max = none } })
+    1 18446744073709551615 ≡ none)
+    × (grow64_pages_of
+    (record { limits = record { min = 1; max = none } })
+    1 18446744073709551615 ≡ 1)
+unfolding grow64_result_of grow64_pages_of grow64_cond cap64_of
+  limits_valid
+grow64_huge_delta_fails = (refl, refl)
+
+-- General laws over any socket inhabitant: success returns the
+-- old size and installs the grown size; passing the cap fails
+-- atomically; a zero delta succeeds within the cap.
+pub grow64_success : (s : Stage2Memory64GrowExtSocket)
+    (mt : MemType) (pages delta : Nat) →
+    limits_valid 281474976710656 mt.limits ≡ true →
+    pages + delta ≤ cap64_of mt →
+    (s.grow_result mt pages delta ≡ some pages)
+    × (s.grow_pages mt pages delta ≡ pages + delta)
+unfolding cap64_of
+grow64_success s mt pages delta hvalid hle =
+    (rw (s.exact_grow_result mt pages delta)
+       (grind_qf only (hvalid, hle)),
+     rw (s.exact_grow_pages mt pages delta)
+       (grind_qf only (hvalid, hle)))
+
+pub grow64_over_cap : (s : Stage2Memory64GrowExtSocket)
+    (mt : MemType) (pages delta : Nat) →
+    cap64_of mt < pages + delta →
+    (s.grow_result mt pages delta ≡ none)
+    × (s.grow_pages mt pages delta ≡ pages)
+unfolding cap64_of
+grow64_over_cap s mt pages delta hgt =
+    (rw (s.exact_grow_result mt pages delta) (grind_qf only hgt),
+     rw (s.exact_grow_pages mt pages delta) (grind_qf only hgt))
+
+pub grow64_zero_general : (s : Stage2Memory64GrowExtSocket)
+    (mt : MemType) (pages : Nat) →
+    limits_valid 281474976710656 mt.limits ≡ true →
+    pages ≤ cap64_of mt →
+    s.grow_result mt pages 0 ≡ some pages
+unfolding cap64_of
+grow64_zero_general s mt pages hvalid hle =
+    rw (s.exact_grow_result mt pages 0) (grind_qf only (hvalid, hle))

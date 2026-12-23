@@ -1,0 +1,171 @@
+-- StackLengthAlgebra: the stack-height invariant of the frozen
+-- validator. Popping a signature can shrink the concrete operand
+-- stack by at most the signature length (stack polymorphism absorbs
+-- the deficit, never creates height), pushing grows it by exactly
+-- the pushed length, and a successful signature step therefore
+-- moves the height by at most the declared input/output lengths.
+-- A finished frame holds at most its result arity. These bounds are
+-- proved by induction over the signature lists and are the height
+-- invariant downstream validator and JIT stack-allocation proofs
+-- need; they are not per-instruction arm equations.
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, finish_frame, pop_list, pop_one, push_list, step_sig
+use X86.Std.List
+from X86.Init use
+    Bool, List, Option, addNat, false, inl, inr, none, refl, some, suc, true, zero,
+    [], ◌++◌, ◌+◌, ◌≤◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use reverse, reverse-cons
+from native.Nat use suc-add, zero-add
+from std.Path use ap
+
+length_append :
+    (xs ys : List ValType)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append [] ys = simp zero-add refl
+length_append (x ∷ xs) ys =
+    simp suc-add (ap suc (length_append xs ys))
+
+length_reverse :
+    (xs : List ValType) → List.length (reverse xs) ≡ List.length xs
+length_reverse [] = refl
+length_reverse (x ∷ xs) =
+    rw (reverse-cons x xs, length_append (reverse xs) [ x ],
+        length_reverse xs) omega
+
+pop_one_length_cases :
+    (t : ValType) (p : Bool) (xs : List ValType) (out : StackState)
+    → pop_one t (record { poly = p; stack = xs }) ≡ some out
+    → (List.length out.stack + 1 ≡ List.length xs)
+      ⊎ ((xs ≡ []) × (List.length out.stack ≡ zero))
+unfolding pop_one
+pop_one_length_cases t p [] out h = grind_qf
+pop_one_length_cases t p (x ∷ xs) out h = grind_qf
+
+pub pop_one_length_bound :
+    (t : ValType) (st out : StackState)
+    → pop_one t st ≡ some out
+    → (List.length out.stack ≤ List.length st.stack)
+      × (List.length st.stack ≤ List.length out.stack + 1)
+pop_one_length_bound t st out h =
+    let cases : (List.length out.stack + 1 ≡ List.length st.stack)
+        ⊎ ((st.stack ≡ []) × (List.length out.stack ≡ zero)) =
+      pop_one_length_cases t st.poly st.stack out h in
+    elim cases [
+      | inl e ↦ (omega only e, omega only e)
+      | inr e ↦
+          let elen : List.length st.stack ≡ zero =
+            ap List.length e.0 in
+          (omega only (elen, e.1), omega only (elen, e.1))
+    ]
+
+pub pop_list_length_bound :
+    (ts : List ValType) (st out : StackState)
+    → pop_list ts st ≡ some out
+    → (List.length out.stack ≤ List.length st.stack)
+      × (List.length st.stack ≤ List.length out.stack + List.length ts)
+unfolding pop_list
+pop_list_length_bound [] st out h =
+    let e0 : out ≡ st = cc only h in
+    let e : List.length out.stack ≡ List.length st.stack =
+      ap (λ (s : StackState). List.length s.stack) e0 in
+    (omega only e, omega only e)
+pop_list_length_bound (t ∷ ts) st out h =
+    split (pop_one t st) refl (pop_list_length_bound ts) h
+  where
+    split : (r : Option StackState) → pop_one t st ≡ r
+        → ((s u : StackState) → pop_list ts s ≡ some u
+            → (List.length u.stack ≤ List.length s.stack)
+              × (List.length s.stack
+                  ≤ List.length u.stack + List.length ts))
+        → (elim r [ none ↦ none | some s ↦ pop_list ts s ]) ≡ some out
+        → (List.length out.stack ≤ List.length st.stack)
+          × (List.length st.stack
+              ≤ List.length out.stack + List.length (t ∷ ts))
+    split none _ _ bad = absurd (cc only bad)
+    split (some mid) e ih rest =
+        let one : (List.length mid.stack ≤ List.length st.stack)
+            × (List.length st.stack ≤ List.length mid.stack + 1) =
+          pop_one_length_bound t st mid e in
+        let many : (List.length out.stack ≤ List.length mid.stack)
+            × (List.length mid.stack
+                ≤ List.length out.stack + List.length ts) =
+          ih mid out rest in
+        (omega only (one.0, many.0), omega only (one.1, many.1))
+
+pub push_list_length :
+    (ts : List ValType) (st : StackState)
+    → List.length (push_list ts st).stack
+      ≡ List.length ts + List.length st.stack
+unfolding push_list
+push_list_length [] st = simp zero-add refl
+push_list_length (t ∷ ts) st =
+    let ih : List.length
+        (push_list ts (record st { stack = t ∷ st.stack })).stack
+        ≡ List.length ts
+          + List.length (record st { stack = t ∷ st.stack }).stack =
+      push_list_length ts (record st { stack = t ∷ st.stack }) in
+    omega only ih
+
+pub step_sig_length_bound :
+    (ins outs : List ValType) (st out : StackState)
+    → step_sig ins outs st ≡ some out
+    → (List.length out.stack ≤ List.length st.stack + List.length outs)
+      × (List.length st.stack ≤ List.length out.stack + List.length ins)
+unfolding step_sig
+step_sig_length_bound ins outs st out h =
+    split (pop_list (reverse ins) st) refl h
+  where
+    split : (r : Option StackState) → pop_list (reverse ins) st ≡ r
+        → (elim r [
+              none ↦ none
+            | some s ↦ some (push_list outs s)
+            ]) ≡ some out
+        → (List.length out.stack
+              ≤ List.length st.stack + List.length outs)
+          × (List.length st.stack
+              ≤ List.length out.stack + List.length ins)
+    split none _ bad = absurd (cc only bad)
+    split (some mid) e rest =
+        let popped : (List.length mid.stack ≤ List.length st.stack)
+            × (List.length st.stack
+                ≤ List.length mid.stack + List.length (reverse ins)) =
+          pop_list_length_bound (reverse ins) st mid e in
+        let revlen : List.length (reverse ins) ≡ List.length ins =
+          length_reverse ins in
+        let pushed : List.length out.stack
+            ≡ List.length (push_list outs mid).stack =
+          ap (λ (s : StackState). List.length s.stack)
+            (let e0 : out ≡ push_list outs mid = cc only rest in e0) in
+        let plen : List.length (push_list outs mid).stack
+            ≡ List.length outs + List.length mid.stack =
+          push_list_length outs mid in
+        (omega only (popped.0, pushed, plen),
+          omega only (popped.1, revlen, pushed, plen))
+
+pub finish_frame_length_bound :
+    (results : List ValType) (st : StackState)
+    → finish_frame results st ≡ true
+    → List.length st.stack ≤ List.length results
+unfolding finish_frame
+finish_frame_length_bound results st h =
+    split (pop_list (reverse results) st) refl h
+  where
+    split : (r : Option StackState)
+        → pop_list (reverse results) st ≡ r
+        → (elim r [
+              none ↦ false
+            | some rem ↦ List.isEmpty rem.stack
+            ]) ≡ true
+        → List.length st.stack ≤ List.length results
+    split none _ bad = absurd (cc only bad)
+    split (some rem) e rest =
+        let popped : (List.length rem.stack ≤ List.length st.stack)
+            × (List.length st.stack
+                ≤ List.length rem.stack + List.length (reverse results)) =
+          pop_list_length_bound (reverse results) st rem e in
+        let revlen : List.length (reverse results)
+            ≡ List.length results =
+          length_reverse results in
+        let empty : List.length rem.stack ≡ zero = grind_qf in
+        omega only (popped.1, revlen, empty)

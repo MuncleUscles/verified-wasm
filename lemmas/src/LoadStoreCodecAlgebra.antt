@@ -1,0 +1,195 @@
+-- Exact algebra of the load/store codec: a decoded load always has the
+-- requested value type, memory widths classify into {1, 2, 4, 8}, a
+-- stored i64 occupies exactly the memory width, a stored i32 does so
+-- below the 8-byte width, float/vector stores ignore the width, the
+-- signedness of a width never affects a store encoding, and decoding
+-- then re-encoding an i64 preserves the exact byte count.
+from VerifiedWasmSpec.Semantics use WasmVal, decode_load_val, encode_store_val, mem_byte_width
+from VerifiedWasmSpec.Syntax use MemWidth, U32, U64, V128, ValType
+from VerifiedWasmSpec.X86JitSpec use val_has_type
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+from X86.Init use List, inl, inr, refl, true, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+use X86.Std.List
+
+-- Little-endian byte encoding of a word has exactly width / 8 bytes,
+-- at each width the codec uses.
+toBytes8_length : (x : Bits 8) → List.length (Bits.toBytes x) ≡ 1
+unfolding Bits.toBytes
+toBytes8_length x = grind_qf
+
+toBytes16_length : (x : Bits 16) → List.length (Bits.toBytes x) ≡ 2
+unfolding Bits.toBytes
+toBytes16_length x = grind_qf
+
+toBytes32_length : (x : Bits 32) → List.length (Bits.toBytes x) ≡ 4
+unfolding Bits.toBytes
+toBytes32_length x = grind_qf
+
+toBytes64_length : (x : Bits 64) → List.length (Bits.toBytes x) ≡ 8
+unfolding Bits.toBytes
+toBytes64_length x = grind_qf
+
+toBytes128_length : (x : Bits 128) → List.length (Bits.toBytes x) ≡ 16
+unfolding Bits.toBytes
+toBytes128_length x = grind_qf
+
+-- A decoded load value always has exactly the requested type, for
+-- every width and every byte string: loads cannot manufacture a value
+-- of the wrong type.
+pub decode_load_has_type : (ty : ValType) (w : MemWidth) (bs : List Byte)
+    → val_has_type (decode_load_val ty w bs) ty ≡ true
+unfolding decode_load_val val_has_type
+decode_load_has_type ValType.i32 MemWidth.w8_u bs = grind_qf
+decode_load_has_type ValType.i32 MemWidth.w8_s bs = grind_qf
+decode_load_has_type ValType.i32 MemWidth.w16_u bs = grind_qf
+decode_load_has_type ValType.i32 MemWidth.w16_s bs = grind_qf
+decode_load_has_type ValType.i32 MemWidth.w32_u bs = grind_qf
+decode_load_has_type ValType.i32 MemWidth.w32_s bs = grind_qf
+decode_load_has_type ValType.i32 MemWidth.w32 bs = grind_qf
+decode_load_has_type ValType.i32 MemWidth.w64 bs = grind_qf
+decode_load_has_type ValType.i64 MemWidth.w8_u bs = grind_qf
+decode_load_has_type ValType.i64 MemWidth.w8_s bs = grind_qf
+decode_load_has_type ValType.i64 MemWidth.w16_u bs = grind_qf
+decode_load_has_type ValType.i64 MemWidth.w16_s bs = grind_qf
+decode_load_has_type ValType.i64 MemWidth.w32_u bs = grind_qf
+decode_load_has_type ValType.i64 MemWidth.w32_s bs = grind_qf
+decode_load_has_type ValType.i64 MemWidth.w32 bs = grind_qf
+decode_load_has_type ValType.i64 MemWidth.w64 bs = grind_qf
+decode_load_has_type ValType.f32 w bs = grind_qf
+decode_load_has_type ValType.f64 w bs = grind_qf
+decode_load_has_type ValType.v128 w bs = grind_qf
+
+-- Every memory width is one of 1, 2, 4 or 8 bytes, hence between 1
+-- and 8 inclusive: there is no zero-width or oversized access.
+pub mem_byte_width_classification : (w : MemWidth)
+    → (1 ≤ mem_byte_width w)
+      × (mem_byte_width w ≤ 8)
+      × ((mem_byte_width w ≡ 1)
+          ⊎ (mem_byte_width w ≡ 2)
+          ⊎ (mem_byte_width w ≡ 4)
+          ⊎ (mem_byte_width w ≡ 8))
+unfolding mem_byte_width
+mem_byte_width_classification MemWidth.w8_u = (omega, omega, inl refl)
+mem_byte_width_classification MemWidth.w8_s = (omega, omega, inl refl)
+mem_byte_width_classification MemWidth.w16_u = (omega, omega, inr (inl refl))
+mem_byte_width_classification MemWidth.w16_s = (omega, omega, inr (inl refl))
+mem_byte_width_classification MemWidth.w32_u = (omega, omega, inr (inr (inl refl)))
+mem_byte_width_classification MemWidth.w32_s = (omega, omega, inr (inr (inl refl)))
+mem_byte_width_classification MemWidth.w32 = (omega, omega, inr (inr (inl refl)))
+mem_byte_width_classification MemWidth.w64 = (omega, omega, inr (inr (inr refl)))
+
+-- Decoding an integer load always produces the matching integer
+-- constructor, with the extension determined by the width: zero- or
+-- sign-extension for narrow widths, the raw bytes at full width.
+pub decode_int_constructors : (w : MemWidth) (bs : List Byte)
+    → ((x : U32) × (decode_load_val ValType.i32 w bs ≡ WasmVal.v32 x))
+      × ((y : U64) × (decode_load_val ValType.i64 w bs ≡ WasmVal.v64 y))
+unfolding decode_load_val
+decode_int_constructors MemWidth.w8_u bs =
+    ((Bits.zext 32 (Bits.ofBytes 8 bs), grind_qf), (Bits.zext 64 (Bits.ofBytes 8 bs), grind_qf))
+decode_int_constructors MemWidth.w8_s bs =
+    ((Bits.sext 32 (Bits.ofBytes 8 bs), grind_qf), (Bits.sext 64 (Bits.ofBytes 8 bs), grind_qf))
+decode_int_constructors MemWidth.w16_u bs =
+    ((Bits.zext 32 (Bits.ofBytes 16 bs), grind_qf), (Bits.zext 64 (Bits.ofBytes 16 bs), grind_qf))
+decode_int_constructors MemWidth.w16_s bs =
+    ((Bits.sext 32 (Bits.ofBytes 16 bs), grind_qf), (Bits.sext 64 (Bits.ofBytes 16 bs), grind_qf))
+decode_int_constructors MemWidth.w32_u bs =
+    ((Bits.ofBytes 32 bs, grind_qf), (Bits.zext 64 (Bits.ofBytes 32 bs), grind_qf))
+decode_int_constructors MemWidth.w32_s bs =
+    ((Bits.ofBytes 32 bs, grind_qf), (Bits.sext 64 (Bits.ofBytes 32 bs), grind_qf))
+decode_int_constructors MemWidth.w32 bs =
+    ((Bits.ofBytes 32 bs, grind_qf), (Bits.ofBytes 64 bs, grind_qf))
+decode_int_constructors MemWidth.w64 bs =
+    ((Bits.ofBytes 32 bs, grind_qf), (Bits.ofBytes 64 bs, grind_qf))
+
+-- Storing an i64 writes exactly the memory width in bytes at every
+-- width except the plain w32, which is not a truncating store for i64
+-- and writes the full 8 bytes.
+pub encode_v64_length_classification : (w : MemWidth) (v : U64)
+    → ((w ≢ MemWidth.w32) → List.length (encode_store_val w (WasmVal.v64 v)) ≡ mem_byte_width w)
+      × ((w ≡ MemWidth.w32) → List.length (encode_store_val w (WasmVal.v64 v)) ≡ 8)
+unfolding encode_store_val mem_byte_width
+encode_v64_length_classification MemWidth.w8_u v = grind (toBytes8_length (Bits.zext 8 v))
+encode_v64_length_classification MemWidth.w8_s v = grind (toBytes8_length (Bits.zext 8 v))
+encode_v64_length_classification MemWidth.w16_u v = grind (toBytes16_length (Bits.zext 16 v))
+encode_v64_length_classification MemWidth.w16_s v = grind (toBytes16_length (Bits.zext 16 v))
+encode_v64_length_classification MemWidth.w32_u v = grind (toBytes32_length (Bits.zext 32 v))
+encode_v64_length_classification MemWidth.w32_s v = grind (toBytes32_length (Bits.zext 32 v))
+encode_v64_length_classification MemWidth.w32 v = grind (toBytes64_length v)
+encode_v64_length_classification MemWidth.w64 v = grind (toBytes64_length v)
+
+-- Storing an i32 writes exactly the memory width at every width up to
+-- 4 bytes; at the 8-byte width it still writes only its own 4 bytes.
+pub encode_v32_length_classification : (w : MemWidth) (v : U32)
+    → ((mem_byte_width w ≤ 4) → List.length (encode_store_val w (WasmVal.v32 v)) ≡ mem_byte_width w)
+      × ((mem_byte_width w ≡ 8) → List.length (encode_store_val w (WasmVal.v32 v)) ≡ 4)
+unfolding encode_store_val mem_byte_width
+encode_v32_length_classification MemWidth.w8_u v = grind (toBytes8_length (Bits.zext 8 v))
+encode_v32_length_classification MemWidth.w8_s v = grind (toBytes8_length (Bits.zext 8 v))
+encode_v32_length_classification MemWidth.w16_u v = grind (toBytes16_length (Bits.zext 16 v))
+encode_v32_length_classification MemWidth.w16_s v = grind (toBytes16_length (Bits.zext 16 v))
+encode_v32_length_classification MemWidth.w32_u v = grind (toBytes32_length v)
+encode_v32_length_classification MemWidth.w32_s v = grind (toBytes32_length v)
+encode_v32_length_classification MemWidth.w32 v = grind (toBytes32_length v)
+encode_v32_length_classification MemWidth.w64 v = grind (toBytes32_length v)
+
+-- Float and vector stores ignore the memory width entirely: f32
+-- always writes 4 bytes, f64 always 8, v128 always 16.
+pub encode_float_v128_length : (w : MemWidth) (x : U32) (y : U64) (z : V128)
+    → (List.length (encode_store_val w (WasmVal.vf32 x)) ≡ 4)
+      × (List.length (encode_store_val w (WasmVal.vf64 y)) ≡ 8)
+      × (List.length (encode_store_val w (WasmVal.vv128 z)) ≡ 16)
+unfolding encode_store_val
+encode_float_v128_length w x y z = (toBytes32_length x, toBytes64_length y, toBytes128_length z)
+
+-- Float and vector loads likewise ignore the width: the decoded value
+-- is the raw little-endian bytes under the matching constructor,
+-- whatever width the instruction carried.
+pub decode_float_v128_width_irrelevant : (w1 w2 : MemWidth) (bs : List Byte)
+    → (decode_load_val ValType.f32 w1 bs ≡ WasmVal.vf32 (Bits.ofBytes 32 bs))
+      × (decode_load_val ValType.f64 w1 bs ≡ WasmVal.vf64 (Bits.ofBytes 64 bs))
+      × (decode_load_val ValType.v128 w1 bs ≡ WasmVal.vv128 (Bits.ofBytes 128 bs))
+      × (decode_load_val ValType.f32 w1 bs ≡ decode_load_val ValType.f32 w2 bs)
+      × (decode_load_val ValType.f64 w1 bs ≡ decode_load_val ValType.f64 w2 bs)
+      × (decode_load_val ValType.v128 w1 bs ≡ decode_load_val ValType.v128 w2 bs)
+unfolding decode_load_val
+decode_float_v128_width_irrelevant w1 w2 bs =
+    (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+-- The signedness half of a width is a load-side notion only: storing
+-- the same integer at the signed and unsigned variant of a width
+-- produces byte-identical encodings.
+pub encode_sign_irrelevant : (v : U32) (u : U64)
+    → (encode_store_val MemWidth.w8_u (WasmVal.v32 v)
+        ≡ encode_store_val MemWidth.w8_s (WasmVal.v32 v))
+      × (encode_store_val MemWidth.w16_u (WasmVal.v32 v)
+          ≡ encode_store_val MemWidth.w16_s (WasmVal.v32 v))
+      × (encode_store_val MemWidth.w8_u (WasmVal.v64 u)
+          ≡ encode_store_val MemWidth.w8_s (WasmVal.v64 u))
+      × (encode_store_val MemWidth.w16_u (WasmVal.v64 u)
+          ≡ encode_store_val MemWidth.w16_s (WasmVal.v64 u))
+      × (encode_store_val MemWidth.w32_u (WasmVal.v64 u)
+          ≡ encode_store_val MemWidth.w32_s (WasmVal.v64 u))
+unfolding encode_store_val
+encode_sign_irrelevant v u = (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+-- Decoding an i64 load and storing it back at the same width writes
+-- exactly the memory width in bytes (the full 8 at plain w32), for
+-- every width and byte string.
+pub encode_decode_i64_length : (w : MemWidth) (bs : List Byte)
+    → ((w ≢ MemWidth.w32)
+        → List.length (encode_store_val w (decode_load_val ValType.i64 w bs)) ≡ mem_byte_width w)
+      × ((w ≡ MemWidth.w32)
+          → List.length (encode_store_val w (decode_load_val ValType.i64 w bs)) ≡ 8)
+encode_decode_i64_length w bs = go (decode_int_constructors w bs).1
+  where
+    go :
+        ((y : U64) × (decode_load_val ValType.i64 w bs ≡ WasmVal.v64 y))
+        → ((w ≢ MemWidth.w32)
+            → List.length (encode_store_val w (decode_load_val ValType.i64 w bs))
+              ≡ mem_byte_width w)
+          × ((w ≡ MemWidth.w32)
+              → List.length (encode_store_val w (decode_load_val ValType.i64 w bs)) ≡ 8)
+    go (y, e) = (λ h. rw e ((encode_v64_length_classification w y).0 h),
+        λ h. rw e ((encode_v64_length_classification w y).1 h))

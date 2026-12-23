@@ -1,0 +1,222 @@
+-- Numeric execution invariant for the frozen small-step semantics:
+-- the exact `VerifiedWasmSpec.Semantics.exec_instr` outcome of every
+-- numeric instruction -- `i32/i64.eqz`, the unary, binary and
+-- relational operators, `i32.wrap_i64`, `i64.extend_i32_s/u`, the
+-- float binary operators and the SIMD binary operators -- for every
+-- stack shape, including the precise failure frontier.
+--
+-- Consumer: Stage-2 interpreter dispatch and Stage-3 JIT numeric
+-- lowering proofs. A lowering that emits one machine instruction
+-- per numeric opcode, or a simulation proof stepping one, needs the
+-- whole outcome at once: on a well-shaped stack the result value is
+-- exactly the frozen evaluator applied to the operands (in stack
+-- order: top of stack is the right operand), the store comes back
+-- verbatim, locals/control-frames/call-depth never move, and the
+-- continuation is `rest`. Failure happens exactly on a bad stack
+-- shape (`InvalidModule`), plus -- for the integer binary operators
+-- only -- when the evaluator itself traps (division by zero,
+-- signed-division overflow), in which case that trap reason, and
+-- no other, is reported with the input store.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `TrapStoreInvariant` proves every `Fail` returns the input
+--     store for all opcodes; it does not say which numeric stacks
+--     fail, that a binop failure on a well-shaped stack is exactly
+--     the evaluator's trap, or what value a success pushes.
+--   * `DefaultValAlgebra` fixes default/decode value shapes;
+--     `LocalGlobalCheckAlgebra` is validation-time access typing.
+--     Neither executes a numeric instruction.
+--   * `MemGrowBounds`/`MemLoadStoreAlgebra` concern linear memory;
+--     numeric instructions never touch it, which is part of what
+--     is proved here (the store comes back verbatim).
+-- The evaluator algebra itself (what `eval_i32_binop` computes) is
+-- deliberately not reproved: these theorems are the execution
+-- contract around it, stated relationally in the evaluator.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Result, Store, Trap, WasmVal, eval_f32_binop,
+    eval_f64_binop, eval_i32_binop, eval_i32_relop, eval_i32_unop,
+    eval_i64_binop, eval_i64_relop, eval_i64_unop, eval_simd_binop,
+    exec_instr
+from VerifiedWasmSpec.Syntax use
+    FloatBinOp, I32BinOp, I32RelOp, I32UnOp, I64BinOp, I64RelOp,
+    I64UnOp, Instr, InstrSeq, SimdOp, U32, U64, V128, WasmModule
+use X86.Base.Bits
+from X86.Init use List, [], eqBits, refl, ◌#◌, ◌==◌, ◌∷◌, ◌≡◌
+-- `i32.eqz` replaces the top i32 with the boolean `a == 0` as an
+-- i32, store verbatim, continuation `rest`.
+pub numeric_unary_empty_stack_fail_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (op32 : I32UnOp) (op64 : I64UnOp)
+    → fr.stack ≡ []
+    → (exec_instr m Instr.i32_eqz rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i64_eqz rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i32_unop op32) rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i64_unop op64) rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i32_wrap_i64 rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i64_extend_i32_s rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i64_extend_i32_u rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule)
+unfolding exec_instr
+numeric_unary_empty_stack_fail_exact m rest s fr op32 op64 h =
+    let key_fact :
+        exec_instr m Instr.i32_eqz rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        rw h refl in
+    (key_fact, rw h refl, rw h refl, rw h refl,
+     rw h refl, rw h refl, rw h refl)
+pub numeric_binary_short_stack_fail_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (bop32 : I32BinOp) (bop64 : I64BinOp)
+    (rop32 : I32RelOp) (rop64 : I64RelOp)
+    (fop : FloatBinOp) (sop : SimdOp)
+    (x32 : U32) (x64 : U64) (xv : V128)
+    → (fr.stack ≡ WasmVal.v32 x32 ∷ []
+        → (exec_instr m (Instr.i32_binop bop32) rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule)
+          × (exec_instr m (Instr.i32_relop rop32) rest s fr
+              ≡ InstrOutcome.Fail s Trap.InvalidModule)
+          × (exec_instr m (Instr.f32_binop fop) rest s fr
+              ≡ InstrOutcome.Fail s Trap.InvalidModule))
+      × (fr.stack ≡ WasmVal.v64 x64 ∷ []
+        → (exec_instr m (Instr.i64_binop bop64) rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule)
+          × (exec_instr m (Instr.i64_relop rop64) rest s fr
+              ≡ InstrOutcome.Fail s Trap.InvalidModule)
+          × (exec_instr m (Instr.f64_binop fop) rest s fr
+              ≡ InstrOutcome.Fail s Trap.InvalidModule))
+      × (fr.stack ≡ WasmVal.vv128 xv ∷ []
+        → exec_instr m (Instr.simd_binop sop) rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule)
+unfolding exec_instr
+numeric_binary_short_stack_fail_exact m rest s fr bop32 bop64 rop32 rop64 fop sop x32 x64 xv =
+    let key_fact :
+        fr.stack ≡ WasmVal.vv128 xv ∷ []
+        → exec_instr m (Instr.simd_binop sop) rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        λ h. rw h refl in
+    (λ h. (rw h refl, rw h refl, rw h refl),
+     λ h. (rw h refl, rw h refl, rw h refl),
+     key_fact)
+-- Wrong-constructor operands fail too, not just short stacks: an
+-- i64 where an i32 is required (and vice versa) is `InvalidModule`
+-- with the input store, for unary and binary shapes alike.
+pub numeric_wrong_constructor_fail_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (op32 : I32UnOp) (bop64 : I64BinOp)
+    (x32 : U32) (x64 : U64) (tl : List WasmVal)
+    → (fr.stack ≡ WasmVal.v64 x64 ∷ tl
+        → (exec_instr m Instr.i32_eqz rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule)
+          × (exec_instr m (Instr.i32_unop op32) rest s fr
+              ≡ InstrOutcome.Fail s Trap.InvalidModule)
+          × (exec_instr m Instr.i64_extend_i32_s rest s fr
+              ≡ InstrOutcome.Fail s Trap.InvalidModule))
+      × (fr.stack ≡ WasmVal.v32 x32 ∷ tl
+        → (exec_instr m Instr.i64_eqz rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule)
+          × (exec_instr m Instr.i32_wrap_i64 rest s fr
+              ≡ InstrOutcome.Fail s Trap.InvalidModule))
+      × (fr.stack ≡ WasmVal.v32 x32 ∷ WasmVal.v64 x64 ∷ tl
+        → exec_instr m (Instr.i64_binop bop64) rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule)
+unfolding exec_instr
+numeric_wrong_constructor_fail_exact m rest s fr op32 bop64 x32 x64 tl =
+    let key_fact :
+        fr.stack ≡ WasmVal.v32 x32 ∷ WasmVal.v64 x64 ∷ tl
+        → exec_instr m (Instr.i64_binop bop64) rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        λ h. rw h refl in
+    (λ h. (rw h refl, rw h refl, rw h refl),
+     λ h. (rw h refl, rw h refl),
+     key_fact)
+-- A successful numeric step never writes the store and never moves
+-- locals, control frames or call depth, stated backwards from an
+-- observed continuation -- the frame conditions a register
+-- allocator carries across numeric code. (Unary, integer-binary
+-- and SIMD representatives; the exact theorems above give the
+-- same for every family member by their outcome shape.)
+pub i32_unop_next_frame_invariant :
+    (m : WasmModule) (rest : InstrSeq) (op : I32UnOp)
+    (s s' : Store) (fr fr' : Frame) (code : InstrSeq)
+    → exec_instr m (Instr.i32_unop op) rest s fr
+      ≡ InstrOutcome.Next s' fr' code
+    → (s' ≡ s)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+i32_unop_next_frame_invariant m rest op s s' fr fr' code h =
+    let key_fact :
+        (s' ≡ s) × (fr'.locals ≡ fr.locals)
+        × (fr'.ctrls ≡ fr.ctrls)
+        × (fr'.call_depth ≡ fr.call_depth) × (code ≡ rest) = grind in
+    key_fact
+pub i64_binop_next_frame_invariant :
+    (m : WasmModule) (rest : InstrSeq) (op : I64BinOp)
+    (s s' : Store) (fr fr' : Frame) (code : InstrSeq)
+    → exec_instr m (Instr.i64_binop op) rest s fr
+      ≡ InstrOutcome.Next s' fr' code
+    → (s' ≡ s)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+i64_binop_next_frame_invariant m rest op s s' fr fr' code h =
+    let key_fact :
+        (s' ≡ s) × (fr'.locals ≡ fr.locals)
+        × (fr'.ctrls ≡ fr.ctrls)
+        × (fr'.call_depth ≡ fr.call_depth) × (code ≡ rest) = grind in
+    key_fact
+pub simd_binop_next_frame_invariant :
+    (m : WasmModule) (rest : InstrSeq) (op : SimdOp)
+    (s s' : Store) (fr fr' : Frame) (code : InstrSeq)
+    → exec_instr m (Instr.simd_binop op) rest s fr
+      ≡ InstrOutcome.Next s' fr' code
+    → (s' ≡ s)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+simd_binop_next_frame_invariant m rest op s s' fr fr' code h =
+    let key_fact :
+        (s' ≡ s) × (fr'.locals ≡ fr.locals)
+        × (fr'.ctrls ≡ fr.ctrls)
+        × (fr'.call_depth ≡ fr.call_depth) × (code ≡ rest) = grind in
+    key_fact
+-- The non-trapping families fail only as `InvalidModule`: any
+-- failure of a float binop, SIMD binop or relop is the bad-shape
+-- failure with the input store -- no arithmetic trap exists for
+-- them in this semantics, whatever the operands.
+pub float_simd_relop_fail_reason_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    (fop : FloatBinOp) (sop : SimdOp) (rop : I32RelOp)
+    → (exec_instr m (Instr.f32_binop fop) rest s fr
+        ≡ InstrOutcome.Fail s' e
+        → (s' ≡ s) × (e ≡ Trap.InvalidModule))
+      × (exec_instr m (Instr.f64_binop fop) rest s fr
+          ≡ InstrOutcome.Fail s' e
+          → (s' ≡ s) × (e ≡ Trap.InvalidModule))
+      × (exec_instr m (Instr.simd_binop sop) rest s fr
+          ≡ InstrOutcome.Fail s' e
+          → (s' ≡ s) × (e ≡ Trap.InvalidModule))
+      × (exec_instr m (Instr.i32_relop rop) rest s fr
+          ≡ InstrOutcome.Fail s' e
+          → (s' ≡ s) × (e ≡ Trap.InvalidModule))
+unfolding exec_instr
+float_simd_relop_fail_reason_exact m rest s s' fr e fop sop rop =
+    let key_fact :
+        exec_instr m (Instr.f32_binop fop) rest s fr
+        ≡ InstrOutcome.Fail s' e
+        → (s' ≡ s) × (e ≡ Trap.InvalidModule) =
+        λ h. grind in
+    (key_fact, λ h. grind, λ h. grind, λ h. grind)

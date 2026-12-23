@@ -1,0 +1,185 @@
+-- Tail-call return_call_indirect dispatch. The instruction pops a
+-- table index, resolves it through the table to a function, and
+-- checks that function's declared type index against the type
+-- index written in the instruction before replacing the caller's
+-- activation (the replacement itself is the carried tail-call
+-- step socket). Resolution therefore has three distinct trap
+-- outcomes, modelled here as none, against one success outcome,
+-- some func_idx: the index is past the table, the slot is null,
+-- or the resolved function's type index differs from the
+-- expected one (including a function index past the module's
+-- function list). Only a present slot naming a declared function
+-- of exactly the expected type resolves. The table is a list of
+-- optional function indices in slot order; the module is the
+-- frozen WasmModule whose funcs carry each function's type_idx.
+-- No carried socket states this: the tail-call base socket
+-- defines direct dispatch, the step socket replaces the
+-- activation for a direct call, the fuel socket meters it, and
+-- the validation socket types return_call against the context.
+from X86.Init use List, Nat, Option, [], none, refl,
+    some, if◌then◌else◌, ◌&&◌, ◌<◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use FuncBody, FuncType, InstrSeq, WasmModule
+from VerifiedWasmSpec.Validation use resolve_func_sigs
+
+pub resolve_indirect_of : WasmModule → List (Option Nat) → Nat →
+    Nat → Option Nat
+resolve_indirect_of m table idx expected =
+    elim (resolve_func_sigs m.types m.funcs) [
+      | none ↦ none
+      | some sigs ↦ elim (List.get? table idx) [
+      | none ↦ none
+      | some entry ↦ elim entry [
+          | none ↦ none
+          | some f ↦ elim (List.get? m.funcs f) [
+              | none ↦ none
+              | some callee ↦
+                  if (callee.type_idx ≤ᵇ expected)
+                      && (expected ≤ᵇ callee.type_idx)
+                  then some f else none
+            ]
+        ]
+      ]
+    ]
+
+pub record Stage2TailCallIndirectExtSocket : Type 0 where
+  pub resolve_indirect : WasmModule → List (Option Nat) → Nat →
+      Nat → Option Nat
+  pub exact_resolve_indirect : (m : WasmModule) →
+      (table : List (Option Nat)) → (idx : Nat) →
+      (expected : Nat) →
+      resolve_indirect m table idx expected ≡
+        (elim (resolve_func_sigs m.types m.funcs) [
+          | none ↦ none
+          | some sigs ↦ elim (List.get? table idx) [
+          | none ↦ none
+          | some entry ↦ elim entry [
+              | none ↦ none
+              | some f ↦ elim (List.get? m.funcs f) [
+                  | none ↦ none
+                  | some callee ↦
+                      if (callee.type_idx ≤ᵇ expected)
+                          && (expected ≤ᵇ callee.type_idx)
+                      then some f else none
+                ]
+            ]
+          ]
+        ])
+
+pub socket_witness : Stage2TailCallIndirectExtSocket
+unfolding resolve_indirect_of
+socket_witness = record {
+  resolve_indirect = resolve_indirect_of;
+  exact_resolve_indirect = λ m table idx expected. refl
+}
+
+-- A two-function module: function 0 has type 0, function 1 has
+-- type 1. The table holds function 1, a null slot, function 0.
+pub indirect_module : WasmModule
+indirect_module = record {
+  types = [ record { params = []; results = [] },
+            record { params = []; results = [] } ];
+  funcs = [ record { type_idx = 0; locals = []; body = InstrSeq.snil },
+            record { type_idx = 1; locals = []; body = InstrSeq.snil } ];
+  tables = [];
+  mems = [];
+  globals = [];
+  exports = [];
+  datas = []
+}
+
+pub indirect_table : List (Option Nat)
+indirect_table = [ some 1, none, some 0 ]
+
+-- Success: slot 0 names function 1 of the expected type 1, and
+-- slot 2 names function 0 of the expected type 0.
+pub indirect_resolves :
+    (resolve_indirect_of indirect_module indirect_table 0 1
+      ≡ some 1)
+    × (resolve_indirect_of indirect_module indirect_table 2 0
+      ≡ some 0)
+unfolding resolve_indirect_of indirect_module indirect_table
+  resolve_func_sigs
+indirect_resolves = (refl, refl)
+
+-- Type mismatch traps even though the slot is present: slot 0
+-- holds a type-1 function, not the expected type 0.
+pub indirect_type_mismatch :
+    (resolve_indirect_of indirect_module indirect_table 0 0
+      ≡ none)
+    × (resolve_indirect_of indirect_module indirect_table 2 1
+      ≡ none)
+unfolding resolve_indirect_of indirect_module indirect_table
+  resolve_func_sigs
+indirect_type_mismatch = (refl, refl)
+
+-- A null slot traps for every expected type.
+pub indirect_null_slot :
+    (resolve_indirect_of indirect_module indirect_table 1 0
+      ≡ none)
+    × (resolve_indirect_of indirect_module indirect_table 1 1
+      ≡ none)
+unfolding resolve_indirect_of indirect_module indirect_table
+  resolve_func_sigs
+indirect_null_slot = (refl, refl)
+
+-- An index past the table traps, as does a slot naming a
+-- function index past the module's function list.
+pub indirect_out_of_bounds :
+    (resolve_indirect_of indirect_module indirect_table 3 0
+      ≡ none)
+    × (resolve_indirect_of indirect_module [ some 7 ] 0 0 ≡ none)
+    × (resolve_indirect_of indirect_module [] 0 0 ≡ none)
+unfolding resolve_indirect_of indirect_module indirect_table
+  resolve_func_sigs
+indirect_out_of_bounds = (refl, refl, refl)
+
+-- General laws over any socket inhabitant.
+pub indirect_unknown_slot : (s : Stage2TailCallIndirectExtSocket)
+    (m : WasmModule) (table : List (Option Nat))
+    (idx expected : Nat) (sigs : List FuncType) →
+    resolve_func_sigs m.types m.funcs ≡ some sigs →
+    List.get? table idx ≡ none →
+    s.resolve_indirect m table idx expected ≡ none
+indirect_unknown_slot s m table idx expected sigs hsig h =
+    rw (s.exact_resolve_indirect m table idx expected, hsig, h)
+
+pub indirect_null_general : (s : Stage2TailCallIndirectExtSocket)
+    (m : WasmModule) (table : List (Option Nat))
+    (idx expected : Nat) (sigs : List FuncType) →
+    resolve_func_sigs m.types m.funcs ≡ some sigs →
+    List.get? table idx ≡ some none →
+    s.resolve_indirect m table idx expected ≡ none
+indirect_null_general s m table idx expected sigs hsig h =
+    rw (s.exact_resolve_indirect m table idx expected, hsig, h)
+
+pub indirect_success_general : (s : Stage2TailCallIndirectExtSocket)
+    (m : WasmModule) (table : List (Option Nat))
+    (idx expected f : Nat) (callee : FuncBody)
+    (sigs : List FuncType) →
+    resolve_func_sigs m.types m.funcs ≡ some sigs →
+    List.get? table idx ≡ some (some f) →
+    List.get? m.funcs f ≡ some callee →
+    callee.type_idx ≡ expected →
+    s.resolve_indirect m table idx expected ≡ some f
+indirect_success_general s m table idx expected f callee sigs hsig
+    htab hfunc hty =
+    rw (s.exact_resolve_indirect m table idx expected, hsig, htab,
+        hfunc, hty)
+      (grind_qf)
+
+pub indirect_mismatch_general : (s : Stage2TailCallIndirectExtSocket)
+    (m : WasmModule) (table : List (Option Nat))
+    (idx expected f : Nat) (callee : FuncBody)
+    (sigs : List FuncType) →
+    resolve_func_sigs m.types m.funcs ≡ some sigs →
+    List.get? table idx ≡ some (some f) →
+    List.get? m.funcs f ≡ some callee →
+    (callee.type_idx < expected) ⊎ (expected < callee.type_idx) →
+    s.resolve_indirect m table idx expected ≡ none
+indirect_mismatch_general s m table idx expected f callee sigs hsig
+    htab hfunc hne =
+    rw (s.exact_resolve_indirect m table idx expected, hsig, htab,
+        hfunc)
+      (grind_qf only hne)

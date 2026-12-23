@@ -1,0 +1,71 @@
+-- Exact operand-stack effects of the basic execution instructions:
+-- constants push, drop pops, select picks by the condition word, and
+-- local/global access moves values between stack and slots exactly as
+-- the frozen semantics states. Interpreter sockets cite these.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Store, Trap, WasmVal, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, WasmModule
+from X86.Init use List, Nat, Option, [], eqBits, if◌then◌else◌, none, refl, some, ◌#◌, ◌!=◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+pub exec_nop_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → (exec_instr m Instr.nop rest s fr ≡ InstrOutcome.Next s fr rest)
+      × (exec_instr m Instr.unreachable rest s fr
+        ≡ InstrOutcome.Fail s Trap.Unreachable)
+unfolding exec_instr
+exec_nop_exact m rest s fr = (refl, refl)
+
+pub exec_i32_const_push :
+    (m : WasmModule) (v : U32) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → exec_instr m (Instr.i32_const v) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { stack = WasmVal.v32 v ∷ fr.stack }) rest
+unfolding exec_instr
+exec_i32_const_push m v rest s fr =
+    let pushed : Frame = record fr { stack = WasmVal.v32 v ∷ fr.stack } in
+    refl
+
+pub exec_drop_cons :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → exec_instr m Instr.drop rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = tl }) rest
+unfolding exec_instr
+exec_drop_cons m rest s fr v tl h = rw h refl
+
+pub exec_drop_empty :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → fr.stack ≡ []
+    → exec_instr m Instr.drop rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+exec_drop_empty m rest s fr h = rw h refl
+
+pub exec_select_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (c : U32) (v2 v1 : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ v2 ∷ v1 ∷ tl
+    → exec_instr m Instr.select rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { stack = (if c != 0 # 32 then v1 else v2) ∷ tl }) rest
+unfolding exec_instr
+exec_select_exact m rest s fr c v2 v1 tl h = rw h refl
+
+pub exec_local_get_some :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (v : WasmVal)
+    → List.get? fr.locals idx ≡ some v
+    → exec_instr m (Instr.local_get idx) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = v ∷ fr.stack }) rest
+unfolding exec_instr
+exec_local_get_some m idx rest s fr v h = rw h refl
+
+pub exec_global_get_none :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → List.get? s.globals idx ≡ none
+    → exec_instr m (Instr.global_get idx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+exec_global_get_none m idx rest s fr h = rw h refl

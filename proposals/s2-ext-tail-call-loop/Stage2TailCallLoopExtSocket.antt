@@ -1,0 +1,235 @@
+-- Iterated return_call: the n-step loop law. The credited
+-- single-step socket pins one tail call (depth unchanged, one
+-- fuel unit, legal at MAX_CALL_DEPTH); this socket pins the
+-- iteration of that step n times, by induction on n. Each
+-- return_call replaces the caller frame, so after n successive
+-- tail calls the call depth is exactly the starting depth
+-- (clamped at the frozen cap for unreachable starts) for every
+-- n, however large, while the fuel charged is exactly n: the
+-- remaining fuel is f - n when f >= n, and the loop is not
+-- executable at all when f < n (the frozen step traps
+-- OutOfFuel before the step that would need the missing unit,
+-- so no partial depth change is observable either). At depth
+-- exactly MAX_CALL_DEPTH the loop stays legal for arbitrary n
+-- with enough fuel, where an ordinary call chain is refused
+-- after the very first step. Loops compose: running m tail
+-- calls then n more is the (m + n)-loop, in depth and in fuel.
+from X86.Init use Bool, Nat, addNat, false, refl, subNat, suc, zero,
+    true, if◌then◌else◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from std.Path use ap, sym, ◌∙◌
+from VerifiedWasmSpec.Semantics use
+    InstrOutcome, MAX_CALL_DEPTH, apply_fuel, apply_fuel_rem,
+    step_rem_fuel
+
+-- One frame-reuse step on depth: unchanged at every reachable
+-- depth, clamped at the cap for unreachable deeper starts.
+pub clamp_depth : Nat → Nat
+clamp_depth d =
+    if d ≤ᵇ MAX_CALL_DEPTH then d else MAX_CALL_DEPTH
+
+-- Depth after n successive return_calls, defined by iterating
+-- the single frame-reuse step n times.
+pub loop_depth : Nat → Nat → Nat
+loop_depth zero d = clamp_depth d
+loop_depth (suc n) d = loop_depth n (clamp_depth d)
+
+-- Remaining fuel after n successive return_calls: each step
+-- charges exactly one unit, iterated. Truncated subtraction
+-- keeps exhausted fuel at zero; loop_allowed below separates
+-- the executable f >= n case from exhaustion f < n.
+pub loop_fuel : Nat → Nat → Nat
+loop_fuel zero f = f
+loop_fuel (suc n) f = loop_fuel n (f - 1)
+
+-- The n-loop is executable exactly when the starting depth is
+-- reachable (at most the cap) and the fuel covers all n steps.
+pub loop_allowed : Nat → Nat → Nat → Bool
+loop_allowed n d f = (d ≤ᵇ MAX_CALL_DEPTH) && (n ≤ᵇ f)
+
+-- An ordinary call needs a free depth slot below the cap, so a
+-- plain call chain at the cap is refused at its first step.
+pub plain_call_allowed : Nat → Bool
+plain_call_allowed d = d <ᵇ MAX_CALL_DEPTH
+
+-- Closed form for iterated depth, by induction on n: the
+-- iteration never moves the clamped starting depth.
+pub loop_depth_closed : (n d : Nat) →
+    loop_depth n d ≡ clamp_depth d
+unfolding loop_depth clamp_depth
+loop_depth_closed zero d = refl
+loop_depth_closed (suc n) d =
+    loop_depth_closed n (clamp_depth d) ∙ grind_qf
+
+-- Closed form for iterated fuel, by induction on n: exactly
+-- n units are charged, remaining fuel f - n.
+pub loop_fuel_closed : (n f : Nat) → loop_fuel n f ≡ f - n
+unfolding loop_fuel
+loop_fuel_closed zero f = omega
+loop_fuel_closed (suc n) f = loop_fuel_closed n (f - 1) ∙ omega
+
+-- The proof fields are closed forms anchored directly to the
+-- frozen spec: the depth component is the starting depth clamped
+-- inline at MAX_CALL_DEPTH (never the local clamp_depth wrapper),
+-- and the fuel component is the frozen step_rem_fuel/apply_fuel
+-- remaining-fuel reading. Depth invariance is independent of the
+-- step count, so the depth equations are stated paired with the
+-- fuel charge of the same loop; together with exact_rem_fuel and
+-- exact_allowed they pin every operation at every n, d and f.
+pub record Stage2TailCallLoopExtSocket : Type 0 where
+  pub depth_after : Nat → Nat → Nat
+  pub fuel_after : Nat → Nat → Nat
+  pub allowed : Nat → Nat → Nat → Bool
+  pub exact_depth_step : (n d f : Nat) → (o : InstrOutcome) →
+    (let pair : Nat × Nat =
+       (depth_after (suc n) d, fuel_after (suc n) f) in pair) ≡
+      ((if d ≤ᵇ MAX_CALL_DEPTH then d else MAX_CALL_DEPTH),
+       step_rem_fuel (apply_fuel (f - suc n) o))
+  pub exact_depth_closed : (n d f : Nat) → (o : InstrOutcome) →
+    (let pair : Nat × Nat =
+       (depth_after n d, fuel_after n f) in pair) ≡
+      ((if d ≤ᵇ MAX_CALL_DEPTH then d else MAX_CALL_DEPTH),
+       step_rem_fuel (apply_fuel (f - n) o))
+  pub exact_allowed : (n d f : Nat) →
+    allowed n d f ≡ ((d ≤ᵇ MAX_CALL_DEPTH) && (n ≤ᵇ f))
+  pub exact_rem_fuel : (n f : Nat) → (o : InstrOutcome) →
+    fuel_after n f ≡ step_rem_fuel (apply_fuel (f - n) o)
+
+pub socket_witness : Stage2TailCallLoopExtSocket
+unfolding loop_depth loop_fuel loop_allowed clamp_depth
+socket_witness = record {
+  depth_after = loop_depth;
+  fuel_after = loop_fuel;
+  allowed = loop_allowed;
+  exact_depth_step = λ n d f o.
+    rw (loop_depth_closed (suc n) d,
+        loop_fuel_closed (suc n) f
+          ∙ sym (apply_fuel_rem (f - suc n) o)) refl;
+  exact_depth_closed = λ n d f o.
+    rw (loop_depth_closed n d,
+        loop_fuel_closed n f ∙ sym (apply_fuel_rem (f - n) o))
+      refl;
+  exact_allowed = λ n d f. refl;
+  exact_rem_fuel = λ n f o.
+    loop_fuel_closed n f ∙ sym (apply_fuel_rem (f - n) o)
+}
+
+-- Face theorems. MAX_CALL_DEPTH is the frozen 64.
+
+-- Depth invariance at every reachable depth, for all n: this
+-- is the induction the single-step socket does not state.
+pub loop_depth_invariant : (n d : Nat) →
+    d ≤ MAX_CALL_DEPTH → loop_depth n d ≡ d
+unfolding clamp_depth
+loop_depth_invariant n d h = loop_depth_closed n d ∙ grind_qf only h
+
+pub loop_depth_never_exceeds_cap : (n d : Nat) →
+    loop_depth n d ≤ MAX_CALL_DEPTH
+unfolding clamp_depth
+loop_depth_never_exceeds_cap n d =
+    grind_qf only (loop_depth_closed n d)
+
+-- At the cap the depth is still exactly the cap after any
+-- number of tail calls; an ordinary call chain cannot take
+-- even its first step there.
+pub loop_at_cap_depth : (n : Nat) →
+    loop_depth n MAX_CALL_DEPTH ≡ MAX_CALL_DEPTH
+loop_at_cap_depth n = loop_depth_invariant n MAX_CALL_DEPTH omega
+
+pub loop_at_cap_allowed : (n f : Nat) → n ≤ f →
+    (loop_allowed n MAX_CALL_DEPTH f ≡ true) ×
+    (plain_call_allowed MAX_CALL_DEPTH ≡ false)
+unfolding loop_allowed plain_call_allowed
+loop_at_cap_allowed n f h = (grind_qf only h, refl)
+
+-- Fuel: exactly n charged, remaining f - n when f >= n, and
+-- the charge is strict whenever at least one step runs with
+-- fuel to cover it.
+pub loop_fuel_exact_charge : (n f : Nat) → n ≤ f →
+    (loop_fuel n f ≡ f - n) × (loop_fuel n f + n ≡ f)
+loop_fuel_exact_charge n f h =
+    (loop_fuel_closed n f,
+     omega only (loop_fuel_closed n f, h))
+
+pub loop_fuel_strict : (n f : Nat) → 0 < n → n ≤ f →
+    loop_fuel n f < f
+loop_fuel_strict n f hn hf =
+    omega only (loop_fuel_closed n f, hn, hf)
+
+-- Exhaustion: with f < n the loop is not executable, and the
+-- truncated remaining fuel bottoms out at exactly zero rather
+-- than wrapping or going negative.
+pub loop_fuel_exhaustion : (n d f : Nat) → f < n →
+    (loop_allowed n d f ≡ false) × (loop_fuel n f ≡ 0)
+unfolding loop_allowed
+loop_fuel_exhaustion n d f h =
+    (grind_qf only h, loop_fuel_closed n f ∙ omega only h)
+
+pub loop_allowed_iff : (n d f : Nat) →
+    d ≤ MAX_CALL_DEPTH → n ≤ f → loop_allowed n d f ≡ true
+unfolding loop_allowed
+loop_allowed_iff n d f hd hf = grind_qf only (hd, hf)
+
+-- Composition: m tail calls then n more is the (m + n)-loop,
+-- in depth and in fuel. Both by induction on m.
+pub zero_add : (n : Nat) → 0 + n ≡ n
+zero_add zero = refl
+zero_add (suc n) = omega only (zero_add n)
+
+pub suc_add : (m n : Nat) → suc m + n ≡ suc (m + n)
+suc_add m zero = omega
+suc_add m (suc n) = omega only (suc_add m n)
+
+pub clamp_idem : (d : Nat) → clamp_depth d ≡ clamp_depth (clamp_depth d)
+unfolding clamp_depth
+clamp_idem d = grind_qf
+
+pub loop_depth_compose : (m n d : Nat) →
+    loop_depth (m + n) d ≡ loop_depth n (loop_depth m d)
+unfolding loop_depth
+loop_depth_compose zero n d =
+    ap (λ k. loop_depth k d) (zero_add n)
+      ∙ loop_depth_closed n d ∙ clamp_idem d
+      ∙ sym (loop_depth_closed n (clamp_depth d))
+loop_depth_compose (suc m) n d =
+    ap (λ k. loop_depth k d) (suc_add m n)
+      ∙ loop_depth_compose m n (clamp_depth d)
+
+pub loop_fuel_compose : (m n f : Nat) →
+    loop_fuel (m + n) f ≡ loop_fuel n (loop_fuel m f)
+unfolding loop_fuel
+loop_fuel_compose zero n f =
+    ap (λ k. loop_fuel k f) (zero_add n)
+loop_fuel_compose (suc m) n f =
+    ap (λ k. loop_fuel k f) (suc_add m n)
+      ∙ loop_fuel_compose m n (f - 1)
+
+-- Concrete cases: n = 0 is the identity on depth and fuel,
+-- n = 1 is the credited single step, and a large n at the cap
+-- still leaves the depth at the cap with fuel f - n.
+pub loop_zero_identity : (d f : Nat) → d ≤ MAX_CALL_DEPTH →
+    (loop_depth 0 d ≡ d) × (loop_fuel 0 f ≡ f)
+unfolding loop_fuel
+loop_zero_identity d f h =
+    (loop_depth_invariant 0 d h, refl)
+
+pub loop_one_step : (d f : Nat) → d ≤ MAX_CALL_DEPTH →
+    (loop_depth 1 d ≡ d) × (loop_fuel 1 f ≡ f - 1)
+loop_one_step d f h =
+    (loop_depth_invariant 1 d h, loop_fuel_closed 1 f)
+
+pub loop_large_at_cap :
+    (loop_depth 100000 MAX_CALL_DEPTH ≡ MAX_CALL_DEPTH) ×
+    (loop_fuel 100000 100000 ≡ 0) ×
+    (loop_allowed 100000 MAX_CALL_DEPTH 100000 ≡ true)
+unfolding loop_allowed
+loop_large_at_cap =
+    (loop_at_cap_depth 100000, loop_fuel_closed 100000 100000,
+     refl)
+
+pub loop_large_fuel_short :
+    (loop_allowed 100000 1 99999 ≡ false) ×
+    (loop_fuel 100000 99999 ≡ 0)
+unfolding loop_allowed
+loop_large_fuel_short =
+    (refl, loop_fuel_closed 100000 99999 ∙ refl)

@@ -1,0 +1,51 @@
+-- FinishFrameExactAlgebra: exact boundary behaviour of frame
+-- finish. Empty results finish exactly on an empty concrete stack,
+-- a polymorphic empty stack finishes any result arity, and finish
+-- success bounds height by arity. Return/frame-exit proofs consume
+-- these boundary cases without unfolding pop_list.
+from VerifiedWasmLemmas.StackLengthAlgebra use
+    finish_frame_length_bound
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use StackState, finish_frame, pop_list
+use X86.Std.List
+from X86.Init use List, false, refl, some, true, [], ◌≤◌, ◌∷◌, ◌≡◌
+
+pub finish_frame_empty_results_exact :
+    (stack : List ValType)
+    → finish_frame [] (record { stack = stack; poly = false })
+      ≡ List.isEmpty stack
+unfolding finish_frame VerifiedWasmSpec.Validation.pop_list VerifiedWasmSpec.Validation.pop_one
+finish_frame_empty_results_exact stack = grind_qf
+
+pop_list_poly_empty :
+    (ts : List ValType)
+    → pop_list ts (record { stack = []; poly = true })
+      ≡ some (record { stack = []; poly = true })
+unfolding pop_list VerifiedWasmSpec.Validation.pop_one
+pop_list_poly_empty [] = refl
+pop_list_poly_empty (t ∷ ts) =
+    let ih : pop_list ts (record { stack = []; poly = true })
+        ≡ some (record { stack = []; poly = true }) =
+      pop_list_poly_empty ts in
+    grind_qf
+
+pub finish_frame_poly_empty_stack :
+    (results : List ValType)
+    → finish_frame results (record { stack = []; poly = true })
+      ≡ true
+unfolding finish_frame
+finish_frame_poly_empty_stack results =
+    let popped : pop_list (List.reverse results)
+          (record { stack = []; poly = true })
+        ≡ some (record { stack = []; poly = true }) =
+      pop_list_poly_empty (List.reverse results) in
+    grind_qf
+
+pub finish_frame_height_bound :
+    (results : List ValType) (st : StackState)
+    → finish_frame results st ≡ true
+    → List.length st.stack ≤ List.length results
+finish_frame_height_bound results st h =
+    let bound : List.length st.stack ≤ List.length results =
+      finish_frame_length_bound results st h in
+    bound

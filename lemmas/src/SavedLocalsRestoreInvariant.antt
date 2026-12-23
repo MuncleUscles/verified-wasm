@@ -1,0 +1,381 @@
+-- Saved-locals restore invariant: caller locals across calls, value
+-- for value. The buried `saved_locals` stack (one list per live
+-- `func_k`) only stays put, gains the caller's exact locals (only
+-- `call`), or loses its head into the current locals verbatim (only
+-- a function-crossing return/branch or `snil` exit).
+-- Consumers: Stage-2 call/return sockets and Stage-3 frame lowering
+-- need which list comes back, that no buried list is mutated by
+-- plain/block/loop instructions meanwhile, and call-then-return
+-- round-trip restoration of locals, control stack and depth.
+-- Distinction: `LocalsShapeInvariant` tracks only lengths;
+-- `CallDepthInvariant` only counts `func_k` frames;
+-- `CallEntryInvariant` pins the installed callee frame but never
+-- decomposes an unwind or tracks buried lists through later steps;
+-- `ReturnUnwindInvariant`/`BranchUnwindInvariant` install abstract
+-- `locs` without identifying it as the hit frame's `saved_locals`,
+-- exhibiting the stack split, or classifying `p = 0`/`p = 1` by
+-- value; `LocalAccessInvariant` is get/set/tee surface only.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, StepResult, Store, WasmVal,
+    apply_fuel, default_val, exec_instr, step, unwind_branch, unwind_return
+from VerifiedWasmSpec.Syntax use FuncBody, FuncType, Instr, InstrSeq, WasmModule
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    Bool, List, Nat, [], addNat, false, inl, inr, refl, some, subNat, suc, true, zero,
+    ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌∷◌, ◌⊎◌
+use X86.Std.List
+
+-- Buried saved-locals lists, innermost first.
+abbrev pub buried_saved : List CtrlFrame → List (List WasmVal)
+buried_saved [] = []
+buried_saved (cf ∷ rest) = elim cf.kind [
+  | CtrlKind.func_k _ saved ↦ saved ∷ buried_saved rest
+  | _ ↦ buried_saved rest
+]
+
+-- Instructions that cannot push or pop a buried list.
+abbrev pub slr_keeps_buried : Instr → Bool
+slr_keeps_buried (Instr.call _) = false
+slr_keeps_buried (Instr.br _) = false
+slr_keeps_buried (Instr.br_if _) = false
+slr_keeps_buried Instr.return_instr = false
+slr_keeps_buried _ = true
+
+-- Plain instructions: no control effect.
+abbrev pub slr_plain_instr : Instr → Bool
+slr_plain_instr (Instr.block _ _) = false
+slr_plain_instr (Instr.loop _ _) = false
+slr_plain_instr (Instr.if_else _ _ _) = false
+slr_plain_instr (Instr.br _) = false
+slr_plain_instr (Instr.br_if _) = false
+slr_plain_instr Instr.return_instr = false
+slr_plain_instr (Instr.call _) = false
+slr_plain_instr (Instr.call_indirect _) = false
+slr_plain_instr _ = true
+
+abbrev pub slr_ret_value : List WasmVal → List CtrlFrame → List WasmVal → List WasmVal → List CtrlFrame → InstrSeq → Type 0
+slr_ret_value stack ctrls locs stk cfs nxt =
+    (arity : Nat) × (saved ss : List WasmVal) × (pre : List CtrlFrame) × (rc : InstrSeq)
+    × (ctrls ≡ pre ++ (record { kind = CtrlKind.func_k arity saved;
+        saved_stack = ss; rest_code = rc }) ∷ cfs) × (locs ≡ saved) × (stk ≡ List.take arity stack ++ ss) × (nxt ≡ rc)
+    × (buried_saved pre ≡ []) × (buried_saved ctrls ≡ saved ∷ buried_saved cfs)
+
+abbrev pub slr_br_value : List WasmVal → List WasmVal → List CtrlFrame
+    → List WasmVal → List WasmVal → List CtrlFrame → InstrSeq → Nat → Type 0
+slr_br_value stack locals ctrls locs stk cfs nxt p =
+    ((p ≡ zero) × (locs ≡ locals) × (buried_saved cfs ≡ buried_saved ctrls))
+    ⊎ ((p ≡ 1) × (arity : Nat) × (saved ss : List WasmVal) × (pre : List CtrlFrame) × (rc : InstrSeq) × (ctrls ≡ pre
+        ++ (record { kind = CtrlKind.func_k arity saved; saved_stack = ss;
+            rest_code = rc }) ∷ cfs) × (locs ≡ saved) × (stk ≡ List.take arity stack ++ ss) × (nxt ≡ rc)
+      × (buried_saved pre ≡ []) × (buried_saved ctrls ≡ saved ∷ buried_saved cfs))
+
+abbrev pub slr_snil_value : Frame → Frame → InstrSeq → Type 0
+slr_snil_value fr fr' code' =
+    ((arity : Nat) × (ss : List WasmVal) × (rc : InstrSeq) × (rest_cfs : List CtrlFrame)
+      × (fr.ctrls ≡ (record { kind = CtrlKind.block_k arity; saved_stack = ss;
+          rest_code = rc }) ∷ rest_cfs) × (fr'.locals ≡ fr.locals) × (fr'.ctrls ≡ rest_cfs) × (code' ≡ rc)
+      × (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × (fr'.call_depth ≡ fr.call_depth))
+    ⊎ ((pa ra : Nat) × (body : InstrSeq) × (ss : List WasmVal) × (rc : InstrSeq) × (rest_cfs : List CtrlFrame)
+      × (fr.ctrls ≡ (record { kind = CtrlKind.loop_k pa ra body; saved_stack = ss;
+          rest_code = rc }) ∷ rest_cfs) × (fr'.locals ≡ fr.locals) × (fr'.ctrls ≡ rest_cfs) × (code' ≡ rc)
+      × (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × (fr'.call_depth ≡ fr.call_depth))
+    ⊎ ((arity : Nat) × (saved ss : List WasmVal) × (rc : InstrSeq) × (rest_cfs : List CtrlFrame)
+      × (fr.ctrls ≡ (record { kind = CtrlKind.func_k arity saved; saved_stack = ss;
+          rest_code = rc }) ∷ rest_cfs) × (fr'.locals ≡ saved) × (fr'.ctrls ≡ rest_cfs) × (code' ≡ rc)
+      × (buried_saved fr.ctrls ≡ saved ∷ buried_saved fr'.ctrls) × (fr'.call_depth ≡ fr.call_depth - 1))
+
+-- Call entry: head `func_k` saves caller locals verbatim.
+pub slr_call_entry_saved : (m : WasmModule) (fidx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (callee : FuncBody) (ft : FuncType) → fr.call_depth < MAX_CALL_DEPTH
+    → List.get? m.funcs fidx ≡ some callee → List.get? m.types callee.type_idx ≡ some ft
+    → (fr' : Frame) × (exec_instr m (Instr.call fidx) rest s fr
+        ≡ InstrOutcome.Next s fr' callee.body) × (fr'.locals ≡ List.reverse (List.take (List.length ft.params) fr.stack)
+          ++ List.map default_val callee.locals)
+      × (fr'.ctrls ≡ (record { kind = CtrlKind.func_k (List.length ft.results) fr.locals;
+          saved_stack = List.drop (List.length ft.params) fr.stack; rest_code = rest })
+          ∷ fr.ctrls) × (buried_saved fr'.ctrls ≡ fr.locals ∷ buried_saved fr.ctrls)
+      × (fr'.stack ≡ []) × (fr'.call_depth ≡ suc fr.call_depth)
+unfolding exec_instr
+slr_call_entry_saved m fidx rest s fr callee ft hdepth hfunc htype =
+    let gate : (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false = grind_qf in
+    grind (gate, hfunc, htype)
+
+ret_value_aux : (stack : List WasmVal) (ctrls : List CtrlFrame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame) (nxt : InstrSeq)
+    → unwind_return stack ctrls ≡ some (locs, stk, cfs, nxt) → slr_ret_value stack ctrls locs stk cfs nxt
+unfolding unwind_return
+ret_value_aux stack [] locs stk cfs nxt h =
+    let key_fact : slr_ret_value stack [] locs stk cfs nxt = grind h in
+    key_fact
+ret_value_aux stack (cf ∷ rest) locs stk cfs nxt h =
+    go cf.kind refl h (ret_value_aux stack rest)
+  where
+    go : (k : CtrlKind) → cf.kind ≡ k → unwind_return stack (cf ∷ rest) ≡ some (locs, stk, cfs, nxt)
+        → ((locs' stk' : List WasmVal) (cfs' : List CtrlFrame) (nxt' : InstrSeq)
+           → unwind_return stack rest ≡ some (locs', stk', cfs', nxt') → slr_ret_value stack rest locs' stk' cfs' nxt')
+        → slr_ret_value stack (cf ∷ rest) locs stk cfs nxt
+    go (CtrlKind.block_k arity) hk h ih_fact =
+        let htail : unwind_return stack rest ≡ some (locs, stk, cfs, nxt) =
+            grind (hk, h) in
+        let ih = ih_fact locs stk cfs nxt htail in
+        (ih.0, ih.1, ih.2, cf ∷ ih.3, ih.4,
+          grind ih.5, ih.6, ih.7, ih.8, grind (hk, ih.9), grind (hk, ih.10))
+    go (CtrlKind.loop_k pa ra body) hk h ih_fact =
+        let htail : unwind_return stack rest ≡ some (locs, stk, cfs, nxt) =
+            grind (hk, h) in
+        let ih = ih_fact locs stk cfs nxt htail in
+        (ih.0, ih.1, ih.2, cf ∷ ih.3, ih.4,
+          grind ih.5, ih.6, ih.7, ih.8, grind (hk, ih.9), grind (hk, ih.10))
+    go (CtrlKind.func_k arity saved) hk h ih_fact =
+        (arity, saved, cf.saved_stack, [], cf.rest_code,
+          grind hk, grind (hk, h), grind (hk, h), grind (hk, h),
+          refl, grind hk)
+
+-- Return unwind: split at the hit `func_k`, locals verbatim.
+pub slr_unwind_return_saved : (stack : List WasmVal) (ctrls : List CtrlFrame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame) (nxt : InstrSeq)
+    → unwind_return stack ctrls ≡ some (locs, stk, cfs, nxt)
+    → (arity : Nat) × (saved ss : List WasmVal) × (pre : List CtrlFrame) × (rc : InstrSeq)
+      × (ctrls ≡ pre ++ (record { kind = CtrlKind.func_k arity saved; saved_stack = ss; rest_code = rc }) ∷ cfs)
+      × (locs ≡ saved) × (stk ≡ List.take arity stack ++ ss) × (nxt ≡ rc) × (buried_saved pre ≡ [])
+      × (buried_saved ctrls ≡ saved ∷ buried_saved cfs)
+slr_unwind_return_saved stack ctrls locs stk cfs nxt h =
+    let core : slr_ret_value stack ctrls locs stk cfs nxt =
+        ret_value_aux stack ctrls locs stk cfs nxt h in
+    core
+
+br_value_aux : (l : Nat) (stack locals : List WasmVal)
+    (ctrls : List CtrlFrame) (locs stk : List WasmVal) (cfs : List CtrlFrame)
+    (nxt : InstrSeq) (p : Nat) → unwind_branch l stack ctrls locals ≡ some (locs, stk, cfs, nxt, p)
+    → slr_br_value stack locals ctrls locs stk cfs nxt p
+unfolding unwind_branch
+br_value_aux zero stack locals [] locs stk cfs nxt p h =
+    let key_fact : slr_br_value stack locals [] locs stk cfs nxt p =
+        grind h in
+    key_fact
+br_value_aux zero stack locals (cf ∷ rest) locs stk cfs nxt p h =
+    go cf.kind refl h
+  where
+    go : (k : CtrlKind) → cf.kind ≡ k → unwind_branch zero stack (cf ∷ rest) locals ≡ some (locs, stk, cfs, nxt, p)
+        → slr_br_value stack locals (cf ∷ rest) locs stk cfs nxt p
+    go (CtrlKind.block_k arity) hk h =
+        inl (grind (hk, h), grind (hk, h), grind (hk, h))
+    go (CtrlKind.loop_k pa ra body) hk h =
+        inl (grind (hk, h), grind (hk, h), grind (hk, h))
+    go (CtrlKind.func_k arity saved) hk h =
+        inr (grind (hk, h), arity, saved, cf.saved_stack, [], cf.rest_code,
+          grind hk, grind (hk, h), grind (hk, h), grind (hk, h), refl, grind hk)
+br_value_aux (suc l) stack locals [] locs stk cfs nxt p h =
+    let key_fact : slr_br_value stack locals [] locs stk cfs nxt p =
+        grind h in
+    key_fact
+br_value_aux (suc l) stack locals (cf ∷ rest) locs stk cfs nxt p h =
+    go cf.kind refl h (br_value_aux l stack locals rest)
+  where
+    go : (k : CtrlKind) → cf.kind ≡ k → unwind_branch (suc l) stack (cf ∷ rest) locals
+          ≡ some (locs, stk, cfs, nxt, p) → ((locs' stk' : List WasmVal) (cfs' : List CtrlFrame) (nxt' : InstrSeq)
+           (p' : Nat) → unwind_branch l stack rest locals
+             ≡ some (locs', stk', cfs', nxt', p') → slr_br_value stack locals rest locs' stk' cfs' nxt' p')
+        → slr_br_value stack locals (cf ∷ rest) locs stk cfs nxt p
+    go (CtrlKind.block_k arity) hk h ih_fact =
+        let htail : unwind_branch l stack rest locals
+            ≡ some (locs, stk, cfs, nxt, p) = grind (hk, h) in
+        let ih = ih_fact locs stk cfs nxt p htail in
+        elim ih [
+          | inl x ↦ inl (x.0, x.1, grind (hk, x.2))
+          | inr y ↦ inr (y.0, y.1, y.2, y.3, cf ∷ y.4, y.5,
+              grind y.6, y.7, y.8, y.9, grind (hk, y.10), grind (hk, y.11))
+        ]
+    go (CtrlKind.loop_k pa ra body) hk h ih_fact =
+        let htail : unwind_branch l stack rest locals
+            ≡ some (locs, stk, cfs, nxt, p) = grind (hk, h) in
+        let ih = ih_fact locs stk cfs nxt p htail in
+        elim ih [
+          | inl x ↦ inl (x.0, x.1, grind (hk, x.2))
+          | inr y ↦ inr (y.0, y.1, y.2, y.3, cf ∷ y.4, y.5,
+              grind y.6, y.7, y.8, y.9, grind (hk, y.10), grind (hk, y.11))
+        ]
+    go (CtrlKind.func_k arity saved) hk h ih_fact =
+        let key_fact : slr_br_value stack locals (cf ∷ rest)
+            locs stk cfs nxt p = grind (hk, h) in
+        key_fact
+
+-- Branch unwind: `p = 0` keeps locals, `p = 1` restores saved.
+pub slr_unwind_branch_saved : (l : Nat) (stack locals : List WasmVal)
+    (ctrls : List CtrlFrame) (locs stk : List WasmVal) (cfs : List CtrlFrame)
+    (nxt : InstrSeq) (p : Nat) → unwind_branch l stack ctrls locals ≡ some (locs, stk, cfs, nxt, p)
+    → ((p ≡ zero) × (locs ≡ locals) × (buried_saved cfs ≡ buried_saved ctrls))
+      ⊎ ((p ≡ 1) × (arity : Nat) × (saved ss : List WasmVal) × (pre : List CtrlFrame) × (rc : InstrSeq) × (ctrls ≡ pre
+          ++ (record { kind = CtrlKind.func_k arity saved; saved_stack = ss;
+              rest_code = rc }) ∷ cfs) × (locs ≡ saved) × (stk ≡ List.take arity stack ++ ss) × (nxt ≡ rc)
+        × (buried_saved pre ≡ []) × (buried_saved ctrls ≡ saved ∷ buried_saved cfs))
+slr_unwind_branch_saved l stack locals ctrls locs stk cfs nxt p h =
+    let core : slr_br_value stack locals ctrls locs stk cfs nxt p =
+        br_value_aux l stack locals ctrls locs stk cfs nxt p h in
+    core
+
+-- Continuing `return_instr` resumes the saved caller verbatim.
+pub slr_exec_return_saved : (m : WasmModule) (rest : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq) → exec_instr m Instr.return_instr rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → (s' ≡ s) × (arity : Nat) × (saved ss : List WasmVal) × (pre : List CtrlFrame) × (rc : InstrSeq) × (fr.ctrls ≡ pre
+        ++ (record { kind = CtrlKind.func_k arity saved; saved_stack = ss;
+            rest_code = rc }) ∷ fr'.ctrls) × (fr'.locals ≡ saved) × (fr'.stack ≡ List.take arity fr.stack ++ ss)
+      × (code' ≡ rc) × (buried_saved pre ≡ [])
+      × (buried_saved fr.ctrls ≡ saved ∷ buried_saved fr'.ctrls) × (fr'.call_depth ≡ fr.call_depth - 1)
+unfolding exec_instr
+slr_exec_return_saved m rest s s' fr fr' code' h =
+    let hu_fact = slr_unwind_return_saved fr.stack fr.ctrls in
+    grind (h, hu_fact)
+
+-- Continuing `br`: stay verbatim or restore saved verbatim.
+pub slr_exec_br_saved : (m : WasmModule) (l : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.br l) rest s fr ≡ InstrOutcome.Next s' fr' code' → (s' ≡ s) × (((fr'.locals ≡ fr.locals)
+          × (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × (fr'.call_depth ≡ fr.call_depth))
+        ⊎ ((arity : Nat) × (saved ss : List WasmVal) × (pre : List CtrlFrame) × (rc : InstrSeq) × (fr.ctrls ≡ pre
+            ++ (record { kind = CtrlKind.func_k arity saved; saved_stack = ss;
+                rest_code = rc }) ∷ fr'.ctrls) × (fr'.locals ≡ saved) × (code' ≡ rc) × (buried_saved pre ≡ [])
+          × (buried_saved fr.ctrls ≡ saved ∷ buried_saved fr'.ctrls) × (fr'.call_depth ≡ fr.call_depth - 1)))
+unfolding exec_instr
+slr_exec_br_saved m l rest s s' fr fr' code' h =
+    let hu_fact = slr_unwind_branch_saved l fr.stack fr.locals fr.ctrls in
+    grind (h, hu_fact)
+
+-- Continuing `br_if`: fallthrough/stay or restore saved.
+pub slr_exec_br_if_saved : (m : WasmModule) (l : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.br_if l) rest s fr ≡ InstrOutcome.Next s' fr' code' → (s' ≡ s) × (((fr'.locals ≡ fr.locals)
+          × (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × (fr'.call_depth ≡ fr.call_depth))
+        ⊎ ((arity : Nat) × (saved ss : List WasmVal) × (pre : List CtrlFrame) × (rc : InstrSeq) × (fr.ctrls ≡ pre
+            ++ (record { kind = CtrlKind.func_k arity saved; saved_stack = ss;
+                rest_code = rc }) ∷ fr'.ctrls) × (fr'.locals ≡ saved) × (code' ≡ rc) × (buried_saved pre ≡ [])
+          × (buried_saved fr.ctrls ≡ saved ∷ buried_saved fr'.ctrls) × (fr'.call_depth ≡ fr.call_depth - 1)))
+unfolding exec_instr
+slr_exec_br_if_saved m l rest s s' fr fr' code' h =
+    let hu_fact = slr_unwind_branch_saved l in
+    grind (h, hu_fact)
+
+snil_value_aux : (m : WasmModule) (fuel rem : Nat) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq) → step m fuel s fr InstrSeq.snil ≡ StepResult.Running rem s' fr' code'
+    → (s' ≡ s) × (rem ≡ fuel) × slr_snil_value fr fr' code'
+unfolding step
+snil_value_aux m fuel rem s s' fr fr' code' h =
+    go fr.ctrls refl h
+  where
+    go_kind : (cf : CtrlFrame) (rest_cfs : List CtrlFrame) (k : CtrlKind) → cf.kind ≡ k → fr.ctrls ≡ cf ∷ rest_cfs
+        → step m fuel s fr InstrSeq.snil ≡ StepResult.Running rem s' fr' code'
+        → (s' ≡ s) × (rem ≡ fuel) × slr_snil_value fr fr' code'
+    go_kind cf rest_cfs (CtrlKind.block_k arity) hk hc h =
+        (grind (hc, hk, h), grind (hc, hk, h),
+          inl (arity, cf.saved_stack, cf.rest_code, rest_cfs, grind (hc, hk),
+            grind (hc, hk, h), grind (hc, hk, h), grind (hc, hk, h),
+            grind (hc, hk, h), grind (hc, hk, h)))
+    go_kind cf rest_cfs (CtrlKind.loop_k pa ra body) hk hc h =
+        (grind (hc, hk, h), grind (hc, hk, h),
+          inr (inl (pa, ra, body, cf.saved_stack, cf.rest_code, rest_cfs,
+            grind (hc, hk), grind (hc, hk, h), grind (hc, hk, h),
+            grind (hc, hk, h), grind (hc, hk, h), grind (hc, hk, h))))
+    go_kind cf rest_cfs (CtrlKind.func_k arity saved) hk hc h =
+        (grind (hc, hk, h), grind (hc, hk, h),
+          inr (inr (arity, saved, cf.saved_stack, cf.rest_code, rest_cfs,
+            grind (hc, hk), grind (hc, hk, h), grind (hc, hk, h),
+            grind (hc, hk, h), grind (hc, hk, h), grind (hc, hk, h))))
+    go : (ctrls : List CtrlFrame) → fr.ctrls ≡ ctrls → step m fuel s fr InstrSeq.snil ≡ StepResult.Running rem s' fr' code'
+        → (s' ≡ s) × (rem ≡ fuel) × slr_snil_value fr fr' code'
+    go [] hc h =
+        let key_fact : (s' ≡ s) × (rem ≡ fuel) × slr_snil_value fr fr' code' =
+            grind (hc, h) in
+        key_fact
+    go (cf ∷ rest_cfs) hc h =
+        go_kind cf rest_cfs cf.kind refl hc h
+
+-- `snil` exit: block/loop keep locals, func restores saved.
+pub slr_step_snil_saved : (m : WasmModule) (fuel rem : Nat) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq) → step m fuel s fr InstrSeq.snil ≡ StepResult.Running rem s' fr' code'
+    → (s' ≡ s) × (rem ≡ fuel) × (((arity : Nat) × (ss : List WasmVal) × (rc : InstrSeq) × (rest_cfs : List CtrlFrame)
+          × (fr.ctrls ≡ (record { kind = CtrlKind.block_k arity; saved_stack = ss;
+              rest_code = rc }) ∷ rest_cfs) × (fr'.locals ≡ fr.locals) × (fr'.ctrls ≡ rest_cfs) × (code' ≡ rc)
+          × (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × (fr'.call_depth ≡ fr.call_depth))
+        ⊎ ((pa ra : Nat) × (body : InstrSeq) × (ss : List WasmVal) × (rc : InstrSeq) × (rest_cfs : List CtrlFrame)
+          × (fr.ctrls ≡ (record { kind = CtrlKind.loop_k pa ra body; saved_stack = ss;
+              rest_code = rc }) ∷ rest_cfs) × (fr'.locals ≡ fr.locals) × (fr'.ctrls ≡ rest_cfs) × (code' ≡ rc)
+          × (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × (fr'.call_depth ≡ fr.call_depth))
+        ⊎ ((arity : Nat) × (saved ss : List WasmVal) × (rc : InstrSeq) × (rest_cfs : List CtrlFrame)
+          × (fr.ctrls ≡ (record { kind = CtrlKind.func_k arity saved; saved_stack = ss;
+              rest_code = rc }) ∷ rest_cfs) × (fr'.locals ≡ saved) × (fr'.ctrls ≡ rest_cfs) × (code' ≡ rc)
+          × (buried_saved fr.ctrls ≡ saved ∷ buried_saved fr'.ctrls) × (fr'.call_depth ≡ fr.call_depth - 1)))
+slr_step_snil_saved m fuel rem s s' fr fr' code' h =
+    let core = snil_value_aux m fuel rem s s' fr fr' code' h in
+    (core.0, core.1, core.2)
+
+-- Headline: buried stack keeps, pushes caller, or pops head.
+pub slr_exec_next_saved_cases : (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq) → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls)
+      ⊎ (buried_saved fr'.ctrls ≡ fr.locals ∷ buried_saved fr.ctrls) ⊎ ((saved : List WasmVal)
+        × (buried_saved fr.ctrls ≡ saved ∷ buried_saved fr'.ctrls) × (fr'.locals ≡ saved))
+unfolding exec_instr
+slr_exec_next_saved_cases m (Instr.br l) rest s s' fr fr' code' h =
+    let hb = slr_exec_br_saved m l rest s s' fr fr' code' h in
+    grind hb
+slr_exec_next_saved_cases m (Instr.br_if l) rest s s' fr fr' code' h =
+    let hb = slr_exec_br_if_saved m l rest s s' fr fr' code' h in
+    grind hb
+slr_exec_next_saved_cases m Instr.return_instr rest s s' fr fr' code' h =
+    let hr = slr_exec_return_saved m rest s s' fr fr' code' h in
+    grind hr
+slr_exec_next_saved_cases m (Instr.call fidx) rest s s' fr fr' code' h =
+    let key_fact : buried_saved fr'.ctrls ≡ fr.locals ∷ buried_saved fr.ctrls =
+        grind h in
+    inr (inl key_fact)
+slr_exec_next_saved_cases m ins rest s s' fr fr' code' h =
+    let key_fact : buried_saved fr'.ctrls ≡ buried_saved fr.ctrls = grind h in
+    inl key_fact
+
+-- Same trichotomy for one running `step`, incl. `snil`.
+pub slr_step_running_saved_cases : (m : WasmModule) (fuel rem : Nat)
+    (s s' : Store) (fr fr' : Frame) (code code' : InstrSeq) → step m fuel s fr code ≡ StepResult.Running rem s' fr' code'
+    → (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls)
+      ⊎ (buried_saved fr'.ctrls ≡ fr.locals ∷ buried_saved fr.ctrls) ⊎ ((saved : List WasmVal)
+        × (buried_saved fr.ctrls ≡ saved ∷ buried_saved fr'.ctrls) × (fr'.locals ≡ saved))
+unfolding step apply_fuel
+slr_step_running_saved_cases m fuel rem s s' fr fr' code code' h =
+    let hexec_fact = slr_exec_next_saved_cases m in
+    let hsnil_fact = slr_step_snil_saved m in
+    grind (h, hexec_fact, hsnil_fact)
+
+-- Activation-keeping: buried verbatim, locals set at most once.
+pub slr_keeps_buried_next_exact : (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq) → slr_keeps_buried ins ≡ true
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × ((fr'.locals ≡ fr.locals)
+        ⊎ ((idx : Nat) × (v : WasmVal) × (fr'.locals ≡ List.set fr.locals idx v))) × (fr'.call_depth ≡ fr.call_depth)
+unfolding exec_instr
+slr_keeps_buried_next_exact m ins rest s s' fr fr' code' hk h =
+    let key_fact : slr_keeps_buried ins ≡ true = hk in
+    grind (key_fact, h)
+
+-- Plain instructions keep the whole control stack verbatim.
+pub slr_plain_next_ctrls_exact : (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq) → slr_plain_instr ins ≡ true
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code' → (fr'.ctrls ≡ fr.ctrls)
+      × (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × (fr'.call_depth ≡ fr.call_depth)
+unfolding exec_instr
+slr_plain_next_ctrls_exact m ins rest s s' fr fr' code' hp h =
+    let key_fact : slr_plain_instr ins ≡ true = hp in
+    grind (key_fact, h)
+
+-- Call-then-return round-trip restores caller exactly.
+pub slr_call_return_roundtrip : (m : WasmModule) (fidx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (callee : FuncBody) (ft : FuncType) → fr.call_depth < MAX_CALL_DEPTH
+    → List.get? m.funcs fidx ≡ some callee → List.get? m.types callee.type_idx ≡ some ft → (fr1 fr2 : Frame)
+      × (exec_instr m (Instr.call fidx) rest s fr
+        ≡ InstrOutcome.Next s fr1 callee.body) × (exec_instr m Instr.return_instr InstrSeq.snil s fr1
+        ≡ InstrOutcome.Next s fr2 rest) × (fr2.locals ≡ fr.locals) × (fr2.ctrls ≡ fr.ctrls)
+      × (buried_saved fr2.ctrls ≡ buried_saved fr.ctrls) × (fr2.call_depth ≡ fr.call_depth)
+      × (fr2.stack ≡ List.drop (List.length ft.params) fr.stack)
+unfolding exec_instr unwind_return
+slr_call_return_roundtrip m fidx rest s fr callee ft hdepth hfunc htype =
+    let gate : (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false = grind_qf in
+    grind (gate, hfunc, htype)
+

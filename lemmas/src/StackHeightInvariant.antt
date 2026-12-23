@@ -1,0 +1,358 @@
+-- Stack-height invariant for the frozen small-step semantics.
+--
+-- Consumer: Stage-2 block/loop/call/return sockets and Stage-3 stack-slot
+-- allocation. `CtrlFrame` has no height field: a frame's base height is its
+-- `saved_stack`, so the invariant quantity is total height
+-- `frame_height fr = length fr.stack + saved_height fr.ctrls`. Block/loop
+-- entry preserve it, `if` spends the condition, call spends the argument
+-- prefix, frame exit and return never increase it, and branch height is
+-- accounted exactly (one extra saved-height term only for a loop target,
+-- whose frame is retained while its saved stack is restored). The naive
+-- `length fr.stack >= length (head ctrls).saved_stack` is false here:
+-- entry keeps only the parameter prefix on the operand stack.
+--
+-- Distinction: StackEffect/StackPolyAlgebra are validator-side type-stack
+-- laws; CallDepthInvariant counts function frames; CtrlUnwindAlgebra bounds
+-- frame counts. None relates runtime stack length to saved stacks.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, WasmVal, exec_instr, step,
+    unwind_branch, unwind_return
+from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, WasmModule
+from X86.Init use
+    List, Nat, [], addNat, refl, some, subNat, suc, zero, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+use X86.Std.List
+use X86.Std.Nat
+
+-- Total saved base height below the current operand segment.
+abbrev pub saved_height : List CtrlFrame → Nat
+saved_height [] = zero
+saved_height (cf ∷ rest) = List.length cf.saved_stack + saved_height rest
+
+-- Total operand height: current segment plus every saved base.
+abbrev pub frame_height : Frame → Nat
+frame_height fr = List.length fr.stack + saved_height fr.ctrls
+
+-- Branch-retained arity: result for block/func, parameter for loop.
+abbrev pub branch_retained_arity : CtrlKind → Nat
+branch_retained_arity (CtrlKind.block_k arity) = arity
+branch_retained_arity (CtrlKind.loop_k param_arity _ _) = param_arity
+branch_retained_arity (CtrlKind.func_k arity _) = arity
+
+-- Fall-through exit arity: result arity in every case.
+abbrev pub frame_exit_arity : CtrlKind → Nat
+frame_exit_arity (CtrlKind.block_k arity) = arity
+frame_exit_arity (CtrlKind.loop_k _ res_arity _) = res_arity
+frame_exit_arity (CtrlKind.func_k arity _) = arity
+
+-- Length of a retained prefix over a saved stack.
+take_append_length : (a : Nat) (xs ys : List WasmVal)
+    → List.length (List.take a xs ++ ys) ≡ Nat.min a (List.length xs) + List.length ys
+take_append_length zero xs ys =
+    grind
+take_append_length (suc a) [] ys =
+    grind
+take_append_length (suc a) (_ ∷ xs) ys =
+    grind (take_append_length a xs ys)
+
+-- Saved height is additive over appended control stacks.
+pub saved_height_append :
+    (xs ys : List CtrlFrame) → saved_height (xs ++ ys) ≡ saved_height xs + saved_height ys
+saved_height_append [] ys =
+    grind
+saved_height_append (cf ∷ xs) ys =
+    grind (saved_height_append xs ys)
+
+-- Entry split: parameter prefix and saved remainder partition the stack.
+pub entry_split_height_exact : (pc : Nat) (stack : List WasmVal)
+    → (List.length (List.take pc stack) + List.length (List.drop pc stack) ≡ List.length stack)
+      × (List.length (List.take pc stack) ≡ Nat.min pc (List.length stack))
+      × (List.length (List.drop pc stack) ≡ List.length stack - pc)
+entry_split_height_exact zero stack =
+    grind
+entry_split_height_exact (suc pc) [] =
+    grind
+entry_split_height_exact (suc pc) (_ ∷ stack) =
+    grind (entry_split_height_exact pc stack)
+
+-- Block entry preserves total height exactly (entry split).
+pub exec_block_height_preserved :
+    (m : WasmModule) (bt : BlockType) (body rest_code : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq)
+    → exec_instr m (Instr.block bt body) rest_code s fr ≡ InstrOutcome.Next s' fr' code'
+    → (pc : Nat) × (cf : CtrlFrame) × (fr'.ctrls ≡ cf ∷ fr.ctrls)
+      × (List.length fr'.stack ≡ Nat.min pc (List.length fr.stack))
+      × (List.length cf.saved_stack ≡ List.length fr.stack - pc)
+      × (frame_height fr' ≡ frame_height fr)
+      × (code' ≡ body)
+      × (s' ≡ s)
+unfolding exec_instr
+exec_block_height_preserved m bt body rest_code s s' fr fr' code' h =
+    let hsplit = entry_split_height_exact in
+    let hsave = saved_height_append in
+    grind (h, hsplit, hsave)
+
+-- Loop entry preserves total height; frame records param/result arities.
+pub exec_loop_height_preserved :
+    (m : WasmModule) (bt : BlockType) (body rest_code : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq)
+    → exec_instr m (Instr.loop bt body) rest_code s fr ≡ InstrOutcome.Next s' fr' code'
+    → (pc : Nat) × (cf : CtrlFrame) × (fr'.ctrls ≡ cf ∷ fr.ctrls)
+      × (branch_retained_arity cf.kind ≡ pc)
+      × (List.length fr'.stack ≡ Nat.min pc (List.length fr.stack))
+      × (List.length cf.saved_stack ≡ List.length fr.stack - pc)
+      × (frame_height fr' ≡ frame_height fr)
+      × (code' ≡ body)
+      × (s' ≡ s)
+unfolding exec_instr
+exec_loop_height_preserved m bt body rest_code s s' fr fr' code' h =
+    let hsplit = entry_split_height_exact in
+    let hsave = saved_height_append in
+    grind (h, hsplit, hsave)
+
+-- `if` entry spends exactly the condition, then the split conserves.
+pub exec_if_height_exact :
+    (m : WasmModule) (bt : BlockType) (then_body else_body rest_code : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.if_else bt then_body else_body) rest_code s fr
+      ≡ InstrOutcome.Next s' fr' code'
+    → (frame_height fr' + 1 ≡ frame_height fr)
+      × (s' ≡ s)
+      × (fr'.call_depth ≡ fr.call_depth)
+unfolding exec_instr
+exec_if_height_exact m bt then_body else_body rest_code s s' fr fr' code' h =
+    let hsplit = entry_split_height_exact in
+    let hsave = saved_height_append in
+    grind (h, hsplit, hsave)
+
+-- Call entry spends exactly the argument prefix; depth rises by one.
+pub exec_call_height_exact :
+    (m : WasmModule) (fidx : Nat) (rest_code : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq)
+    → exec_instr m (Instr.call fidx) rest_code s fr ≡ InstrOutcome.Next s' fr' code'
+    → (pc : Nat) × (cf : CtrlFrame) × (fr'.stack ≡ [])
+      × (fr'.ctrls ≡ cf ∷ fr.ctrls)
+      × (List.length cf.saved_stack ≡ List.length fr.stack - pc)
+      × (frame_height fr' + Nat.min pc (List.length fr.stack) ≡ frame_height fr)
+      × (fr'.call_depth ≡ suc fr.call_depth)
+      × (s' ≡ s)
+unfolding exec_instr
+exec_call_height_exact m fidx rest_code s s' fr fr' code' h =
+    let hsplit = entry_split_height_exact in
+    let hsave = saved_height_append in
+    grind (h, hsplit, hsave)
+
+-- Frame exit drops exactly the unretained suffix; never increases height.
+pub step_snil_height_accounting :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → step m fuel s fr InstrSeq.snil ≡ StepResult.Running rem s' fr' code'
+    → (cf : CtrlFrame) × (rest : List CtrlFrame) × (fr.ctrls ≡ cf ∷ rest)
+      × (frame_height fr'
+            + (List.length fr.stack - Nat.min (frame_exit_arity cf.kind) (List.length fr.stack))
+          ≡ frame_height fr)
+      × (fr'.ctrls ≡ rest)
+      × (code' ≡ cf.rest_code)
+      × (rem ≡ fuel)
+      × (s' ≡ s)
+unfolding step
+step_snil_height_accounting m fuel rem s s' fr fr' code' h = go fr.ctrls refl h
+  where
+    go : (ctrls : List CtrlFrame)
+        → fr.ctrls ≡ ctrls
+        → (elim ctrls [
+          | [] ↦ StepResult.Returned fuel s (List.reverse fr.stack)
+          | cf ∷ rest_cfs ↦ elim cf.kind [
+            | CtrlKind.block_k arity ↦
+                StepResult.Running fuel s
+                  (record fr {
+                    stack = List.take arity fr.stack ++ cf.saved_stack;
+                    ctrls = rest_cfs;
+                  })
+                  cf.rest_code
+            | CtrlKind.loop_k _ arity _ ↦
+                StepResult.Running fuel s
+                  (record fr {
+                    stack = List.take arity fr.stack ++ cf.saved_stack;
+                    ctrls = rest_cfs;
+                  })
+                  cf.rest_code
+            | CtrlKind.func_k arity saved_locals ↦
+                StepResult.Running fuel s
+                  (record fr {
+                    locals = saved_locals;
+                    stack = List.take arity fr.stack ++ cf.saved_stack;
+                    ctrls = rest_cfs;
+                    call_depth = fr.call_depth - 1;
+                  })
+                  cf.rest_code
+          ]
+        ])
+          ≡ StepResult.Running rem s' fr' code'
+        → (cf : CtrlFrame) × (rest : List CtrlFrame) × (fr.ctrls ≡ cf ∷ rest)
+          × (frame_height fr'
+                + (List.length fr.stack - Nat.min (frame_exit_arity cf.kind) (List.length fr.stack))
+              ≡ frame_height fr)
+          × (fr'.ctrls ≡ rest)
+          × (code' ≡ cf.rest_code)
+          × (rem ≡ fuel)
+          × (s' ≡ s)
+    go [] _ h =
+        cc
+    go (cf ∷ rest) e h = (cf, rest, e,
+        grind (h, e, take_append_length (frame_exit_arity cf.kind) fr.stack cf.saved_stack),
+        grind h, grind h, grind h, grind h)
+
+-- Branch height accounting; extra term only for a retained loop target.
+pub unwind_branch_height_accounting :
+    (l : Nat) (stack locals : List WasmVal) (ctrls : List CtrlFrame)
+    (out_locals out_stack : List WasmVal) (out_ctrls : List CtrlFrame) (code : InstrSeq)
+    (charge : Nat)
+    → unwind_branch l stack ctrls locals ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+    → (pre : List CtrlFrame) × (cf : CtrlFrame) × (rest : List CtrlFrame) × (extra : Nat) × (ctrls
+        ≡ pre ++ cf ∷ rest)
+      × (List.length pre ≡ l)
+      × (extra ≤ List.length cf.saved_stack)
+      × ((List.length out_stack + saved_height out_ctrls)
+            + saved_height pre
+            + (List.length stack - Nat.min (branch_retained_arity cf.kind) (List.length stack))
+          ≡ (List.length stack + saved_height ctrls) + extra)
+      × (((param_arity res_arity : Nat) (body : InstrSeq)
+            → cf.kind ≡ CtrlKind.loop_k param_arity res_arity body
+            → extra ≡ List.length cf.saved_stack)
+          × ((arity : Nat) → cf.kind ≡ CtrlKind.block_k arity → extra ≡ zero)
+          × ((arity : Nat) (saved : List WasmVal)
+              → cf.kind ≡ CtrlKind.func_k arity saved
+              → extra ≡ zero))
+unfolding unwind_branch
+unwind_branch_height_accounting zero stack locals [] out_locals out_stack out_ctrls code charge h =
+    cc
+unwind_branch_height_accounting zero stack locals (cf ∷ rest) out_locals out_stack out_ctrls code
+      charge h =
+    ([], cf, rest, elim cf.kind [ CtrlKind.loop_k _ _ _ ↦ List.length cf.saved_stack | _ ↦ zero ],
+      grind, grind, grind,
+      grind (h, take_append_length (branch_retained_arity cf.kind) stack cf.saved_stack),
+      (λ param_arity res_arity body e. grind e, λ arity e. grind e, λ arity saved e. grind e))
+unwind_branch_height_accounting (suc l) stack locals [] out_locals out_stack out_ctrls code charge
+      h =
+    cc
+unwind_branch_height_accounting (suc l) stack locals (cf ∷ rest) out_locals out_stack out_ctrls code
+      charge h =
+    split cf.kind refl h (
+      unwind_branch_height_accounting l stack locals rest out_locals out_stack out_ctrls code
+        charge)
+  where
+    split : (k : CtrlKind)
+        → cf.kind ≡ k
+        → unwind_branch (suc l) stack (cf ∷ rest) locals
+          ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+        → (unwind_branch l stack rest locals ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+            → (pre : List CtrlFrame) × (cf' : CtrlFrame) × (rest' : List CtrlFrame) × (extra : Nat)
+              × (rest ≡ pre ++ cf' ∷ rest')
+              × (List.length pre ≡ l)
+              × (extra ≤ List.length cf'.saved_stack)
+              × ((List.length out_stack + saved_height out_ctrls)
+                    + saved_height pre
+                    + (List.length stack
+                        - Nat.min (branch_retained_arity cf'.kind) (List.length stack))
+                  ≡ (List.length stack + saved_height rest) + extra)
+              × (((param_arity res_arity : Nat) (body : InstrSeq)
+                    → cf'.kind ≡ CtrlKind.loop_k param_arity res_arity body
+                    → extra ≡ List.length cf'.saved_stack)
+                  × ((arity : Nat) → cf'.kind ≡ CtrlKind.block_k arity → extra ≡ zero)
+                  × ((arity : Nat) (saved : List WasmVal)
+                      → cf'.kind ≡ CtrlKind.func_k arity saved
+                      → extra ≡ zero)))
+        → (pre : List CtrlFrame) × (cf' : CtrlFrame) × (rest' : List CtrlFrame) × (extra : Nat)
+          × ((cf ∷ rest) ≡ pre ++ cf' ∷ rest')
+          × (List.length pre ≡ suc l)
+          × (extra ≤ List.length cf'.saved_stack)
+          × ((List.length out_stack + saved_height out_ctrls)
+                + saved_height pre
+                + (List.length stack - Nat.min (branch_retained_arity cf'.kind) (List.length stack))
+              ≡ (List.length stack + saved_height (cf ∷ rest)) + extra)
+          × (((param_arity res_arity : Nat) (body : InstrSeq)
+                → cf'.kind ≡ CtrlKind.loop_k param_arity res_arity body
+                → extra ≡ List.length cf'.saved_stack)
+              × ((arity : Nat) → cf'.kind ≡ CtrlKind.block_k arity → extra ≡ zero)
+              × ((arity : Nat) (saved : List WasmVal)
+                  → cf'.kind ≡ CtrlKind.func_k arity saved
+                  → extra ≡ zero))
+    split (CtrlKind.func_k arity saved) e h ih =
+        absurd (cc (e, h))
+    split (CtrlKind.block_k arity) e h ih =
+        let (pre, cf', rest', extra, hpre, hlen, hle, heq, hcases) = ih (grind (e, h)) in
+        (cf ∷ pre, cf', rest', extra, grind hpre, grind hlen, hle,
+          grind (heq, hpre, saved_height_append pre (cf' ∷ rest')), hcases)
+    split (CtrlKind.loop_k param_arity res_arity body) e h ih =
+        let (pre, cf', rest', extra, hpre, hlen, hle, heq, hcases) = ih (grind (e, h)) in
+        (cf ∷ pre, cf', rest', extra, grind hpre, grind hlen, hle,
+          grind (heq, hpre, saved_height_append pre (cf' ∷ rest')), hcases)
+
+-- Return height accounting with no retained-frame term.
+pub unwind_return_height_accounting :
+    (stack : List WasmVal) (ctrls : List CtrlFrame) (out_locals out_stack : List WasmVal)
+    (out_ctrls : List CtrlFrame) (code : InstrSeq)
+    → unwind_return stack ctrls ≡ some (out_locals, out_stack, out_ctrls, code)
+    → (pre : List CtrlFrame) × (cf : CtrlFrame) × (rest : List CtrlFrame) × (arity : Nat) × (ctrls
+        ≡ pre ++ cf ∷ rest)
+      × ((List.length out_stack + saved_height out_ctrls)
+            + saved_height pre
+            + (List.length stack - Nat.min arity (List.length stack))
+          ≡ List.length stack + saved_height ctrls)
+      × (out_ctrls ≡ rest)
+unfolding unwind_return
+unwind_return_height_accounting stack [] out_locals out_stack out_ctrls code h =
+    cc
+unwind_return_height_accounting stack (cf ∷ rest) out_locals out_stack out_ctrls code h =
+    split cf.kind refl h
+      (unwind_return_height_accounting stack rest out_locals out_stack out_ctrls code)
+  where
+    split : (k : CtrlKind)
+        → cf.kind ≡ k
+        → unwind_return stack (cf ∷ rest) ≡ some (out_locals, out_stack, out_ctrls, code)
+        → (unwind_return stack rest ≡ some (out_locals, out_stack, out_ctrls, code)
+            → (pre : List CtrlFrame) × (cf' : CtrlFrame) × (rest' : List CtrlFrame) × (arity : Nat)
+              × (rest ≡ pre ++ cf' ∷ rest')
+              × ((List.length out_stack + saved_height out_ctrls)
+                    + saved_height pre
+                    + (List.length stack - Nat.min arity (List.length stack))
+                  ≡ List.length stack + saved_height rest)
+              × (out_ctrls ≡ rest'))
+        → (pre : List CtrlFrame) × (cf' : CtrlFrame) × (rest' : List CtrlFrame) × (arity : Nat)
+          × (cf ∷ rest ≡ pre ++ cf' ∷ rest')
+          × ((List.length out_stack + saved_height out_ctrls)
+                + saved_height pre
+                + (List.length stack - Nat.min arity (List.length stack))
+              ≡ List.length stack + saved_height (cf ∷ rest))
+          × (out_ctrls ≡ rest')
+    split (CtrlKind.func_k arity saved) e h ih = ([], cf, rest, arity, grind,
+        grind (e, h, take_append_length arity stack cf.saved_stack), grind (e, h))
+    split (CtrlKind.block_k arity) e h ih =
+        let (pre, cf', rest', a, hpre, heq, hctrls) = ih (grind (e, h)) in
+        (cf ∷ pre, cf', rest', a, grind hpre,
+          grind (heq, hpre, saved_height_append pre (cf' ∷ rest')), hctrls)
+    split (CtrlKind.loop_k param_arity res_arity body) e h ih =
+        let (pre, cf', rest', a, hpre, heq, hctrls) = ih (grind (e, h)) in
+        (cf ∷ pre, cf', rest', a, grind hpre,
+          grind (heq, hpre, saved_height_append pre (cf' ∷ rest')), hctrls)
+
+-- A continuing `return` never increases total height.
+pub exec_return_height_le :
+    (m : WasmModule) (rest_code : InstrSeq) (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m Instr.return_instr rest_code s fr ≡ InstrOutcome.Next s' fr' code'
+    → (frame_height fr' ≤ frame_height fr) × (fr'.call_depth ≡ fr.call_depth - 1) × (s' ≡ s)
+unfolding exec_instr
+exec_return_height_le m rest_code s s' fr fr' code' h =
+    let hacc = unwind_return_height_accounting fr.stack fr.ctrls in
+    let hsave = saved_height_append in
+    grind (h, hacc, hsave)
+
+-- Universal bound: at most one push plus saved heights (loop branch).
+pub exec_next_height_bound :
+    (m : WasmModule) (ins : Instr) (rest_code : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq)
+    → exec_instr m ins rest_code s fr ≡ InstrOutcome.Next s' fr' code'
+    → frame_height fr' ≤ suc (frame_height fr) + saved_height fr.ctrls
+unfolding exec_instr unwind_branch unwind_return
+exec_next_height_bound m ins rest_code s s' fr fr' code' h =
+    grind (unwind_branch_height_accounting,
+    unwind_return_height_accounting, entry_split_height_exact, saved_height_append)

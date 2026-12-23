@@ -1,0 +1,407 @@
+-- Shared linear-memory length and bounds algebra for the
+-- frozen Wasm semantics: `mem_load_bytes` returns exactly
+-- `width` bytes when the access window fits and traps with
+-- exactly `Trap.OutOfBoundsMemory` when it does not (both
+-- directions, so the guard is sharp), `mem_store_bytes`
+-- likewise traps exactly out of bounds and otherwise
+-- preserves the total memory length, `write_bytes_at` never
+-- resizes memory at any index, and `zero_bytes` materialises
+-- exactly the requested length and splits over append, so a
+-- `memory.grow` extension has exact length.  Downstream
+-- Stage-2 load/store socket and Stage-3 guarded lowering
+-- proofs can cite the loaded-length, trap-iff and
+-- length-preservation facts instead of re-deriving the
+-- take/drop window arithmetic at each use site.  This is
+-- deliberately distinct from the credited MemByteCompose,
+-- which is about composing sequential byte writes and
+-- effective-address offsets, and from MemValueCodec, which
+-- is about encoding/decoding values to and from bytes:
+-- here the focus is lengths and the exact bounds guard,
+-- not write composition or value codecs.
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, effective_addr, mem_load_bytes,
+    mem_store_bytes, write_bytes_at, zero_bytes
+from VerifiedWasmSpec.Syntax use MemArg, U32
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, leb_iff, ◌≤ᵇ◌
+use X86.Std.List
+from X86.Init use
+    List, Nat, addNat, false, inl, inr, min, refl, subNat, suc,
+    true, zero, [], ◌#◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+from X86.Proofs.Basics use by_cases, false_of_not
+use X86.Std.BitVec
+from native.Nat use suc-add, zero-add
+from std.Path use ap, sym, ◌∙◌
+
+-- Length of an append of byte lists is the sum of lengths:
+-- the one list fact the grow and window laws below use.
+length_append_bytes :
+    (xs ys : List Byte)
+    → List.length (xs ++ ys)
+      ≡ List.length xs + List.length ys
+length_append_bytes [] ys = sym (omega)
+length_append_bytes (_ ∷ xs) ys =
+    ap suc (length_append_bytes xs ys) ∙ omega
+
+-- Taking a window that fits returns exactly the window
+-- width, whatever the bytes are.
+length_take_of_le :
+    (w : Nat) (xs : List Byte)
+    → w ≤ List.length xs
+    → List.length (List.take w xs) ≡ w
+length_take_of_le zero xs _ = refl
+length_take_of_le (suc w) [] h = absurd (omega only h)
+length_take_of_le (suc w) (_ ∷ xs) h =
+    ap suc (length_take_of_le w xs (omega only h))
+
+-- Taking any window returns the smaller of the width and
+-- the available length: the exact loaded length even
+-- before the guard is discharged.
+length_take_min :
+    (w : Nat) (xs : List Byte)
+    → List.length (List.take w xs)
+      ≡ min w (List.length xs)
+length_take_min zero xs = sym (omega)
+length_take_min (suc w) [] = sym (omega)
+length_take_min (suc w) (_ ∷ xs) =
+    ap suc (length_take_min w xs) ∙ omega
+
+-- Dropping a prefix shortens the list by exactly the drop
+-- count, saturating at zero past the end.
+length_drop_bytes :
+    (k : Nat) (xs : List Byte)
+    → List.length (List.drop k xs)
+      ≡ List.length xs - k
+length_drop_bytes zero xs = sym (omega)
+length_drop_bytes (suc k) [] = sym (omega)
+length_drop_bytes (suc k) (_ ∷ xs) =
+    length_drop_bytes k xs ∙ omega
+
+-- Taking the whole list is the identity.
+take_all_bytes :
+    (xs : List Byte) → List.take (List.length xs) xs ≡ xs
+take_all_bytes [] = refl
+take_all_bytes (x ∷ xs) = ap (x ∷◌) (take_all_bytes xs)
+
+-- In-place byte set keeps the exact length, inside or past
+-- the end of the list.
+set_length_bytes :
+    (mem : List Byte) (idx : Nat) (b : Byte)
+    → List.length (List.set mem idx b) ≡ List.length mem
+set_length_bytes [] idx b = refl
+set_length_bytes (_ ∷ xs) zero b = refl
+set_length_bytes (_ ∷ xs) (suc idx) b =
+    ap suc (set_length_bytes xs idx b)
+
+-- Sequential byte writes never resize memory, at any index
+-- and for any payload: the length half of the store law.
+write_length_bytes :
+    (mem payload : List Byte) (idx : Nat)
+    → List.length (write_bytes_at mem idx payload)
+      ≡ List.length mem
+unfolding write_bytes_at
+write_length_bytes mem [] idx = refl
+write_length_bytes mem (b ∷ bs) idx =
+    write_length_bytes (List.set mem idx b) bs (suc idx)
+      ∙ set_length_bytes mem idx b
+
+-- Zero-fill materialises exactly the requested number of
+-- bytes.
+zero_length_bytes :
+    (k : Nat) → List.length (zero_bytes k) ≡ k
+unfolding zero_bytes
+zero_length_bytes zero = refl
+zero_length_bytes (suc k) =
+    ap suc (zero_length_bytes k)
+
+-- Zero-fill splits over addition of counts: growing by
+-- `m + n` zero bytes is growing by `m` then by `n`.
+zero_append_bytes :
+    (m n : Nat)
+    → zero_bytes (m + n) ≡ zero_bytes m ++ zero_bytes n
+unfolding zero_bytes
+zero_append_bytes zero n = simp zero-add refl
+zero_append_bytes (suc m) n =
+    simp suc-add (ap ((0 # 8) ∷◌) (zero_append_bytes m n))
+
+-- Reading the bounds guard: a false guard means the window
+-- end is strictly past the memory length.
+guard_false_lt :
+    (m n : Nat) → (m ≤ᵇ n) ≡ false → n < m
+guard_false_lt m n h =
+    let cases : (m ≤ n) ⊎ (n < m) = omega only in
+    elim cases [
+      | inl hle ↦ absurd (grind ((leb_iff m n).1 hle, h))
+      | inr hlt ↦ hlt
+    ]
+
+-- A load whose window fits returns exactly the window
+-- bytes, and their length is exactly the access width:
+-- downstream decode proofs get a byte list of known length.
+pub mem_load_length_in_bounds :
+    (mem : List Byte) (base : U32) (arg : MemArg)
+    (width : Nat) (bs : List Byte)
+    → effective_addr base arg + width ≤ List.length mem
+    → (mem_load_bytes mem base arg width
+       ≡ Result.ok (List.take width
+           (List.drop (effective_addr base arg) mem)))
+      × (List.length (List.take width
+           (List.drop (effective_addr base arg) mem))
+         ≡ width)
+      × (mem_load_bytes mem base arg width ≡ Result.ok bs
+         → List.length bs ≡ width)
+unfolding mem_load_bytes
+mem_load_length_in_bounds mem base arg width bs h =
+    let hguard : (effective_addr base arg + width
+          ≤ᵇ List.length mem) ≡ true =
+        (leb_iff _ _).1 h in
+    let hlen : List.length (List.take width
+          (List.drop (effective_addr base arg) mem))
+        ≡ width =
+        length_take_of_le width _
+          (omega only (h, length_drop_bytes
+            (effective_addr base arg) mem)) in
+    (rw hguard refl, hlen,
+     λ hok. let hbs : bs ≡ List.take width
+               (List.drop (effective_addr base arg) mem) =
+             grind (rw hguard at hok, hok) in
+           rw hbs hlen)
+
+-- The load guard is sharp: `mem_load_bytes` traps with
+-- exactly `Trap.OutOfBoundsMemory` exactly when the window
+-- end is past the memory length, and never traps in bounds.
+pub mem_load_trap_iff_out_of_bounds :
+    (mem : List Byte) (base : U32) (arg : MemArg)
+    (width : Nat)
+    → (mem_load_bytes mem base arg width
+       ≡ Result.trap Trap.OutOfBoundsMemory
+       → List.length mem
+         < effective_addr base arg + width)
+      × (List.length mem
+         < effective_addr base arg + width
+         → mem_load_bytes mem base arg width
+           ≡ Result.trap Trap.OutOfBoundsMemory)
+      × (effective_addr base arg + width
+         ≤ List.length mem
+         → mem_load_bytes mem base arg width
+           ≢ Result.trap Trap.OutOfBoundsMemory)
+unfolding mem_load_bytes
+mem_load_trap_iff_out_of_bounds mem base arg width =
+    (λ h. by_cases (effective_addr base arg + width
+            ≤ᵇ List.length mem)
+       (λ c. absurd (grind (rw c at h)))
+       (λ c. guard_false_lt _ _ c),
+     λ h. let hguard : (effective_addr base arg + width
+              ≤ᵇ List.length mem) ≡ false =
+            false_of_not _ (λ hc. omega only
+              ((leb_iff _ _).0 hc, h)) in
+          rw hguard refl,
+     λ hle h. let hguard : (effective_addr base arg + width
+                  ≤ᵇ List.length mem) ≡ true =
+                (leb_iff _ _).1 hle in
+              absurd (grind (rw hguard at h, h)))
+
+-- The store guard is sharp in the same way: a store traps
+-- with exactly `Trap.OutOfBoundsMemory` exactly when the
+-- payload window end is past the memory length.
+pub mem_store_trap_iff_out_of_bounds :
+    (mem payload : List Byte) (base : U32) (arg : MemArg)
+    → (mem_store_bytes mem base arg payload
+       ≡ Result.trap Trap.OutOfBoundsMemory
+       → List.length mem
+         < effective_addr base arg
+           + List.length payload)
+      × (List.length mem
+         < effective_addr base arg
+           + List.length payload
+         → mem_store_bytes mem base arg payload
+           ≡ Result.trap Trap.OutOfBoundsMemory)
+      × (effective_addr base arg + List.length payload
+         ≤ List.length mem
+         → mem_store_bytes mem base arg payload
+           ≢ Result.trap Trap.OutOfBoundsMemory)
+unfolding mem_store_bytes
+mem_store_trap_iff_out_of_bounds mem payload base arg =
+    (λ h. by_cases (effective_addr base arg
+            + List.length payload ≤ᵇ List.length mem)
+       (λ c. absurd (grind (rw c at h)))
+       (λ c. guard_false_lt _ _ c),
+     λ h. let hguard : (effective_addr base arg
+              + List.length payload
+              ≤ᵇ List.length mem) ≡ false =
+            false_of_not _ (λ hc. omega only
+              ((leb_iff _ _).0 hc, h)) in
+          rw hguard refl,
+     λ hle h. let hguard : (effective_addr base arg
+                  + List.length payload
+                  ≤ᵇ List.length mem) ≡ true =
+                (leb_iff _ _).1 hle in
+              absurd (grind (rw hguard at h, h)))
+
+-- A store whose window fits returns the in-place byte
+-- write, and every successful store preserves the exact
+-- total memory length: stores never resize linear memory,
+-- so grow accounting downstream stays exact.
+pub mem_store_length_preserved_bounds :
+    (mem payload out : List Byte) (base : U32)
+    (arg : MemArg)
+    → effective_addr base arg + List.length payload
+      ≤ List.length mem
+    → (mem_store_bytes mem base arg payload
+       ≡ Result.ok (write_bytes_at mem
+           (effective_addr base arg) payload))
+      × (List.length (write_bytes_at mem
+           (effective_addr base arg) payload)
+         ≡ List.length mem)
+      × (mem_store_bytes mem base arg payload
+         ≡ Result.ok out
+         → List.length out ≡ List.length mem)
+unfolding mem_store_bytes
+mem_store_length_preserved_bounds mem payload out base arg h =
+    let hguard : (effective_addr base arg
+          + List.length payload
+          ≤ᵇ List.length mem) ≡ true =
+        (leb_iff _ _).1 h in
+    let hlen : List.length (write_bytes_at mem
+          (effective_addr base arg) payload)
+        ≡ List.length mem =
+        write_length_bytes mem payload
+          (effective_addr base arg) in
+    (rw hguard refl, hlen,
+     λ hok. let hout : out ≡ write_bytes_at mem
+               (effective_addr base arg) payload =
+             grind (rw hguard at hok, hok) in
+           rw hout hlen)
+
+-- `write_bytes_at` length laws in one place: length is
+-- preserved for any payload and index, an empty payload is
+-- the identity, and writing an appended payload still
+-- preserves length (the payload length itself adds).
+pub write_bytes_at_length_bounds :
+    (mem xs ys : List Byte) (idx : Nat)
+    → (List.length (write_bytes_at mem idx xs)
+       ≡ List.length mem)
+      × (write_bytes_at mem idx [] ≡ mem)
+      × (List.length (write_bytes_at mem idx (xs ++ ys))
+         ≡ List.length mem)
+      × (List.length (xs ++ ys)
+         ≡ List.length xs + List.length ys)
+unfolding write_bytes_at
+write_bytes_at_length_bounds mem xs ys idx =
+    (write_length_bytes mem xs idx, refl,
+     write_length_bytes mem (xs ++ ys) idx,
+     length_append_bytes xs ys)
+
+-- `zero_bytes` length and append laws: exact length, split
+-- over count addition, the empty and successor unfoldings,
+-- and the exact length of memory extended by zero-fill --
+-- the `memory.grow` length accounting.
+pub zero_bytes_length_append :
+    (mem : List Byte) (m n : Nat)
+    → (List.length (zero_bytes n) ≡ n)
+      × (zero_bytes (m + n)
+         ≡ zero_bytes m ++ zero_bytes n)
+      × (zero_bytes zero ≡ [])
+      × (zero_bytes (suc n)
+         ≡ (0 # 8) ∷ zero_bytes n)
+      × (List.length (mem ++ zero_bytes n)
+         ≡ List.length mem + n)
+unfolding zero_bytes
+zero_bytes_length_append mem m n =
+    (zero_length_bytes n, zero_append_bytes m n, refl, refl,
+     length_append_bytes mem (zero_bytes n)
+       ∙ ap (List.length mem +◌) (zero_length_bytes n))
+
+-- Boundary loads: a zero-width load at any in-bounds
+-- address (including exactly at the end) returns the empty
+-- window, and loading the whole memory from address zero
+-- returns the memory itself, at its exact length.
+pub mem_load_zero_and_full :
+    (mem : List Byte) (base : U32) (arg : MemArg)
+    → effective_addr base arg ≤ List.length mem
+    → (mem_load_bytes mem base arg zero
+       ≡ Result.ok [])
+      × (mem_load_bytes mem (0 # 32)
+           (record { align = zero; offset = zero })
+           (List.length mem)
+         ≡ Result.ok mem)
+      × (List.length mem
+         ≡ List.length (List.take (List.length mem)
+             (List.drop zero mem)))
+unfolding mem_load_bytes effective_addr BitVec.toNat BitVec.ofNat
+mem_load_zero_and_full mem base arg h =
+    let hguard : (effective_addr base arg + zero
+          ≤ᵇ List.length mem) ≡ true =
+        (leb_iff _ _).1 (omega only h) in
+    (rw hguard refl,
+     grind (take_all_bytes mem,
+       (leb_iff (List.length mem) (List.length mem)).1
+         (omega)),
+     grind (take_all_bytes mem))
+
+-- An empty store is the identity exactly in bounds: it
+-- succeeds (changing nothing) when the address is at most
+-- the memory length, and traps past the end, so even a
+-- zero-length access is bounds-checked.
+pub mem_store_empty_bounds :
+    (mem : List Byte) (base : U32) (arg : MemArg)
+    → (effective_addr base arg ≤ List.length mem
+       → mem_store_bytes mem base arg []
+         ≡ Result.ok mem)
+      × (List.length mem < effective_addr base arg
+         → mem_store_bytes mem base arg []
+           ≡ Result.trap Trap.OutOfBoundsMemory)
+      × (mem_store_bytes mem base arg []
+         ≡ Result.ok mem
+         → effective_addr base arg ≤ List.length mem)
+unfolding mem_store_bytes write_bytes_at
+mem_store_empty_bounds mem base arg =
+    (λ h. let hguard : (effective_addr base arg
+              + List.length {A = Byte} []
+              ≤ᵇ List.length mem) ≡ true =
+            (leb_iff _ _).1 (omega only h) in
+          rw hguard refl,
+     λ h. let hguard : (effective_addr base arg
+              + List.length {A = Byte} []
+              ≤ᵇ List.length mem) ≡ false =
+            false_of_not _ (λ hc. omega only
+              ((leb_iff _ _).0 hc, h)) in
+          rw hguard refl,
+     λ h. by_cases (effective_addr base arg
+            + List.length {A = Byte} []
+            ≤ᵇ List.length mem)
+       (λ c. omega only ((leb_iff _ _).0 c))
+       (λ c. absurd (grind (rw c at h))))
+
+-- Exact window lengths before the guard: dropping the
+-- effective address leaves `length mem - ea` bytes, and the
+-- loaded window has length the smaller of the width and
+-- what remains -- so a short window is exactly the
+-- out-of-bounds case the trap characterisation detects.
+pub mem_load_window_length :
+    (mem : List Byte) (base : U32) (arg : MemArg)
+    (width : Nat)
+    → (List.length (List.drop (effective_addr base arg) mem)
+       ≡ List.length mem - effective_addr base arg)
+      × (List.length (List.take width
+           (List.drop (effective_addr base arg) mem))
+         ≡ min width
+             (List.length mem - effective_addr base arg))
+      × (effective_addr base arg + width
+         ≤ List.length mem
+         → min width
+             (List.length mem - effective_addr base arg)
+           ≡ width)
+      × (effective_addr base arg ≤ List.length mem
+         → List.length mem
+           < effective_addr base arg + width
+         → min width
+             (List.length mem - effective_addr base arg)
+           < width)
+mem_load_window_length mem base arg width =
+    (length_drop_bytes (effective_addr base arg) mem,
+     length_take_min width _
+       ∙ ap (min width)
+           (length_drop_bytes (effective_addr base arg) mem),
+     λ h. omega only h,
+     λ h1 h2. omega only (h1, h2))

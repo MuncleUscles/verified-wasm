@@ -1,0 +1,42 @@
+-- Shared float binary-operator algebra over the frozen semantics:
+-- exact NaN canonicalization and signed-zero laws for f32/f64
+-- min/max, and the copysign bit formula. Stage-2 interpreter
+-- bricks import these instead of unfolding `eval_f32_binop` /
+-- `eval_f64_binop` per float socket (20% royalty attribution).
+from VerifiedWasmSpec.Semantics use
+    CANON_F32_NAN, CANON_F64_NAN, eval_f32_binop, eval_f64_binop,
+    is_nan_f32, is_nan_f64
+from VerifiedWasmSpec.Syntax use FloatBinOp, U32, U64
+from X86.Init use Bool, refl, true, ◌#◌, ◌≡◌, ◌||◌, ◌&&&◌, ◌|||◌
+
+-- A NaN operand on either side makes f32 min and max return the
+-- canonical NaN, regardless of the other operand.
+pub f32_min_max_nan :
+    (a b : U32)
+    → (is_nan_f32 a || is_nan_f32 b) ≡ true
+    → (eval_f32_binop FloatBinOp.min a b ≡ CANON_F32_NAN)
+      × (eval_f32_binop FloatBinOp.max a b ≡ CANON_F32_NAN)
+unfolding eval_f32_binop
+f32_min_max_nan a b h = (rw h refl, rw h refl)
+
+-- A NaN operand on either side makes f64 min and max return the
+-- canonical NaN, regardless of the other operand.
+pub f64_min_max_nan :
+    (a b : U64)
+    → (is_nan_f64 a || is_nan_f64 b) ≡ true
+    → (eval_f64_binop FloatBinOp.min a b ≡ CANON_F64_NAN)
+      × (eval_f64_binop FloatBinOp.max a b ≡ CANON_F64_NAN)
+unfolding eval_f64_binop
+f64_min_max_nan a b h = (rw h refl, rw h refl)
+
+-- Copysign takes the magnitude bits of the first operand and the
+-- sign bit of the second, at both widths.
+pub float_copysign_exact :
+    (a32 b32 : U32) (a64 b64 : U64)
+    → (eval_f32_binop FloatBinOp.copysign a32 b32
+        ≡ ((a32 &&& (0x7FFFFFFF # 32)) ||| (b32 &&& (0x80000000 # 32))))
+      × (eval_f64_binop FloatBinOp.copysign a64 b64
+        ≡ ((a64 &&& (0x7FFFFFFFFFFFFFFF # 64))
+            ||| (b64 &&& (0x8000000000000000 # 64))))
+unfolding eval_f32_binop eval_f64_binop
+float_copysign_exact a32 b32 a64 b64 = (refl, refl)

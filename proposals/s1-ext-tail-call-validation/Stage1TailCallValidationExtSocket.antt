@@ -1,0 +1,185 @@
+-- Stage-1 tail-call validation: the typing judgment for
+-- return_call / return_call_indirect in a frozen ValCtx. The
+-- callee is resolved (directly in ctx.funcs, indirectly through
+-- a declared table and ctx.types after consuming the i32 table
+-- index), the operand stack must supply the callee parameters,
+-- and the callee results must exactly match the caller return
+-- type ctx.return_ty. The remaining caller stack is discarded:
+-- parameters are checked with step_sig into an empty result and
+-- results are finished on a fresh stack, so extra caller values
+-- below the parameters do not affect validity. The Stage-2
+-- s2-ext-tail-call socket checks an already-resolved signature;
+-- this socket fixes the Stage-1 context resolution judgment.
+from X86.Init use Bool, Nat, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, empty_stack, finish_frame, pop_list, pop_one,
+    push_list,
+    step_sig
+
+pub check_return_call : ValCtx → Nat → StackState → Bool
+check_return_call ctx fidx st =
+    elim (List.get? ctx.funcs fidx) [
+      | none ↦ false
+      | some ft ↦ elim ctx.return_ty [
+          | none ↦ false
+          | some rtys ↦ elim (step_sig ft.params [] st) [
+              | none ↦ false
+              | some _ ↦ finish_frame rtys (push_list ft.results empty_stack)
+            ]
+        ]
+    ]
+
+pub check_return_call_indirect : ValCtx → Nat → StackState → Bool
+check_return_call_indirect ctx tidx st =
+    if List.isEmpty ctx.tables then false
+    else elim (pop_one ValType.i32 st) [
+      | none ↦ false
+      | some st1 ↦ elim (List.get? ctx.types tidx) [
+          | none ↦ false
+          | some ft ↦ elim ctx.return_ty [
+              | none ↦ false
+              | some rtys ↦ elim (step_sig ft.params [] st1) [
+                  | none ↦ false
+                  | some _ ↦ finish_frame rtys (push_list ft.results empty_stack)
+                ]
+            ]
+        ]
+    ]
+
+pub record Stage1TailCallValidationExtSocket : Type 0 where
+  pub check_direct : ValCtx → Nat → StackState → Bool
+  pub check_indirect : ValCtx → Nat → StackState → Bool
+  pub exact_direct : (ctx : ValCtx) → (fidx : Nat) → (st : StackState) →
+    check_direct ctx fidx st ≡
+      (elim (List.get? ctx.funcs fidx) [
+        | none ↦ false
+        | some ft ↦ elim ctx.return_ty [
+            | none ↦ false
+            | some rtys ↦ elim (step_sig ft.params [] st) [
+                | none ↦ false
+                | some _ ↦ finish_frame rtys (push_list ft.results empty_stack)
+              ]
+          ]
+      ])
+  pub exact_indirect : (ctx : ValCtx) → (tidx : Nat) → (st : StackState) →
+    check_indirect ctx tidx st ≡
+      (if List.isEmpty ctx.tables then false
+       else elim (pop_one ValType.i32 st) [
+         | none ↦ false
+         | some st1 ↦ elim (List.get? ctx.types tidx) [
+             | none ↦ false
+             | some ft ↦ elim ctx.return_ty [
+                 | none ↦ false
+                 | some rtys ↦ elim (step_sig ft.params [] st1) [
+                     | none ↦ false
+                     | some _ ↦ finish_frame rtys (push_list ft.results empty_stack)
+                   ]
+               ]
+           ]
+       ])
+
+pub socket_witness : Stage1TailCallValidationExtSocket
+unfolding check_return_call check_return_call_indirect
+socket_witness = record {
+  check_direct = check_return_call;
+  check_indirect = check_return_call_indirect;
+  exact_direct = λ ctx fidx st. refl;
+  exact_indirect = λ ctx tidx st. refl
+}
+
+pub matching_ctx : ValCtx
+matching_ctx = record {
+  types = [ record { params = [ ValType.i32 ]; results = [ ValType.i32 ] } ];
+  funcs = [ record { params = [ ValType.i32 ]; results = [ ValType.i32 ] } ];
+  tables = [ record { limits = record { min = 2; max = none } } ];
+  mems = []; globals = []; locals = []; labels = [];
+  return_ty = some [ ValType.i32 ]
+}
+
+pub mismatch_ctx : ValCtx
+mismatch_ctx = record {
+  types = [ record { params = [ ValType.i32 ]; results = [ ValType.i64 ] } ];
+  funcs = [ record { params = [ ValType.i32 ]; results = [ ValType.i64 ] } ];
+  tables = [ record { limits = record { min = 2; max = none } } ];
+  mems = []; globals = []; locals = []; labels = [];
+  return_ty = some [ ValType.i32 ]
+}
+
+pub direct_matching_accepted :
+    check_return_call matching_ctx 0
+      (push_list [ ValType.i32 ] empty_stack) ≡ true
+unfolding check_return_call matching_ctx step_sig pop_list pop_one
+  push_list finish_frame
+direct_matching_accepted = refl
+
+-- Extra caller values below the parameters are discarded with
+-- the caller frame and do not invalidate the tail call.
+pub direct_extra_stack_discarded :
+    check_return_call matching_ctx 0
+      (push_list [ ValType.f64, ValType.i32 ] empty_stack) ≡ true
+unfolding check_return_call matching_ctx step_sig pop_list pop_one
+  push_list finish_frame
+direct_extra_stack_discarded = refl
+
+pub direct_result_mismatch_rejected :
+    check_return_call mismatch_ctx 0
+      (push_list [ ValType.i32 ] empty_stack) ≡ false
+unfolding check_return_call mismatch_ctx step_sig pop_list pop_one
+  push_list finish_frame
+direct_result_mismatch_rejected = refl
+
+pub direct_missing_param_rejected :
+    check_return_call matching_ctx 0 empty_stack ≡ false
+unfolding check_return_call matching_ctx step_sig pop_list pop_one
+  push_list
+direct_missing_param_rejected = refl
+
+pub direct_wrong_param_rejected :
+    check_return_call matching_ctx 0
+      (push_list [ ValType.i64 ] empty_stack) ≡ false
+unfolding check_return_call matching_ctx step_sig pop_list pop_one
+  push_list
+direct_wrong_param_rejected = refl
+
+pub direct_unknown_func_rejected : (ctx : ValCtx) → (st : StackState) →
+    check_return_call (record ctx { funcs = [] }) 0 st ≡ false
+unfolding check_return_call
+direct_unknown_func_rejected ctx st = refl
+
+pub direct_no_return_type_rejected : (ctx : ValCtx) → (st : StackState) →
+    check_return_call
+      (record ctx {
+        funcs = [ record { params = []; results = [] } ];
+        return_ty = none
+      }) 0 st ≡ false
+unfolding check_return_call
+direct_no_return_type_rejected ctx st = refl
+
+pub indirect_matching_accepted :
+    check_return_call_indirect matching_ctx 0
+      (push_list [ ValType.i32, ValType.i32 ] empty_stack) ≡ true
+unfolding check_return_call_indirect matching_ctx step_sig pop_list
+  pop_one push_list finish_frame
+indirect_matching_accepted = refl
+
+pub indirect_result_mismatch_rejected :
+    check_return_call_indirect mismatch_ctx 0
+      (push_list [ ValType.i32, ValType.i32 ] empty_stack) ≡ false
+unfolding check_return_call_indirect mismatch_ctx step_sig pop_list
+  pop_one push_list finish_frame
+indirect_result_mismatch_rejected = refl
+
+pub indirect_no_table_rejected : (ctx : ValCtx) → (st : StackState) →
+    check_return_call_indirect (record ctx { tables = [] }) 0 st ≡ false
+unfolding check_return_call_indirect
+indirect_no_table_rejected ctx st = refl
+
+pub indirect_missing_index_rejected :
+    check_return_call_indirect matching_ctx 0
+      (push_list [ ValType.i32 ] empty_stack) ≡ false
+unfolding check_return_call_indirect matching_ctx step_sig pop_list
+  pop_one push_list
+indirect_missing_index_rejected = refl

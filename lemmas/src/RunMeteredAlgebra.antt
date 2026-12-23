@@ -1,0 +1,76 @@
+-- Exact entry/exit behavior of the metered runner: an exhausted step
+-- budget traps `OutOfFuel`, an unknown function or type traps
+-- `InvalidModule` with fuel untouched, and a finished frame with no
+-- control frames returns its stack in order. Runner sockets cite
+-- these instead of unfolding the step loop.
+from VerifiedWasmSpec.Semantics use
+    Frame, Result, StepResult, Store, Trap, WasmVal,
+    run_metered, run_steps, step
+from VerifiedWasmSpec.Syntax use FuncBody, InstrSeq, WasmModule
+from X86.Init use List, Nat, [], none, refl, some, suc, zero, ◌≡◌
+use X86.Std.List
+
+pub run_steps_zero_budget :
+    (m : WasmModule) (fuel : Nat) (store : Store) (frame : Frame)
+    (code : InstrSeq)
+    → (run_steps zero m fuel store frame code
+        ≡ record { result = Result.trap Trap.OutOfFuel;
+                   store = store; rem_fuel = zero })
+      × ((run_steps zero m fuel store frame code).rem_fuel ≡ zero)
+unfolding run_steps
+run_steps_zero_budget m fuel store frame code = (refl, refl)
+
+pub run_metered_no_func :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (args : List WasmVal)
+    (store : Store)
+    → List.get? m.funcs idx ≡ none
+    → run_metered fuel m idx args store
+      ≡ record { result = Result.trap Trap.InvalidModule;
+                 store = store; rem_fuel = fuel }
+unfolding run_metered
+run_metered_no_func fuel m idx args store hf = rw hf refl
+
+pub run_metered_no_type :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (fb : FuncBody)
+    (args : List WasmVal) (store : Store)
+    → List.get? m.funcs idx ≡ some fb
+    → List.get? m.types fb.type_idx ≡ none
+    → run_metered fuel m idx args store
+      ≡ record { result = Result.trap Trap.InvalidModule;
+                 store = store; rem_fuel = fuel }
+unfolding run_metered
+run_metered_no_type fuel m idx fb args store hf ht = rw (hf, ht) refl
+
+-- A finished top-level frame returns its operand stack in order,
+-- with fuel and store untouched.
+pub step_snil_no_ctrls :
+    (m : WasmModule) (fuel : Nat) (store : Store) (frame : Frame)
+    → frame.ctrls ≡ []
+    → step m fuel store frame InstrSeq.snil
+      ≡ StepResult.Returned fuel store (List.reverse frame.stack)
+unfolding step
+step_snil_no_ctrls m fuel store frame h = rw h refl
+
+-- One budget step that returns is the whole run.
+pub run_steps_suc_returned :
+    (budget fuel : Nat) (m : WasmModule) (store store' : Store)
+    (frame : Frame) (code : InstrSeq) (vals : List WasmVal)
+    → step m fuel store frame code
+      ≡ StepResult.Returned fuel store' vals
+    → run_steps (suc budget) m fuel store frame code
+      ≡ record { result = Result.ok vals; store = store'; rem_fuel = fuel }
+unfolding run_steps
+run_steps_suc_returned budget fuel m store store' frame code vals h =
+    rw h refl
+
+-- One budget step that traps is the whole run.
+pub run_steps_suc_trapped :
+    (budget fuel : Nat) (m : WasmModule) (store store' : Store)
+    (frame : Frame) (code : InstrSeq) (err : Trap)
+    → step m fuel store frame code
+      ≡ StepResult.Trapped fuel store' err
+    → run_steps (suc budget) m fuel store frame code
+      ≡ record { result = Result.trap err; store = store'; rem_fuel = fuel }
+unfolding run_steps
+run_steps_suc_trapped budget fuel m store store' frame code err h =
+    rw h refl

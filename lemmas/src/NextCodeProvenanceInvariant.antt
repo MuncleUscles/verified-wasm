@@ -1,0 +1,311 @@
+-- Next-code provenance invariant for the frozen small-step semantics.
+--
+-- Consumer: a JIT code-cache / interpreter dispatch loop that, after one
+-- `step`, must know where the next program counter came from before it
+-- can reuse a compiled block, patch a branch target, or validate that
+-- control never jumps to fabricated code.  This module certifies that
+-- every continuation code sequence is accounted for by exactly one of
+-- four provenance classes: the textual `rest` after the executed
+-- instruction, a structured body carried by that instruction itself
+-- (block / loop body, if then/else branch), the body of a callee looked
+-- up in `m.funcs`, or the continuation (`rest_code`, or a loop frame's
+-- stored `loop_body`) of some control frame already on `fr.ctrls`.
+-- No other code can appear: the semantics never synthesises, splices,
+-- or rewrites an `InstrSeq`.
+--
+-- Distinction from the nearest predecessors: StepClassificationInvariant
+-- classifies which `StepResult` constructor a step produces and from
+-- which source (result-constructor provenance), but says nothing about
+-- where the `Running` code sequence itself came from -- its `Next`
+-- alternative is opaque.  TrapUnwindAlgebra proves trap terminality and
+-- unwind composition/depth facts, but never tracks the code an unwind
+-- returns.  Here the unwind theorems are proved by induction on the
+-- label depth / frame list and pinpoint the returned code as a
+-- continuation of a frame present in the *input* stack (witnessed by an
+-- explicit split of that stack), and the exec/step theorems compose
+-- those with a full instruction case analysis.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, WasmVal,
+    apply_fuel, exec_instr, step, unwind_branch, unwind_return
+from VerifiedWasmSpec.Syntax use BlockType, FuncBody, Instr, InstrSeq, WasmModule
+use X86.Std.List
+from std.List use append_assoc
+from X86.Init use
+    List, Nat, [], inl, inr, none, refl, some, suc, zero,
+    ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+
+-- Code stored in a control-frame stack: `code` is the `rest_code` of
+-- some frame in `ctrls`, or the `loop_body` stored in some loop frame
+-- in `ctrls`.  Membership is witnessed by an explicit split
+-- `ctrls ≡ pre ++ cf ∷ post`, so consumers can also see how many frames
+-- sit above the source frame.
+abbrev pub CtrlCodeProvenance : List CtrlFrame → InstrSeq → Type 0
+CtrlCodeProvenance ctrls code =
+    (cf : CtrlFrame) × (pre post : List CtrlFrame)
+    × (ctrls ≡ pre ++ cf ∷ post)
+    × ((code ≡ cf.rest_code)
+       ⊎ ((param_arity res_arity : Nat)
+          × (cf.kind ≡ CtrlKind.loop_k param_arity res_arity code)))
+
+-- The four provenance classes for the code produced by executing one
+-- instruction `ins` with textual continuation `rest` in a frame whose
+-- control stack is `ctrls`, in module `m`.
+abbrev pub NextCodeProvenance :
+    WasmModule → Instr → InstrSeq → List CtrlFrame → InstrSeq → Type 0
+NextCodeProvenance m ins rest ctrls code =
+    (code ≡ rest)
+    ⊎ ((bt : BlockType) × (ins ≡ Instr.block bt code))
+    ⊎ ((bt : BlockType) × (ins ≡ Instr.loop bt code))
+    ⊎ ((bt : BlockType) × (other : InstrSeq)
+       × ((ins ≡ Instr.if_else bt code other)
+          ⊎ (ins ≡ Instr.if_else bt other code)))
+    ⊎ ((idx : Nat) × (callee : FuncBody)
+       × (ins ≡ Instr.call idx)
+       × (List.get? m.funcs idx ≡ some callee)
+       × (code ≡ callee.body))
+    ⊎ CtrlCodeProvenance ctrls code
+
+-- Branch unwind provenance, by induction on the label depth: whenever
+-- `unwind_branch` succeeds, the code it returns is the `rest_code` of
+-- the targeted block/function frame, or the stored `loop_body` of the
+-- targeted loop frame -- in either case a continuation of a frame that
+-- was already in the input stack, never code invented by the unwind.
+-- The split witness also bounds the target: exactly the frames in
+-- `pre` were skipped (and dropped) to reach it.
+pub unwind_branch_code_provenance :
+    (l : Nat) (stack : List WasmVal) (ctrls : List CtrlFrame)
+    (locals : List WasmVal) (locs stk : List WasmVal)
+    (cfs : List CtrlFrame) (code : InstrSeq) (p : Nat)
+    → unwind_branch l stack ctrls locals ≡ some (locs, stk, cfs, code, p)
+    → CtrlCodeProvenance ctrls code
+unfolding unwind_branch
+unwind_branch_code_provenance zero stack [] locals locs stk cfs code p h = grind
+unwind_branch_code_provenance (suc l) stack [] locals locs stk cfs code p h = grind
+unwind_branch_code_provenance zero stack (cf ∷ rest_cfs) locals locs stk cfs code p h =
+    split0 cf.kind refl h
+  where
+    split0 : (k : CtrlKind) → cf.kind ≡ k
+        → unwind_branch zero stack (cf ∷ rest_cfs) locals
+          ≡ some (locs, stk, cfs, code, p)
+        → CtrlCodeProvenance (cf ∷ rest_cfs) code
+    split0 (CtrlKind.block_k arity) hk h =
+        (cf, [], rest_cfs, grind, inl (grind (hk, h)))
+    split0 (CtrlKind.loop_k arity res_arity loop_body) hk h =
+        (cf, [], rest_cfs, grind, inr (arity, res_arity, grind (hk, h)))
+    split0 (CtrlKind.func_k arity saved_locals) hk h =
+        (cf, [], rest_cfs, grind, inl (grind (hk, h)))
+unwind_branch_code_provenance (suc l) stack (cf ∷ rest_cfs) locals locs stk cfs code p h =
+    split cf.kind refl (unwind_branch_code_provenance l stack rest_cfs locals locs stk cfs code p) h
+  where
+    split : (k : CtrlKind) → cf.kind ≡ k
+        → (unwind_branch l stack rest_cfs locals ≡ some (locs, stk, cfs, code, p)
+           → CtrlCodeProvenance rest_cfs code)
+        → (elim k [ CtrlKind.func_k _ _ ↦ none
+                  | _ ↦ unwind_branch l stack rest_cfs locals ])
+          ≡ some (locs, stk, cfs, code, p)
+        → CtrlCodeProvenance (cf ∷ rest_cfs) code
+    split (CtrlKind.func_k _ _) _ _ bad = cc
+    split (CtrlKind.block_k _) _ ih h =
+        let (cf', pre, post, hsplit, hcode) = ih h in
+        (cf', cf ∷ pre, post, grind (hsplit), hcode)
+    split (CtrlKind.loop_k _ _ _) _ ih h =
+        let (cf', pre, post, hsplit, hcode) = ih h in
+        (cf', cf ∷ pre, post, grind (hsplit), hcode)
+
+-- Return unwind provenance, by induction on the frame stack: a
+-- successful `unwind_return` resumes at the `rest_code` of the nearest
+-- enclosing function frame in the input stack.  (No loop-body case can
+-- arise: return never restarts a loop.)
+pub unwind_return_code_provenance :
+    (stack : List WasmVal) (ctrls : List CtrlFrame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame) (code : InstrSeq)
+    → unwind_return stack ctrls ≡ some (locs, stk, cfs, code)
+    → (cf : CtrlFrame) × (pre post : List CtrlFrame) × (arity : Nat)
+      × (saved_locals : List WasmVal)
+      × (ctrls ≡ pre ++ cf ∷ post)
+      × (cf.kind ≡ CtrlKind.func_k arity saved_locals)
+      × (code ≡ cf.rest_code)
+unfolding unwind_return
+unwind_return_code_provenance stack [] locs stk cfs code h = grind
+unwind_return_code_provenance stack (cf ∷ rest_cfs) locs stk cfs code h =
+    split cf.kind refl (unwind_return_code_provenance stack rest_cfs locs stk cfs code) h
+  where
+    split : (k : CtrlKind) → cf.kind ≡ k
+        → (unwind_return stack rest_cfs ≡ some (locs, stk, cfs, code)
+           → (cf' : CtrlFrame) × (pre post : List CtrlFrame) × (arity : Nat)
+             × (saved_locals : List WasmVal)
+             × (rest_cfs ≡ pre ++ cf' ∷ post)
+             × (cf'.kind ≡ CtrlKind.func_k arity saved_locals)
+             × (code ≡ cf'.rest_code))
+        → (elim k [
+              CtrlKind.func_k arity saved_locals ↦
+                  some (saved_locals, List.take arity stack ++ cf.saved_stack, rest_cfs, cf.rest_code)
+            | _ ↦ unwind_return stack rest_cfs
+            ]) ≡ some (locs, stk, cfs, code)
+        → (cf' : CtrlFrame) × (pre post : List CtrlFrame) × (arity : Nat)
+          × (saved_locals : List WasmVal)
+          × ((cf ∷ rest_cfs) ≡ pre ++ cf' ∷ post)
+          × (cf'.kind ≡ CtrlKind.func_k arity saved_locals)
+          × (code ≡ cf'.rest_code)
+    split (CtrlKind.func_k arity saved_locals) hk _ h =
+        (cf, [], rest_cfs, arity, saved_locals, grind, hk, grind (h))
+    split (CtrlKind.block_k _) _ ih h =
+        let (cf', pre, post, arity, saved_locals, hsplit, hkind, hcode) = ih h in
+        (cf', cf ∷ pre, post, arity, saved_locals, grind (hsplit), hkind, hcode)
+    split (CtrlKind.loop_k _ _ _) _ ih h =
+        let (cf', pre, post, arity, saved_locals, hsplit, hkind, hcode) = ih h in
+        (cf', cf ∷ pre, post, arity, saved_locals, grind (hsplit), hkind, hcode)
+
+-- Main invariant: every `Next` outcome of `exec_instr` carries code
+-- with one of the four provenances.  Plain instructions fall through to
+-- `rest`; structured instructions enter a body they themselves carry;
+-- `call` enters the looked-up callee's body; `br` / taken `br_if` /
+-- `return` resume at a continuation stored in the input control stack.
+-- A dispatch loop can therefore enumerate every possible next pc from
+-- the current instruction, module, and frame alone.
+pub exec_next_code_provenance :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code : InstrSeq)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code
+    → NextCodeProvenance m ins rest fr.ctrls code
+unfolding exec_instr
+exec_next_code_provenance m Instr.nop rest s s' fr fr' code h = grind
+exec_next_code_provenance m Instr.unreachable rest s s' fr fr' code h = grind
+exec_next_code_provenance m Instr.drop rest s s' fr fr' code h = grind
+exec_next_code_provenance m Instr.select rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.i32_const _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.i64_const _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.f32_const _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.f64_const _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.v128_const _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m Instr.i32_eqz rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.i32_unop _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.i32_binop _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.i32_relop _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m Instr.i64_eqz rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.i64_unop _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.i64_binop _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.i64_relop _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m Instr.i32_wrap_i64 rest s s' fr fr' code h = grind
+exec_next_code_provenance m Instr.i64_extend_i32_s rest s s' fr fr' code h = grind
+exec_next_code_provenance m Instr.i64_extend_i32_u rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.f32_binop _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.f64_binop _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.simd_binop _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.local_get _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.local_set _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.local_tee _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.global_get _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.global_set _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.mem_load _ _ _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.mem_store _ _ _) rest s s' fr fr' code h = grind
+exec_next_code_provenance m Instr.memory_size rest s s' fr fr' code h = grind
+exec_next_code_provenance m Instr.memory_grow rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.block bt body) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.loop bt body) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.if_else bt then_b else_b) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.br l) rest s s' fr fr' code h =
+    grind (unwind_branch_code_provenance)
+exec_next_code_provenance m (Instr.br_if l) rest s s' fr fr' code h =
+    grind (unwind_branch_code_provenance)
+exec_next_code_provenance m Instr.return_instr rest s s' fr fr' code h =
+    grind (unwind_return_code_provenance)
+exec_next_code_provenance m (Instr.call idx) rest s s' fr fr' code h = grind
+exec_next_code_provenance m (Instr.call_indirect _) rest s s' fr fr' code h = grind
+
+-- Step-level provenance: a `Running` step either pops the head control
+-- frame at empty code -- resuming exactly at that frame's `rest_code`,
+-- whatever its kind -- or executes one instruction whose `Next` code
+-- has the four-class provenance above.  Together these exhaust every
+-- way control can move, at every fuel level.
+pub step_running_code_provenance :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr fr' : Frame)
+    (code code' : InstrSeq)
+    → step m fuel s fr code ≡ StepResult.Running rem s' fr' code'
+    → ((cf : CtrlFrame) × (rest_cfs : List CtrlFrame)
+       × (code ≡ InstrSeq.snil) × (fr.ctrls ≡ cf ∷ rest_cfs)
+       × (code' ≡ cf.rest_code))
+      ⊎ ((f : Nat) × (ins : Instr) × (rest : InstrSeq)
+         × (fuel ≡ suc f) × (code ≡ InstrSeq.scons ins rest)
+         × NextCodeProvenance m ins rest fr.ctrls code')
+unfolding step apply_fuel
+step_running_code_provenance m zero rem s s' fr fr' InstrSeq.snil code' h = grind
+step_running_code_provenance m zero rem s s' fr fr' (InstrSeq.scons ins rest) code' h = grind
+step_running_code_provenance m (suc f) rem s s' fr fr' InstrSeq.snil code' h = grind
+step_running_code_provenance m (suc f) rem s s' fr fr' (InstrSeq.scons ins rest) code' h =
+    grind (exec_next_code_provenance)
+
+-- No control frames, no stored continuations: with an empty control
+-- stack the control-frame provenance class is impossible, so a `Next`
+-- code is the textual `rest`, a structured body of the instruction, or
+-- a callee body.  In particular `br` and `return` cannot fabricate a
+-- jump target out of an empty stack.
+pub exec_next_code_provenance_no_ctrls :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code : InstrSeq)
+    → fr.ctrls ≡ []
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code
+    → (code ≡ rest)
+      ⊎ ((bt : BlockType) × (ins ≡ Instr.block bt code))
+      ⊎ ((bt : BlockType) × (ins ≡ Instr.loop bt code))
+      ⊎ ((bt : BlockType) × (other : InstrSeq)
+         × ((ins ≡ Instr.if_else bt code other)
+            ⊎ (ins ≡ Instr.if_else bt other code)))
+      ⊎ ((idx : Nat) × (callee : FuncBody)
+         × (ins ≡ Instr.call idx)
+         × (List.get? m.funcs idx ≡ some callee)
+         × (code ≡ callee.body))
+exec_next_code_provenance_no_ctrls m ins rest s s' fr fr' code hctrls h =
+    grind (exec_next_code_provenance m ins rest s s' fr fr' code h, hctrls)
+
+-- Corollary (no code fabrication): with an empty control stack, an
+-- instruction that is neither structured nor a call can only fall
+-- through to its textual `rest`.  This covers `br` / `br_if` /
+-- `return` as well: with nowhere to unwind to they fail or finish
+-- rather than jump, and a not-taken `br_if` falls through.
+pub exec_next_no_ctrls_plain_fallthrough :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code : InstrSeq)
+    → fr.ctrls ≡ []
+    → ((bt : BlockType) (body : InstrSeq) → ins ≢ Instr.block bt body)
+    → ((bt : BlockType) (body : InstrSeq) → ins ≢ Instr.loop bt body)
+    → ((bt : BlockType) (then_b else_b : InstrSeq)
+       → ins ≢ Instr.if_else bt then_b else_b)
+    → ((idx : Nat) → ins ≢ Instr.call idx)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code
+    → code ≡ rest
+exec_next_no_ctrls_plain_fallthrough m ins rest s s' fr fr' code hctrls hb hl hi hc h =
+    grind (exec_next_code_provenance_no_ctrls m ins rest s s' fr fr' code hctrls h,
+           hb, hl, hi, hc)
+
+-- Control provenance is monotone under stack extension on either side:
+-- a continuation stored in `xs` is still stored in `xs ++ ys` and in
+-- `ys ++ xs`.  A consumer composing frame stacks (e.g. inlining a
+-- callee's frames above a caller's) keeps every previously certified
+-- jump target certified, with the split witness adjusted by the added
+-- frames.
+pub ctrl_code_provenance_append :
+    (xs ys : List CtrlFrame) (code : InstrSeq)
+    → CtrlCodeProvenance xs code
+    → CtrlCodeProvenance (xs ++ ys) code × CtrlCodeProvenance (ys ++ xs) code
+ctrl_code_provenance_append xs ys code (cf, pre, post, hsplit, hcode) =
+    ((cf, pre, post ++ ys, grind (hsplit, append_assoc), hcode),
+     (cf, ys ++ pre, post, grind (hsplit, append_assoc), hcode))
+
+-- Branch/return instructions never fall through to `rest` by their own
+-- action and never enter a structured or callee body: if `br`,
+-- `br_if`, or `return` produces a `Next`, its code is either the
+-- textual `rest` of a not-taken `br_if`, or a continuation stored in
+-- the input control stack.  (For `br` and `return` the `rest` case is
+-- in fact unreachable; it is kept so all three share one statement a
+-- branch-patching consumer can apply uniformly.)
+pub exec_branch_return_code_provenance :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code : InstrSeq)
+    → ((l : Nat) × (ins ≡ Instr.br l))
+      ⊎ ((l : Nat) × (ins ≡ Instr.br_if l))
+      ⊎ (ins ≡ Instr.return_instr)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code
+    → (code ≡ rest) ⊎ CtrlCodeProvenance fr.ctrls code
+exec_branch_return_code_provenance m ins rest s s' fr fr' code hkind h =
+    grind (exec_next_code_provenance m ins rest s s' fr fr' code h, hkind)

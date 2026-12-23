@@ -1,0 +1,283 @@
+-- Custom page sizes load/store execution: loads and stores on
+-- a memory whose page size is 1 byte or the Core 65536 bytes.
+-- Addressing stays byte addressing at either page size: the
+-- page size changes the unit in which size and grow count, not
+-- which bytes are addressable, so an access is in bounds
+-- exactly when its byte range leaves neither end of the
+-- memory's current byte contents. On a one-byte-page memory of
+-- three pages that means three addressable bytes, where a Core
+-- memory of three pages would address 196608; the last byte
+-- loads and stores, and the byte past the end traps
+-- `OutOfBoundsMemory` however wide the access. Any other page
+-- size is not a custom-page memory at all and traps
+-- `InvalidModule` before any bounds question. The reference
+-- routes admitted accesses through the frozen single-memory
+-- primitives `mem_load_bytes` / `mem_store_bytes`; the witness
+-- checks the byte range directly against the contents length
+-- and reads or writes with `List.take` / `List.drop` /
+-- `write_bytes_at`. The extra theorems pin every inhabitant:
+-- bad-page-size rejection, exact in-bounds read/write, overflow
+-- trapping for both operations, and concrete one-byte-page
+-- accesses at and past the end. Carried custom-page sockets
+-- state limits/growth, validation, typing, size, grow, init
+-- and copy/fill; none states load/store execution.
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, effective_addr, mem_load_bytes,
+    mem_store_bytes, write_bytes_at
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Init use
+    Bool, List, Nat, [], addNat, false, refl, true,
+    if◌then◌else◌, ◌#◌, ◌&&◌, ◌+◌, ◌<◌, ◌≤◌, ◌||◌, ◌≡◌, ◌∷◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff
+from std.Path use ap, sym, ◌∙◌
+
+pub record Stage2CustomPageSizesLoadStoreExtSocket : Type 0 where
+  pub load_cps :
+    Nat → List Byte → Nat → Nat → Result (List Byte)
+  pub store_cps :
+    Nat → List Byte → Nat → List Byte → Result (List Byte)
+  pub exact_load :
+    (ps : Nat) (mem : List Byte) (addr width : Nat)
+    → load_cps ps mem addr width
+      ≡ (if ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+             || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+         then mem_load_bytes mem (0 # 32)
+                (record { align = 0; offset = addr }) width
+         else Result.trap Trap.InvalidModule)
+  pub exact_store :
+    (ps : Nat) (mem : List Byte) (addr : Nat)
+    (payload : List Byte)
+    → store_cps ps mem addr payload
+      ≡ (if ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+             || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+         then mem_store_bytes mem (0 # 32)
+                (record { align = 0; offset = addr }) payload
+         else Result.trap Trap.InvalidModule)
+
+-- The witness checks the page size and the byte range
+-- directly, instead of routing through the frozen primitives.
+abbrev cps_page_size_ok : Nat → Bool
+cps_page_size_ok ps =
+    (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+    || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+
+abbrev cps_witness_load :
+    Nat → List Byte → Nat → Nat → Result (List Byte)
+cps_witness_load ps mem addr width =
+    if cps_page_size_ok ps
+    then if (addr + width) ≤ᵇ List.length mem
+         then Result.ok (List.take width (List.drop addr mem))
+         else Result.trap Trap.OutOfBoundsMemory
+    else Result.trap Trap.InvalidModule
+
+abbrev cps_witness_store :
+    Nat → List Byte → Nat → List Byte → Result (List Byte)
+cps_witness_store ps mem addr payload =
+    if cps_page_size_ok ps
+    then if (addr + List.length payload) ≤ᵇ List.length mem
+         then Result.ok (write_bytes_at mem addr payload)
+         else Result.trap Trap.OutOfBoundsMemory
+    else Result.trap Trap.InvalidModule
+
+cps_witness_load_correct :
+    (ps : Nat) (mem : List Byte) (addr width : Nat)
+    → cps_witness_load ps mem addr width
+      ≡ (if ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+             || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+         then mem_load_bytes mem (0 # 32)
+                (record { align = 0; offset = addr }) width
+         else Result.trap Trap.InvalidModule)
+unfolding cps_witness_load cps_page_size_ok
+    mem_load_bytes effective_addr BitVec.toNat BitVec.ofNat
+cps_witness_load_correct ps mem addr width = grind_qf
+
+cps_witness_store_correct :
+    (ps : Nat) (mem : List Byte) (addr : Nat)
+    (payload : List Byte)
+    → cps_witness_store ps mem addr payload
+      ≡ (if ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+             || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+         then mem_store_bytes mem (0 # 32)
+                (record { align = 0; offset = addr }) payload
+         else Result.trap Trap.InvalidModule)
+unfolding cps_witness_store cps_page_size_ok
+    mem_store_bytes effective_addr BitVec.toNat BitVec.ofNat
+cps_witness_store_correct ps mem addr payload = grind_qf
+
+pub socket_witness : Stage2CustomPageSizesLoadStoreExtSocket
+socket_witness = record {
+    load_cps = cps_witness_load;
+    store_cps = cps_witness_store;
+    exact_load = cps_witness_load_correct;
+    exact_store = cps_witness_store_correct
+}
+
+-- Every inhabitant agrees with the direct byte-range check.
+pub cps_load_witness_form :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    (ps : Nat) (mem : List Byte) (addr width : Nat)
+    → s.load_cps ps mem addr width
+      ≡ (if cps_page_size_ok ps
+         then if (addr + width) ≤ᵇ List.length mem
+              then Result.ok
+                     (List.take width (List.drop addr mem))
+              else Result.trap Trap.OutOfBoundsMemory
+         else Result.trap Trap.InvalidModule)
+cps_load_witness_form s ps mem addr width =
+    s.exact_load ps mem addr width
+      ∙ ap (λ p. p)
+          (sym (cps_witness_load_correct ps mem addr width))
+
+pub cps_store_witness_form :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    (ps : Nat) (mem : List Byte) (addr : Nat)
+    (payload : List Byte)
+    → s.store_cps ps mem addr payload
+      ≡ (if cps_page_size_ok ps
+         then if (addr + List.length payload)
+                  ≤ᵇ List.length mem
+              then Result.ok (write_bytes_at mem addr payload)
+              else Result.trap Trap.OutOfBoundsMemory
+         else Result.trap Trap.InvalidModule)
+cps_store_witness_form s ps mem addr payload =
+    s.exact_store ps mem addr payload
+      ∙ ap (λ p. p)
+          (sym (cps_witness_store_correct ps mem addr payload))
+
+-- A page size other than 1 or 65536 is not a custom-page
+-- memory: both operations trap InvalidModule, however small
+-- the access, for every inhabitant.
+pub cps_load_bad_page_size :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    (mem : List Byte) (addr width : Nat)
+    → s.load_cps 4096 mem addr width
+      ≡ Result.trap Trap.InvalidModule
+cps_load_bad_page_size s mem addr width =
+    cps_load_witness_form s 4096 mem addr width ∙ cc
+
+pub cps_store_bad_page_size :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    (mem : List Byte) (addr : Nat) (payload : List Byte)
+    → s.store_cps 4096 mem addr payload
+      ≡ Result.trap Trap.InvalidModule
+cps_store_bad_page_size s mem addr payload =
+    cps_store_witness_form s 4096 mem addr payload ∙ cc
+
+-- In-bounds accesses at an admitted page size read and write
+-- exactly the addressed bytes, for every inhabitant.
+pub cps_load_ok :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    (ps : Nat) (mem : List Byte) (addr width : Nat)
+    → cps_page_size_ok ps ≡ true
+    → addr + width ≤ List.length mem
+    → s.load_cps ps mem addr width
+      ≡ Result.ok (List.take width (List.drop addr mem))
+cps_load_ok s ps mem addr width hps h =
+    cps_load_witness_form s ps mem addr width
+      ∙ rw (hps,
+            (leb-eq-true_iff (addr + width)
+                (List.length mem)).1 (omega only h))
+          cc
+
+pub cps_store_ok :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    (ps : Nat) (mem : List Byte) (addr : Nat)
+    (payload : List Byte)
+    → cps_page_size_ok ps ≡ true
+    → addr + List.length payload ≤ List.length mem
+    → s.store_cps ps mem addr payload
+      ≡ Result.ok (write_bytes_at mem addr payload)
+cps_store_ok s ps mem addr payload hps h =
+    cps_store_witness_form s ps mem addr payload
+      ∙ rw (hps,
+            (leb-eq-true_iff (addr + List.length payload)
+                (List.length mem)).1 (omega only h))
+          cc
+
+-- Overflow past the byte contents traps OutOfBoundsMemory
+-- for both operations at an admitted page size: the page
+-- size does not extend the addressable range.
+pub cps_load_oob :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    (ps : Nat) (mem : List Byte) (addr width : Nat)
+    → cps_page_size_ok ps ≡ true
+    → List.length mem < addr + width
+    → s.load_cps ps mem addr width
+      ≡ Result.trap Trap.OutOfBoundsMemory
+cps_load_oob s ps mem addr width hps h =
+    cps_load_witness_form s ps mem addr width
+      ∙ rw (hps,
+            (leb-eq-false_iff (addr + width)
+                (List.length mem)).1 (omega only h))
+          cc
+
+pub cps_store_oob :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    (ps : Nat) (mem : List Byte) (addr : Nat)
+    (payload : List Byte)
+    → cps_page_size_ok ps ≡ true
+    → List.length mem < addr + List.length payload
+    → s.store_cps ps mem addr payload
+      ≡ Result.trap Trap.OutOfBoundsMemory
+cps_store_oob s ps mem addr payload hps h =
+    cps_store_witness_form s ps mem addr payload
+      ∙ rw (hps,
+            (leb-eq-false_iff (addr + List.length payload)
+                (List.length mem)).1 (omega only h))
+          cc
+
+-- Concrete one-byte-page accesses: a three-page memory holds
+-- three bytes. The last byte loads and stores; the byte past
+-- the end traps for both operations, although a Core memory
+-- of three pages would have room. The same three bytes at
+-- Core page size obey the same byte bounds.
+pub cps_load_last_byte :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    → s.load_cps 1 [ 10 # 8, 20 # 8, 30 # 8 ] 2 1
+      ≡ Result.ok [ 30 # 8 ]
+cps_load_last_byte s =
+    cps_load_ok s 1 [ 10 # 8, 20 # 8, 30 # 8 ] 2 1 cc omega
+      ∙ cc
+
+pub cps_load_past_end :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    → s.load_cps 1 [ 10 # 8, 20 # 8, 30 # 8 ] 3 1
+      ≡ Result.trap Trap.OutOfBoundsMemory
+cps_load_past_end s =
+    cps_load_oob s 1 [ 10 # 8, 20 # 8, 30 # 8 ] 3 1 cc omega
+
+pub cps_load_wide_past_end :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    → s.load_cps 1 [ 10 # 8, 20 # 8, 30 # 8 ] 0 4
+      ≡ Result.trap Trap.OutOfBoundsMemory
+cps_load_wide_past_end s =
+    cps_load_oob s 1 [ 10 # 8, 20 # 8, 30 # 8 ] 0 4 cc omega
+
+pub cps_store_last_byte :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    → s.store_cps 1 [ 10 # 8, 20 # 8, 30 # 8 ] 2 [ 99 # 8 ]
+      ≡ Result.ok [ 10 # 8, 20 # 8, 99 # 8 ]
+unfolding write_bytes_at
+cps_store_last_byte s =
+    cps_store_ok s 1 [ 10 # 8, 20 # 8, 30 # 8 ] 2 [ 99 # 8 ]
+      cc omega ∙ cc
+
+pub cps_store_past_end :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    → s.store_cps 1 [ 10 # 8, 20 # 8, 30 # 8 ] 3 [ 99 # 8 ]
+      ≡ Result.trap Trap.OutOfBoundsMemory
+cps_store_past_end s =
+    cps_store_oob s 1 [ 10 # 8, 20 # 8, 30 # 8 ] 3 [ 99 # 8 ]
+      cc omega
+
+pub cps_load_core_page_same_bounds :
+    (s : Stage2CustomPageSizesLoadStoreExtSocket)
+    → s.load_cps 65536 [ 10 # 8, 20 # 8, 30 # 8 ] 2 1
+      ≡ Result.ok [ 30 # 8 ]
+cps_load_core_page_same_bounds s =
+    cps_load_ok s 65536 [ 10 # 8, 20 # 8, 30 # 8 ] 2 1
+      cc omega ∙ cc

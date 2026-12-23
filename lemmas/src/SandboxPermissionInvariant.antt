@@ -1,0 +1,256 @@
+-- Sandbox permission invariant: the exact region classification of
+-- `sandbox_permission` and the exact access frontier of
+-- `sandbox_allows_access` in the frozen x86 JIT specification.
+--
+-- Consumers. Stage-3 JIT SFI lowering and the sandbox containment
+-- argument (Theorem 1) need region permissions as precise iffs, not
+-- one-way inclusions: lowering must know that an address is writable
+-- exactly when it lies outside the code window and inside the memory
+-- or scratch window, executable exactly when it lies inside the code
+-- window, and that the access gate admits execute exactly on the
+-- loaded-code window while read/write are admitted exactly on the
+-- memory-or-scratch windows (with no code-window check, unlike the
+-- permission lookup, where code takes priority). Under `ValidSandbox`
+-- disjointness those iffs collapse to the usable corollaries: code
+-- addresses are read-exec and never writable, and memory/scratch
+-- addresses within capacity are read-write and never executable.
+--
+-- Distinction from the nearest predecessors. `SandboxPerm` proves
+-- only the permission-level W^X fact `mem_perm_no_wx`, SysV register
+-- preservation and the decode trap code; it never classifies
+-- `sandbox_permission` by region and says nothing about
+-- `sandbox_allows_access`. `JitSfiCompose` composes and monotonically
+-- narrows `AllAccessesContained` traces; it has no permission or
+-- allows-access frontier at all. Inside the spec itself,
+-- `wx_never_writable_and_executable` is the one-way W^X conjunction
+-- for the looked-up permission and `sfi_bounds_guard_sound` is a
+-- one-way bounds inclusion for a guarded effective address; neither
+-- gives an iff classification of the three regions, of
+-- `can_write_perm` / `can_exec_perm` on the looked-up permission, or
+-- of the three access kinds. Here every frontier is stated and
+-- proved in both directions.
+from VerifiedWasmSpec.X86JitSpec use
+    MemPerm, SandboxRegions, ValidSandbox, can_exec_perm, can_write_perm,
+    sandbox_allows_access, sandbox_permission
+from X86.Base.Prelude use leb_iff, ltb_iff
+from X86.Init use
+    Nat, addNat, false, true, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌
+from X86.State.Translation use AccessKind
+from std.Logic use ◌↔◌
+
+-- Read-exec is exactly the code window: code has priority over the
+-- memory and scratch windows in the permission lookup.
+pub sandbox_permission_read_exec_iff : (sb : SandboxRegions) (addr : Nat)
+    → (sandbox_permission sb addr ≡ MemPerm.read_exec)
+      ↔ ((sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len))
+unfolding sandbox_permission
+sandbox_permission_read_exec_iff sb addr =
+    let code_le = leb_iff sb.code_base addr in
+    let code_lt = ltb_iff addr (sb.code_base + sb.code_len) in
+    grind (code_le, code_lt, leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap),
+      leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- Read-write is exactly outside the code window and inside the
+-- memory window or the scratch window; overlap with code is
+-- resolved in favour of read-exec, never read-write.
+pub sandbox_permission_read_write_iff : (sb : SandboxRegions) (addr : Nat)
+    → (sandbox_permission sb addr ≡ MemPerm.read_write)
+      ↔ (((addr < sb.code_base) ⊎ (sb.code_base + sb.code_len ≤ addr))
+        × (((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+          ⊎ ((sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap))))
+unfolding sandbox_permission
+sandbox_permission_read_write_iff sb addr =
+    let code_le = leb_iff sb.code_base addr in
+    let code_lt = ltb_iff addr (sb.code_base + sb.code_len) in
+    grind (code_le, code_lt, leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap),
+      leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- Unmapped is exactly outside all three windows.
+pub sandbox_permission_unmapped_iff : (sb : SandboxRegions) (addr : Nat)
+    → (sandbox_permission sb addr ≡ MemPerm.unmapped)
+      ↔ (((addr < sb.code_base) ⊎ (sb.code_base + sb.code_len ≤ addr))
+        × ((addr < sb.mem_base) ⊎ (sb.mem_base + sb.mem_cap ≤ addr))
+        × ((addr < sb.scratch_base) ⊎ (sb.scratch_base + sb.scratch_cap ≤ addr)))
+unfolding sandbox_permission
+sandbox_permission_unmapped_iff sb addr =
+    let code_le = leb_iff sb.code_base addr in
+    let code_lt = ltb_iff addr (sb.code_base + sb.code_len) in
+    grind (code_le, code_lt, leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap),
+      leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- The looked-up permission is writable exactly on the read-write
+-- region: outside code, inside memory or scratch.
+pub sandbox_permission_can_write_iff : (sb : SandboxRegions) (addr : Nat)
+    → (can_write_perm (sandbox_permission sb addr) ≡ true)
+      ↔ (((addr < sb.code_base) ⊎ (sb.code_base + sb.code_len ≤ addr))
+        × (((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+          ⊎ ((sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap))))
+unfolding sandbox_permission can_write_perm
+sandbox_permission_can_write_iff sb addr =
+    let code_le = leb_iff sb.code_base addr in
+    let code_lt = ltb_iff addr (sb.code_base + sb.code_len) in
+    grind (code_le, code_lt, leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap),
+      leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- The looked-up permission is executable exactly on the code window.
+pub sandbox_permission_can_exec_iff : (sb : SandboxRegions) (addr : Nat)
+    → (can_exec_perm (sandbox_permission sb addr) ≡ true)
+      ↔ ((sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len))
+unfolding sandbox_permission can_exec_perm
+sandbox_permission_can_exec_iff sb addr =
+    let code_le = leb_iff sb.code_base addr in
+    let code_lt = ltb_iff addr (sb.code_base + sb.code_len) in
+    grind (code_le, code_lt, leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap),
+      leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- W^X in iff form at the permission level: no permission is both
+-- writable and executable, and that impossibility is exact.
+pub sandbox_permission_wx_iff : (p : MemPerm)
+    → ((can_write_perm p ≡ true) × (can_exec_perm p ≡ true)) ↔ ⊥
+unfolding can_write_perm can_exec_perm
+sandbox_permission_wx_iff MemPerm.unmapped =
+    let key_fact : (false ≡ true) × (false ≡ true) → ⊥ =
+      λ h. grind h.0 in
+    grind key_fact
+sandbox_permission_wx_iff MemPerm.read_exec =
+    let key_fact : (false ≡ true) × (true ≡ true) → ⊥ =
+      λ h. grind h.0 in
+    grind key_fact
+sandbox_permission_wx_iff MemPerm.read_write =
+    let key_fact : (true ≡ true) × (false ≡ true) → ⊥ =
+      λ h. grind h.1 in
+    grind key_fact
+
+-- Execute access is admitted exactly on the loaded-code window,
+-- whose length is the loaded length, not the declared code length.
+pub sandbox_allows_execute_iff : (sb : SandboxRegions) (loaded addr : Nat)
+    → (sandbox_allows_access sb loaded AccessKind.execute addr ≡ true)
+      ↔ ((sb.code_base ≤ addr) × (addr < sb.code_base + loaded))
+unfolding sandbox_allows_access
+sandbox_allows_execute_iff sb loaded addr =
+    let code_le = leb_iff sb.code_base addr in
+    let code_lt = ltb_iff addr (sb.code_base + loaded) in
+    grind (code_le, code_lt)
+
+-- Read access is admitted exactly on the memory or scratch window.
+-- Unlike `sandbox_permission` there is no code-window check: an
+-- address in both code and memory is read-admitted here while its
+-- permission is read-exec.
+pub sandbox_allows_read_iff : (sb : SandboxRegions) (loaded addr : Nat)
+    → (sandbox_allows_access sb loaded AccessKind.read addr ≡ true)
+      ↔ (((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+        ⊎ ((sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap)))
+unfolding sandbox_allows_access
+sandbox_allows_read_iff sb loaded addr =
+    let mem_le = leb_iff sb.mem_base addr in
+    let mem_lt = ltb_iff addr (sb.mem_base + sb.mem_cap) in
+    grind (mem_le, mem_lt, leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- Write access has exactly the read frontier: memory or scratch,
+-- with no code-window check in the gate itself.
+pub sandbox_allows_write_iff : (sb : SandboxRegions) (loaded addr : Nat)
+    → (sandbox_allows_access sb loaded AccessKind.write addr ≡ true)
+      ↔ (((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+        ⊎ ((sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap)))
+unfolding sandbox_allows_access
+sandbox_allows_write_iff sb loaded addr =
+    let mem_le = leb_iff sb.mem_base addr in
+    let mem_lt = ltb_iff addr (sb.mem_base + sb.mem_cap) in
+    grind (mem_le, mem_lt, leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- The remaining access kinds, the two shadow kinds, are never
+-- admitted at any address or loaded length.
+pub sandbox_allows_shadow_false : (sb : SandboxRegions) (loaded addr : Nat)
+    → (sandbox_allows_access sb loaded AccessKind.shadowRead addr ≡ false)
+      × (sandbox_allows_access sb loaded AccessKind.shadowWrite addr ≡ false)
+unfolding sandbox_allows_access
+sandbox_allows_shadow_false sb loaded addr =
+    let key_fact : sandbox_allows_access sb loaded AccessKind.shadowRead addr ≡ false =
+      grind in
+    grind key_fact
+
+-- Read and write admission coincide exactly, for every address.
+pub sandbox_allows_read_write_eq : (sb : SandboxRegions) (loaded addr : Nat)
+    → sandbox_allows_access sb loaded AccessKind.read addr
+      ≡ sandbox_allows_access sb loaded AccessKind.write addr
+unfolding sandbox_allows_access
+sandbox_allows_read_write_eq sb loaded addr =
+    let mem_le = leb_iff sb.mem_base addr in
+    let mem_lt = ltb_iff addr (sb.mem_base + sb.mem_cap) in
+    grind (mem_le, mem_lt, leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- Valid-sandbox corollary for code: a code-window address has
+-- read-exec permission, is executable and is never writable.
+pub valid_sandbox_code_permission_exact : (sb : SandboxRegions) (addr : Nat)
+    → ValidSandbox sb
+    → (sb.code_base ≤ addr) × (addr < sb.code_base + sb.code_len)
+    → (sandbox_permission sb addr ≡ MemPerm.read_exec)
+      × (can_exec_perm (sandbox_permission sb addr) ≡ true)
+      × (can_write_perm (sandbox_permission sb addr) ≡ false)
+unfolding sandbox_permission can_write_perm can_exec_perm
+valid_sandbox_code_permission_exact sb addr valid hcode =
+    let code_le = leb_iff sb.code_base addr in
+    let code_lt = ltb_iff addr (sb.code_base + sb.code_len) in
+    grind (valid, hcode, code_le, code_lt)
+
+-- Valid-sandbox corollary for memory: disjointness keeps a
+-- within-capacity memory address out of the code window, so its
+-- permission is read-write, writable and never executable.
+pub valid_sandbox_mem_permission_exact : (sb : SandboxRegions) (addr : Nat)
+    → ValidSandbox sb
+    → (sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap)
+    → (sandbox_permission sb addr ≡ MemPerm.read_write)
+      × (can_write_perm (sandbox_permission sb addr) ≡ true)
+      × (can_exec_perm (sandbox_permission sb addr) ≡ false)
+unfolding sandbox_permission can_write_perm can_exec_perm
+valid_sandbox_mem_permission_exact sb addr valid hmem =
+    let disjoint = valid.code_mem_disjoint in
+    grind (disjoint, hmem, leb_iff sb.code_base addr,
+      ltb_iff addr (sb.code_base + sb.code_len),
+      leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap))
+
+-- Valid-sandbox corollary for scratch, by code/scratch disjointness.
+pub valid_sandbox_scratch_permission_exact : (sb : SandboxRegions) (addr : Nat)
+    → ValidSandbox sb
+    → (sb.scratch_base ≤ addr) × (addr < sb.scratch_base + sb.scratch_cap)
+    → (sandbox_permission sb addr ≡ MemPerm.read_write)
+      × (can_write_perm (sandbox_permission sb addr) ≡ true)
+      × (can_exec_perm (sandbox_permission sb addr) ≡ false)
+unfolding sandbox_permission can_write_perm can_exec_perm
+valid_sandbox_scratch_permission_exact sb addr valid hscratch =
+    let disjoint = valid.code_scratch_disjoint in
+    grind (disjoint, hscratch, leb_iff sb.code_base addr,
+      ltb_iff addr (sb.code_base + sb.code_len),
+      leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap),
+      leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- Bridge between the gate and the permission: when the loaded
+-- length fits the declared code length, an admitted execute access
+-- lands on a read-exec, non-writable permission.
+pub sandbox_allows_execute_permission : (sb : SandboxRegions) (loaded addr : Nat)
+    → loaded ≤ sb.code_len
+    → sandbox_allows_access sb loaded AccessKind.execute addr ≡ true
+    → (sandbox_permission sb addr ≡ MemPerm.read_exec)
+      × (can_write_perm (sandbox_permission sb addr) ≡ false)
+unfolding sandbox_allows_access sandbox_permission can_write_perm
+sandbox_allows_execute_permission sb loaded addr hloaded hallows =
+    let code_le = leb_iff sb.code_base addr in
+    let loaded_lt = ltb_iff addr (sb.code_base + loaded) in
+    grind (hloaded, hallows, code_le, loaded_lt,
+      ltb_iff addr (sb.code_base + sb.code_len))

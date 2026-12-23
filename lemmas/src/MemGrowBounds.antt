@@ -1,0 +1,160 @@
+-- Shared linear-memory growth and access-length lemmas for Stage-2 memory
+-- sockets (memory.grow / memory.size / load / store): the exact byte length
+-- of the zero-filled growth suffix, page-exact growth under the max_pages
+-- guard, width bounds for every MemWidth, and length preservation of the
+-- checked store path. Anchored on the frozen VerifiedWasmSpec.Semantics
+-- definitions zero_bytes, mem_byte_width, effective_addr, write_bytes_at,
+-- mem_load_bytes and mem_store_bytes.
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, U32
+from VerifiedWasmSpec.Semantics use
+    Result, effective_addr, mem_byte_width, mem_load_bytes,
+    mem_store_bytes, write_bytes_at, zero_bytes
+from X86.Base.Bits use Byte
+from X86.Init use
+    List, Nat, [], addNat, mulNat, refl, suc, zero, ◌++◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌,
+    ◌∷◌, ◌≡◌
+from std.Path use ap, ◌∙◌
+use X86.Std.BitVec
+use X86.Std.List
+
+
+-- Length of an append, by induction on the prefix (native Nat length).
+length_append_bytes :
+    (xs ys : List Byte)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_bytes [] ys = omega
+length_append_bytes (x ∷ xs) ys = omega (length_append_bytes xs ys)
+
+-- In-place update preserves length, by induction on list and index.
+length_set_bytes :
+    (xs : List Byte) (idx : Nat) (b : Byte)
+    → List.length (List.set xs idx b) ≡ List.length xs
+length_set_bytes [] idx b = refl
+length_set_bytes (x ∷ xs) zero b = refl
+length_set_bytes (x ∷ xs) (suc idx) b = ap suc (length_set_bytes xs idx b)
+
+-- Taking width bytes from a long-enough list yields exactly width bytes.
+length_take_bytes :
+    (width : Nat) (xs : List Byte)
+    → width ≤ List.length xs
+    → List.length (List.take width xs) ≡ width
+length_take_bytes zero xs h = refl
+length_take_bytes (suc width) [] h = absurd omega
+length_take_bytes (suc width) (x ∷ xs) h =
+    ap suc (length_take_bytes width xs (omega only h))
+
+-- Dropping ea bytes shortens the list by exactly ea when ea fits.
+length_drop_bytes :
+    (ea : Nat) (xs : List Byte)
+    → ea ≤ List.length xs
+    → List.length (List.drop ea xs) + ea ≡ List.length xs
+length_drop_bytes zero xs h = omega
+length_drop_bytes (suc ea) [] h = absurd omega
+length_drop_bytes (suc ea) (x ∷ xs) h =
+    omega (length_drop_bytes ea xs (omega only h))
+
+-- The zero-filled suffix appended by memory.grow has exactly the requested
+-- byte length, for every delta (induction on the byte count).
+pub zero_bytes_length :
+    (n : Nat) → List.length (zero_bytes n) ≡ n
+unfolding zero_bytes
+zero_bytes_length zero = refl
+zero_bytes_length (suc k) = ap suc (zero_bytes_length k)
+
+-- Growth appends exactly delta whole 64KiB pages to the current memory.
+pub grow_length_exact :
+    (mem : List Byte) (delta : Nat)
+    → List.length (mem ++ zero_bytes (delta * 65536))
+      ≡ List.length mem + delta * 65536
+grow_length_exact mem delta =
+    rw (length_append_bytes mem (zero_bytes (delta * 65536)),
+        zero_bytes_length (delta * 65536)) refl
+
+-- A page-aligned memory stays page-aligned after growth, at exactly
+-- cur + delta pages: the invariant memory.size reads back.
+pub grow_pages_exact :
+    (mem : List Byte) (cur delta : Nat)
+    → List.length mem ≡ cur * 65536
+    → List.length (mem ++ zero_bytes (delta * 65536))
+      ≡ (cur + delta) * 65536
+grow_pages_exact mem cur delta h =
+    rw (grow_length_exact mem delta, h) (omega)
+
+-- Under the max_pages guard (cur + delta <= max_pages, as checked by the
+-- frozen exec_instr memory.grow arm) the grown memory fits the declared
+-- page cap in bytes.
+pub grow_within_max_pages :
+    (mem : List Byte) (cur delta max_pages : Nat)
+    → List.length mem ≡ cur * 65536
+    → cur + delta ≤ max_pages
+    → List.length (mem ++ zero_bytes (delta * 65536)) ≤ max_pages * 65536
+grow_within_max_pages mem cur delta max_pages h guard =
+    rw (grow_pages_exact mem cur delta h) (omega only guard)
+
+-- Growing by zero pages is the identity on length, and growth is monotone:
+-- a larger delta never yields a shorter memory.
+pub grow_length_monotone :
+    (mem : List Byte) (d1 d2 : Nat)
+    → d1 ≤ d2
+    → List.length (mem ++ zero_bytes (d1 * 65536))
+      ≤ List.length (mem ++ zero_bytes (d2 * 65536))
+grow_length_monotone mem d1 d2 h =
+    rw (grow_length_exact mem d1, grow_length_exact mem d2) (omega only h)
+
+-- Every memory access width is between 1 and 8 bytes inclusive, so the
+-- bounds check ea + width <= length mem only ever spans one cache line
+-- beyond the effective address.
+pub mem_byte_width_bounds :
+    (w : MemWidth) → (1 ≤ mem_byte_width w) × (mem_byte_width w ≤ 8)
+unfolding mem_byte_width
+mem_byte_width_bounds MemWidth.w8_u = (omega, omega)
+mem_byte_width_bounds MemWidth.w8_s = (omega, omega)
+mem_byte_width_bounds MemWidth.w16_u = (omega, omega)
+mem_byte_width_bounds MemWidth.w16_s = (omega, omega)
+mem_byte_width_bounds MemWidth.w32_u = (omega, omega)
+mem_byte_width_bounds MemWidth.w32_s = (omega, omega)
+mem_byte_width_bounds MemWidth.w32 = (omega, omega)
+mem_byte_width_bounds MemWidth.w64 = (omega, omega)
+
+-- The effective address is the exact mathematical sum of the zero-extended
+-- 32-bit base and the static offset: no wraparound, bounded by 2^32 + offset.
+pub effective_addr_exact_bound :
+    (base : U32) (arg : MemArg)
+    → (arg.offset ≤ effective_addr base arg)
+      × (effective_addr base arg < 4294967296 + arg.offset)
+      × (effective_addr base arg ≡ BitVec.toNat base + arg.offset)
+unfolding effective_addr
+effective_addr_exact_bound base arg =
+    let base_bound : BitVec.toNat base < 4294967296 = BitVec.toNat_lt base in
+    (omega, omega only base_bound, refl)
+
+-- Writing a payload in place never changes the memory length, at any index
+-- (induction on the payload, through List.set).
+pub write_bytes_at_length :
+    (mem : List Byte) (idx : Nat) (payload : List Byte)
+    → List.length (write_bytes_at mem idx payload) ≡ List.length mem
+unfolding write_bytes_at
+write_bytes_at_length mem idx [] = refl
+write_bytes_at_length mem idx (b ∷ bs) =
+    write_bytes_at_length (List.set mem idx b) (suc idx) bs
+      ∙ length_set_bytes mem idx b
+
+-- A successful checked store therefore preserves the memory length exactly:
+-- stores cannot grow or shrink linear memory, only memory.grow can.
+pub store_ok_length_preserved :
+    (mem out : List Byte) (base : U32) (arg : MemArg) (payload : List Byte)
+    → mem_store_bytes mem base arg payload ≡ Result.ok out
+    → List.length out ≡ List.length mem
+unfolding mem_store_bytes
+store_ok_length_preserved mem out base arg payload h =
+    grind_qf (write_bytes_at_length mem (effective_addr base arg) payload)
+
+-- A successful checked load returns exactly width bytes.
+pub load_ok_length_exact :
+    (mem bs : List Byte) (base : U32) (arg : MemArg) (width : Nat)
+    → mem_load_bytes mem base arg width ≡ Result.ok bs
+    → List.length bs ≡ width
+unfolding mem_load_bytes
+load_ok_length_exact mem bs base arg width h =
+    grind_qf (length_take_bytes width (List.drop (effective_addr base arg) mem),
+              length_drop_bytes (effective_addr base arg) mem)

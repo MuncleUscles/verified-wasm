@@ -1,0 +1,345 @@
+-- Step/run driver algebra: exact decomposition of `step`,
+-- `step_rem_fuel`, `run_steps`, and `run_metered` (Semantics.antt).
+-- Every statement is quantified over module, fuel, store, frame, code.
+from VerifiedWasmSpec.Syntax use FuncBody, FuncType, Instr, InstrSeq, WasmModule
+from VerifiedWasmSpec.Semantics use CtrlFrame, CtrlKind, Frame, Result, StepResult, Store, Trap,
+    WasmVal, apply_fuel, apply_fuel_rem, default_val, exec_instr, run_metered, run_steps, step,
+    step_rem_fuel
+from X86.Init use List, Nat, [], addNat, inl, inr, mulNat, none, refl, some, subNat, suc, zero, ◌++◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+use X86.Std.List
+
+step_snil_empty_eq :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) → fr.ctrls ≡ [] → step m fuel s fr
+    InstrSeq.snil ≡ StepResult.Returned fuel s (List.reverse fr.stack)
+unfolding step
+step_snil_empty_eq m fuel s fr h =
+    rw h refl
+
+step_snil_block_eq :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (arity : Nat) → fr.ctrls ≡ cf ∷ rest → cf.kind ≡ CtrlKind.block_k arity → step m fuel s fr
+    InstrSeq.snil ≡ StepResult.Running fuel s (record fr { stack = List.take arity fr.stack ++
+    cf.saved_stack; ctrls = rest }) cf.rest_code
+unfolding step
+step_snil_block_eq m fuel s fr cf rest arity hctrls hkind =
+    rw (hctrls, hkind) refl
+
+step_snil_loop_eq :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (param_arity arity : Nat) (body : InstrSeq) → fr.ctrls ≡ cf ∷ rest → cf.kind ≡ CtrlKind.loop_k
+    param_arity arity body → step m fuel s fr InstrSeq.snil ≡ StepResult.Running fuel s (record fr {
+    stack = List.take arity fr.stack ++ cf.saved_stack; ctrls = rest }) cf.rest_code
+unfolding step
+step_snil_loop_eq m fuel s fr cf rest param_arity arity body hctrls hkind =
+    rw (hctrls, hkind) refl
+
+step_snil_func_eq :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (arity : Nat) (saved_locals : List WasmVal) → fr.ctrls ≡ cf ∷ rest → cf.kind ≡ CtrlKind.func_k arity
+    saved_locals → step m fuel s fr InstrSeq.snil ≡ StepResult.Running fuel s (record fr { locals =
+    saved_locals; stack = List.take arity fr.stack ++ cf.saved_stack; ctrls = rest; call_depth =
+    fr.call_depth - 1 }) cf.rest_code
+unfolding step
+step_snil_func_eq m fuel s fr cf rest arity saved_locals hctrls hkind =
+    rw (hctrls, hkind) refl
+
+step_zero_scons_eq :
+    (m : WasmModule) (s : Store) (fr : Frame) (ins : Instr) (rest : InstrSeq) → step m zero s fr
+    (InstrSeq.scons ins rest) ≡ StepResult.Trapped zero s Trap.OutOfFuel
+unfolding step
+step_zero_scons_eq m s fr ins rest =
+    refl
+
+step_suc_scons_eq :
+    (m : WasmModule) (f : Nat) (s : Store) (fr : Frame) (ins : Instr) (rest : InstrSeq) → step m (suc f)
+    s fr (InstrSeq.scons ins rest) ≡ apply_fuel f (exec_instr m ins rest s fr)
+unfolding step
+step_suc_scons_eq m f s fr ins rest =
+    refl
+
+step_rem_fuel_running_eq :
+    (f : Nat) (s : Store) (fr : Frame) (c : InstrSeq) → step_rem_fuel (StepResult.Running f s fr c) ≡ f
+unfolding step_rem_fuel
+step_rem_fuel_running_eq f s fr c =
+    refl
+
+step_rem_fuel_returned_eq :
+    (f : Nat) (s : Store) (vals : List WasmVal) → step_rem_fuel (StepResult.Returned f s vals) ≡ f
+unfolding step_rem_fuel
+step_rem_fuel_returned_eq f s vals =
+    refl
+
+step_rem_fuel_trapped_eq :
+    (f : Nat) (s : Store) (err : Trap) → step_rem_fuel (StepResult.Trapped f s err) ≡ f
+unfolding step_rem_fuel
+step_rem_fuel_trapped_eq f s err =
+    refl
+
+run_steps_zero_eq :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq) → run_steps zero m fuel s
+    fr code ≡ record { result = Result.trap Trap.OutOfFuel; store = s; rem_fuel = zero }
+unfolding run_steps
+run_steps_zero_eq m fuel s fr code =
+    refl
+
+run_steps_suc_running_eq :
+    (budget : Nat) (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq) (nf : Nat)
+    (ns : Store) (nfr : Frame) (nc : InstrSeq) → step m fuel s fr code ≡ StepResult.Running nf ns nfr nc
+    → run_steps (suc budget) m fuel s fr code ≡ run_steps budget m nf ns nfr nc
+unfolding run_steps
+run_steps_suc_running_eq budget m fuel s fr code nf ns nfr nc h =
+    rw h refl
+
+run_steps_suc_returned_eq :
+    (budget : Nat) (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq) (rem : Nat)
+    (ns : Store) (vals : List WasmVal) → step m fuel s fr code ≡ StepResult.Returned rem ns vals →
+    run_steps (suc budget) m fuel s fr code ≡ record { result = Result.ok vals; store = ns; rem_fuel =
+    rem }
+unfolding run_steps
+run_steps_suc_returned_eq budget m fuel s fr code rem ns vals h =
+    rw h refl
+
+run_steps_suc_trapped_eq :
+    (budget : Nat) (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq) (rem : Nat)
+    (ns : Store) (err : Trap) → step m fuel s fr code ≡ StepResult.Trapped rem ns err → run_steps (suc
+    budget) m fuel s fr code ≡ record { result = Result.trap err; store = ns; rem_fuel = rem }
+unfolding run_steps
+run_steps_suc_trapped_eq budget m fuel s fr code rem ns err h =
+    rw h refl
+
+run_metered_no_func_eq :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (args : List WasmVal) (s : Store) → List.get? m.funcs idx
+    ≡ none → run_metered fuel m idx args s ≡ record { result = Result.trap Trap.InvalidModule; store =
+    s; rem_fuel = fuel }
+unfolding run_metered
+run_metered_no_func_eq fuel m idx args s h =
+    rw h refl
+
+run_metered_no_type_eq :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (args : List WasmVal) (s : Store) (fb : FuncBody) →
+    List.get? m.funcs idx ≡ some fb → List.get? m.types fb.type_idx ≡ none → run_metered fuel m idx args
+    s ≡ record { result = Result.trap Trap.InvalidModule; store = s; rem_fuel = fuel }
+unfolding run_metered
+run_metered_no_type_eq fuel m idx args s fb hfunc htype =
+    rw (hfunc, htype) refl
+
+run_metered_some_eq :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (args : List WasmVal) (s : Store) (fb : FuncBody) (ft :
+    FuncType) → List.get? m.funcs idx ≡ some fb → List.get? m.types fb.type_idx ≡ some ft → run_metered
+    fuel m idx args s ≡ run_steps (2 * fuel + 256) m fuel s (record { locals = args ++ List.map
+    default_val fb.locals; stack = []; ctrls = [ record { kind = CtrlKind.func_k (List.length
+    ft.results) []; saved_stack = []; rest_code = InstrSeq.snil } ]; call_depth = zero }) fb.body
+unfolding run_metered
+run_metered_some_eq fuel m idx args s fb ft hfunc htype =
+    rw (hfunc, htype) refl
+
+-- Empty code, empty control stack: exact return, and the fuel is
+pub step_snil_empty_returned :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) → fr.ctrls ≡ [] → (step m fuel s fr
+    InstrSeq.snil ≡ StepResult.Returned fuel s (List.reverse fr.stack)) × (step_rem_fuel (step m fuel s
+    fr InstrSeq.snil) ≡ fuel)
+step_snil_empty_returned m fuel s fr h =
+    let eq = step_snil_empty_eq m fuel s fr h in (eq, rw eq (step_rem_fuel_returned_eq fuel s _))
+
+-- Empty code under a block frame: exact resumption, fuel whole.
+pub step_snil_block_running :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (arity : Nat) → fr.ctrls ≡ cf ∷ rest → cf.kind ≡ CtrlKind.block_k arity → (step m fuel s fr
+    InstrSeq.snil ≡ StepResult.Running fuel s (record fr { stack = List.take arity fr.stack ++
+    cf.saved_stack; ctrls = rest }) cf.rest_code) × (step_rem_fuel (step m fuel s fr InstrSeq.snil) ≡
+    fuel)
+step_snil_block_running m fuel s fr cf rest arity hctrls hkind =
+    let eq = step_snil_block_eq m fuel s fr cf rest arity hctrls hkind in (eq, rw eq
+    (step_rem_fuel_running_eq fuel s _ _))
+
+-- Empty code under a loop frame: exact resumption, fuel whole.
+pub step_snil_loop_running :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (param_arity arity : Nat) (body : InstrSeq) → fr.ctrls ≡ cf ∷ rest → cf.kind ≡ CtrlKind.loop_k
+    param_arity arity body → (step m fuel s fr InstrSeq.snil ≡ StepResult.Running fuel s (record fr {
+    stack = List.take arity fr.stack ++ cf.saved_stack; ctrls = rest }) cf.rest_code) × (step_rem_fuel
+    (step m fuel s fr InstrSeq.snil) ≡ fuel)
+step_snil_loop_running m fuel s fr cf rest param_arity arity body hctrls hkind =
+    let eq = step_snil_loop_eq m fuel s fr cf rest param_arity arity body hctrls hkind in (eq, rw eq
+    (step_rem_fuel_running_eq fuel s _ _))
+
+-- Empty code under a function frame: exact return into the caller,
+pub step_snil_func_running :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (arity : Nat) (saved_locals : List WasmVal) → fr.ctrls ≡ cf ∷ rest → cf.kind ≡ CtrlKind.func_k arity
+    saved_locals → (step m fuel s fr InstrSeq.snil ≡ StepResult.Running fuel s (record fr { locals =
+    saved_locals; stack = List.take arity fr.stack ++ cf.saved_stack; ctrls = rest; call_depth =
+    fr.call_depth - 1 }) cf.rest_code) × (step_rem_fuel (step m fuel s fr InstrSeq.snil) ≡ fuel)
+step_snil_func_running m fuel s fr cf rest arity saved_locals hctrls hkind =
+    let eq = step_snil_func_eq m fuel s fr cf rest arity saved_locals hctrls hkind in (eq, rw eq
+    (step_rem_fuel_running_eq fuel s _ _))
+
+-- Classification of empty code under a nonempty control stack:
+pub step_snil_nonempty_classify :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (cf : CtrlFrame) (rest : List CtrlFrame) →
+    fr.ctrls ≡ cf ∷ rest → ((arity : Nat) × (cf.kind ≡ CtrlKind.block_k arity) × (step m fuel s fr
+    InstrSeq.snil ≡ StepResult.Running fuel s (record fr { stack = List.take arity fr.stack ++
+    cf.saved_stack; ctrls = rest }) cf.rest_code)) ⊎ (((param_arity arity : Nat) × (body : InstrSeq) ×
+    (cf.kind ≡ CtrlKind.loop_k param_arity arity body) × (step m fuel s fr InstrSeq.snil ≡
+    StepResult.Running fuel s (record fr { stack = List.take arity fr.stack ++ cf.saved_stack; ctrls =
+    rest }) cf.rest_code)) ⊎ ((arity : Nat) × (saved_locals : List WasmVal) × (cf.kind ≡ CtrlKind.func_k
+    arity saved_locals) × (step m fuel s fr InstrSeq.snil ≡ StepResult.Running fuel s (record fr {
+    locals = saved_locals; stack = List.take arity fr.stack ++ cf.saved_stack; ctrls = rest; call_depth
+    = fr.call_depth - 1 }) cf.rest_code)))
+step_snil_nonempty_classify m fuel s fr (record { kind = CtrlKind.block_k arity; saved_stack = ss; rest_code = rc }) rest hctrls =
+    inl (arity, refl, step_snil_block_eq m fuel s fr _ rest arity hctrls refl)
+step_snil_nonempty_classify m fuel s fr (record { kind = CtrlKind.loop_k param_arity arity body; saved_stack = ss; rest_code = rc }) rest hctrls =
+    inr (inl (param_arity, arity, body, refl, step_snil_loop_eq m fuel s fr _ rest param_arity arity
+    body hctrls refl))
+step_snil_nonempty_classify m fuel s fr (record { kind = CtrlKind.func_k arity saved_locals; saved_stack = ss; rest_code = rc }) rest hctrls =
+    inr (inr (arity, saved_locals, refl, step_snil_func_eq m fuel s fr _ rest arity saved_locals hctrls
+    refl))
+
+-- Zero fuel on nonempty code: exact `OutOfFuel` trap, store
+pub step_zero_fuel_scons_trapped :
+    (m : WasmModule) (s : Store) (fr : Frame) (ins : Instr) (rest : InstrSeq) → (step m zero s fr
+    (InstrSeq.scons ins rest) ≡ StepResult.Trapped zero s Trap.OutOfFuel) × (step_rem_fuel (step m zero
+    s fr (InstrSeq.scons ins rest)) ≡ zero)
+step_zero_fuel_scons_trapped m s fr ins rest =
+    let eq = step_zero_scons_eq m s fr ins rest in (eq, rw eq (step_rem_fuel_trapped_eq zero s _))
+
+-- Successor fuel on nonempty code decomposes exactly: run the
+pub step_suc_fuel_scons_decomp :
+    (m : WasmModule) (f : Nat) (s : Store) (fr : Frame) (ins : Instr) (rest : InstrSeq) → (step m (suc
+    f) s fr (InstrSeq.scons ins rest) ≡ apply_fuel f (exec_instr m ins rest s fr)) × (step_rem_fuel
+    (step m (suc f) s fr (InstrSeq.scons ins rest)) ≡ f) × (step_rem_fuel (step m (suc f) s fr
+    (InstrSeq.scons ins rest)) < suc f)
+step_suc_fuel_scons_decomp m f s fr ins rest =
+    let eq = step_suc_scons_eq m f s fr ins rest in let rem_eq : step_rem_fuel (step m (suc f) s fr
+    (InstrSeq.scons ins rest)) ≡ f = rw eq (apply_fuel_rem f (exec_instr m ins rest s fr)) in (eq,
+    rem_eq, rw rem_eq omega)
+
+-- Fuel cases for nonempty code: either the fuel is zero and the
+pub step_scons_fuel_cases :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (ins : Instr) (rest : InstrSeq) → ((fuel ≡
+    zero) × (step m fuel s fr (InstrSeq.scons ins rest) ≡ StepResult.Trapped zero s Trap.OutOfFuel)) ⊎
+    ((f : Nat) × (fuel ≡ suc f) × (step m fuel s fr (InstrSeq.scons ins rest) ≡ apply_fuel f (exec_instr
+    m ins rest s fr)))
+step_scons_fuel_cases m zero s fr ins rest =
+    inl (refl, step_zero_scons_eq m s fr ins rest)
+step_scons_fuel_cases m (suc f) s fr ins rest =
+    inr (f, refl, step_suc_scons_eq m f s fr ins rest)
+
+-- `step_rem_fuel` read off each constructor is exactly the count
+pub step_rem_fuel_exact :
+    (f : Nat) (s : Store) (fr : Frame) (c : InstrSeq) (vals : List WasmVal) (err : Trap) →
+    (step_rem_fuel (StepResult.Running f s fr c) ≡ f) × (step_rem_fuel (StepResult.Returned f s vals) ≡
+    f) × (step_rem_fuel (StepResult.Trapped f s err) ≡ f)
+step_rem_fuel_exact f s fr c vals err =
+    (step_rem_fuel_running_eq f s fr c, step_rem_fuel_returned_eq f s vals, step_rem_fuel_trapped_eq f s
+    err)
+
+-- Empty code never spends fuel: whatever the control stack, the
+pub step_snil_rem_fuel_eq :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) → step_rem_fuel (step m fuel s fr
+    InstrSeq.snil) ≡ fuel
+step_snil_rem_fuel_eq m fuel s (record { locals = loc; stack = stk; ctrls = []; call_depth = depth }) =
+    rw (step_snil_empty_eq m fuel s _ refl) (step_rem_fuel_returned_eq fuel s _)
+step_snil_rem_fuel_eq m fuel s (record { locals = loc; stack = stk; ctrls = (record { kind = CtrlKind.block_k arity; saved_stack = ss; rest_code = rc }) ∷ rest; call_depth = depth }) =
+    rw (step_snil_block_eq m fuel s _ _ rest arity refl refl) (step_rem_fuel_running_eq fuel s _ _)
+step_snil_rem_fuel_eq m fuel s (record { locals = loc; stack = stk; ctrls = (record { kind = CtrlKind.loop_k param_arity arity body; saved_stack = ss; rest_code = rc }) ∷ rest; call_depth = depth }) =
+    rw (step_snil_loop_eq m fuel s _ _ rest param_arity arity body refl refl) (step_rem_fuel_running_eq
+    fuel s _ _)
+step_snil_rem_fuel_eq m fuel s (record { locals = loc; stack = stk; ctrls = (record { kind = CtrlKind.func_k arity saved_locals; saved_stack = ss; rest_code = rc }) ∷ rest; call_depth = depth }) =
+    rw (step_snil_func_eq m fuel s _ _ rest arity saved_locals refl refl) (step_rem_fuel_running_eq fuel
+    s _ _)
+
+-- No step ever gains fuel: the remaining count is at most the
+pub step_rem_fuel_le_fuel :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq) → step_rem_fuel (step m
+    fuel s fr code) ≤ fuel
+step_rem_fuel_le_fuel m fuel s fr InstrSeq.snil =
+    rw (step_snil_rem_fuel_eq m fuel s fr) omega
+step_rem_fuel_le_fuel m zero s fr (InstrSeq.scons ins rest) =
+    rw (step_zero_scons_eq m s fr ins rest, step_rem_fuel_trapped_eq zero s _) omega
+step_rem_fuel_le_fuel m (suc f) s fr (InstrSeq.scons ins rest) =
+    let decomp = step_suc_fuel_scons_decomp m f s fr ins rest in rw decomp.1 omega
+
+-- Nonempty code with positive fuel spends exactly one unit: the
+pub step_scons_rem_fuel_lt :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (ins : Instr) (rest : InstrSeq) → 0 < fuel →
+    step_rem_fuel (step m fuel s fr (InstrSeq.scons ins rest)) < fuel
+step_scons_rem_fuel_lt m zero s fr ins rest positive =
+    absurd (omega only positive)
+step_scons_rem_fuel_lt m (suc f) s fr ins rest positive =
+    (step_suc_fuel_scons_decomp m f s fr ins rest).2
+
+-- Zero budget: exact trap outcome, field by field.
+pub run_steps_zero_budget_trapped :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq) → (run_steps zero m fuel s
+    fr code ≡ record { result = Result.trap Trap.OutOfFuel; store = s; rem_fuel = zero }) × ((run_steps
+    zero m fuel s fr code).result ≡ Result.trap Trap.OutOfFuel) × ((run_steps zero m fuel s fr
+    code).store ≡ s) × ((run_steps zero m fuel s fr code).rem_fuel ≡ zero)
+run_steps_zero_budget_trapped m fuel s fr code =
+    let eq = run_steps_zero_eq m fuel s fr code in (eq, rw eq refl, rw eq refl, rw eq refl)
+
+-- A zero budget looks at nothing but the store: module, fuel,
+pub run_steps_zero_budget_store_only :
+    (m m2 : WasmModule) (fuel fuel2 : Nat) (s : Store) (fr fr2 : Frame) (code code2 : InstrSeq) →
+    run_steps zero m fuel s fr code ≡ run_steps zero m2 fuel2 s fr2 code2
+run_steps_zero_budget_store_only m m2 fuel fuel2 s fr fr2 code code2 =
+    rw (run_steps_zero_eq m fuel s fr code, run_steps_zero_eq m2 fuel2 s fr2 code2) refl
+
+-- One budget unit, classified by the step it buys: running
+pub run_steps_suc_cases :
+    (budget : Nat) (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq) → ((nf :
+    Nat) (ns : Store) (nfr : Frame) (nc : InstrSeq) → step m fuel s fr code ≡ StepResult.Running nf ns
+    nfr nc → run_steps (suc budget) m fuel s fr code ≡ run_steps budget m nf ns nfr nc) × ((rem : Nat)
+    (ns : Store) (vals : List WasmVal) → step m fuel s fr code ≡ StepResult.Returned rem ns vals →
+    run_steps (suc budget) m fuel s fr code ≡ record { result = Result.ok vals; store = ns; rem_fuel =
+    rem }) × ((rem : Nat) (ns : Store) (err : Trap) → step m fuel s fr code ≡ StepResult.Trapped rem ns
+    err → run_steps (suc budget) m fuel s fr code ≡ record { result = Result.trap err; store = ns;
+    rem_fuel = rem })
+run_steps_suc_cases budget m fuel s fr code =
+    (λ nf ns nfr nc h. run_steps_suc_running_eq budget m fuel s fr code nf ns nfr nc h, λ rem ns vals h.
+    run_steps_suc_returned_eq budget m fuel s fr code rem ns vals h, λ rem ns err h.
+    run_steps_suc_trapped_eq budget m fuel s fr code rem ns err h)
+
+-- A budget of exactly one: a running step exhausts it and traps
+pub run_steps_one_cases :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq) → ((nf : Nat) (ns : Store)
+    (nfr : Frame) (nc : InstrSeq) → step m fuel s fr code ≡ StepResult.Running nf ns nfr nc → run_steps
+    (suc zero) m fuel s fr code ≡ record { result = Result.trap Trap.OutOfFuel; store = ns; rem_fuel =
+    zero }) × ((rem : Nat) (ns : Store) (vals : List WasmVal) → step m fuel s fr code ≡
+    StepResult.Returned rem ns vals → run_steps (suc zero) m fuel s fr code ≡ record { result =
+    Result.ok vals; store = ns; rem_fuel = rem }) × ((rem : Nat) (ns : Store) (err : Trap) → step m fuel
+    s fr code ≡ StepResult.Trapped rem ns err → run_steps (suc zero) m fuel s fr code ≡ record { result
+    = Result.trap err; store = ns; rem_fuel = rem })
+run_steps_one_cases m fuel s fr code =
+    let cases = run_steps_suc_cases zero m fuel s fr code in (λ nf ns nfr nc h. rw (cases.0 nf ns nfr nc
+    h) (run_steps_zero_eq m nf ns nfr nc), cases.1, cases.2)
+
+-- Unknown function index: exact `InvalidModule` trap, field by
+pub run_metered_no_func_trapped :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (args : List WasmVal) (s : Store) → List.get? m.funcs idx
+    ≡ none → (run_metered fuel m idx args s ≡ record { result = Result.trap Trap.InvalidModule; store =
+    s; rem_fuel = fuel }) × ((run_metered fuel m idx args s).result ≡ Result.trap Trap.InvalidModule) ×
+    ((run_metered fuel m idx args s).store ≡ s) × ((run_metered fuel m idx args s).rem_fuel ≡ fuel)
+run_metered_no_func_trapped fuel m idx args s h =
+    let eq = run_metered_no_func_eq fuel m idx args s h in (eq, rw eq refl, rw eq refl, rw eq refl)
+
+-- Known function, unknown type index: the same exact trap; the
+pub run_metered_no_type_trapped :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (args : List WasmVal) (s : Store) (fb : FuncBody) →
+    List.get? m.funcs idx ≡ some fb → List.get? m.types fb.type_idx ≡ none → (run_metered fuel m idx
+    args s ≡ record { result = Result.trap Trap.InvalidModule; store = s; rem_fuel = fuel }) ×
+    ((run_metered fuel m idx args s).rem_fuel ≡ fuel)
+run_metered_no_type_trapped fuel m idx args s fb hfunc htype =
+    let eq = run_metered_no_type_eq fuel m idx args s fb hfunc htype in (eq, rw eq refl)
+
+-- Known function of known type: exact delegation to `run_steps`
+pub run_metered_some_decomp :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (args : List WasmVal) (s : Store) (fb : FuncBody) (ft :
+    FuncType) → List.get? m.funcs idx ≡ some fb → List.get? m.types fb.type_idx ≡ some ft → (run_metered
+    fuel m idx args s ≡ run_steps (2 * fuel + 256) m fuel s (record { locals = args ++ List.map
+    default_val fb.locals; stack = []; ctrls = [ record { kind = CtrlKind.func_k (List.length
+    ft.results) []; saved_stack = []; rest_code = InstrSeq.snil } ]; call_depth = zero }) fb.body) × (2
+    * fuel + 256 ≡ suc (2 * fuel + 255)) × (fuel < 2 * fuel + 256)
+run_metered_some_decomp fuel m idx args s fb ft hfunc htype =
+    (run_metered_some_eq fuel m idx args s fb ft hfunc htype, omega, omega)

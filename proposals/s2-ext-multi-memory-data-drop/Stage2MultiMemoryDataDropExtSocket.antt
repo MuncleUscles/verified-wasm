@@ -1,0 +1,106 @@
+-- Multi-memory data.drop run-time effect: dropping data
+-- segment x empties exactly that segment (its length becomes
+-- 0, so a later memory.init from it can copy nothing and a
+-- second drop is a no-op), while every other segment keeps
+-- its length and order. Segment lengths are modelled as a
+-- list in declaration order; an index naming no declared
+-- segment has no result. The s1 data.drop typing socket
+-- fixes index resolution against step_sig and the s2
+-- multi-memory init/fill sockets fix range checks against
+-- the indexed memory; none fixes the run-time segment
+-- state transition of the drop itself.
+from X86.Init use List, Nat, Option, [], none, refl, some, suc, zero,
+    true, if◌then◌else◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+pub mm_drop_replace : List Nat → Nat → Option (List Nat)
+mm_drop_replace [] idx =
+    elim (List.get? {A = Nat} [] idx) [
+      | none ↦ none
+      | some n ↦ none
+    ]
+mm_drop_replace (_ ∷ rest) zero = some (zero ∷ rest)
+mm_drop_replace (n ∷ rest) (suc k) =
+    elim (mm_drop_replace rest k) [
+      | none ↦ none
+      | some r ↦ some (n ∷ r)
+    ]
+
+-- The width_valid_for conjunct pins the i32 segment-index
+-- width data.drop carries: a 32-bit access width
+-- (mem_byte_width MemWidth.w32 = 4) is valid for ValType.i32.
+pub mm_data_drop_of : List Nat → Nat → Option (List Nat)
+mm_data_drop_of seg_lens idx =
+    if width_valid_for ValType.i32 MemWidth.w32
+    then mm_drop_replace seg_lens idx
+    else none
+
+pub record Stage2MultiMemoryDataDropExtSocket : Type 0 where
+  pub drop_seg : List Nat → Nat → Option (List Nat)
+  pub exact_drop_seg : (seg_lens : List Nat) → (idx : Nat) →
+      drop_seg seg_lens idx ≡
+        (if width_valid_for ValType.i32 MemWidth.w32
+         then mm_drop_replace seg_lens idx
+         else none)
+
+pub socket_witness : Stage2MultiMemoryDataDropExtSocket
+unfolding mm_data_drop_of
+socket_witness = record {
+  drop_seg = mm_data_drop_of;
+  exact_drop_seg = λ seg_lens idx. refl
+}
+
+pub drop_index_width :
+    (mem_byte_width MemWidth.w32 ≡ 4)
+    × (width_valid_for ValType.i32 MemWidth.w32 ≡ true)
+unfolding mem_byte_width width_valid_for
+drop_index_width = (refl, refl)
+
+-- Dropping the second of three segments empties only it.
+pub drop_second :
+    mm_data_drop_of [ 4, 2, 3 ] 1 ≡ some [ 4, 0, 3 ]
+unfolding mm_data_drop_of mm_drop_replace width_valid_for
+drop_second = refl
+
+pub drop_first :
+    mm_data_drop_of [ 4, 2, 3 ] 0 ≡ some [ 0, 2, 3 ]
+unfolding mm_data_drop_of mm_drop_replace width_valid_for
+drop_first = refl
+
+pub drop_third :
+    mm_data_drop_of [ 4, 2, 3 ] 2 ≡ some [ 4, 2, 0 ]
+unfolding mm_data_drop_of mm_drop_replace width_valid_for
+drop_third = refl
+
+-- An index naming no declared segment has no result, and
+-- with no segments declared there is nothing to drop.
+pub drop_unknown :
+    (mm_data_drop_of [ 4, 2 ] 2 ≡ none)
+    × (mm_data_drop_of [] 0 ≡ none)
+unfolding mm_data_drop_of mm_drop_replace width_valid_for
+drop_unknown = (refl, refl)
+
+-- Dropping an already dropped segment is a no-op: the
+-- segment stays empty and its neighbours keep their lengths.
+pub drop_idempotent :
+    mm_data_drop_of [ 4, 0, 3 ] 1 ≡ some [ 4, 0, 3 ]
+unfolding mm_data_drop_of mm_drop_replace width_valid_for
+drop_idempotent = refl
+
+-- After the drop the segment resolves with length 0, so a
+-- memory.init from it is bounded by an empty source, while
+-- the first segment still resolves with its full length.
+pub drop_then_init_bound :
+    (List.get? {A = Nat} [ 4, 0, 3 ] 1 ≡ some 0)
+    × (List.get? {A = Nat} [ 4, 0, 3 ] 0 ≡ some 4)
+    × (List.get? {A = Nat} [ 4, 0, 3 ] 2 ≡ some 3)
+drop_then_init_bound = (refl, refl, refl)
+
+-- A symbolic neighbour length is preserved untouched.
+pub drop_frame : (n : Nat) →
+    mm_data_drop_of [ n, 2 ] 1 ≡ some [ n, 0 ]
+unfolding mm_data_drop_of mm_drop_replace width_valid_for
+drop_frame n = refl

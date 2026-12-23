@@ -1,0 +1,73 @@
+-- ModuleSectionAppend: section-append algebra for the frozen
+-- WasmModule record. Module assembly/linking bricks append whole
+-- sections; every section length adds exactly, and index validity
+-- into funcs/tables/mems/globals is monotone under appending more
+-- entries (the general form behind export-validity preservation).
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
+from VerifiedWasmSpec.Syntax use
+    DataSegment, Export, FuncBody, FuncType, GlobalType, MemType,
+    TableType, WasmModule
+from X86.Init use List, Nat, ◌++◌, ◌≡◌
+use X86.Std.List
+from native.List use length-append
+
+-- All seven section lengths add over append, section by section.
+pub module_section_lengths_append :
+    (m : WasmModule)
+    (types : List FuncType) (funcs : List FuncBody)
+    (tables : List TableType) (mems : List MemType)
+    (globals : List GlobalType) (exports : List Export)
+    (datas : List DataSegment)
+    → (List.length (m.types ++ types) ≡ List.length m.types + List.length types)
+      × (List.length (m.funcs ++ funcs) ≡ List.length m.funcs + List.length funcs)
+      × (List.length (m.tables ++ tables) ≡ List.length m.tables + List.length tables)
+      × (List.length (m.mems ++ mems) ≡ List.length m.mems + List.length mems)
+      × (List.length (m.globals ++ globals)
+         ≡ List.length m.globals + List.length globals)
+      × (List.length (m.exports ++ exports)
+         ≡ List.length m.exports + List.length exports)
+      × (List.length (m.datas ++ datas) ≡ List.length m.datas + List.length datas)
+module_section_lengths_append m types funcs tables mems globals exports datas =
+    (length-append m.types types, length-append m.funcs funcs,
+     length-append m.tables tables, length-append m.mems mems,
+     length-append m.globals globals, length-append m.exports exports,
+     length-append m.datas datas)
+
+-- A valid func index stays valid after appending more functions.
+pub module_func_index_append_mono :
+    (m : WasmModule) (idx : Nat) (extra : List FuncBody)
+    → idx < List.length m.funcs → idx < List.length (m.funcs ++ extra)
+module_func_index_append_mono m idx extra h =
+    grind (length-append m.funcs extra, h)
+
+-- A valid table index stays valid after appending more tables.
+pub module_table_index_append_mono :
+    (m : WasmModule) (idx : Nat) (extra : List TableType)
+    → idx < List.length m.tables → idx < List.length (m.tables ++ extra)
+module_table_index_append_mono m idx extra h =
+    grind (length-append m.tables extra, h)
+
+-- A valid memory index stays valid after appending more memories.
+pub module_mem_index_append_mono :
+    (m : WasmModule) (idx : Nat) (extra : List MemType)
+    → idx < List.length m.mems → idx < List.length (m.mems ++ extra)
+module_mem_index_append_mono m idx extra h =
+    grind (length-append m.mems extra, h)
+
+-- A valid global index stays valid after appending more globals.
+pub module_global_index_append_mono :
+    (m : WasmModule) (idx : Nat) (extra : List GlobalType)
+    → idx < List.length m.globals → idx < List.length (m.globals ++ extra)
+module_global_index_append_mono m idx extra h =
+    grind (length-append m.globals extra, h)
+
+-- Appending sections never shrinks any section: each appended
+-- length is at least the original, the monotonicity assembly
+-- proofs use to keep earlier indices meaningful.
+pub module_section_append_grows :
+    (m : WasmModule) (funcs : List FuncBody) (globals : List GlobalType)
+    → (List.length m.funcs ≤ List.length (m.funcs ++ funcs))
+      × (List.length m.globals ≤ List.length (m.globals ++ globals))
+module_section_append_grows m funcs globals =
+    (grind (length-append m.funcs funcs),
+     grind (length-append m.globals globals))

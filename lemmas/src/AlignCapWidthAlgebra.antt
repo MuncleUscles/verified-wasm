@@ -1,0 +1,192 @@
+-- Shared alignment/width algebra for Stage-2 load/store validation and
+-- memory-access sockets: the exact relation between the validator's
+-- max_align_log2 cap and the semantics' mem_byte_width, and the complete
+-- truth table of width_valid_for per value type. Anchored on the frozen
+-- VerifiedWasmSpec.Validation definitions max_align_log2 and
+-- width_valid_for and VerifiedWasmSpec.Semantics.mem_byte_width.
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use max_align_log2, width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+use X86.Std.List
+from X86.Init use
+    Bool, List, addNat, eqNat, mulNat, subNat, Nat, [], false, refl, suc, true, zero, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌,
+    ◌==◌, ◌∷◌, ◌≡◌
+
+-- The natural-alignment cap never exceeds log2 of the widest access:
+-- no memarg align above 3 can ever validate, for any width.
+pub max_align_log2_le_three :
+    (w : MemWidth) → max_align_log2 w ≤ 3
+unfolding max_align_log2
+max_align_log2_le_three MemWidth.w8_u = omega
+max_align_log2_le_three MemWidth.w8_s = omega
+max_align_log2_le_three MemWidth.w16_u = omega
+max_align_log2_le_three MemWidth.w16_s = omega
+max_align_log2_le_three MemWidth.w32_u = omega
+max_align_log2_le_three MemWidth.w32_s = omega
+max_align_log2_le_three MemWidth.w32 = omega
+max_align_log2_le_three MemWidth.w64 = omega
+
+-- The alignment cap is exactly log2 of the access byte width: a memarg
+-- align at the cap means 2^align equals the number of bytes touched,
+-- including the sub-word 32-bit widths w32_u/w32_s (cap 2, width 4).
+pub pow_max_align_eq_byte_width :
+    (w : MemWidth) → 2 ^ max_align_log2 w ≡ mem_byte_width w
+unfolding max_align_log2 mem_byte_width
+pow_max_align_eq_byte_width MemWidth.w8_u = refl
+pow_max_align_eq_byte_width MemWidth.w8_s = refl
+pow_max_align_eq_byte_width MemWidth.w16_u = refl
+pow_max_align_eq_byte_width MemWidth.w16_s = refl
+pow_max_align_eq_byte_width MemWidth.w32_u = refl
+pow_max_align_eq_byte_width MemWidth.w32_s = refl
+pow_max_align_eq_byte_width MemWidth.w32 = refl
+pow_max_align_eq_byte_width MemWidth.w64 = refl
+
+-- A valid i32 access touches at most the 4 bytes of the value and its
+-- alignment cap is at most 2: w32_u, w32_s and w64 are excluded for i32.
+pub i32_valid_width_align_bounds :
+    (w : MemWidth)
+    → width_valid_for ValType.i32 w ≡ true
+    → (mem_byte_width w ≤ 4) × (max_align_log2 w ≤ 2)
+unfolding width_valid_for mem_byte_width max_align_log2
+i32_valid_width_align_bounds MemWidth.w8_u h = (omega, omega)
+i32_valid_width_align_bounds MemWidth.w8_s h = (omega, omega)
+i32_valid_width_align_bounds MemWidth.w16_u h = (omega, omega)
+i32_valid_width_align_bounds MemWidth.w16_s h = (omega, omega)
+i32_valid_width_align_bounds MemWidth.w32_u h = cc
+i32_valid_width_align_bounds MemWidth.w32_s h = cc
+i32_valid_width_align_bounds MemWidth.w32 h = (omega, omega)
+i32_valid_width_align_bounds MemWidth.w64 h = cc
+
+-- The only valid f32 access is the full 4-byte w32: width exactly 4 and
+-- alignment cap exactly 2, no sub-word or widened float accesses.
+pub f32_valid_is_full_width :
+    (w : MemWidth)
+    → width_valid_for ValType.f32 w ≡ true
+    → (mem_byte_width w ≡ 4) × (max_align_log2 w ≡ 2)
+unfolding width_valid_for mem_byte_width max_align_log2
+f32_valid_is_full_width MemWidth.w8_u h = cc
+f32_valid_is_full_width MemWidth.w8_s h = cc
+f32_valid_is_full_width MemWidth.w16_u h = cc
+f32_valid_is_full_width MemWidth.w16_s h = cc
+f32_valid_is_full_width MemWidth.w32_u h = cc
+f32_valid_is_full_width MemWidth.w32_s h = cc
+f32_valid_is_full_width MemWidth.w32 h = (refl, refl)
+f32_valid_is_full_width MemWidth.w64 h = cc
+
+-- The only valid f64 access is the full 8-byte w64: width exactly 8 and
+-- alignment cap exactly 3.
+pub f64_valid_is_full_width :
+    (w : MemWidth)
+    → width_valid_for ValType.f64 w ≡ true
+    → (mem_byte_width w ≡ 8) × (max_align_log2 w ≡ 3)
+unfolding width_valid_for mem_byte_width max_align_log2
+f64_valid_is_full_width MemWidth.w8_u h = cc
+f64_valid_is_full_width MemWidth.w8_s h = cc
+f64_valid_is_full_width MemWidth.w16_u h = cc
+f64_valid_is_full_width MemWidth.w16_s h = cc
+f64_valid_is_full_width MemWidth.w32_u h = cc
+f64_valid_is_full_width MemWidth.w32_s h = cc
+f64_valid_is_full_width MemWidth.w32 h = cc
+f64_valid_is_full_width MemWidth.w64 h = (refl, refl)
+
+-- No memory width is valid for v128 in this subset: every v128 load or
+-- store memarg fails validation regardless of width or alignment.
+pub v128_never_width_valid :
+    (w : MemWidth) → width_valid_for ValType.v128 w ≡ false
+unfolding width_valid_for
+v128_never_width_valid MemWidth.w8_u = refl
+v128_never_width_valid MemWidth.w8_s = refl
+v128_never_width_valid MemWidth.w16_u = refl
+v128_never_width_valid MemWidth.w16_s = refl
+v128_never_width_valid MemWidth.w32_u = refl
+v128_never_width_valid MemWidth.w32_s = refl
+v128_never_width_valid MemWidth.w32 = refl
+v128_never_width_valid MemWidth.w64 = refl
+
+-- Constructor tag of a memory width, so exclusion facts can be stated
+-- without a decidable-equality instance: w32 is tag 6.
+abbrev pub width_tag : MemWidth → Nat
+width_tag MemWidth.w8_u = 0
+width_tag MemWidth.w8_s = 1
+width_tag MemWidth.w16_u = 2
+width_tag MemWidth.w16_s = 3
+width_tag MemWidth.w32_u = 4
+width_tag MemWidth.w32_s = 5
+width_tag MemWidth.w32 = 6
+width_tag MemWidth.w64 = 7
+
+-- i64 accepts every width except the plain w32 (which belongs to the
+-- 32-bit types): a valid i64 access is never tag 6, while the sub-word
+-- w32_u/w32_s accesses are exactly the valid 4-byte cases.
+pub i64_valid_excludes_plain_w32 :
+    (w : MemWidth)
+    → width_valid_for ValType.i64 w ≡ true
+    → ((width_tag w == 6) ≡ false) × (mem_byte_width w ≤ 8)
+unfolding width_valid_for mem_byte_width
+i64_valid_excludes_plain_w32 MemWidth.w8_u h = (refl, omega)
+i64_valid_excludes_plain_w32 MemWidth.w8_s h = (refl, omega)
+i64_valid_excludes_plain_w32 MemWidth.w16_u h = (refl, omega)
+i64_valid_excludes_plain_w32 MemWidth.w16_s h = (refl, omega)
+i64_valid_excludes_plain_w32 MemWidth.w32_u h = (refl, omega)
+i64_valid_excludes_plain_w32 MemWidth.w32_s h = (refl, omega)
+i64_valid_excludes_plain_w32 MemWidth.w32 h = cc
+i64_valid_excludes_plain_w32 MemWidth.w64 h = (refl, omega)
+
+-- Total alignment cap of a sequence of accesses (e.g. a load/store
+-- family in one function body), by recursion on the width list.
+abbrev pub align_cap_sum : List MemWidth → Nat
+align_cap_sum [] = zero
+align_cap_sum (w ∷ ws) = max_align_log2 w + align_cap_sum ws
+
+-- The total alignment cap of any access sequence is at most 3 per
+-- access, by induction on the sequence through the per-width cap.
+pub align_cap_sum_bound :
+    (ws : List MemWidth)
+    → align_cap_sum ws ≤ 3 * List.length ws
+align_cap_sum_bound [] = omega
+align_cap_sum_bound (w ∷ ws) =
+    omega (align_cap_sum_bound ws, max_align_log2_le_three w)
+
+-- Powers of two are monotone in the exponent, by induction on the
+-- exponent gap: 2^(a+k) is 2^a scaled by a factor of at least 1.
+pow_two_le_shift :
+    (a k : Nat) → 2 ^ a ≤ 2 ^ (a + k)
+pow_two_le_shift a zero = omega
+pow_two_le_shift a (suc k) = omega (pow_two_le_shift a k)
+
+-- A validated memarg alignment (align <= max_align_log2 w, as checked
+-- by the frozen validator) therefore satisfies 2^align <= byte width:
+-- the access is never required to be aligned beyond its own size.
+pub valid_align_pow_le_byte_width :
+    (a : Nat) (w : MemWidth)
+    → a ≤ max_align_log2 w
+    → 2 ^ a ≤ mem_byte_width w
+valid_align_pow_le_byte_width a w h =
+    rw (← pow_max_align_eq_byte_width w,
+        ← add_sub_cancel_le a (max_align_log2 w) h)
+       (pow_two_le_shift a (max_align_log2 w - a))
+  where
+    add_sub_cancel_le : (a b : Nat) → a ≤ b → a + (b - a) ≡ b
+    add_sub_cancel_le a b h = omega only h
+
+-- Every access width is at most 8 bytes.
+mem_byte_width_le_eight : (w : MemWidth) → mem_byte_width w ≤ 8
+unfolding mem_byte_width
+mem_byte_width_le_eight MemWidth.w8_u = omega
+mem_byte_width_le_eight MemWidth.w8_s = omega
+mem_byte_width_le_eight MemWidth.w16_u = omega
+mem_byte_width_le_eight MemWidth.w16_s = omega
+mem_byte_width_le_eight MemWidth.w32_u = omega
+mem_byte_width_le_eight MemWidth.w32_s = omega
+mem_byte_width_le_eight MemWidth.w32 = omega
+mem_byte_width_le_eight MemWidth.w64 = omega
+
+-- For every value type, a valid access never touches more bytes than the
+-- widest access and its alignment cap stays within the global cap, so a
+-- validated memarg align (align <= max_align_log2 w) is at most 3.
+pub valid_access_global_bounds :
+    (ty : ValType) (w : MemWidth)
+    → width_valid_for ty w ≡ true
+    → (mem_byte_width w ≤ 8) × (max_align_log2 w ≤ 3)
+valid_access_global_bounds ty w h =
+    (mem_byte_width_le_eight w, max_align_log2_le_three w)

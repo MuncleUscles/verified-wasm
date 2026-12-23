@@ -1,0 +1,53 @@
+-- GlobalSetLengthInvariantAlgebra: global store shape invariant.
+-- Setting one global preserves the globals length exactly, reads back
+-- at the same index, and leaves every other index unchanged, by
+-- induction over the globals list. Global set/get lowering consumes
+-- the shape and frame laws.
+from VerifiedWasmSpec.Semantics use WasmVal
+use X86.Std.List
+from X86.Init use
+    List, Nat, Option, none, refl, some, suc, zero, [], ◌∷◌, ◌≡◌, ◌≢◌
+from std.Path use ap
+
+pub globals_set_length :
+    (gs : List WasmVal) (i : Nat) (v : WasmVal)
+    → List.length (List.set gs i v) ≡ List.length gs
+globals_set_length [] i v = refl
+globals_set_length (g ∷ gs) zero v =
+    let ih : List.length (List.set gs zero v) ≡ List.length gs =
+      globals_set_length gs zero v in
+    grind_qf
+globals_set_length (g ∷ gs) (suc i) v =
+    let ih : List.length (List.set gs i v) ≡ List.length gs =
+      globals_set_length gs i v in
+    grind_qf
+
+pub globals_get_set_same :
+    (gs : List WasmVal) (i : Nat) (v w : WasmVal)
+    → List.get? gs i ≡ some w
+    → List.get? (List.set gs i v) i ≡ some v
+globals_get_set_same [] i v w h = grind_qf
+globals_get_set_same (g ∷ gs) zero v w h =
+    let shaped : List WasmVal = g ∷ gs in
+    grind_qf
+globals_get_set_same (g ∷ gs) (suc i) v w h =
+    let ih : List.get? (List.set gs i v) i ≡ some v =
+      globals_get_set_same gs i v w h in
+    grind_qf
+
+pub globals_get_set_other :
+    (gs : List WasmVal) (i j : Nat) (v : WasmVal)
+    → i ≢ j
+    → List.get? (List.set gs i v) j ≡ List.get? gs j
+globals_get_set_other [] i j v h = refl
+globals_get_set_other (g ∷ gs) zero zero v h = absurd (h refl)
+globals_get_set_other (g ∷ gs) zero (suc j) v h =
+    let shaped : List WasmVal = g ∷ gs in
+    grind_qf
+globals_get_set_other (g ∷ gs) (suc i) zero v h =
+    let shaped : List WasmVal = g ∷ gs in
+    grind_qf
+globals_get_set_other (g ∷ gs) (suc i) (suc j) v h =
+    let ih : List.get? (List.set gs i v) j ≡ List.get? gs j =
+      globals_get_set_other gs i j v (λ e. h (ap suc e)) in
+    grind_qf

@@ -1,0 +1,123 @@
+-- Shared run-length-encoded locals expansion algebra.
+-- Wasm function bodies declare locals as (count, type) runs; frame
+-- initialization (see `init_frame` in the frozen semantics) materializes
+-- `args ++ List.map default_val fb.locals`. Decoder and validator proofs
+-- for the s1 locals-RLE socket need the exact length accounting of that
+-- expansion, factored here once.
+from VerifiedWasmSpec.Semantics use default_val
+from VerifiedWasmSpec.Syntax use ValType
+from X86.Init use List, Nat, addNat, [], refl, suc, zero, ◌++◌, ◌+◌, ◌≡◌, ◌∷◌
+use X86.Std.List
+
+-- `replicate_run n t` is the expansion of one `(n, t)` locals run.
+abbrev pub replicate_run : Nat → ValType → List ValType
+replicate_run zero _ = []
+replicate_run (suc n) t = t ∷ replicate_run n t
+
+-- Expand a whole run-length-encoded locals declaration, in order.
+abbrev pub expand_runs : List (Nat × ValType) → List ValType
+expand_runs [] = []
+expand_runs ((n, t) ∷ runs) = replicate_run n t ++ expand_runs runs
+
+-- Total declared local count of an RLE declaration.
+abbrev pub total_runs : List (Nat × ValType) → Nat
+total_runs [] = 0
+total_runs ((n, _) ∷ runs) = n + total_runs runs
+
+pub length_replicate_run :
+    (n : Nat) (t : ValType)
+    → List.length (replicate_run n t) ≡ n
+length_replicate_run zero _ = refl
+length_replicate_run (suc n) t =
+    let ih : List.length (replicate_run n t) ≡ n =
+        length_replicate_run n t in
+    omega only ih
+
+-- Appending type lists adds their lengths (frame locals accounting).
+length_append_types :
+    (xs ys : List ValType)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_types [] ys = omega
+length_append_types (_ ∷ xs) ys =
+    let ih : List.length (xs ++ ys)
+        ≡ List.length xs + List.length ys =
+        length_append_types xs ys in
+    omega only ih
+
+-- Exact expansion length: expanding RLE locals yields precisely the
+-- total declared count, with no locals dropped or invented.
+pub length_expand_runs :
+    (runs : List (Nat × ValType))
+    → List.length (expand_runs runs) ≡ total_runs runs
+length_expand_runs [] = refl
+length_expand_runs ((n, t) ∷ runs) =
+    let h1 : List.length (replicate_run n t ++ expand_runs runs)
+        ≡ List.length (replicate_run n t)
+            + List.length (expand_runs runs) =
+        length_append_types (replicate_run n t) (expand_runs runs) in
+    let h2 : List.length (replicate_run n t) ≡ n =
+        length_replicate_run n t in
+    let h3 : List.length (expand_runs runs) ≡ total_runs runs =
+        length_expand_runs runs in
+    omega only (h1, h2, h3)
+
+-- Expansion is a homomorphism over concatenation of run lists, so a
+-- decoder may expand a locals declaration in chunks.
+append_assoc_types :
+    (xs ys zs : List ValType)
+    → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+append_assoc_types [] _ _ = refl
+append_assoc_types (x ∷ xs) ys zs =
+    let ih : (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs) =
+        append_assoc_types xs ys zs in
+    grind (ih)
+
+pub expand_runs_append :
+    (runs1 runs2 : List (Nat × ValType))
+    → expand_runs (runs1 ++ runs2)
+      ≡ expand_runs runs1 ++ expand_runs runs2
+expand_runs_append [] _ = refl
+expand_runs_append ((n, t) ∷ runs1) runs2 =
+    let ih : expand_runs (runs1 ++ runs2)
+        ≡ expand_runs runs1 ++ expand_runs runs2 =
+        expand_runs_append runs1 runs2 in
+    let assoc : (replicate_run n t ++ expand_runs runs1)
+        ++ expand_runs runs2
+        ≡ replicate_run n t
+          ++ (expand_runs runs1 ++ expand_runs runs2) =
+        append_assoc_types (replicate_run n t)
+          (expand_runs runs1) (expand_runs runs2) in
+    grind (ih, assoc)
+
+-- Materializing default values preserves the expanded locals count:
+-- the frame built by `init_frame` has exactly `total_runs` new locals.
+length_map_default :
+    (ts : List ValType)
+    → List.length (List.map default_val ts) ≡ List.length ts
+length_map_default [] = refl
+length_map_default (_ ∷ ts) =
+    let ih : List.length (List.map default_val ts)
+        ≡ List.length ts = length_map_default ts in
+    omega only ih
+
+pub length_map_default_expand :
+    (runs : List (Nat × ValType))
+    → List.length (List.map default_val (expand_runs runs))
+      ≡ total_runs runs
+length_map_default_expand runs =
+    let h1 : List.length (List.map default_val (expand_runs runs))
+        ≡ List.length (expand_runs runs) =
+        length_map_default (expand_runs runs) in
+    let h2 : List.length (expand_runs runs) ≡ total_runs runs =
+        length_expand_runs runs in
+    omega only (h1, h2)
+
+-- A single run expands to exactly its count,.
+pub expand_single_run :
+    (n : Nat) (t : ValType)
+    → List.length (expand_runs [ (n, t) ]) ≡ n
+expand_single_run n t =
+    let h : List.length (expand_runs [ (n, t) ])
+        ≡ total_runs [ (n, t) ] = length_expand_runs [ (n, t) ] in
+    omega only h
+

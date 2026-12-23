@@ -1,0 +1,315 @@
+-- Multi-memory `memory.copy $i $i`: the SAME memory index on
+-- both sides of the copy, in a module with several memories.
+-- This is not the distinct-memory copy (destination memory
+-- different from source memory, where overlap is impossible):
+-- here destination and source ranges live in one memory and may
+-- overlap, so the semantics is snapshot (memmove) semantics.
+-- The bytes written are exactly the pre-copy snapshot
+-- `List.take n (List.drop src_off mem)`, even when
+-- `dst_off > src_off` and the ranges overlap -- a naive forward
+-- byte-by-byte copy would smear already-written bytes into the
+-- later positions and is observably wrong. The copy is
+-- all-or-nothing: if either range `[dst_off, dst_off + n)` or
+-- `[src_off, src_off + n)` leaves the memory, the instruction
+-- traps with `OutOfBoundsMemory` and the whole memory list is
+from VerifiedWasmSpec.Semantics use Result, Trap, effective_addr, mem_load_bytes, mem_store_bytes,
+    write_bytes_at
+from VerifiedWasmSpec.Syntax use MemArg
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Init use Bool, List, Nat, Option, [], addNat, false, none, refl, some,
+    suc, true, zero, if◌then◌else◌, ◌#◌, ◌&&◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use drop-set_of_lt, length-drop, length-set, length-take, take-set_of_le
+from std.Path use ap, sym, ◌∙◌
+
+-- Resolve a memory index in the module's memory list.
+unfoldable pub read_mem : List (List Byte) → Nat → Option (List Byte)
+read_mem = elim [
+  | [] ↦ λ i. none
+  | m ∷ (ms → recRead) ↦ elim [ zero ↦ some m | suc i ↦ recRead i ] ]
+
+-- Replace the memory at an index, leaving the rest of the list
+-- untouched; an out-of-range index changes nothing.
+unfoldable pub update_mem : List (List Byte) → Nat → List Byte → List (List Byte)
+update_mem = elim [
+  | [] ↦ λ i v. []
+  | m ∷ (ms → recUpdate) ↦ elim [
+      | zero ↦ λ v. v ∷ ms
+      | suc i ↦ λ v. m ∷ recUpdate i v ] ]
+
+-- Frame law: updating one index never changes what another
+-- index reads, with no validity assumption on either index.
+pub read_other : (ms : List (List Byte)) (i j : Nat) (v : List Byte) → (i ≡ j → Prim.⊥)
+    → read_mem (update_mem ms i v) j ≡ read_mem ms j
+unfolding read_mem update_mem
+read_other [] _ _ _ _ = cc
+read_other (_ ∷ _) zero zero _ ne = absurd (ne omega)
+read_other (_ ∷ _) zero (suc _) _ _ = cc
+read_other (_ ∷ _) (suc _) zero _ _ = cc
+read_other (_ ∷ ms) (suc i) (suc j) v ne = read_other ms i j v (λ eq. ne (ap suc eq))
+
+-- Writing back the memory already at an index is the identity
+-- on the whole memory list.
+pub update_read_self : (ms : List (List Byte)) (i : Nat) (mem : List Byte)
+    → read_mem ms i ≡ some mem → update_mem ms i mem ≡ ms
+unfolding read_mem update_mem
+update_read_self [] _ _ _ = cc
+update_read_self (m ∷ ms) zero mem h = grind_qf only h
+update_read_self (m ∷ ms) (suc i) mem h = ap (λ rest. m ∷ rest) (update_read_self ms i mem h)
+
+-- Updating a memory never changes how many memories there are.
+pub length_update_mem : (ms : List (List Byte)) (i : Nat) (v : List Byte)
+    → List.length (update_mem ms i v) ≡ List.length ms
+unfolding update_mem List.length
+length_update_mem [] _ _ = cc
+length_update_mem (_ ∷ _) zero _ = cc
+length_update_mem (_ ∷ ms) (suc i) v = ap suc (length_update_mem ms i v)
+
+-- Writing bytes into a memory never changes its length: each
+-- `List.set` preserves length, one byte at a time.
+pub write_bytes_at_length : (mem : List Byte) (idx : Nat) (bs : List Byte)
+    → List.length (write_bytes_at mem idx bs) ≡ List.length mem
+unfolding write_bytes_at
+write_bytes_at_length mem idx [] = cc
+write_bytes_at_length mem idx (b ∷ bs) = write_bytes_at_length (List.set mem idx b) (suc idx) bs
+      ∙ length-set mem idx b
+
+-- Prefix frame: bytes before the written range are untouched.
+pub write_prefix_frame : (mem : List Byte) (idx k : Nat) (bs : List Byte) → k ≤ idx
+    → List.take k (write_bytes_at mem idx bs) ≡ List.take k mem
+unfolding write_bytes_at
+write_prefix_frame mem idx k [] _ = cc
+write_prefix_frame mem idx k (b ∷ bs) h = write_prefix_frame (List.set mem idx b) (suc idx) k bs
+      (omega only h) ∙ take-set_of_le k mem idx b h
+
+-- Suffix frame: bytes at or after the end of the written range
+-- are untouched (`k` is the payload length, named separately so
+pub write_suffix_frame : (mem : List Byte) (idx k : Nat) (bs : List Byte) → List.length bs ≡ k
+    → List.drop (idx + k) (write_bytes_at mem idx bs) ≡ List.drop (idx + k) mem
+unfolding write_bytes_at List.length
+write_suffix_frame mem idx zero [] _ = cc
+write_suffix_frame mem idx (suc k) [] h = absurd (omega only h)
+write_suffix_frame mem idx zero (b ∷ bs) h = absurd (omega only h)
+write_suffix_frame mem idx (suc k) (b ∷ bs) h = let hshift : idx + suc k ≡ suc idx + k = omega in
+    rw hshift (write_suffix_frame (List.set mem idx b) (suc idx) k bs (grind_qf only h)
+        ∙ drop-set_of_lt (suc idx + k) mem idx b omega)
+
+pub record Stage2MultiMemoryCopySelfExtSocket : Type 0 where
+  pub copy_self : List (List Byte) → Nat → Nat → Nat → Nat → Result (List (List Byte))
+  pub exact_copy_self : (ms : List (List Byte)) (idx dst_off src_off n : Nat)
+    → copy_self ms idx dst_off src_off n ≡ (elim (read_mem ms idx) [
+        | none ↦ Result.trap Trap.InvalidModule
+        | some mem ↦ if leb (dst_off + n) (List.length mem)
+            then if leb (src_off + n) (List.length mem)
+              then Result.ok (update_mem ms idx
+                (write_bytes_at mem dst_off (List.take n (List.drop src_off mem))))
+              else Result.trap Trap.OutOfBoundsMemory
+            else Result.trap Trap.OutOfBoundsMemory ])
+
+-- The witness route on one resolved memory: snapshot the
+-- source range through the frozen `mem_load_bytes` (the
+abbrev witness_on_mem : List (List Byte) → Nat → List Byte → Nat → Nat → Nat
+    → Result (List (List Byte))
+witness_on_mem ms idx mem dst_off src_off n = elim (mem_load_bytes mem (0 # 32)
+            (record { align = 0; offset = src_off }) n) [
+      | Result.trap err ↦ Result.trap err
+      | Result.ok payload ↦ elim (mem_store_bytes mem (0 # 32)
+                  (record { align = 0; offset = dst_off }) payload) [
+            | Result.trap err ↦ Result.trap err
+            | Result.ok mem_after ↦ Result.ok (update_mem ms idx mem_after) ] ]
+
+abbrev witness_copy_self : List (List Byte) → Nat → Nat → Nat → Nat → Result (List (List Byte))
+witness_copy_self ms idx dst_off src_off n = elim (read_mem ms idx) [
+      | none ↦ Result.trap Trap.InvalidModule
+      | some mem ↦ witness_on_mem ms idx mem dst_off src_off n ]
+
+-- On a resolved memory the two routes agree: the load traps
+-- exactly on source overflow, the store traps exactly on
+witness_on_mem_correct : (ms : List (List Byte)) (idx : Nat) (mem : List Byte)
+    (dst_off src_off n : Nat) → witness_on_mem ms idx mem dst_off src_off n
+      ≡ (if leb (dst_off + n) (List.length mem) then if leb (src_off + n) (List.length mem)
+          then Result.ok (update_mem ms idx (write_bytes_at mem dst_off
+                (List.take n (List.drop src_off mem)))) else Result.trap Trap.OutOfBoundsMemory
+        else Result.trap Trap.OutOfBoundsMemory)
+unfolding mem_load_bytes mem_store_bytes effective_addr BitVec.toNat BitVec.ofNat
+witness_on_mem_correct ms idx mem dst_off src_off n =
+    grind_qf (length-take n (List.drop src_off mem), length-drop src_off mem)
+
+witness_correct_aux : (ms : List (List Byte)) (idx dst_off src_off n : Nat) (x : Option (List Byte))
+    → (elim x [
+        | none ↦ Result.trap Trap.InvalidModule
+        | some mem ↦ witness_on_mem ms idx mem dst_off src_off n ]) ≡ (elim x [
+          | none ↦ Result.trap Trap.InvalidModule
+          | some mem ↦ if leb (dst_off + n) (List.length mem)
+              then if leb (src_off + n) (List.length mem) then Result.ok (update_mem ms idx
+                    (write_bytes_at mem dst_off (List.take n (List.drop src_off mem))))
+                else Result.trap Trap.OutOfBoundsMemory else Result.trap Trap.OutOfBoundsMemory ])
+witness_correct_aux ms idx dst_off src_off n none = cc
+witness_correct_aux ms idx dst_off src_off n (some mem) =
+    witness_on_mem_correct ms idx mem dst_off src_off n
+
+witness_correct : (ms : List (List Byte)) (idx dst_off src_off n : Nat)
+    → witness_copy_self ms idx dst_off src_off n ≡ (elim (read_mem ms idx) [
+          | none ↦ Result.trap Trap.InvalidModule
+          | some mem ↦ if leb (dst_off + n) (List.length mem)
+              then if leb (src_off + n) (List.length mem) then Result.ok (update_mem ms idx
+                    (write_bytes_at mem dst_off (List.take n (List.drop src_off mem))))
+                else Result.trap Trap.OutOfBoundsMemory else Result.trap Trap.OutOfBoundsMemory ])
+witness_correct ms idx dst_off src_off n = witness_correct_aux ms idx dst_off src_off n
+      (read_mem ms idx)
+
+pub socket_witness : Stage2MultiMemoryCopySelfExtSocket
+socket_witness = record { copy_self = witness_copy_self; exact_copy_self = witness_correct
+}
+
+-- In-bounds same-index copy, for every inhabitant: memory
+-- `idx` becomes the snapshot write, spliced into the list.
+pub copy_self_ok : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx dst_off src_off n : Nat) (mem : List Byte)
+    → read_mem ms idx ≡ some mem → dst_off + n ≤ List.length mem → src_off + n ≤ List.length mem
+    → s.copy_self ms idx dst_off src_off n ≡ Result.ok (update_mem ms idx
+            (write_bytes_at mem dst_off (List.take n (List.drop src_off mem))))
+copy_self_ok s ms idx dst_off src_off n mem hidx hdst hsrc =
+    s.exact_copy_self ms idx dst_off src_off n ∙ rw (hidx, (leb-eq-true_iff (dst_off + n)
+                (List.length mem)).1 (omega only hdst), (leb-eq-true_iff (src_off + n)
+                (List.length mem)).1 (omega only hsrc)) cc
+
+-- Unknown memory index traps before any bounds question.
+pub copy_self_unknown : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx dst_off src_off n : Nat) → read_mem ms idx ≡ none
+    → s.copy_self ms idx dst_off src_off n ≡ Result.trap Trap.InvalidModule
+copy_self_unknown s ms idx dst_off src_off n h =
+    s.exact_copy_self ms idx dst_off src_off n ∙ rw h cc
+
+-- Destination overflow traps, however well-formed the source
+-- range is: all-or-nothing, no partial write is returned.
+pub copy_self_trap_dst : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx dst_off src_off n : Nat) (mem : List Byte)
+    → read_mem ms idx ≡ some mem → List.length mem < dst_off + n
+    → s.copy_self ms idx dst_off src_off n ≡ Result.trap Trap.OutOfBoundsMemory
+copy_self_trap_dst s ms idx dst_off src_off n mem hidx h =
+    s.exact_copy_self ms idx dst_off src_off n ∙ rw (hidx, (leb-eq-false_iff (dst_off + n)
+                (List.length mem)).1 (omega only h)) cc
+
+-- Source overflow traps likewise, even when the destination
+-- range would have fitted inside the same memory.
+pub copy_self_trap_src : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx dst_off src_off n : Nat) (mem : List Byte)
+    → read_mem ms idx ≡ some mem → List.length mem < src_off + n
+    → s.copy_self ms idx dst_off src_off n ≡ Result.trap Trap.OutOfBoundsMemory
+copy_self_trap_src s ms idx dst_off src_off n mem hidx h =
+    s.exact_copy_self ms idx dst_off src_off n ∙ rw (hidx, (leb-eq-false_iff (src_off + n)
+                (List.length mem)).1 (omega only h)) (grind_qf)
+
+-- A zero-length copy at the very end of the memory succeeds
+-- and changes nothing at all.
+pub copy_self_zero_at_end : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx : Nat) (mem : List Byte) → read_mem ms idx ≡ some mem
+    → s.copy_self ms idx (List.length mem) (List.length mem) 0 ≡ Result.ok ms
+unfolding write_bytes_at
+copy_self_zero_at_end s ms idx mem hidx =
+    copy_self_ok s ms idx (List.length mem) (List.length mem) 0 mem hidx omega omega
+      ∙ ap Result.ok (update_read_self ms idx mem hidx)
+
+-- But a zero-length copy one past the end traps, on either
+-- side: the empty range at `length + 1` is out of bounds.
+pub copy_self_zero_past_end_dst : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx : Nat) (mem : List Byte) → read_mem ms idx ≡ some mem
+    → s.copy_self ms idx (suc (List.length mem)) (List.length mem) 0
+      ≡ Result.trap Trap.OutOfBoundsMemory
+copy_self_zero_past_end_dst s ms idx mem hidx = copy_self_trap_dst s ms idx (suc (List.length mem))
+      (List.length mem) 0 mem hidx omega
+
+pub copy_self_zero_past_end_src : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx : Nat) (mem : List Byte) → read_mem ms idx ≡ some mem
+    → s.copy_self ms idx (List.length mem) (suc (List.length mem)) 0
+      ≡ Result.trap Trap.OutOfBoundsMemory
+copy_self_zero_past_end_src s ms idx mem hidx = copy_self_trap_src s ms idx (List.length mem)
+      (suc (List.length mem)) 0 mem hidx omega
+
+-- A zero-length copy anywhere in bounds is a no-op on the
+-- whole memory list, wherever the two offsets point.
+pub copy_self_zero_noop : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx dst_off src_off : Nat) (mem : List Byte)
+    → read_mem ms idx ≡ some mem → dst_off ≤ List.length mem → src_off ≤ List.length mem
+    → s.copy_self ms idx dst_off src_off 0 ≡ Result.ok ms
+unfolding write_bytes_at
+copy_self_zero_noop s ms idx dst_off src_off mem hidx hd hs =
+    copy_self_ok s ms idx dst_off src_off 0 mem hidx (omega only hd) (omega only hs)
+      ∙ ap Result.ok (update_read_self ms idx mem hidx)
+
+-- Frame across memories: an in-bounds copy inside memory
+-- `idx` leaves every other memory readable exactly as before.
+pub copy_self_other_frame : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx j dst_off src_off n : Nat) (mem : List Byte)
+    → read_mem ms idx ≡ some mem → dst_off + n ≤ List.length mem → src_off + n ≤ List.length mem
+    → (idx ≡ j → Prim.⊥) → (s.copy_self ms idx dst_off src_off n ≡ Result.ok (update_mem ms idx
+              (write_bytes_at mem dst_off (List.take n (List.drop src_off mem))))) × (read_mem
+            (update_mem ms idx (write_bytes_at mem dst_off (List.take n (List.drop src_off mem)))) j
+          ≡ read_mem ms j)
+copy_self_other_frame s ms idx j dst_off src_off n mem hidx hdst hsrc hne =
+    (copy_self_ok s ms idx dst_off src_off n mem hidx hdst hsrc, read_other ms idx j
+       (write_bytes_at mem dst_off (List.take n (List.drop src_off mem))) hne)
+
+-- Frame inside the memory: the prefix before `dst_off` and
+-- the suffix from `dst_off + n` of the copied memory are the
+pub copy_self_frame_inside : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx dst_off src_off n : Nat) (mem : List Byte)
+    → read_mem ms idx ≡ some mem → dst_off + n ≤ List.length mem → src_off + n ≤ List.length mem
+    → (s.copy_self ms idx dst_off src_off n ≡ Result.ok (update_mem ms idx
+              (write_bytes_at mem dst_off (List.take n (List.drop src_off mem)))))
+      × (List.take dst_off (write_bytes_at mem dst_off (List.take n (List.drop src_off mem)))
+          ≡ List.take dst_off mem) × (List.drop (dst_off + n) (write_bytes_at mem dst_off
+              (List.take n (List.drop src_off mem))) ≡ List.drop (dst_off + n) mem)
+copy_self_frame_inside s ms idx dst_off src_off n mem hidx hdst hsrc =
+    (copy_self_ok s ms idx dst_off src_off n mem hidx hdst hsrc,
+     write_prefix_frame mem dst_off dst_off (List.take n (List.drop src_off mem)) omega, let hlen :
+         List.length (List.take n (List.drop src_off mem)) ≡ n =
+         rw (length-take n (List.drop src_off mem), length-drop src_off mem) (omega only hsrc) in
+     write_suffix_frame mem dst_off n (List.take n (List.drop src_off mem)) hlen)
+
+-- Lengths are preserved: the copied memory keeps its byte
+-- length and the module keeps its memory count.
+pub copy_self_preserves_lengths : (s : Stage2MultiMemoryCopySelfExtSocket)
+    (ms : List (List Byte)) (idx dst_off src_off n : Nat) (mem : List Byte)
+    → read_mem ms idx ≡ some mem → dst_off + n ≤ List.length mem → src_off + n ≤ List.length mem
+    → (s.copy_self ms idx dst_off src_off n ≡ Result.ok (update_mem ms idx
+              (write_bytes_at mem dst_off (List.take n (List.drop src_off mem))))) × (List.length
+            (write_bytes_at mem dst_off (List.take n (List.drop src_off mem))) ≡ List.length mem)
+      × (List.length (update_mem ms idx (write_bytes_at mem dst_off
+                (List.take n (List.drop src_off mem)))) ≡ List.length ms)
+copy_self_preserves_lengths s ms idx dst_off src_off n mem hidx hdst hsrc =
+    (copy_self_ok s ms idx dst_off src_off n mem hidx hdst hsrc, write_bytes_at_length mem dst_off
+       (List.take n (List.drop src_off mem)), length_update_mem ms idx (write_bytes_at mem dst_off
+         (List.take n (List.drop src_off mem))))
+
+-- The overlapping case that defines this socket, forward
+-- direction (`dst_off > src_off`): copying [1,2,3] from
+pub copy_self_overlap_forward : (s : Stage2MultiMemoryCopySelfExtSocket)
+    → s.copy_self [ [ 1 # 8, 2 # 8, 3 # 8, 4 # 8, 5 # 8 ] ] 0 2 0 3
+      ≡ Result.ok [ [ 1 # 8, 2 # 8, 1 # 8, 2 # 8, 3 # 8 ] ]
+unfolding read_mem update_mem write_bytes_at
+copy_self_overlap_forward s = copy_self_ok s [ [ 1 # 8, 2 # 8, 3 # 8, 4 # 8, 5 # 8 ] ]
+        0 2 0 3 [ 1 # 8, 2 # 8, 3 # 8, 4 # 8, 5 # 8 ] cc omega omega ∙ cc
+
+-- Backward overlap (`dst_off < src_off`): copying [3,4,5]
+-- from offset 2 to offset 0 yields [3,4,5,4,5]; a backward
+pub copy_self_overlap_backward : (s : Stage2MultiMemoryCopySelfExtSocket)
+    → s.copy_self [ [ 1 # 8, 2 # 8, 3 # 8, 4 # 8, 5 # 8 ] ] 0 0 2 3
+      ≡ Result.ok [ [ 3 # 8, 4 # 8, 5 # 8, 4 # 8, 5 # 8 ] ]
+unfolding read_mem update_mem write_bytes_at
+copy_self_overlap_backward s = copy_self_ok s [ [ 1 # 8, 2 # 8, 3 # 8, 4 # 8, 5 # 8 ] ]
+        0 0 2 3 [ 1 # 8, 2 # 8, 3 # 8, 4 # 8, 5 # 8 ] cc omega omega ∙ cc
+
+-- Same-index copy inside the second of two memories: the
+-- first memory comes back byte-for-byte unchanged while the
+pub copy_self_second_memory : (s : Stage2MultiMemoryCopySelfExtSocket) → s.copy_self
+          [ [ 7 # 8, 7 # 8 ], [ 1 # 8, 2 # 8, 3 # 8, 4 # 8, 5 # 8 ] ] 1 2 0 3 ≡ Result.ok
+          [ [ 7 # 8, 7 # 8 ], [ 1 # 8, 2 # 8, 1 # 8, 2 # 8, 3 # 8 ] ]
+unfolding read_mem update_mem write_bytes_at
+copy_self_second_memory s = copy_self_ok s [ [ 7 # 8, 7 # 8 ],
+          [ 1 # 8, 2 # 8, 3 # 8, 4 # 8, 5 # 8 ] ] 1 2 0 3 [ 1 # 8, 2 # 8, 3 # 8, 4 # 8, 5 # 8 ]
+        cc omega omega ∙ cc

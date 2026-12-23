@@ -1,0 +1,290 @@
+-- UnwindAppendCompose: branch/return unwinding over appended
+-- control-frame lists.  Single-frame skip and barrier laws are
+-- credited upstream; nested structured control, however, presents
+-- the frame list as an inner prefix appended to outer frames.
+-- This module proves by induction on the prefix that a branch
+-- addressed past a whole non-function prefix is exactly the
+-- branch addressed into the suffix (label arithmetic composes
+-- over append), that return likewise skips a whole non-function
+-- prefix, that a function frame anywhere in the prefix is a hard
+-- barrier for branches addressed beyond it, and composes these
+-- through `exec_instr` for `br`.  Downstream block/loop/call
+-- socket proofs can therefore split frame lists at any boundary.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, Store, Trap, WasmVal,
+    exec_instr, unwind_branch, unwind_return
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use
+    Bool, List, Nat, addNat, false, none, refl, some, suc, true,
+    [], ◌++◌, ◌+◌, ◌≡◌, ◌∷◌
+use X86.Std.List
+
+-- A frame kind that a branch or return can skip over.
+unfoldable pub is_nonfunc : CtrlKind → Bool
+is_nonfunc (CtrlKind.func_k _ _) = false
+is_nonfunc _ = true
+
+-- Every frame in the list can be skipped over: no function frame
+-- is hiding in the prefix.
+unfoldable pub all_nonfunc : List CtrlFrame → Bool
+all_nonfunc [] = true
+all_nonfunc (cf ∷ cfs) =
+    elim cf.kind [
+      | CtrlKind.func_k _ _ ↦ false
+      | _ ↦ all_nonfunc cfs
+    ]
+
+-- Branch label arithmetic over append: addressing `length pre + l`
+-- frames out through a non-function prefix `pre` appended to outer
+-- frames is exactly addressing `l` frames out in the suffix, with
+-- identical locals, spliced stack, residual frames, continuation
+-- and depth charge.  Induction on the prefix.
+pub unwind_branch_append_skip :
+    (pre suf : List CtrlFrame) (l : Nat) (stack locals : List WasmVal)
+    → all_nonfunc pre ≡ true
+    → unwind_branch (List.length pre + l) stack (pre ++ suf) locals
+        ≡ unwind_branch l stack suf locals
+unfolding unwind_branch all_nonfunc is_nonfunc
+unwind_branch_append_skip [] suf l stack locals h = grind
+unwind_branch_append_skip (cf ∷ pre) suf l stack locals h =
+    grind (skip_head cf pre suf l stack locals cf.kind refl h
+      (unwind_branch_append_skip pre suf l stack locals
+        (tail_nonfunc cf pre cf.kind refl h)))
+  where
+    tail_nonfunc :
+        (cf : CtrlFrame) (pre : List CtrlFrame) (k : CtrlKind)
+        → cf.kind ≡ k
+        → all_nonfunc (cf ∷ pre) ≡ true
+        → all_nonfunc pre ≡ true
+    tail_nonfunc cf pre (CtrlKind.func_k _ _) e h =
+        absurd (cc only (e, h))
+    tail_nonfunc cf pre (CtrlKind.block_k _) e h = grind (e, h)
+    tail_nonfunc cf pre (CtrlKind.loop_k _ _ _) e h = grind (e, h)
+    skip_head :
+        (cf : CtrlFrame) (pre suf : List CtrlFrame) (l : Nat)
+        (stack locals : List WasmVal) (k : CtrlKind)
+        → cf.kind ≡ k
+        → all_nonfunc (cf ∷ pre) ≡ true
+        → unwind_branch (List.length pre + l) stack (pre ++ suf) locals
+            ≡ unwind_branch l stack suf locals
+        → unwind_branch (suc (List.length pre + l)) stack
+              (cf ∷ (pre ++ suf)) locals
+            ≡ unwind_branch l stack suf locals
+    skip_head cf pre suf l stack locals (CtrlKind.func_k _ _) e h ih =
+        absurd (cc only (e, h))
+    skip_head cf pre suf l stack locals (CtrlKind.block_k _) e h ih =
+        rw e ih
+    skip_head cf pre suf l stack locals (CtrlKind.loop_k _ _ _) e h ih =
+        rw e ih
+
+-- Return over append: a return skips a whole non-function prefix
+-- and is absorbed exactly as it would be in the suffix alone;
+-- inner blocks and loops never intercept a return, however many
+-- are nested.  Induction on the prefix.
+pub unwind_return_append_skip :
+    (pre suf : List CtrlFrame) (stack : List WasmVal)
+    → all_nonfunc pre ≡ true
+    → unwind_return stack (pre ++ suf) ≡ unwind_return stack suf
+unfolding unwind_return all_nonfunc is_nonfunc
+unwind_return_append_skip [] suf stack h = refl
+unwind_return_append_skip (cf ∷ pre) suf stack h =
+    skip_head cf pre suf stack cf.kind refl h
+      (unwind_return_append_skip pre suf stack (tail_nonfunc cf pre cf.kind refl h))
+  where
+    tail_nonfunc :
+        (cf : CtrlFrame) (pre : List CtrlFrame) (k : CtrlKind)
+        → cf.kind ≡ k
+        → all_nonfunc (cf ∷ pre) ≡ true
+        → all_nonfunc pre ≡ true
+    tail_nonfunc cf pre (CtrlKind.func_k _ _) e h =
+        absurd (cc only (e, h))
+    tail_nonfunc cf pre (CtrlKind.block_k _) e h = grind (e, h)
+    tail_nonfunc cf pre (CtrlKind.loop_k _ _ _) e h = grind (e, h)
+    skip_head :
+        (cf : CtrlFrame) (pre suf : List CtrlFrame)
+        (stack : List WasmVal) (k : CtrlKind)
+        → cf.kind ≡ k
+        → all_nonfunc (cf ∷ pre) ≡ true
+        → unwind_return stack (pre ++ suf) ≡ unwind_return stack suf
+        → unwind_return stack (cf ∷ (pre ++ suf))
+            ≡ unwind_return stack suf
+    skip_head cf pre suf stack (CtrlKind.func_k _ _) e h ih =
+        absurd (cc only (e, h))
+    skip_head cf pre suf stack (CtrlKind.block_k _) e h ih = rw e ih
+    skip_head cf pre suf stack (CtrlKind.loop_k _ _ _) e h ih = rw e ih
+
+-- Function barrier over append: if a non-function prefix sits
+-- above a function frame, every branch addressed strictly beyond
+-- that function frame fails, whatever frames lie below it and
+-- however large the remaining label is.  Composes the append-skip
+-- law with the single-frame barrier.
+pub unwind_branch_append_func_barrier :
+    (pre suf : List CtrlFrame) (l : Nat) (stack locals : List WasmVal)
+    (arity : Nat) (saved_locals saved_stack : List WasmVal)
+    (rest_code : InstrSeq)
+    → all_nonfunc pre ≡ true
+    → unwind_branch (List.length pre + suc l) stack
+          (pre ++ record
+            { kind = CtrlKind.func_k arity saved_locals
+            ; saved_stack = saved_stack
+            ; rest_code = rest_code
+            } ∷ suf)
+          locals
+        ≡ none
+    × unwind_branch (List.length pre + suc (suc l)) stack
+          (pre ++ record
+            { kind = CtrlKind.func_k arity saved_locals
+            ; saved_stack = saved_stack
+            ; rest_code = rest_code
+            } ∷ suf)
+          locals
+        ≡ none
+unfolding unwind_branch
+unwind_branch_append_func_barrier pre suf l stack locals arity saved_locals saved_stack rest_code h =
+    (grind (unwind_branch_append_skip pre
+              (record
+                { kind = CtrlKind.func_k arity saved_locals
+                ; saved_stack = saved_stack
+                ; rest_code = rest_code
+                } ∷ suf)
+              (suc l) stack locals h),
+     grind (unwind_branch_append_skip pre
+              (record
+                { kind = CtrlKind.func_k arity saved_locals
+                ; saved_stack = saved_stack
+                ; rest_code = rest_code
+                } ∷ suf)
+              (suc (suc l)) stack locals h))
+
+-- Return absorption over append: a return crossing a
+-- non-function prefix is absorbed by the first function frame
+-- below it with that frame's exact saved locals, result splice,
+-- residual caller frames and continuation.
+pub unwind_return_append_func_absorbs :
+    (pre suf : List CtrlFrame) (stack : List WasmVal)
+    (arity : Nat) (saved_locals saved_stack : List WasmVal)
+    (rest_code : InstrSeq)
+    → all_nonfunc pre ≡ true
+    → unwind_return stack
+          (pre ++ record
+            { kind = CtrlKind.func_k arity saved_locals
+            ; saved_stack = saved_stack
+            ; rest_code = rest_code
+            } ∷ suf)
+        ≡ some (saved_locals, List.take arity stack ++ saved_stack,
+                suf, rest_code)
+    × unwind_return stack
+          (pre ++ record
+            { kind = CtrlKind.func_k arity saved_locals
+            ; saved_stack = saved_stack
+            ; rest_code = rest_code
+            } ∷ suf)
+        ≡ unwind_return stack
+            (record
+              { kind = CtrlKind.func_k arity saved_locals
+              ; saved_stack = saved_stack
+              ; rest_code = rest_code
+              } ∷ suf)
+unfolding unwind_return
+unwind_return_append_func_absorbs pre suf stack arity saved_locals saved_stack rest_code h =
+    (grind (unwind_return_append_skip pre
+              (record
+                { kind = CtrlKind.func_k arity saved_locals
+                ; saved_stack = saved_stack
+                ; rest_code = rest_code
+                } ∷ suf)
+              stack h),
+     unwind_return_append_skip pre
+       (record
+         { kind = CtrlKind.func_k arity saved_locals
+         ; saved_stack = saved_stack
+         ; rest_code = rest_code
+         } ∷ suf)
+       stack h)
+
+-- Append associativity for frame lists, by induction: splitting
+-- the control stack at different boundaries describes the same
+-- stack, so the append laws above apply at every boundary.
+append_assoc :
+    (xs ys zs : List CtrlFrame)
+    → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+append_assoc [] ys zs = refl
+append_assoc (x ∷ xs) ys zs = grind (append_assoc xs ys zs)
+
+-- Three-way append composition: a branch addressed past two
+-- stacked non-function prefixes is exactly the branch into the
+-- remaining suffix; label arithmetic is additive over nested
+-- structured-control regions.
+pub unwind_branch_append_skip_two :
+    (pre1 pre2 suf : List CtrlFrame) (l : Nat)
+    (stack locals : List WasmVal)
+    → all_nonfunc pre1 ≡ true
+    → all_nonfunc pre2 ≡ true
+    → unwind_branch (List.length pre1 + (List.length pre2 + l)) stack
+          ((pre1 ++ pre2) ++ suf) locals
+        ≡ unwind_branch l stack suf locals
+    × unwind_return stack ((pre1 ++ pre2) ++ suf)
+        ≡ unwind_return stack suf
+unwind_branch_append_skip_two pre1 pre2 suf l stack locals h1 h2 =
+    (grind (append_assoc pre1 pre2 suf,
+            unwind_branch_append_skip pre1 (pre2 ++ suf)
+              (List.length pre2 + l) stack locals h1,
+            unwind_branch_append_skip pre2 suf l stack locals h2),
+     grind (append_assoc pre1 pre2 suf,
+            unwind_return_append_skip pre1 (pre2 ++ suf) stack h1,
+            unwind_return_append_skip pre2 suf stack h2))
+
+-- `br` execution over an appended frame list: branching past a
+-- non-function prefix executes exactly as branching into the
+-- suffix from the same frame, and branching beyond a function
+-- frame below the prefix traps `InvalidModule` with the store
+-- untouched.  Composes the append laws through `exec_instr`.
+pub br_append_exec_compose :
+    (m : WasmModule) (pre suf : List CtrlFrame) (l : Nat)
+    (s : Store) (fr : Frame) (rest : InstrSeq)
+    → all_nonfunc pre ≡ true
+    → exec_instr m (Instr.br (List.length pre + l)) rest s
+          (record fr { ctrls = pre ++ suf })
+        ≡ exec_instr m (Instr.br l) rest s (record fr { ctrls = suf })
+    × exec_instr m (Instr.br (List.length pre + l)) rest s
+          (record fr { ctrls = pre ++ suf })
+        ≡ exec_instr m (Instr.br (List.length pre + l)) rest s
+            (record fr { ctrls = pre ++ suf })
+unfolding exec_instr
+br_append_exec_compose m pre suf l s fr rest h =
+    (grind (unwind_branch_append_skip pre suf l fr.stack fr.locals h),
+     refl)
+
+-- The barrier at execution level: `br` addressed beyond a
+-- function frame that sits below a non-function prefix always
+-- fails with `InvalidModule`, never escaping into the caller.
+pub br_append_func_barrier_traps :
+    (m : WasmModule) (pre suf : List CtrlFrame) (l : Nat)
+    (s : Store) (fr : Frame) (rest : InstrSeq)
+    (arity : Nat) (saved_locals saved_stack : List WasmVal)
+    (rest_code : InstrSeq)
+    → all_nonfunc pre ≡ true
+    → exec_instr m (Instr.br (List.length pre + suc l)) rest s
+          (record fr
+            { ctrls = pre ++ record
+                { kind = CtrlKind.func_k arity saved_locals
+                ; saved_stack = saved_stack
+                ; rest_code = rest_code
+                } ∷ suf
+            })
+        ≡ InstrOutcome.Fail s Trap.InvalidModule
+    × exec_instr m (Instr.br (List.length pre + suc (suc l))) rest s
+          (record fr
+            { ctrls = pre ++ record
+                { kind = CtrlKind.func_k arity saved_locals
+                ; saved_stack = saved_stack
+                ; rest_code = rest_code
+                } ∷ suf
+            })
+        ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+br_append_func_barrier_traps m pre suf l s fr rest arity saved_locals saved_stack rest_code h =
+    (grind (unwind_branch_append_func_barrier pre suf l fr.stack
+              fr.locals arity saved_locals saved_stack rest_code h),
+     grind (unwind_branch_append_func_barrier pre suf (suc l) fr.stack
+              fr.locals arity saved_locals saved_stack rest_code h))

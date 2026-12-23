@@ -1,0 +1,67 @@
+-- FinishFrameFaces: exact faces of `finish_frame`, the validator's
+-- block/function exit check. Block/loop/if/function typing bricks
+-- need: empty results finish exactly on an empty stack, a matching
+-- singleton finishes, a mismatched top never finishes, and a
+-- polymorphic (post-unreachable) stack finishes at any results.
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    empty_stack, finish_frame, poly_stack, pop_list, pop_one
+from X86.Init use Bool, List, [], false, refl, some, true, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- Empty results finish on the empty stack, polymorphic or not the
+-- stack must be exactly empty (next lemma).
+pub finish_frame_nil_empty :
+    finish_frame [] empty_stack ≡ true
+unfolding finish_frame pop_list
+finish_frame_nil_empty =
+    let step = refl in
+    step
+
+-- Empty results do not finish above a nonempty stack: leftover
+-- operands are a validation error, not silently dropped.
+pub finish_frame_nil_cons_false :
+    (p : Bool) (t : ValType) (rest : List ValType)
+    → finish_frame [] (record { poly = p; stack = t ∷ rest }) ≡ false
+unfolding finish_frame pop_list
+finish_frame_nil_cons_false p t rest =
+    let step = refl in
+    step
+
+-- A singleton result finishes exactly above its matching singleton.
+pub finish_frame_singleton :
+    (p : Bool) (t : ValType)
+    → finish_frame [ t ] (record { poly = p; stack = [ t ] }) ≡ true
+unfolding finish_frame pop_list pop_one
+finish_frame_singleton p t =
+    let step : finish_frame [ t ] (record { poly = p; stack = [ t ] }) ≡ true =
+      grind_qf in
+    step
+
+-- A mismatched top never finishes, even with nothing below it.
+pub finish_frame_mismatch_false :
+    (p : Bool)
+    → finish_frame [ ValType.i32 ] (record { poly = p; stack = [ ValType.i64 ] })
+      ≡ false
+unfolding finish_frame pop_list pop_one
+finish_frame_mismatch_false p =
+    let step = refl in
+    step
+
+-- Popping any result list from the polymorphic stack succeeds and
+-- stays polymorphic: stack polymorphism absorbs every result.
+pub pop_list_poly_stack :
+    (ts : List ValType) → pop_list ts poly_stack ≡ some poly_stack
+unfolding pop_list pop_one
+pop_list_poly_stack [] =
+    let step = refl in
+    step
+pop_list_poly_stack (t ∷ ts) = grind (pop_list_poly_stack ts)
+
+-- Hence any results finish above the polymorphic stack: code after
+-- unreachable/br/return satisfies every frame exit.
+pub finish_frame_poly_any :
+    (results : List ValType) → finish_frame results poly_stack ≡ true
+unfolding finish_frame
+finish_frame_poly_any results =
+    rw (pop_list_poly_stack (List.reverse results)) refl

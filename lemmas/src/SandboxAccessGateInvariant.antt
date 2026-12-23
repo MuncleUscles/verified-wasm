@@ -1,0 +1,230 @@
+-- SandboxAccessGateInvariant: exact gate fiber for the frozen
+-- sandbox_allows_access / flat_translate pair in X86JitSpec.
+-- Consumer: Stage-3 JIT containment bricks (ProgStep.ask_translate,
+-- ProgWp, ModelWp) must know precisely which (kind, addr) pairs the
+-- flat translation admits and which it page-faults, without
+-- re-unfolding the gate at every translate request.
+-- Distinction from nearest credited modules: SandboxPerm covers
+-- MemPerm W^X and SysV preservation, SfiBounds/JitSfiCompose cover
+-- sfi_ea64 address arithmetic; none characterizes
+-- sandbox_allows_access by access kind or the flat_translate
+-- ok/pageFault dichotomy. Execute is code-region-only, read and
+-- write are the identical mem-or-scratch gate, shadow kinds are
+-- refused outright, and translation additionally requires a
+-- non-shadow user access.
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    SandboxRegions, flat_translate, sandbox_allows_access
+use X86.Base.Bits
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Init use Nat, addNat, false, true, !◌, ◌&&◌, ◌+◌, ◌≡◌, ◌||◌
+from X86.State.Translation use
+    Access, Access-isShadow, Access-isUser, AccessKind, PageFaultCause,
+    Translation
+
+-- Execute admission is exactly the loaded-code interval test; the
+-- mem and scratch regions play no part in it.
+pub allows_execute_exact :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → sandbox_allows_access sb code_len AccessKind.execute addr
+      ≡ ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + code_len))
+unfolding sandbox_allows_access
+allows_execute_exact sb code_len addr =
+    let step : sandbox_allows_access sb code_len AccessKind.execute addr
+        ≡ ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + code_len)) =
+        grind in
+    step
+
+-- An address inside the loaded code interval is executable.
+pub allows_execute_in_code :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → (sb.code_base ≤ᵇ addr) ≡ true
+    → (addr <ᵇ sb.code_base + code_len) ≡ true
+    → sandbox_allows_access sb code_len AccessKind.execute addr ≡ true
+unfolding sandbox_allows_access
+allows_execute_in_code sb code_len addr hlo hhi =
+    let gate : ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + code_len))
+        ≡ true = grind (hlo, hhi) in
+    let step : sandbox_allows_access sb code_len AccessKind.execute addr
+        ≡ true = grind gate in
+    step
+
+-- Failing either end of the code interval refuses execution,
+-- wherever the address sits relative to mem or scratch.
+pub allows_execute_outside_code :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + code_len)) ≡ false
+    → sandbox_allows_access sb code_len AccessKind.execute addr ≡ false
+unfolding sandbox_allows_access
+allows_execute_outside_code sb code_len addr h =
+    let gate : ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + code_len))
+        ≡ false = h in
+    let step : sandbox_allows_access sb code_len AccessKind.execute addr
+        ≡ false = grind gate in
+    step
+
+-- Read and write share one identical gate: the mem-capacity
+-- interval or the scratch interval. There is no read-only region.
+pub allows_read_eq_write :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → sandbox_allows_access sb code_len AccessKind.read addr
+      ≡ sandbox_allows_access sb code_len AccessKind.write addr
+unfolding sandbox_allows_access
+allows_read_eq_write sb code_len addr =
+    let step : sandbox_allows_access sb code_len AccessKind.read addr
+        ≡ sandbox_allows_access sb code_len AccessKind.write addr =
+        grind in
+    step
+
+-- Data access inside the linear-memory capacity interval admits
+-- both reads and writes; the code interval is irrelevant here.
+pub allows_data_in_mem :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → (sb.mem_base ≤ᵇ addr) ≡ true
+    → (addr <ᵇ sb.mem_base + sb.mem_cap) ≡ true
+    → (sandbox_allows_access sb code_len AccessKind.read addr ≡ true)
+      × (sandbox_allows_access sb code_len AccessKind.write addr ≡ true)
+unfolding sandbox_allows_access
+allows_data_in_mem sb code_len addr hlo hhi =
+    let gate : ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+        ≡ true = grind (hlo, hhi) in
+    let rd : sandbox_allows_access sb code_len AccessKind.read addr
+        ≡ true = grind gate in
+    let wr : sandbox_allows_access sb code_len AccessKind.write addr
+        ≡ true = grind gate in
+    (rd, wr)
+
+-- Data access inside the scratch interval likewise admits both
+-- reads and writes, even outside linear memory.
+pub allows_data_in_scratch :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → (sb.scratch_base ≤ᵇ addr) ≡ true
+    → (addr <ᵇ sb.scratch_base + sb.scratch_cap) ≡ true
+    → (sandbox_allows_access sb code_len AccessKind.read addr ≡ true)
+      × (sandbox_allows_access sb code_len AccessKind.write addr ≡ true)
+unfolding sandbox_allows_access
+allows_data_in_scratch sb code_len addr hlo hhi =
+    let gate : ((sb.scratch_base ≤ᵇ addr)
+        && (addr <ᵇ sb.scratch_base + sb.scratch_cap)) ≡ true =
+        grind (hlo, hhi) in
+    let rd : sandbox_allows_access sb code_len AccessKind.read addr
+        ≡ true = grind gate in
+    let wr : sandbox_allows_access sb code_len AccessKind.write addr
+        ≡ true = grind gate in
+    (rd, wr)
+
+-- Outside both data intervals, reads and writes are refused even
+-- if the address lies inside the code region.
+pub allows_data_outside_refused :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap)) ≡ false
+    → ((sb.scratch_base ≤ᵇ addr)
+        && (addr <ᵇ sb.scratch_base + sb.scratch_cap)) ≡ false
+    → (sandbox_allows_access sb code_len AccessKind.read addr ≡ false)
+      × (sandbox_allows_access sb code_len AccessKind.write addr ≡ false)
+unfolding sandbox_allows_access
+allows_data_outside_refused sb code_len addr hmem hscratch =
+    let gate : (((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+        || ((sb.scratch_base ≤ᵇ addr)
+            && (addr <ᵇ sb.scratch_base + sb.scratch_cap))) ≡ false =
+        grind (hmem, hscratch) in
+    let rd : sandbox_allows_access sb code_len AccessKind.read addr
+        ≡ false = grind gate in
+    let wr : sandbox_allows_access sb code_len AccessKind.write addr
+        ≡ false = grind gate in
+    (rd, wr)
+
+-- Shadow-stack accesses are refused at every address: the gate
+-- has no shadow region, so the fall-through arm decides.
+pub allows_shadow_refused :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → (sandbox_allows_access sb code_len AccessKind.shadowRead addr ≡ false)
+      × (sandbox_allows_access sb code_len AccessKind.shadowWrite addr
+          ≡ false)
+unfolding sandbox_allows_access
+allows_shadow_refused sb code_len addr =
+    let rd : sandbox_allows_access sb code_len AccessKind.shadowRead addr
+        ≡ false = grind in
+    let wr : sandbox_allows_access sb code_len AccessKind.shadowWrite addr
+        ≡ false = grind in
+    (rd, wr)
+
+-- The loaded-code length parameter is data-access-irrelevant:
+-- growing the loaded code never widens or narrows read/write.
+pub allows_data_code_len_irrel :
+    (sb : SandboxRegions) (len1 len2 addr : Nat)
+    → (sandbox_allows_access sb len1 AccessKind.read addr
+        ≡ sandbox_allows_access sb len2 AccessKind.read addr)
+      × (sandbox_allows_access sb len1 AccessKind.write addr
+          ≡ sandbox_allows_access sb len2 AccessKind.write addr)
+unfolding sandbox_allows_access
+allows_data_code_len_irrel sb len1 len2 addr =
+    let rd : sandbox_allows_access sb len1 AccessKind.read addr
+        ≡ sandbox_allows_access sb len2 AccessKind.read addr = grind in
+    let wr : sandbox_allows_access sb len1 AccessKind.write addr
+        ≡ sandbox_allows_access sb len2 AccessKind.write addr = grind in
+    (rd, wr)
+
+-- Flat translation admits exactly a non-shadow user access the
+-- gate allows, and it is the identity on the address (no paging).
+pub flat_translate_admitted_identity :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64) (acc : Access)
+    → Access-isUser acc ≡ true
+    → Access-isShadow acc ≡ false
+    → sandbox_allows_access sb code_len acc.kind (Bits.toNat la) ≡ true
+    → flat_translate sb code_len la acc ≡ Translation.ok (Bits.toNat la)
+unfolding flat_translate
+flat_translate_admitted_identity sb code_len la acc huser hshadow hallow =
+    let gate : (Access-isUser acc && ! Access-isShadow acc
+        && sandbox_allows_access sb code_len acc.kind (Bits.toNat la))
+        ≡ true = grind (huser, hshadow, hallow) in
+    let step : flat_translate sb code_len la acc
+        ≡ Translation.ok (Bits.toNat la) = grind gate in
+    step
+
+-- A non-user (supervisor/implicit) access page-faults with the
+-- permissions cause even at an otherwise allowed address.
+pub flat_translate_non_user_faults :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64) (acc : Access)
+    → Access-isUser acc ≡ false
+    → flat_translate sb code_len la acc
+      ≡ Translation.pageFault PageFaultCause.permissions
+unfolding flat_translate
+flat_translate_non_user_faults sb code_len la acc huser =
+    let gate : (Access-isUser acc && ! Access-isShadow acc
+        && sandbox_allows_access sb code_len acc.kind (Bits.toNat la))
+        ≡ false = grind huser in
+    let step : flat_translate sb code_len la acc
+        ≡ Translation.pageFault PageFaultCause.permissions = grind gate in
+    step
+
+-- A shadow access page-faults even if marked user and in-region.
+pub flat_translate_shadow_faults :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64) (acc : Access)
+    → Access-isShadow acc ≡ true
+    → flat_translate sb code_len la acc
+      ≡ Translation.pageFault PageFaultCause.permissions
+unfolding flat_translate
+flat_translate_shadow_faults sb code_len la acc hshadow =
+    let gate : (Access-isUser acc && ! Access-isShadow acc
+        && sandbox_allows_access sb code_len acc.kind (Bits.toNat la))
+        ≡ false = grind hshadow in
+    let step : flat_translate sb code_len la acc
+        ≡ Translation.pageFault PageFaultCause.permissions = grind gate in
+    step
+
+-- A user access the region gate refuses page-faults; there is no
+-- partial or relocated translation to fall back on.
+pub flat_translate_disallowed_faults :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64) (acc : Access)
+    → sandbox_allows_access sb code_len acc.kind (Bits.toNat la) ≡ false
+    → flat_translate sb code_len la acc
+      ≡ Translation.pageFault PageFaultCause.permissions
+unfolding flat_translate
+flat_translate_disallowed_faults sb code_len la acc hallow =
+    let gate : (Access-isUser acc && ! Access-isShadow acc
+        && sandbox_allows_access sb code_len acc.kind (Bits.toNat la))
+        ≡ false = grind hallow in
+    let step : flat_translate sb code_len la acc
+        ≡ Translation.pageFault PageFaultCause.permissions = grind gate in
+    step

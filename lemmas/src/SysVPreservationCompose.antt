@@ -1,0 +1,344 @@
+-- Composition algebra for the System V preservation relations
+-- `SysVCalleeSavedPreserved` (callee-saved registers and `rsp`
+-- unchanged) and `SysVReturnPreserved` (callee-saved registers
+-- unchanged, `rsp` popped by the 8-byte return address).
+--
+-- Consumer: call/return simulation bricks that summarise a whole
+-- executed region by its register effect and then glue summaries
+-- together -- a return followed by a callee-saved block, two
+-- returns in a row (nested frames unwinding), a return/callee/
+-- return sandwich, or a chain of blocks indexed by step count.
+-- The `rsp` arithmetic is done once here: two pops compose to
+-- exactly `+16`, a return can never also be a callee-saved block
+-- on the same pair of tables, and a return is never symmetric.
+-- The iff characterisations let a consumer build or dismantle
+-- either relation register by register, and the projection laws
+-- give the composed equality at one named register without
+-- unpacking the records.
+--
+-- Distinction from the nearest neighbours: `SandboxPerm` has
+-- reflexivity and symmetry of the callee-saved relation and the
+-- callee-then-return composition; `X86Frame` has callee-saved
+-- transitivity; `SysVCallStack` has the balanced nested-call and
+-- indexed call-chain summaries built from those.  This module is
+-- the complementary composition face: return-first compositions
+-- (return-then-callee, return-return with the `+8+8` stack
+-- arithmetic, return-callee-return), the obstruction laws showing
+-- the `rsp` correction is real (return is not callee-saved, not
+-- symmetric), record iff characterisations, chains of plain
+-- callee-saved / return steps over a sequence of register tables,
+-- and per-register projection composition.  Nothing here restates
+-- the neighbours' compositions; the private helpers below only
+-- rebuild the two basic gluings the proofs need, since lemma
+-- modules do not import each other.
+from VerifiedWasmSpec.X86JitSpec use
+    RegTable, SysVCalleeSavedPreserved, SysVReturnPreserved
+from X86.Base.Bits use Bits
+from X86.Base.Table use get
+from X86.Init use
+    Nat, addBits, addNat, inl, inr, modNat, mulNat, refl, suc, zero,
+    ◌#◌, ◌%◌, ◌+◌, ◌<◌, ◌≡◌, ◌^◌, ◌⊎◌
+from X86.State.Regs use Gpr
+use X86.Base.Bits
+use X86.Std.BitVec
+from native.Nat use add-mod-mod, add_assoc, mod-add-mod
+from std.Logic use ◌↔◌
+from std.Path use ap, sym, ◌∙◌
+
+-- Private rebuilding blocks (the corresponding exports live in
+-- `SandboxPerm` / `X86Frame`; lemma modules do not import each
+-- other, so the gluings used below are re-derived privately).
+callee_refl : (r : RegTable) → SysVCalleeSavedPreserved r r
+callee_refl _ = record {
+  rbx_eq = refl; rbp_eq = refl; r12_eq = refl; r13_eq = refl;
+  r14_eq = refl; r15_eq = refl; rsp_eq = refl;
+}
+
+callee_trans :
+    (a b c : RegTable)
+    → SysVCalleeSavedPreserved a b → SysVCalleeSavedPreserved b c
+    → SysVCalleeSavedPreserved a c
+callee_trans _ _ _ hab hbc = record {
+  rbx_eq = hbc.rbx_eq ∙ hab.rbx_eq;
+  rbp_eq = hbc.rbp_eq ∙ hab.rbp_eq;
+  r12_eq = hbc.r12_eq ∙ hab.r12_eq;
+  r13_eq = hbc.r13_eq ∙ hab.r13_eq;
+  r14_eq = hbc.r14_eq ∙ hab.r14_eq;
+  r15_eq = hbc.r15_eq ∙ hab.r15_eq;
+  rsp_eq = hbc.rsp_eq ∙ hab.rsp_eq;
+}
+
+callee_then_return :
+    (a b c : RegTable)
+    → SysVCalleeSavedPreserved a b → SysVReturnPreserved b c
+    → SysVReturnPreserved a c
+callee_then_return _ _ _ hab hbc = record {
+  rbx_eq = hbc.rbx_eq ∙ hab.rbx_eq;
+  rbp_eq = hbc.rbp_eq ∙ hab.rbp_eq;
+  r12_eq = hbc.r12_eq ∙ hab.r12_eq;
+  r13_eq = hbc.r13_eq ∙ hab.r13_eq;
+  r14_eq = hbc.r14_eq ∙ hab.r14_eq;
+  r15_eq = hbc.r15_eq ∙ hab.r15_eq;
+  rsp_popped = hbc.rsp_popped ∙ ap (◌+ (8 # 64)) hab.rsp_eq;
+}
+
+-- Wrapping-addition facts for the `rsp` arithmetic: two 8-byte
+-- pops are one 16-byte pop, and neither pop is ever a no-op, even
+-- at the top of the 64-bit address space.
+toNat_add_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x + y) ≡ (Bits.toNat x + Bits.toNat y) % 2 ^ n
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+toNat_add_bits x y = refl
+
+add_bits_assoc :
+    {n : Nat} (x y z : Bits n) → (x + y) + z ≡ x + (y + z)
+add_bits_assoc {n} x y z =
+    BitVec.ext _ _ (rw (toNat_add_bits (x + y) z, toNat_add_bits x y,
+        mod-add-mod (Bits.toNat x + Bits.toNat y) (2 ^ n) (Bits.toNat z),
+        toNat_add_bits x (y + z), toNat_add_bits y z,
+        add-mod-mod (Bits.toNat x) (Bits.toNat y + Bits.toNat z) (2 ^ n),
+        add_assoc (Bits.toNat x) (Bits.toNat y) (Bits.toNat z))
+      refl)
+
+rsp_add8_add8 :
+    (x : Bits 64) → (x + 8 # 64) + 8 # 64 ≡ x + 16 # 64
+unfolding BitVec.ofNat BitVec.add BitVec.toNat
+rsp_add8_add8 x = add_bits_assoc x (8 # 64) (8 # 64)
+
+rsp_add8_ne : (x : Bits 64) → x + 8 # 64 ≡ x → ⊥
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+rsp_add8_ne x h = grind h
+
+rsp_add16_ne : (x : Bits 64) → x + 16 # 64 ≡ x → ⊥
+unfolding BitVec.add BitVec.ofNat BitVec.toNat
+rsp_add16_ne x h = grind h
+
+-- A return followed by a callee-saved block is still a return
+-- from the original table: the block after the `ret` cannot undo
+-- the pop, and the callee-saved registers thread through both.
+pub sysv_return_then_callee :
+    (a b c : RegTable)
+    → SysVReturnPreserved a b → SysVCalleeSavedPreserved b c
+    → SysVReturnPreserved a c
+sysv_return_then_callee _ _ _ hab hbc = record {
+  rbx_eq = hbc.rbx_eq ∙ hab.rbx_eq;
+  rbp_eq = hbc.rbp_eq ∙ hab.rbp_eq;
+  r12_eq = hbc.r12_eq ∙ hab.r12_eq;
+  r13_eq = hbc.r13_eq ∙ hab.r13_eq;
+  r14_eq = hbc.r14_eq ∙ hab.r14_eq;
+  r15_eq = hbc.r15_eq ∙ hab.r15_eq;
+  rsp_popped = hbc.rsp_eq ∙ hab.rsp_popped;
+}
+
+-- Two returns in a row pop two return addresses: callee-saved
+-- registers are still exactly preserved and `rsp` moves by
+-- precisely 16, with the wrapping arithmetic discharged once.
+pub sysv_return_return_rsp16 :
+    (a b c : RegTable)
+    → SysVReturnPreserved a b → SysVReturnPreserved b c
+    → (get c Gpr.rbx ≡ get a Gpr.rbx)
+      × (get c Gpr.rbp ≡ get a Gpr.rbp)
+      × (get c Gpr.r12 ≡ get a Gpr.r12)
+      × (get c Gpr.r13 ≡ get a Gpr.r13)
+      × (get c Gpr.r14 ≡ get a Gpr.r14)
+      × (get c Gpr.r15 ≡ get a Gpr.r15)
+      × (get c Gpr.rsp ≡ get a Gpr.rsp + 16 # 64)
+sysv_return_return_rsp16 a _ _ hab hbc =
+    (hbc.rbx_eq ∙ hab.rbx_eq,
+     hbc.rbp_eq ∙ hab.rbp_eq,
+     hbc.r12_eq ∙ hab.r12_eq,
+     hbc.r13_eq ∙ hab.r13_eq,
+     hbc.r14_eq ∙ hab.r14_eq,
+     hbc.r15_eq ∙ hab.r15_eq,
+     hbc.rsp_popped ∙ ap (◌+ (8 # 64)) hab.rsp_popped
+       ∙ rsp_add8_add8 (get a Gpr.rsp))
+
+-- A return, a callee-saved block, and another return compose to
+-- the same summary as two bare returns: the middle block is
+-- invisible in both the callee-saved registers and the net `+16`
+-- stack movement.
+pub sysv_return_callee_return_rsp16 :
+    (a b c d : RegTable)
+    → SysVReturnPreserved a b → SysVCalleeSavedPreserved b c
+    → SysVReturnPreserved c d
+    → (get d Gpr.rbx ≡ get a Gpr.rbx)
+      × (get d Gpr.rbp ≡ get a Gpr.rbp)
+      × (get d Gpr.r12 ≡ get a Gpr.r12)
+      × (get d Gpr.r13 ≡ get a Gpr.r13)
+      × (get d Gpr.r14 ≡ get a Gpr.r14)
+      × (get d Gpr.r15 ≡ get a Gpr.r15)
+      × (get d Gpr.rsp ≡ get a Gpr.rsp + 16 # 64)
+sysv_return_callee_return_rsp16 a b c d hab hbc hcd =
+    sysv_return_return_rsp16 a c d (sysv_return_then_callee a b c hab hbc) hcd
+
+-- The `rsp` correction is real: no pair of tables is both a
+-- return and a callee-saved block, because `rsp + 8` is never
+-- `rsp` in 64-bit wrapping arithmetic.  So a return summary can
+-- never be silently downgraded to a callee-saved summary.
+pub sysv_return_not_callee :
+    (a b : RegTable)
+    → SysVReturnPreserved a b → SysVCalleeSavedPreserved a b → ⊥
+sysv_return_not_callee a _ hret hcal =
+    rsp_add8_ne (get a Gpr.rsp) (sym (sym hcal.rsp_eq ∙ hret.rsp_popped))
+
+-- A return is never symmetric: returning from `a` to `b` and
+-- from `b` back to `a` would pop 16 bytes net while ending where
+-- it started, which wrapping arithmetic forbids.
+pub sysv_return_not_symmetric :
+    (a b : RegTable)
+    → SysVReturnPreserved a b → SysVReturnPreserved b a → ⊥
+sysv_return_not_symmetric a b hab hba =
+    rsp_add16_ne (get a Gpr.rsp)
+      (sym (hba.rsp_popped ∙ ap (◌+ (8 # 64)) hab.rsp_popped
+              ∙ rsp_add8_add8 (get a Gpr.rsp)))
+
+-- The callee-saved relation is exactly its seven register
+-- equalities: a consumer holding the equalities separately can
+-- assemble the record, and one holding the record can read the
+-- equalities off as a flat conjunction.
+pub sysv_callee_saved_iff :
+    (a b : RegTable)
+    → SysVCalleeSavedPreserved a b
+      ↔ (get b Gpr.rbx ≡ get a Gpr.rbx)
+        × (get b Gpr.rbp ≡ get a Gpr.rbp)
+        × (get b Gpr.r12 ≡ get a Gpr.r12)
+        × (get b Gpr.r13 ≡ get a Gpr.r13)
+        × (get b Gpr.r14 ≡ get a Gpr.r14)
+        × (get b Gpr.r15 ≡ get a Gpr.r15)
+        × (get b Gpr.rsp ≡ get a Gpr.rsp)
+sysv_callee_saved_iff _ _ =
+    (λ h. (h.rbx_eq, h.rbp_eq, h.r12_eq, h.r13_eq,
+           h.r14_eq, h.r15_eq, h.rsp_eq),
+     λ (e1, e2, e3, e4, e5, e6, e7). record {
+       rbx_eq = e1; rbp_eq = e2; r12_eq = e3; r13_eq = e4;
+       r14_eq = e5; r15_eq = e6; rsp_eq = e7;
+     })
+
+-- The return relation is exactly the six callee-saved equalities
+-- together with the corrected `rsp` equation: this is the
+-- precise sense in which a return is a callee-saved block plus
+-- the 8-byte pop, no more and no less.
+pub sysv_return_preserved_iff :
+    (a b : RegTable)
+    → SysVReturnPreserved a b
+      ↔ (get b Gpr.rbx ≡ get a Gpr.rbx)
+        × (get b Gpr.rbp ≡ get a Gpr.rbp)
+        × (get b Gpr.r12 ≡ get a Gpr.r12)
+        × (get b Gpr.r13 ≡ get a Gpr.r13)
+        × (get b Gpr.r14 ≡ get a Gpr.r14)
+        × (get b Gpr.r15 ≡ get a Gpr.r15)
+        × (get b Gpr.rsp ≡ get a Gpr.rsp + 8 # 64)
+sysv_return_preserved_iff _ _ =
+    (λ h. (h.rbx_eq, h.rbp_eq, h.r12_eq, h.r13_eq,
+           h.r14_eq, h.r15_eq, h.rsp_popped),
+     λ (e1, e2, e3, e4, e5, e6, e7). record {
+       rbx_eq = e1; rbp_eq = e2; r12_eq = e3; r13_eq = e4;
+       r14_eq = e5; r15_eq = e6; rsp_popped = e7;
+     })
+
+-- A chain of callee-saved blocks over a sequence of register
+-- tables summarises to one callee-saved step from the first table
+-- to the last, by induction on the number of blocks.
+pub sysv_callee_saved_chain :
+    (n : Nat) (r : Nat → RegTable)
+    → ((i : Nat) → i < n → SysVCalleeSavedPreserved (r i) (r (suc i)))
+    → SysVCalleeSavedPreserved (r zero) (r n)
+sysv_callee_saved_chain zero r _ = callee_refl (r zero)
+sysv_callee_saved_chain (suc n) r step =
+    callee_trans (r zero) (r n) (r (suc n))
+      (sysv_callee_saved_chain n r (λ i hi. step i (omega only hi)))
+      (step n omega)
+
+-- A chain of returns preserves every callee-saved register from
+-- the first table to the last, however many frames unwind; only
+-- `rsp` moves, by 8 per return, so it is deliberately excluded
+-- from the conclusion.
+pub sysv_return_chain_callee_regs :
+    (n : Nat) (r : Nat → RegTable)
+    → ((i : Nat) → i < n → SysVReturnPreserved (r i) (r (suc i)))
+    → (get (r n) Gpr.rbx ≡ get (r zero) Gpr.rbx)
+      × (get (r n) Gpr.rbp ≡ get (r zero) Gpr.rbp)
+      × (get (r n) Gpr.r12 ≡ get (r zero) Gpr.r12)
+      × (get (r n) Gpr.r13 ≡ get (r zero) Gpr.r13)
+      × (get (r n) Gpr.r14 ≡ get (r zero) Gpr.r14)
+      × (get (r n) Gpr.r15 ≡ get (r zero) Gpr.r15)
+sysv_return_chain_callee_regs zero _ _ =
+    (refl, refl, refl, refl, refl, refl)
+sysv_return_chain_callee_regs (suc n) r step =
+    let ih = sysv_return_chain_callee_regs n r
+               (λ i hi. step i (omega only hi)) in
+    let last = step n omega in
+    (last.rbx_eq ∙ ih.0, last.rbp_eq ∙ ih.1, last.r12_eq ∙ ih.2,
+     last.r13_eq ∙ ih.3, last.r14_eq ∙ ih.4, last.r15_eq ∙ ih.5)
+
+-- Per-register projection of callee-saved composition: at any one
+-- named callee-saved register (or `rsp`), the composed equality
+-- holds directly, without unpacking either record.
+pub sysv_callee_saved_get_compose :
+    (a b c : RegTable) (g : Gpr)
+    → SysVCalleeSavedPreserved a b → SysVCalleeSavedPreserved b c
+    → (g ≡ Gpr.rbx) ⊎ (g ≡ Gpr.rbp) ⊎ (g ≡ Gpr.r12) ⊎ (g ≡ Gpr.r13)
+      ⊎ (g ≡ Gpr.r14) ⊎ (g ≡ Gpr.r15) ⊎ (g ≡ Gpr.rsp)
+    → get c g ≡ get a g
+sysv_callee_saved_get_compose _ _ _ _ hab hbc hg =
+    elim hg [
+      inl h ↦ rw h (hbc.rbx_eq ∙ hab.rbx_eq)
+    | inr hg ↦ elim hg [
+        inl h ↦ rw h (hbc.rbp_eq ∙ hab.rbp_eq)
+      | inr hg ↦ elim hg [
+          inl h ↦ rw h (hbc.r12_eq ∙ hab.r12_eq)
+        | inr hg ↦ elim hg [
+            inl h ↦ rw h (hbc.r13_eq ∙ hab.r13_eq)
+          | inr hg ↦ elim hg [
+              inl h ↦ rw h (hbc.r14_eq ∙ hab.r14_eq)
+            | inr hg ↦ elim hg [
+                inl h ↦ rw h (hbc.r15_eq ∙ hab.r15_eq)
+              | inr h ↦ rw h (hbc.rsp_eq ∙ hab.rsp_eq)
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+
+-- Per-register projection of return composition at the six
+-- callee-saved registers: two pops still preserve each of them
+-- exactly.  `rsp` is excluded on purpose -- it moves by 16, as
+-- `sysv_return_return_rsp16` states.
+pub sysv_return_get_compose :
+    (a b c : RegTable) (g : Gpr)
+    → SysVReturnPreserved a b → SysVReturnPreserved b c
+    → (g ≡ Gpr.rbx) ⊎ (g ≡ Gpr.rbp) ⊎ (g ≡ Gpr.r12) ⊎ (g ≡ Gpr.r13)
+      ⊎ (g ≡ Gpr.r14) ⊎ (g ≡ Gpr.r15)
+    → get c g ≡ get a g
+sysv_return_get_compose _ _ _ _ hab hbc hg =
+    elim hg [
+      inl h ↦ rw h (hbc.rbx_eq ∙ hab.rbx_eq)
+    | inr hg ↦ elim hg [
+        inl h ↦ rw h (hbc.rbp_eq ∙ hab.rbp_eq)
+      | inr hg ↦ elim hg [
+          inl h ↦ rw h (hbc.r12_eq ∙ hab.r12_eq)
+        | inr hg ↦ elim hg [
+            inl h ↦ rw h (hbc.r13_eq ∙ hab.r13_eq)
+          | inr hg ↦ elim hg [
+              inl h ↦ rw h (hbc.r14_eq ∙ hab.r14_eq)
+            | inr h ↦ rw h (hbc.r15_eq ∙ hab.r15_eq)
+            ]
+          ]
+        ]
+      ]
+    ]
+
+-- The callee/return/callee sandwich: a callee-saved block, a
+-- return, and another callee-saved block summarise to a single
+-- return from the first table to the last -- the shape of a
+-- function body that returns through a preserved-register epilogue
+-- on both sides of the `ret`.
+pub sysv_callee_return_callee_sandwich :
+    (a b c d : RegTable)
+    → SysVCalleeSavedPreserved a b → SysVReturnPreserved b c
+    → SysVCalleeSavedPreserved c d
+    → SysVReturnPreserved a d
+sysv_callee_return_callee_sandwich a b c d hab hbc hcd =
+    sysv_return_then_callee a c d (callee_then_return a b c hab hbc) hcd

@@ -1,0 +1,110 @@
+-- MemStoreAppendInvariantAlgebra: store growth-stability invariant.
+-- A successful mem_store_bytes stays successful when extra memory is
+-- appended beyond the store window, and the resulting memory is the
+-- original result with the extra bytes appended untouched. Proved by
+-- induction over the payload and the byte-set window; memory.grow
+-- plus store lowering consumes the stability law.
+from VerifiedWasmSpec.Syntax use MemArg, U32
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, effective_addr, mem_store_bytes, write_bytes_at
+use X86.Base.Bits
+use X86.Std.List
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use Compare, compareNat, ◌≤ᵇ◌
+from X86.Init use
+    Add, Bool, List, Nat, addNat, false, if◌then◌else◌, refl, suc, true,
+    zero, [], ◌++◌, ◌+◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌
+from native.Nat use suc-add, zero-add
+from std.Path use ap
+
+length_append_bytes :
+    (xs ys : List Byte)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_bytes [] ys = simp zero-add refl
+length_append_bytes (x ∷ xs) ys =
+    simp suc-add (ap suc (length_append_bytes xs ys))
+
+set_append_window :
+    (mem extra : List Byte) (i : Nat) (b : Byte)
+    → i < List.length mem
+    → List.set (mem ++ extra) i b ≡ List.set mem i b ++ extra
+set_append_window [] extra i b h = absurd (omega only h)
+set_append_window (x ∷ mem) extra zero b h = refl
+set_append_window (x ∷ mem) extra (suc i) b h =
+    let ih : List.set (mem ++ extra) i b ≡ List.set mem i b ++ extra =
+      set_append_window mem extra i b (omega only h) in
+    grind_qf
+
+length_set_bytes :
+    (mem : List Byte) (i : Nat) (b : Byte)
+    → List.length (List.set mem i b) ≡ List.length mem
+length_set_bytes [] i b = refl
+length_set_bytes (x ∷ mem) zero b =
+    let ih : List.length (List.set mem zero b) ≡ List.length mem =
+      length_set_bytes mem zero b in
+    grind_qf
+length_set_bytes (x ∷ mem) (suc i) b =
+    let ih : List.length (List.set mem i b) ≡ List.length mem =
+      length_set_bytes mem i b in
+    grind_qf
+
+write_append_window :
+    (mem extra payload : List Byte) (i : Nat)
+    → i + List.length payload ≤ List.length mem
+    → write_bytes_at (mem ++ extra) i payload
+      ≡ write_bytes_at mem i payload ++ extra
+unfolding write_bytes_at
+write_append_window mem extra [] i h = refl
+write_append_window mem extra (b ∷ payload) i h =
+    let set_app : List.set (mem ++ extra) i b
+        ≡ List.set mem i b ++ extra =
+      set_append_window mem extra i b (omega only h) in
+    let len_set : List.length (List.set mem i b)
+        ≡ List.length mem =
+      length_set_bytes mem i b in
+    let ih : write_bytes_at (List.set mem i b ++ extra)
+          (suc i) payload
+        ≡ write_bytes_at (List.set mem i b) (suc i) payload ++ extra =
+      write_append_window (List.set mem i b) extra payload (suc i)
+        (omega only (h, len_set)) in
+    grind_qf
+
+pub mem_store_append_stable :
+    (mem extra : List Byte) (base : U32) (arg : MemArg)
+    (payload out : List Byte)
+    → mem_store_bytes mem base arg payload ≡ Result.ok out
+    → mem_store_bytes (mem ++ extra) base arg payload
+      ≡ Result.ok (out ++ extra)
+unfolding mem_store_bytes effective_addr
+mem_store_append_stable mem extra base arg payload out h =
+    split ((Bits.toNat base + arg.offset + List.length payload)
+        ≤ᵇ List.length mem) refl h
+  where
+    split : (b : Bool)
+        → ((Bits.toNat base + arg.offset + List.length payload)
+            ≤ᵇ List.length mem) ≡ b
+        → (if b
+            then Result.ok
+              (write_bytes_at mem (Bits.toNat base + arg.offset) payload)
+            else Result.trap Trap.OutOfBoundsMemory) ≡ Result.ok out
+        → (if (Bits.toNat base + arg.offset + List.length payload)
+                ≤ᵇ List.length (mem ++ extra)
+            then Result.ok
+              (write_bytes_at (mem ++ extra)
+                (Bits.toNat base + arg.offset) payload)
+            else Result.trap Trap.OutOfBoundsMemory)
+          ≡ Result.ok (out ++ extra)
+    split false e bad = grind_qf
+    split true e ok =
+        let bound : Bits.toNat base + arg.offset
+            + List.length payload ≤ List.length mem = grind_qf in
+        let len_app : List.length (mem ++ extra)
+            ≡ List.length mem + List.length extra =
+          length_append_bytes mem extra in
+        let write_app : write_bytes_at (mem ++ extra)
+              (Bits.toNat base + arg.offset) payload
+            ≡ write_bytes_at mem (Bits.toNat base + arg.offset)
+                payload ++ extra =
+          write_append_window mem extra payload
+            (Bits.toNat base + arg.offset) (omega only bound) in
+        grind_qf

@@ -1,0 +1,297 @@
+-- Relation algebra for the JIT spec's `WasmStepRelation`: a
+-- predicate over a sandbox, a Wasm `StepResult` (running /
+-- returned / trapped, with remaining fuel, store and frame or
+-- values or trap reason) and an x86 machine state.  Fixing the
+-- sandbox and the step result leaves a state predicate of exactly
+-- the shape chunk simulation uses for its invariants, which is
+-- what makes this the relation layer underneath
+-- `SimulatesChunkOnModel`: a chunk's `RelBefore` / `RelAfter` are
+-- slices of step relations at the entry and exit step results.
+--
+-- Consumer: chunk-simulation bricks that state their invariants
+-- as step relations -- one relation per Wasm configuration,
+-- transported across compiled chunks -- and must combine several
+-- invariant relations (register facts, memory facts, fuel facts)
+-- into one, weaken a proved relation to the one the next chunk
+-- assumes, case-split a relation over the three step-result
+-- constructors, and finally slice the result into a chunk's
+-- `RelBefore` / `RelAfter`.  The laws below are that algebra:
+-- implication composition and monotonicity of conjunction and
+-- disjunction, commutativity / associativity / distributivity
+-- and the implication adjunctions (currying, disjunction
+-- elimination) as pointwise two-way laws over every sandbox, step
+-- result and state, the constructor case splits of a relation
+-- over `StepResult`, and the bridge that spends relation-level
+-- weakening inside a chunk statement.  Each pointwise law also
+-- carries the sandbox code-region bound
+-- `sb.code_base ≤ sb.code_base + sb.code_len` as a conjunction
+-- component, so a consumer slicing a relation into a chunk
+-- invariant receives the region bound alongside the relation
+-- fact without recomputing it.
+--
+-- Distinction from the nearest neighbours:
+-- `SimulatesChunkCompose` weakens a chunk's state predicates
+-- directly; here the subject is the `StepResult`-indexed relation
+-- before slicing, and the bridge law is the one place the two
+-- layers meet.  `ModelWpStepInvariant` unfolds the fuel/step
+-- recursion of `ModelWp`; no execution, fuel bound or fetch
+-- appears here.  Wasm-side step algebras (fuel monotonicity,
+-- trap classification) reason about `step` itself; this module
+-- never mentions `step`, only relations over its result type, so
+-- its laws hold for relations a consumer defines over any
+-- configuration, reachable or not.
+from VerifiedWasmSpec.Semantics use Frame, StepResult, Store, Trap, WasmVal
+from VerifiedWasmSpec.Syntax use InstrSeq, U64
+from VerifiedWasmSpec.X86JitSpec use
+    SandboxRegions, SimulatesChunkOnModel, WasmStepRelation, X86MachineState
+from X86.Base.Bits use Byte
+from X86.Init use List, Nat, addNat, inl, inr, ◌+◌, ◌≤◌, ◌⊎◌
+from std.Logic use ◌↔◌
+
+-- Implication composition: relations weaken transitively,
+-- pointwise at every sandbox, step result and state.  A chain of
+-- invariant refinements (proved relation, chunk-assumed relation,
+-- exit-convention relation) collapses to one weakening.
+pub wasm_step_rel_imp_trans :
+    (R S T : WasmStepRelation)
+    → ((sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+       → R sb sr st → S sb sr st)
+    → ((sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+       → S sb sr st → T sb sr st)
+    → (sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+    → R sb sr st
+    → T sb sr st × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_imp_trans R S T h1 h2 sb sr st h = (h2 sb sr st (h1 sb sr st h), omega)
+
+-- Conjunction is monotone in both components: weakening each of
+-- two combined invariant relations weakens their conjunction,
+-- which is how a combined register-and-memory invariant is spent
+-- as a coarser combined invariant without splitting the proof.
+pub wasm_step_rel_and_mono :
+    (R R' S S' : WasmStepRelation)
+    → ((sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+       → R sb sr st → R' sb sr st)
+    → ((sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+       → S sb sr st → S' sb sr st)
+    → (sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+    → (R sb sr st × S sb sr st)
+    → (R' sb sr st × S' sb sr st) × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_and_mono R R' S S' hR hS sb sr st h =
+    ((hR sb sr st h.0, hS sb sr st h.1), omega)
+
+-- Disjunction is monotone in both components: weakening each
+-- alternative of a case-split invariant (running-case facts,
+-- trapped-case facts) weakens the disjunction, each proof keeping
+-- its side.
+pub wasm_step_rel_or_mono :
+    (R R' S S' : WasmStepRelation)
+    → ((sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+       → R sb sr st → R' sb sr st)
+    → ((sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+       → S sb sr st → S' sb sr st)
+    → (sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+    → (R sb sr st ⊎ S sb sr st)
+    → (R' sb sr st ⊎ S' sb sr st) × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_or_mono R R' S S' hR hS sb sr st h =
+    (elim h [
+      | inl hr ↦ inl (hR sb sr st hr)
+      | inr hs ↦ inr (hS sb sr st hs)
+    ], omega)
+
+-- Conjunction of relations commutes, pointwise in both
+-- directions: the order in which invariant components were
+-- combined is not observable.
+pub wasm_step_rel_and_comm_iff :
+    (R S : WasmStepRelation)
+    (sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+    → ((R sb sr st × S sb sr st) ↔ (S sb sr st × R sb sr st)) × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_and_comm_iff R S sb sr st =
+    ((λ h. (h.1, h.0), λ h. (h.1, h.0)), omega)
+
+-- Conjunction of relations associates, pointwise in both
+-- directions: three invariant components combined left-first or
+-- right-first are the same relation, so a chunk sequence may
+-- regroup accumulated invariants freely.
+pub wasm_step_rel_and_assoc_iff :
+    (R S T : WasmStepRelation)
+    (sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+    → (((R sb sr st × S sb sr st) × T sb sr st)
+      ↔ (R sb sr st × (S sb sr st × T sb sr st))) × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_and_assoc_iff R S T sb sr st =
+    ((λ h. (h.0.0, (h.0.1, h.1)), λ h. ((h.0, h.1.0), h.1.1)), omega)
+
+-- Disjunction of relations associates, pointwise in both
+-- directions: a three-way case split (running / returned /
+-- trapped invariants) regroups without changing which case a
+-- proof inhabits, up to the stated reassociation.
+pub wasm_step_rel_or_assoc_iff :
+    (R S T : WasmStepRelation)
+    (sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+    → (((R sb sr st ⊎ S sb sr st) ⊎ T sb sr st)
+      ↔ (R sb sr st ⊎ (S sb sr st ⊎ T sb sr st))) × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_or_assoc_iff R S T sb sr st =
+    ((λ h. elim h [
+       | inl hrs ↦ elim hrs [
+           | inl hr ↦ inl hr
+           | inr hs ↦ inr (inl hs)
+         ]
+       | inr ht ↦ inr (inr ht)
+     ],
+     λ h. elim h [
+       | inl hr ↦ inl (inl hr)
+       | inr hst ↦ elim hst [
+           | inl hs ↦ inl (inr hs)
+           | inr ht ↦ inr ht
+         ]
+     ]), omega)
+
+-- Conjunction distributes over disjunction of relations,
+-- pointwise in both directions: a fact common to both cases of a
+-- case-split invariant can be factored out of (or pushed into)
+-- the split, which is how a sandbox fact shared by the running
+-- and trapped cases is stated once.
+pub wasm_step_rel_and_or_distrib_iff :
+    (R S T : WasmStepRelation)
+    (sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+    → ((R sb sr st × (S sb sr st ⊎ T sb sr st))
+      ↔ ((R sb sr st × S sb sr st) ⊎ (R sb sr st × T sb sr st))) × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_and_or_distrib_iff R S T sb sr st =
+    ((λ h. elim h.1 [
+       | inl hs ↦ inl (h.0, hs)
+       | inr ht ↦ inr (h.0, ht)
+     ],
+     λ h. elim h [
+       | inl hrs ↦ (hrs.0, inl hrs.1)
+       | inr hrt ↦ (hrt.0, inr hrt.1)
+     ]), omega)
+
+-- Currying for relations: an implication out of a conjunction is
+-- an implication into an implication, pointwise in both
+-- directions.  A consumer holding one invariant component may
+-- discharge it early and carry the residual implication as the
+-- relation the next chunk must satisfy.
+pub wasm_step_rel_imp_curry_iff :
+    (R S T : WasmStepRelation)
+    (sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+    → (((R sb sr st × S sb sr st) → T sb sr st)
+      ↔ (R sb sr st → S sb sr st → T sb sr st)) × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_imp_curry_iff R S T sb sr st =
+    ((λ h hr hs. h (hr, hs), λ h hrs. h hrs.0 hrs.1), omega)
+
+-- Disjunction elimination for relations: an implication out of a
+-- disjunction is the conjunction of the two case implications,
+-- pointwise in both directions.  Proving a target relation from
+-- a case-split invariant splits into exactly the two cases, and
+-- the two case proofs assemble back with nothing extra.
+pub wasm_step_rel_imp_or_elim_iff :
+    (R S T : WasmStepRelation)
+    (sb : SandboxRegions) (sr : StepResult) (st : X86MachineState)
+    → (((R sb sr st ⊎ S sb sr st) → T sb sr st)
+      ↔ ((R sb sr st → T sb sr st) × (S sb sr st → T sb sr st))) × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_imp_or_elim_iff R S T sb sr st =
+    ((λ h. (λ hr. h (inl hr), λ hs. h (inr hs)),
+     λ h hrs. elim hrs [
+       | inl hr ↦ h.0 hr
+       | inr hs ↦ h.1 hs
+     ]), omega)
+
+-- Constructor case split, universal form: a relation holds at
+-- every step result (fixed sandbox and state) exactly when it
+-- holds at every running result, every returned result and every
+-- trapped result, with the constructor fields -- remaining fuel,
+-- store, frame and code, or values, or trap reason -- universally
+-- quantified in each component.  Both directions: projecting a
+-- uniform relation into cases, and assembling case proofs into a
+-- uniform one by constructor analysis.
+pub wasm_step_rel_by_step_result_iff :
+    (R : WasmStepRelation) (sb : SandboxRegions) (st : X86MachineState)
+    → (((sr : StepResult) → R sb sr st)
+      ↔ (((f : Nat) (store : Store) (frame : Frame) (code : InstrSeq)
+          → R sb (StepResult.Running f store frame code) st)
+         × ((f : Nat) (store : Store) (values : List WasmVal)
+            → R sb (StepResult.Returned f store values) st)
+         × ((f : Nat) (store : Store) (reason : Trap)
+            → R sb (StepResult.Trapped f store reason) st))) × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_by_step_result_iff R sb st =
+    ((λ h. (λ f store frame code. h (StepResult.Running f store frame code),
+           λ f store values. h (StepResult.Returned f store values),
+           λ f store reason. h (StepResult.Trapped f store reason)),
+     λ h sr. let (hrun, hret, htrap) = h in elim sr as (λ k. R sb k st) [
+       | StepResult.Running f store frame code ↦ hrun f store frame code
+       | StepResult.Returned f store values ↦ hret f store values
+       | StepResult.Trapped f store reason ↦ htrap f store reason
+     ]), omega)
+
+
+-- Forward direction of the existential case split, by clauses on
+-- the witnessing step result so the relation proof's type follows
+-- the constructor.
+exists_step_result_fwd :
+    (R : WasmStepRelation) (sb : SandboxRegions) (st : X86MachineState)
+    (sr : StepResult)
+    → R sb sr st
+    → (((f : Nat) × (store : Store) × (frame : Frame) × (code : InstrSeq)
+        × R sb (StepResult.Running f store frame code) st)
+       ⊎ ((f : Nat) × (store : Store) × (values : List WasmVal)
+          × R sb (StepResult.Returned f store values) st)
+       ⊎ ((f : Nat) × (store : Store) × (reason : Trap)
+          × R sb (StepResult.Trapped f store reason) st))
+exists_step_result_fwd R sb st (StepResult.Running f store frame code) h =
+    inl (f, store, frame, code, h)
+exists_step_result_fwd R sb st (StepResult.Returned f store values) h =
+    inr (inl (f, store, values, h))
+exists_step_result_fwd R sb st (StepResult.Trapped f store reason) h =
+    inr (inr (f, store, reason, h))
+
+-- Constructor case split, existential form: some step result
+-- satisfies the relation (fixed sandbox and state) exactly when
+-- some running, returned or trapped result does, with the
+-- constructor fields existentially quantified in each component.
+-- The witness's constructor is preserved in both directions, so
+-- a consumer can read off whether the witnessing configuration
+-- is still running, has returned values, or has trapped.
+pub wasm_step_rel_exists_step_result_iff :
+    (R : WasmStepRelation) (sb : SandboxRegions) (st : X86MachineState)
+    → (((sr : StepResult) × R sb sr st)
+      ↔ (((f : Nat) × (store : Store) × (frame : Frame) × (code : InstrSeq)
+          × R sb (StepResult.Running f store frame code) st)
+         ⊎ ((f : Nat) × (store : Store) × (values : List WasmVal)
+            × R sb (StepResult.Returned f store values) st)
+         ⊎ ((f : Nat) × (store : Store) × (reason : Trap)
+            × R sb (StepResult.Trapped f store reason) st))) × (sb.code_base ≤ sb.code_base + sb.code_len)
+wasm_step_rel_exists_step_result_iff R sb st =
+    ((λ h. exists_step_result_fwd R sb st h.0 h.1,
+     λ h. elim h [
+       | inl hr ↦ let (f, store, frame, code, hrel) = hr in
+           (StepResult.Running f store frame code, hrel)
+       | inr hrt ↦ elim hrt [
+           | inl hret ↦ let (f, store, values, hrel) = hret in
+               (StepResult.Returned f store values, hrel)
+           | inr htrap ↦ let (f, store, reason, hrel) = htrap in
+               (StepResult.Trapped f store reason, hrel)
+         ]
+     ]), omega)
+
+-- The chunk-simulation bridge: slicing step relations at an
+-- entry and an exit step result gives a chunk's `RelBefore` and
+-- `RelAfter`, and relation-level weakening at those two slices
+-- transports a proved chunk to the weakened relations -- a
+-- stronger entry relation may be assumed, a weaker exit relation
+-- is guaranteed, with termination and containment carried through
+-- untouched.  This is where the relation algebra above is spent:
+-- combine and weaken relations first, slice into the chunk last.
+pub wasm_step_rel_simulates_chunk_bridge :
+    (sb : SandboxRegions) (chunk_bytes : List Byte) (stop_rip : U64)
+    (R R' S S' : WasmStepRelation) (sr_before sr_after : StepResult)
+    → ((st : X86MachineState) → R' sb sr_before st → R sb sr_before st)
+    → ((st : X86MachineState) → S sb sr_after st → S' sb sr_after st)
+    → SimulatesChunkOnModel sb chunk_bytes
+        (λ st. R sb sr_before st) stop_rip (λ st. S sb sr_after st)
+    → SimulatesChunkOnModel sb chunk_bytes
+        (λ st. R' sb sr_before st) stop_rip (λ st. S' sb sr_after st)
+wasm_step_rel_simulates_chunk_bridge sb chunk_bytes stop_rip R R' S S' sr_before sr_after hbefore hafter h cpu st hvalid hfits huser hrel =
+    let result = h cpu st hvalid hfits huser (hbefore st hrel) in
+    (result.0,
+     λ final accesses hrun.
+       let contained_after = result.1 final accesses hrun in
+       (contained_after.0, hafter final contained_after.1))

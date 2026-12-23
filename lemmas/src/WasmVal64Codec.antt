@@ -1,0 +1,172 @@
+-- Exact algebra of the 64-bit slot codec (`encode_wasm_val64` /
+-- `decode_wasm_val64`) against `val_has_type` and `default_val`:
+-- decoding always lands at the requested type, encoding then decoding
+-- is the identity on every typed value except the lossy v128 slot,
+-- decoding is idempotent through the slot, and the default value of
+-- every type occupies the all-zero slot.
+from VerifiedWasmSpec.Semantics use WasmVal, default_val
+from VerifiedWasmSpec.Syntax use U32, U64, V128, ValType
+from VerifiedWasmSpec.X86JitSpec use
+    decode_wasm_val64, encode_wasm_val64, val_has_type
+use X86.Base.Bits
+from X86.Init use false, true, ◌#◌, ◌≡◌
+use X86.Std.BitVec
+from std.Path use ap, sym, ◌∙◌
+
+-- Truncating a zero-extended 32-bit word back to 32 bits is exact.
+low32 : (x : U32) → Bits.zext 32 (Bits.zext 64 x) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+low32 x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
+
+-- Truncating a zero-extended 64-bit word back to 64 bits is exact,
+-- even though the intermediate width is the full v128 width.
+low64 : (x : U64) → Bits.zext 64 (Bits.zext 128 x) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+low64 x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
+
+-- Whatever raw slot bits arrive, decoding at type `t` produces a
+-- value that genuinely has type `t`: the JIT exit decoder can never
+-- manufacture a mistyped result.
+pub decode_wasm_val64_has_type :
+    (t : ValType) (raw : U64)
+    → val_has_type (decode_wasm_val64 t raw) t ≡ true
+unfolding decode_wasm_val64 val_has_type
+decode_wasm_val64_has_type ValType.i32 raw = grind_qf
+decode_wasm_val64_has_type ValType.i64 raw = grind_qf
+decode_wasm_val64_has_type ValType.f32 raw = grind_qf
+decode_wasm_val64_has_type ValType.f64 raw = grind_qf
+decode_wasm_val64_has_type ValType.v128 raw = grind_qf
+
+-- A value's type is unique: no value can simultaneously check at two
+-- different value types, so a typed slot reading is unambiguous.
+pub codec_val_has_type_unique :
+    (v : WasmVal) (t1 t2 : ValType)
+    → val_has_type v t1 ≡ true → val_has_type v t2 ≡ true → t1 ≡ t2
+unfolding val_has_type
+codec_val_has_type_unique (WasmVal.v32 x) t1 t2 h1 h2 = grind_qf (h1, h2)
+codec_val_has_type_unique (WasmVal.v64 x) t1 t2 h1 h2 = grind_qf (h1, h2)
+codec_val_has_type_unique (WasmVal.vf32 x) t1 t2 h1 h2 = grind_qf (h1, h2)
+codec_val_has_type_unique (WasmVal.vf64 x) t1 t2 h1 h2 = grind_qf (h1, h2)
+codec_val_has_type_unique (WasmVal.vv128 x) t1 t2 h1 h2 = grind_qf (h1, h2)
+
+-- Encode-then-decode roundtrip: every typed value that is not a v128
+-- survives the 64-bit slot exactly, at its own type. The 32-bit
+-- cases go through the truncation law; the 64-bit cases are stored
+-- verbatim. (v128 is excluded: only its low half fits the slot.)
+pub decode_encode_wasm_val64_roundtrip :
+    (v : WasmVal) (t : ValType)
+    → val_has_type v t ≡ true
+    → val_has_type v ValType.v128 ≡ false
+    → decode_wasm_val64 t (encode_wasm_val64 v) ≡ v
+unfolding decode_wasm_val64 encode_wasm_val64 val_has_type
+decode_encode_wasm_val64_roundtrip (WasmVal.v32 x) ValType.i32 h hn =
+    ap WasmVal.v32 (low32 x)
+decode_encode_wasm_val64_roundtrip (WasmVal.v32 x) ValType.i64 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.v32 x) ValType.f32 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.v32 x) ValType.f64 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.v32 x) ValType.v128 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.v64 x) ValType.i32 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.v64 x) ValType.i64 h hn = grind_qf
+decode_encode_wasm_val64_roundtrip (WasmVal.v64 x) ValType.f32 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.v64 x) ValType.f64 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.v64 x) ValType.v128 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.vf32 x) ValType.i32 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.vf32 x) ValType.i64 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.vf32 x) ValType.f32 h hn =
+    ap WasmVal.vf32 (low32 x)
+decode_encode_wasm_val64_roundtrip (WasmVal.vf32 x) ValType.f64 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.vf32 x) ValType.v128 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.vf64 x) ValType.i32 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.vf64 x) ValType.i64 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.vf64 x) ValType.f32 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.vf64 x) ValType.f64 h hn = grind_qf
+decode_encode_wasm_val64_roundtrip (WasmVal.vf64 x) ValType.v128 h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.vv128 x) t h hn = cc
+
+-- The lossy case, exactly: a v128 pushed through the slot keeps
+-- precisely its low 64 bits (zero-extended back to 128 on decode),
+-- and re-encoding that truncated value reproduces the original slot
+-- bits, so the slot itself is stable even though the value is not.
+pub decode_encode_wasm_val64_v128_truncates :
+    (b : V128)
+    → (decode_wasm_val64 ValType.v128 (encode_wasm_val64 (WasmVal.vv128 b))
+        ≡ WasmVal.vv128 (Bits.zext 128 (Bits.zext 64 b)))
+      × (encode_wasm_val64
+            (decode_wasm_val64 ValType.v128
+                (encode_wasm_val64 (WasmVal.vv128 b)))
+          ≡ encode_wasm_val64 (WasmVal.vv128 b))
+unfolding decode_wasm_val64 encode_wasm_val64
+decode_encode_wasm_val64_v128_truncates b =
+    (grind_qf, low64 (Bits.zext 64 b))
+
+-- Decoding is idempotent through the slot at every type: decoding a
+-- raw slot, re-encoding, and decoding again at the same type yields
+-- the first decoded value. No type drifts or loses further bits on
+-- a second trip through memory.
+pub decode_encode_decode_wasm_val64 :
+    (t : ValType) (raw : U64)
+    → decode_wasm_val64 t (encode_wasm_val64 (decode_wasm_val64 t raw))
+      ≡ decode_wasm_val64 t raw
+unfolding decode_wasm_val64 encode_wasm_val64
+decode_encode_decode_wasm_val64 ValType.i32 raw =
+    ap WasmVal.v32 (low32 (Bits.zext 32 raw))
+decode_encode_decode_wasm_val64 ValType.i64 raw = grind_qf
+decode_encode_decode_wasm_val64 ValType.f32 raw =
+    ap WasmVal.vf32 (low32 (Bits.zext 32 raw))
+decode_encode_decode_wasm_val64 ValType.f64 raw = grind_qf
+decode_encode_decode_wasm_val64 ValType.v128 raw =
+    ap WasmVal.vv128 (ap (Bits.zext 128) (low64 raw))
+
+-- Encoding a decoded i32 slot clears exactly the high half: the
+-- resulting slot is the zero-extension of the raw low word, and
+-- truncating it back recovers that low word unchanged.
+pub encode_decode_wasm_val64_i32_clears_high :
+    (raw : U64)
+    → (encode_wasm_val64 (decode_wasm_val64 ValType.i32 raw)
+        ≡ Bits.zext 64 (Bits.zext 32 raw))
+      × (Bits.zext 32 (encode_wasm_val64 (decode_wasm_val64 ValType.i32 raw))
+          ≡ Bits.zext 32 raw)
+unfolding decode_wasm_val64 encode_wasm_val64
+encode_decode_wasm_val64_i32_clears_high raw =
+    (grind_qf, low32 (Bits.zext 32 raw))
+
+-- The default value of every type has that type.
+pub codec_default_val_has_type :
+    (t : ValType) → val_has_type (default_val t) t ≡ true
+unfolding default_val val_has_type
+codec_default_val_has_type ValType.i32 = grind_qf
+codec_default_val_has_type ValType.i64 = grind_qf
+codec_default_val_has_type ValType.f32 = grind_qf
+codec_default_val_has_type ValType.f64 = grind_qf
+codec_default_val_has_type ValType.v128 = grind_qf
+
+-- The default value of every type encodes to the all-zero slot, so a
+-- zero-initialised globals/locals region reads back as defaults.
+pub encode_wasm_val64_default_val :
+    (t : ValType) → encode_wasm_val64 (default_val t) ≡ 0 # 64
+unfolding default_val encode_wasm_val64 BitVec.ofNat Bits.zext BitVec.setWidth BitVec.toNat
+encode_wasm_val64_default_val ValType.i32 = grind
+encode_wasm_val64_default_val ValType.i64 = grind
+encode_wasm_val64_default_val ValType.f32 = grind
+encode_wasm_val64_default_val ValType.f64 = grind
+encode_wasm_val64_default_val ValType.v128 = grind
+
+-- Encoding is injective on 32-bit integer values: distinct i32s
+-- never collide in the slot, despite the zero-extension.
+pub encode_wasm_val64_v32_injective :
+    (x y : U32)
+    → encode_wasm_val64 (WasmVal.v32 x) ≡ encode_wasm_val64 (WasmVal.v32 y)
+    → x ≡ y
+unfolding encode_wasm_val64
+encode_wasm_val64_v32_injective x y h =
+    sym (low32 x) ∙ ap (Bits.zext 32) h ∙ low32 y
+
+-- The 64-bit integer and float encodings are the same slot bits:
+-- equal slots for a v64 and a vf64 force equal payloads, which is
+-- what makes reinterpretation through memory exact.
+pub encode_wasm_val64_v64_vf64_payload :
+    (x y : U64)
+    → encode_wasm_val64 (WasmVal.v64 x) ≡ encode_wasm_val64 (WasmVal.vf64 y)
+    → x ≡ y
+unfolding encode_wasm_val64
+encode_wasm_val64_v64_vf64_payload x y h = grind_qf h

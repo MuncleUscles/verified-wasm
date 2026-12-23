@@ -1,0 +1,225 @@
+-- Stage-1 memory64 instruction typing: load, store,
+-- memory.size and memory.grow on a 64-bit memory, against the
+-- frozen Core-2.0 validation context. The frozen check_instr
+-- memory cases require ctx.mems to be non-empty and then take
+-- and return ValType.i32 addresses and page counts; memory64
+-- keeps the non-empty-memory gate and the frozen
+-- width_valid_for / max_align_log2 discipline for loads and
+-- stores, but every address and page-count operand and result
+-- is ValType.i64. Each step is therefore the frozen step_sig
+-- shape with i64 where Core 2.0 has i32: a load pops [i64]
+-- and pushes the loaded type, a store pops [i64, ty], size
+-- pushes [i64] and grow pops and pushes [i64]. An i32 address
+-- or page count, which a memory32 instruction would take,
+-- rejects, as do an overaligned or width-invalid access and
+-- any of the four forms with no declared memory. Carried
+-- memory64 sockets state module validation at the 2^48-page
+-- bound, bulk-memory typing and the run-time range, grow and
+-- size judgments; this socket fixes the Stage-1 stack typing
+-- judgment for the four scalar memory instructions.
+from X86.Init use Option, [], false, none, refl,
+    some, if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, empty_stack, max_align_log2, pop_list,
+    pop_one, push_list, step_sig, width_valid_for
+
+pub m64ty_load_step : ValCtx → ValType → MemWidth → MemArg → StackState → Option StackState
+m64ty_load_step ctx ty w arg st =
+    if List.isEmpty ctx.mems then none
+    else if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+    then step_sig [ ValType.i64 ] [ ty ] st
+    else none
+
+pub m64ty_store_step : ValCtx → ValType → MemWidth → MemArg → StackState → Option StackState
+m64ty_store_step ctx ty w arg st =
+    if List.isEmpty ctx.mems then none
+    else if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+    then step_sig [ ValType.i64, ty ] [] st
+    else none
+
+pub m64ty_size_step : ValCtx → StackState → Option StackState
+m64ty_size_step ctx st =
+    if List.isEmpty ctx.mems then none
+    else step_sig [] [ ValType.i64 ] st
+
+pub m64ty_grow_step : ValCtx → StackState → Option StackState
+m64ty_grow_step ctx st =
+    if List.isEmpty ctx.mems then none
+    else step_sig [ ValType.i64 ] [ ValType.i64 ] st
+
+pub record Stage1Memory64TypingExtSocket : Type 0 where
+  pub load_step : ValCtx → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+  pub store_step : ValCtx → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+  pub size_step : ValCtx → StackState → Option StackState
+  pub grow_step : ValCtx → StackState → Option StackState
+  pub exact_load : (ctx : ValCtx) → (ty : ValType) →
+    (w : MemWidth) → (arg : MemArg) → (st : StackState) →
+    load_step ctx ty w arg st ≡
+      (if List.isEmpty ctx.mems then none
+       else if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i64 ] [ ty ] st
+       else none)
+  pub exact_store : (ctx : ValCtx) → (ty : ValType) →
+    (w : MemWidth) → (arg : MemArg) → (st : StackState) →
+    store_step ctx ty w arg st ≡
+      (if List.isEmpty ctx.mems then none
+       else if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i64, ty ] [] st
+       else none)
+  pub exact_size : (ctx : ValCtx) → (st : StackState) →
+    size_step ctx st ≡
+      (if List.isEmpty ctx.mems then none
+       else step_sig [] [ ValType.i64 ] st)
+  pub exact_grow : (ctx : ValCtx) → (st : StackState) →
+    grow_step ctx st ≡
+      (if List.isEmpty ctx.mems then none
+       else step_sig [ ValType.i64 ] [ ValType.i64 ] st)
+
+pub socket_witness : Stage1Memory64TypingExtSocket
+unfolding m64ty_load_step m64ty_store_step m64ty_size_step
+  m64ty_grow_step
+socket_witness = record {
+  load_step = m64ty_load_step;
+  store_step = m64ty_store_step;
+  size_step = m64ty_size_step;
+  grow_step = m64ty_grow_step;
+  exact_load = λ ctx ty w arg st. refl;
+  exact_store = λ ctx ty w arg st. refl;
+  exact_size = λ ctx st. refl;
+  exact_grow = λ ctx st. refl
+}
+
+pub m64ty_ctx : ValCtx
+m64ty_ctx = record {
+  types = []; funcs = []; tables = [];
+  mems = [ record { limits = record { min = 1; max = some 4 } } ];
+  globals = []; locals = []; labels = []; return_ty = none
+}
+
+pub m64ty_no_mem_ctx : ValCtx
+m64ty_no_mem_ctx = record {
+  types = []; funcs = []; tables = []; mems = [];
+  globals = []; locals = []; labels = []; return_ty = none
+}
+
+-- A load pops the i64 address and pushes the loaded type.
+pub m64ty_load_i64_accepted :
+    m64ty_load_step m64ty_ctx ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (push_list [ ValType.i64 ] empty_stack) ≡
+      some (record { poly = false; stack = [ ValType.i64 ] })
+unfolding m64ty_load_step m64ty_ctx step_sig pop_list pop_one
+  push_list width_valid_for max_align_log2
+m64ty_load_i64_accepted = refl
+
+-- An i32 address rejects: memory64 loads take i64 addresses,
+-- unlike their memory32 counterparts.
+pub m64ty_load_i32_addr_rejected :
+    m64ty_load_step m64ty_ctx ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (push_list [ ValType.i32 ] empty_stack) ≡ none
+unfolding m64ty_load_step m64ty_ctx step_sig pop_list pop_one
+  push_list width_valid_for max_align_log2
+m64ty_load_i32_addr_rejected = refl
+
+-- Values below the address are preserved untouched.
+pub m64ty_load_extra_stack_preserved :
+    m64ty_load_step m64ty_ctx ValType.i32 MemWidth.w8_u
+        (record { align = 0; offset = 0 })
+        (push_list [ ValType.f64, ValType.i64 ] empty_stack) ≡
+      some (record { poly = false;
+                     stack = [ ValType.i32, ValType.f64 ] })
+unfolding m64ty_load_step m64ty_ctx step_sig pop_list pop_one
+  push_list width_valid_for max_align_log2
+m64ty_load_extra_stack_preserved = refl
+
+pub m64ty_load_overaligned_rejected :
+    m64ty_load_step m64ty_ctx ValType.i64 MemWidth.w8_u
+        (record { align = 1; offset = 0 })
+        (push_list [ ValType.i64 ] empty_stack) ≡ none
+unfolding m64ty_load_step m64ty_ctx width_valid_for max_align_log2
+m64ty_load_overaligned_rejected = refl
+
+pub m64ty_load_width_invalid_rejected :
+    m64ty_load_step m64ty_ctx ValType.f32 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (push_list [ ValType.i64 ] empty_stack) ≡ none
+unfolding m64ty_load_step m64ty_ctx width_valid_for max_align_log2
+m64ty_load_width_invalid_rejected = refl
+
+-- A store pops the stored value above the i64 address.
+pub m64ty_store_i64_accepted :
+    m64ty_store_step m64ty_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i64, ValType.i32 ] empty_stack) ≡
+      some empty_stack
+unfolding m64ty_store_step m64ty_ctx step_sig pop_list pop_one
+  push_list width_valid_for max_align_log2
+m64ty_store_i64_accepted = refl
+
+pub m64ty_store_i32_addr_rejected :
+    m64ty_store_step m64ty_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i32, ValType.i32 ] empty_stack) ≡ none
+unfolding m64ty_store_step m64ty_ctx step_sig pop_list pop_one
+  push_list width_valid_for max_align_log2
+m64ty_store_i32_addr_rejected = refl
+
+pub m64ty_store_value_mismatch_rejected :
+    m64ty_store_step m64ty_ctx ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (push_list [ ValType.i64, ValType.f64 ] empty_stack) ≡ none
+unfolding m64ty_store_step m64ty_ctx step_sig pop_list pop_one
+  push_list width_valid_for max_align_log2
+m64ty_store_value_mismatch_rejected = refl
+
+-- memory.size pushes an i64 page count, preserving the stack
+-- below it.
+pub m64ty_size_pushes_i64 :
+    (m64ty_size_step m64ty_ctx empty_stack ≡
+      some (record { poly = false; stack = [ ValType.i64 ] }))
+    × (m64ty_size_step m64ty_ctx
+        (push_list [ ValType.f32 ] empty_stack) ≡
+      some (record { poly = false;
+                     stack = [ ValType.i64, ValType.f32 ] }))
+unfolding m64ty_size_step m64ty_ctx step_sig pop_list push_list
+m64ty_size_pushes_i64 = (refl, refl)
+
+-- memory.grow pops and pushes an i64 page count; an i32 page
+-- count rejects.
+pub m64ty_grow_i64_accepted :
+    m64ty_grow_step m64ty_ctx
+        (push_list [ ValType.i64 ] empty_stack) ≡
+      some (record { poly = false; stack = [ ValType.i64 ] })
+unfolding m64ty_grow_step m64ty_ctx step_sig pop_list pop_one
+  push_list
+m64ty_grow_i64_accepted = refl
+
+pub m64ty_grow_i32_rejected :
+    m64ty_grow_step m64ty_ctx
+        (push_list [ ValType.i32 ] empty_stack) ≡ none
+unfolding m64ty_grow_step m64ty_ctx step_sig pop_list pop_one
+  push_list
+m64ty_grow_i32_rejected = refl
+
+-- With no declared memory every form rejects, however the
+-- operand stack is shaped.
+pub m64ty_no_memory_all_rejected :
+    (m64ty_load_step m64ty_no_mem_ctx ValType.i64 MemWidth.w64
+        (record { align = 0; offset = 0 })
+        (push_list [ ValType.i64 ] empty_stack) ≡ none)
+    × (m64ty_store_step m64ty_no_mem_ctx ValType.i64 MemWidth.w64
+        (record { align = 0; offset = 0 })
+        (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+        ≡ none)
+    × (m64ty_size_step m64ty_no_mem_ctx empty_stack ≡ none)
+    × (m64ty_grow_step m64ty_no_mem_ctx
+        (push_list [ ValType.i64 ] empty_stack) ≡ none)
+unfolding m64ty_load_step m64ty_store_step m64ty_size_step
+  m64ty_grow_step m64ty_no_mem_ctx
+m64ty_no_memory_all_rejected = (refl, refl, refl, refl)

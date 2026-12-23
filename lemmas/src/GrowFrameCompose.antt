@@ -1,0 +1,211 @@
+-- GrowFrameCompose: memory.grow frame preservation and sequential
+-- growth composition in the frozen operational semantics.
+--
+-- MemByteCompose proves byte writes never resize memory; nothing
+-- upstream characterizes the one instruction that does resize it.
+-- Downstream Stage-2 memory.grow/size socket proofs need: a
+-- successful grow preserves every existing byte at its index,
+-- the new region reads as zeros, growth by zero and failed growth
+-- leave the store untouched (failure pushes -1), sequential
+-- grows compose into a single grow of the summed delta, and
+-- memory.size after growth reads back the exact new page count.
+-- Proved here by induction on the byte list and the zero-fill,
+-- composed through the frozen `exec_instr` memory_grow/memory_size
+-- arms and `zero_bytes`.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Store, WasmVal, exec_instr, zero_bytes
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, WasmModule
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Init use
+    List, Nat, addNat, divNat, eqBits, false, mulNat,
+    refl, some, subNat, suc, true, zero, [], ◌++◌, ◌#◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+
+-- Length of an append, by induction on the prefix.
+length_append :
+    (xs ys : List Byte)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append [] ys = grind
+length_append (x ∷ xs) ys = grind (length_append xs ys)
+
+-- The zero-fill has exactly the requested length.
+zero_bytes_length :
+    (n : Nat) → List.length (zero_bytes n) ≡ n
+unfolding zero_bytes
+zero_bytes_length zero = refl
+zero_bytes_length (suc k) = grind (zero_bytes_length k)
+
+-- Zero-fills append: growing by `a` then by `b` zero bytes is one
+-- zero-fill of `a + b`.  Induction on the first fill.
+zero_bytes_append :
+    (a b : Nat)
+    → zero_bytes a ++ zero_bytes b ≡ zero_bytes (a + b)
+unfolding zero_bytes
+zero_bytes_append zero b = grind
+zero_bytes_append (suc a) b = grind (zero_bytes_append a b)
+
+-- Append associativity for byte lists, by induction.
+append_assoc :
+    (xs ys zs : List Byte)
+    → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+append_assoc [] ys zs = refl
+append_assoc (x ∷ xs) ys zs = grind (append_assoc xs ys zs)
+
+-- Reading an existing index after an append is unchanged: the
+-- prefix frame law behind grow preservation.
+get_append_before :
+    (xs ys : List Byte) (i : Nat)
+    → i < List.length xs
+    → List.get? (xs ++ ys) i ≡ List.get? xs i
+get_append_before [] ys i h = absurd omega
+get_append_before (x ∷ xs) ys zero h = refl
+get_append_before (x ∷ xs) ys (suc i) h =
+    get_append_before xs ys i (omega only h)
+
+-- Reading inside the appended region reads the appended bytes at
+-- the shifted index.
+get_append_after :
+    (xs ys : List Byte) (k : Nat)
+    → List.get? (xs ++ ys) (List.length xs + k) ≡ List.get? ys k
+get_append_after [] ys k = grind
+get_append_after (x ∷ xs) ys k = grind (get_append_after xs ys k)
+
+-- Every byte of a zero-fill reads as zero inside its range.
+get_zero_bytes :
+    (n k : Nat)
+    → k < n
+    → List.get? (zero_bytes n) k ≡ some (0 # 8)
+unfolding zero_bytes
+get_zero_bytes zero k h = absurd omega
+get_zero_bytes (suc n) zero h = refl
+get_zero_bytes (suc n) (suc k) h = get_zero_bytes n k (omega only h)
+
+append_nil :
+    (xs : List Byte) → xs ++ [] ≡ xs
+append_nil [] = refl
+append_nil (x ∷ xs) = grind (append_nil xs)
+
+-- Successful grow, exact: under the page cap, `memory.grow`
+-- appends exactly `delta` zero pages, pushes the previous page
+-- count, and leaves globals, locals, control stack, and depth
+-- untouched.  The delta is read from the stack top as an exact
+-- mathematical integer, so no wraparound is possible.
+pub grow_success_exact :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (delta_u32 : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 delta_u32 ∷ tl
+    → (List.length s.mem / 65536 + BitVec.toNat delta_u32 ≤ᵇ s.max_pages) ≡ true
+    → exec_instr m Instr.memory_grow rest s fr
+      ≡ InstrOutcome.Next
+          (record s { mem = s.mem ++ zero_bytes (BitVec.toNat delta_u32 * 65536) })
+          (record fr
+            { stack = WasmVal.v32 (BitVec.ofNat 32 (List.length s.mem / 65536))
+                ∷ tl })
+          rest
+unfolding exec_instr
+grow_success_exact m s fr rest delta_u32 tl hstack hguard =
+    grind (hstack, hguard)
+
+-- Failed grow, exact: past the page cap the store is returned
+-- completely unchanged and -1 is pushed; failure is observable
+-- only through the result value, never through memory.
+pub grow_failure_exact :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (delta_u32 : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 delta_u32 ∷ tl
+    → (List.length s.mem / 65536 + BitVec.toNat delta_u32 ≤ᵇ s.max_pages) ≡ false
+    → exec_instr m Instr.memory_grow rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { stack = WasmVal.v32 (0xFFFFFFFF # 32) ∷ tl })
+          rest
+unfolding exec_instr
+grow_failure_exact m s fr rest delta_u32 tl hstack hguard =
+    grind (hstack, hguard)
+
+-- Grow preservation: every pre-existing byte keeps its index and
+-- value after growth, and every byte of the new region reads as
+-- zero.  Together these pin the entire post-grow memory pointwise.
+pub grow_preserves_and_zeroes :
+    (mem : List Byte) (delta i k : Nat)
+    → i < List.length mem
+    → k < delta * 65536
+    → List.get? (mem ++ zero_bytes (delta * 65536)) i ≡ List.get? mem i
+    × List.get? (mem ++ zero_bytes (delta * 65536)) (List.length mem + k)
+        ≡ some (0 # 8)
+grow_preserves_and_zeroes mem delta i k hi hk =
+    (get_append_before mem (zero_bytes (delta * 65536)) i hi,
+     grind (get_append_after mem (zero_bytes (delta * 65536)) k,
+            get_zero_bytes (delta * 65536) k hk))
+
+-- Sequential growth composition: growing by `a` pages and then by
+-- `b` pages produces byte-for-byte the memory of one grow by
+-- `a + b` pages, with exact total length.  Intermediate page
+-- boundaries are unobservable in the final memory.
+pub grow_sequential_compose :
+    (mem : List Byte) (a b : Nat)
+    → (mem ++ zero_bytes (a * 65536)) ++ zero_bytes (b * 65536)
+        ≡ mem ++ zero_bytes ((a + b) * 65536)
+    × List.length ((mem ++ zero_bytes (a * 65536)) ++ zero_bytes (b * 65536))
+        ≡ List.length mem + (a + b) * 65536
+grow_sequential_compose mem a b =
+    (grind (append_assoc mem (zero_bytes (a * 65536)) (zero_bytes (b * 65536)),
+            zero_bytes_append (a * 65536) (b * 65536)),
+     grind (length_append (mem ++ zero_bytes (a * 65536))
+              (zero_bytes (b * 65536)),
+            length_append mem (zero_bytes (a * 65536)),
+            zero_bytes_length (a * 65536),
+            zero_bytes_length (b * 65536)))
+
+-- Growth by zero pages is the identity on memory and length:
+-- the appended zero-fill is empty, so a zero delta can be
+-- inserted or removed anywhere in a grow sequence.
+pub grow_zero_identity :
+    (mem : List Byte)
+    → mem ++ zero_bytes (0 * 65536) ≡ mem
+    × List.length (mem ++ zero_bytes (0 * 65536)) ≡ List.length mem
+unfolding zero_bytes
+grow_zero_identity mem =
+    (grind (append_nil mem),
+     grind (length_append mem (zero_bytes (0 * 65536)),
+            zero_bytes_length (0 * 65536)))
+
+-- Page-count readback: a page-aligned memory grown by `delta`
+-- pages has exact length `(cur + delta)` pages, so the value
+-- `memory.size` computes from the length is the exact new count
+-- whenever it fits the result word.
+pub grow_page_count_exact :
+    (mem : List Byte) (cur delta : Nat)
+    → List.length mem ≡ cur * 65536
+    → List.length (mem ++ zero_bytes (delta * 65536))
+        ≡ (cur + delta) * 65536
+    × (cur + delta) * 65536 / 65536 ≡ cur + delta
+grow_page_count_exact mem cur delta hlen =
+    (grind (length_append mem (zero_bytes (delta * 65536)),
+            zero_bytes_length (delta * 65536), hlen),
+     grind)
+
+-- Monotone growth: a larger delta never produces a shorter
+-- memory, and the smaller growth is a prefix of the larger --
+-- bytes observable after the small grow keep their values after
+-- the large grow at every pre-existing index.
+pub grow_monotone_prefix :
+    (mem : List Byte) (d1 d2 i : Nat)
+    → d1 ≤ d2
+    → i < List.length mem + d1 * 65536
+    → List.length (mem ++ zero_bytes (d1 * 65536))
+        ≤ List.length (mem ++ zero_bytes (d2 * 65536))
+    × List.get? (mem ++ zero_bytes (d2 * 65536)) i
+        ≡ List.get? (mem ++ zero_bytes (d1 * 65536)) i
+grow_monotone_prefix mem d1 d2 i hle hi =
+    (grind (length_append mem (zero_bytes (d1 * 65536)),
+            length_append mem (zero_bytes (d2 * 65536)),
+            zero_bytes_length (d1 * 65536),
+            zero_bytes_length (d2 * 65536), hle),
+     grind (grow_sequential_compose mem d1 (d2 - d1),
+            get_append_before (mem ++ zero_bytes (d1 * 65536))
+              (zero_bytes ((d2 - d1) * 65536)) i
+              (omega (hi, length_append mem (zero_bytes (d1 * 65536)),
+                      zero_bytes_length (d1 * 65536))), hle))

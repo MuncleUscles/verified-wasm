@@ -1,0 +1,208 @@
+-- Exact algebra of reading the globals region and linear memory out
+-- of x86 `Contents`: `read_globals_mem` produces exactly one typed
+-- value per declared global, splits over appended global lists with
+-- the base shifted by eight bytes per global, and re-encodes to the
+-- slot contents whenever the region holds typed values;
+-- `read_bytes_mem` reads exactly the requested number of bytes and
+-- splits over adjacent ranges.
+from VerifiedWasmSpec.Semantics use WasmVal
+from VerifiedWasmSpec.Syntax use GlobalType, U32, U64, ValType
+from VerifiedWasmSpec.X86JitSpec use
+    HasSlotVals, decode_wasm_val64, encode_wasm_val64, read_bytes_mem,
+    read_globals_mem, read_u64_mem, val_has_type, vals_match_types
+from X86.Base.Address use Contents
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Init use
+    List, Nat, [], addNat, mulNat, suc, true, zero,
+    ◌++◌, ◌+◌, ◌*◌, ◌∷◌, ◌≡◌
+use X86.Std.BitVec
+use X86.Std.List
+from std.Path use ap
+
+-- Truncating a zero-extended 32-bit word back to 32 bits is exact.
+low32 : (x : U32) → Bits.zext 32 (Bits.zext 64 x) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+low32 x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
+
+-- Truncating a zero-extended 64-bit word back to 64 bits is exact,
+-- even through the full v128 width.
+low64 : (x : U64) → Bits.zext 64 (Bits.zext 128 x) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+low64 x = BitVec.ext _ _ (omega (BitVec.toNat_lt x))
+
+-- Decoding a slot at type `t` always yields a value of type `t`.
+decode_has_type :
+    (t : ValType) (raw : U64)
+    → val_has_type (decode_wasm_val64 t raw) t ≡ true
+unfolding decode_wasm_val64 val_has_type
+decode_has_type ValType.i32 raw = grind_qf
+decode_has_type ValType.i64 raw = grind_qf
+decode_has_type ValType.f32 raw = grind_qf
+decode_has_type ValType.f64 raw = grind_qf
+decode_has_type ValType.v128 raw = grind_qf
+
+-- Encoding, decoding at the value's own type, and re-encoding
+-- reproduces the original slot bits for every typed value, v128
+-- included: the slot is stable even where the value is truncated.
+encode_decode_encode_of_has_type :
+    (v : WasmVal) (t : ValType)
+    → val_has_type v t ≡ true
+    → encode_wasm_val64 (decode_wasm_val64 t (encode_wasm_val64 v))
+      ≡ encode_wasm_val64 v
+unfolding decode_wasm_val64 encode_wasm_val64 val_has_type
+encode_decode_encode_of_has_type (WasmVal.v32 x) ValType.i32 h =
+    ap (Bits.zext 64) (low32 x)
+encode_decode_encode_of_has_type (WasmVal.v32 x) ValType.i64 h = cc
+encode_decode_encode_of_has_type (WasmVal.v32 x) ValType.f32 h = cc
+encode_decode_encode_of_has_type (WasmVal.v32 x) ValType.f64 h = cc
+encode_decode_encode_of_has_type (WasmVal.v32 x) ValType.v128 h = cc
+encode_decode_encode_of_has_type (WasmVal.v64 x) ValType.i32 h = cc
+encode_decode_encode_of_has_type (WasmVal.v64 x) ValType.i64 h = grind_qf
+encode_decode_encode_of_has_type (WasmVal.v64 x) ValType.f32 h = cc
+encode_decode_encode_of_has_type (WasmVal.v64 x) ValType.f64 h = cc
+encode_decode_encode_of_has_type (WasmVal.v64 x) ValType.v128 h = cc
+encode_decode_encode_of_has_type (WasmVal.vf32 x) ValType.i32 h = cc
+encode_decode_encode_of_has_type (WasmVal.vf32 x) ValType.i64 h = cc
+encode_decode_encode_of_has_type (WasmVal.vf32 x) ValType.f32 h =
+    ap (Bits.zext 64) (low32 x)
+encode_decode_encode_of_has_type (WasmVal.vf32 x) ValType.f64 h = cc
+encode_decode_encode_of_has_type (WasmVal.vf32 x) ValType.v128 h = cc
+encode_decode_encode_of_has_type (WasmVal.vf64 x) ValType.i32 h = cc
+encode_decode_encode_of_has_type (WasmVal.vf64 x) ValType.i64 h = cc
+encode_decode_encode_of_has_type (WasmVal.vf64 x) ValType.f32 h = cc
+encode_decode_encode_of_has_type (WasmVal.vf64 x) ValType.f64 h = grind_qf
+encode_decode_encode_of_has_type (WasmVal.vf64 x) ValType.v128 h = cc
+encode_decode_encode_of_has_type (WasmVal.vv128 x) ValType.i32 h = cc
+encode_decode_encode_of_has_type (WasmVal.vv128 x) ValType.i64 h = cc
+encode_decode_encode_of_has_type (WasmVal.vv128 x) ValType.f32 h = cc
+encode_decode_encode_of_has_type (WasmVal.vv128 x) ValType.f64 h = cc
+encode_decode_encode_of_has_type (WasmVal.vv128 x) ValType.v128 h =
+    low64 (Bits.zext 64 x)
+
+-- Reading the globals region yields exactly one value per declared
+-- global: no global is dropped, duplicated, or invented, whatever
+-- the memory contents and base address.
+pub read_globals_mem_length :
+    (mem : Contents) (base : Nat) (gs : List GlobalType)
+    → List.length (read_globals_mem mem base gs) ≡ List.length gs
+unfolding read_globals_mem
+read_globals_mem_length mem base [] = grind_qf
+read_globals_mem_length mem base (gt ∷ gs) =
+    omega (read_globals_mem_length mem (base + 8) gs)
+
+-- Reading globals splits over an appended declaration list: the
+-- second list is read from the base shifted by exactly eight bytes
+-- per global in the first list.
+pub read_globals_mem_append :
+    (mem : Contents) (base : Nat) (gs hs : List GlobalType)
+    → read_globals_mem mem base (gs ++ hs)
+      ≡ read_globals_mem mem base gs
+        ++ read_globals_mem mem (base + 8 * List.length gs) hs
+unfolding read_globals_mem
+read_globals_mem_append mem base [] hs =
+    let shift : base + 8 * List.length {A = GlobalType} [] ≡ base = omega in
+    rw shift grind_qf
+read_globals_mem_append mem base (gt ∷ gs) hs =
+    let shift : base + 8 + 8 * List.length gs
+        ≡ base + 8 * List.length (gt ∷ gs) = omega in
+    rw (read_globals_mem_append mem (base + 8) gs hs, shift) grind_qf
+
+-- Every value read from the globals region has its declared type:
+-- the whole readback list matches the declared global types, for
+-- arbitrary memory contents.
+pub read_globals_mem_vals_match_types :
+    (mem : Contents) (base : Nat) (gs : List GlobalType)
+    → vals_match_types (read_globals_mem mem base gs)
+        (List.map (λ g. g.val_type) gs) ≡ true
+unfolding read_globals_mem vals_match_types
+read_globals_mem_vals_match_types mem base [] = grind_qf
+read_globals_mem_vals_match_types mem base (gt ∷ gs) =
+    grind_qf (decode_has_type gt.val_type (read_u64_mem mem base),
+        read_globals_mem_vals_match_types mem (base + 8) gs)
+
+-- If the globals region holds the encodings of typed values `vs`
+-- (one 64-bit slot each, in order), then reading the region back
+-- and re-encoding reproduces exactly those slot encodings: the
+-- readback is a faithful representative of what was stored, even
+-- for v128 globals whose high half never entered the slot.
+pub read_globals_mem_encode_of_has_slot_vals :
+    (mem : Contents) (base : Nat) (gs : List GlobalType)
+    (vs : List WasmVal)
+    → HasSlotVals mem base vs
+    → vals_match_types vs (List.map (λ g. g.val_type) gs) ≡ true
+    → List.map encode_wasm_val64 (read_globals_mem mem base gs)
+      ≡ List.map encode_wasm_val64 vs
+unfolding read_globals_mem vals_match_types
+read_globals_mem_encode_of_has_slot_vals mem base [] [] hslot hmatch =
+    grind_qf
+read_globals_mem_encode_of_has_slot_vals mem base [] (v ∷ vs) hslot hmatch =
+    cc
+read_globals_mem_encode_of_has_slot_vals mem base (gt ∷ gs) [] hslot hmatch =
+    cc
+read_globals_mem_encode_of_has_slot_vals mem base (gt ∷ gs) (v ∷ vs)
+    hslot hmatch =
+    let ht : val_has_type v gt.val_type ≡ true = grind_qf hmatch in
+    let hrest : vals_match_types vs (List.map (λ g. g.val_type) gs) ≡ true =
+        grind_qf hmatch in
+    let head : encode_wasm_val64
+            (decode_wasm_val64 gt.val_type (read_u64_mem mem base))
+          ≡ encode_wasm_val64 v =
+        rw hslot.0 (encode_decode_encode_of_has_type v gt.val_type ht) in
+    rw (head,
+        read_globals_mem_encode_of_has_slot_vals mem (base + 8) gs vs
+            hslot.1 hrest) grind_qf
+
+-- A successful type match pairs values and types one-for-one: the
+-- two lists have exactly the same length.
+pub globals_vals_match_types_length :
+    (vs : List WasmVal) (ts : List ValType)
+    → vals_match_types vs ts ≡ true
+    → List.length vs ≡ List.length ts
+unfolding vals_match_types
+globals_vals_match_types_length [] [] h = grind_qf
+globals_vals_match_types_length [] (t ∷ ts) h = cc
+globals_vals_match_types_length (v ∷ vs) [] h = cc
+globals_vals_match_types_length (v ∷ vs) (t ∷ ts) h =
+    let hrest : vals_match_types vs ts ≡ true = grind_qf h in
+    omega (globals_vals_match_types_length vs ts hrest)
+
+-- Reading linear memory returns exactly the requested number of
+-- bytes, at any address and in any memory.
+pub read_bytes_mem_length :
+    (mem : Contents) (addr len : Nat)
+    → List.length (read_bytes_mem mem addr len) ≡ len
+unfolding read_bytes_mem
+read_bytes_mem_length mem addr zero = grind_qf
+read_bytes_mem_length mem addr (suc len) =
+    omega (read_bytes_mem_length mem (suc addr) len)
+
+-- A nonempty byte read peels off exactly the byte at the starting
+-- address, leaving the read of the remaining bytes at the next
+-- address.
+pub read_bytes_mem_suc_cons :
+    (mem : Contents) (addr len : Nat)
+    → read_bytes_mem mem addr (suc len)
+      ≡ Table.get mem addr ∷ read_bytes_mem mem (suc addr) len
+unfolding read_bytes_mem
+read_bytes_mem_suc_cons mem addr len =
+    grind_qf (read_bytes_mem_length mem (suc addr) len)
+
+-- Reading a byte range splits over adjacent subranges: reading
+-- `m + n` bytes at `addr` is reading `m` bytes at `addr` followed
+-- by `n` bytes at `addr + m`, with no byte skipped or repeated at
+-- the seam.
+pub read_bytes_mem_append_split :
+    (mem : Contents) (addr m n : Nat)
+    → read_bytes_mem mem addr (m + n)
+      ≡ read_bytes_mem mem addr m ++ read_bytes_mem mem (addr + m) n
+unfolding read_bytes_mem
+read_bytes_mem_append_split mem addr zero n =
+    let total : zero + n ≡ n = omega in
+    let shift : addr + zero ≡ addr = omega in
+    rw (total, shift) grind_qf
+read_bytes_mem_append_split mem addr (suc m) n =
+    let total : suc m + n ≡ suc (m + n) = omega in
+    let shift : suc addr + m ≡ addr + suc m = omega in
+    rw (total, read_bytes_mem_append_split mem (suc addr) m n, shift)
+        grind_qf

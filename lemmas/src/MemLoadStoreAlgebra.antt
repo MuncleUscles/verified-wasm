@@ -1,0 +1,98 @@
+-- Length and bounds algebra of the linear-memory byte operations:
+-- zero-fill and byte writes preserve/produce exact lengths, an
+-- in-bounds load returns exactly `width` bytes, an in-bounds store
+-- preserves memory length, and effective addresses grow exactly with
+-- the static offset (no wraparound is hidden in the address math).
+from VerifiedWasmSpec.Semantics use
+    Result, effective_addr, mem_load_bytes, mem_store_bytes,
+    write_bytes_at, zero_bytes
+from VerifiedWasmSpec.Syntax use MemArg, U32
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    List, Nat, [], addNat, refl, suc, true, zero, ◌+◌, ◌≤◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.Path use ap
+
+pub zero_bytes_length :
+    (n : Nat) → List.length (zero_bytes n) ≡ n
+unfolding zero_bytes
+zero_bytes_length zero = refl
+zero_bytes_length (suc k) = ap suc (zero_bytes_length k)
+
+set_length :
+    (mem : List Byte) (idx : Nat) (b : Byte)
+    → List.length (List.set mem idx b) ≡ List.length mem
+set_length [] idx b = grind
+set_length (x ∷ xs) zero b = grind
+set_length (x ∷ xs) (suc idx) b = grind only (set_length xs idx b)
+
+take_length_of_le :
+    (w : Nat) (xs : List Byte) → w ≤ List.length xs
+    → List.length (List.take w xs) ≡ w
+take_length_of_le zero xs h = grind
+take_length_of_le (suc w) [] h = grind
+take_length_of_le (suc w) (x ∷ xs) h =
+    ap suc (take_length_of_le w xs (grind only h))
+
+drop_length_ge :
+    (ea w : Nat) (mem : List Byte) → ea + w ≤ List.length mem
+    → w ≤ List.length (List.drop ea mem)
+drop_length_ge zero w mem h = grind
+drop_length_ge (suc ea) w [] h = grind
+drop_length_ge (suc ea) w (x ∷ mem) h =
+    drop_length_ge ea w mem (grind only h)
+
+-- Writing bytes in place never changes the memory length, at any
+-- index and for any payload (out-of-range writes are dropped by set).
+pub write_bytes_at_length :
+    (mem : List Byte) (idx : Nat) (payload : List Byte)
+    → List.length (write_bytes_at mem idx payload) ≡ List.length mem
+unfolding write_bytes_at
+write_bytes_at_length mem idx [] = refl
+write_bytes_at_length mem idx (b ∷ bs) =
+    grind only (write_bytes_at_length (List.set mem idx b) (suc idx) bs,
+                set_length mem idx b)
+
+-- An in-bounds load succeeds with exactly `width` bytes.
+pub mem_load_bytes_ok_length :
+    (mem : List Byte) (base : U32) (arg : MemArg) (width : Nat)
+    → (effective_addr base arg + width ≤ᵇ List.length mem) ≡ true
+    → (bs : List Byte) ×
+        (mem_load_bytes mem base arg width ≡ Result.ok bs)
+        × (List.length bs ≡ width)
+unfolding mem_load_bytes
+mem_load_bytes_ok_length mem base arg width h =
+    rw h (List.take width (List.drop (effective_addr base arg) mem), refl,
+          take_length_of_le width (List.drop (effective_addr base arg) mem)
+            (drop_length_ge (effective_addr base arg) width mem (grind only h)))
+
+-- An in-bounds store succeeds and preserves the memory length.
+pub mem_store_bytes_ok_length :
+    (mem : List Byte) (base : U32) (arg : MemArg) (payload : List Byte)
+    → (effective_addr base arg + List.length payload ≤ᵇ List.length mem) ≡ true
+    → (mem' : List Byte) ×
+        (mem_store_bytes mem base arg payload ≡ Result.ok mem')
+        × (List.length mem' ≡ List.length mem)
+unfolding mem_store_bytes
+mem_store_bytes_ok_length mem base arg payload h =
+    rw h (write_bytes_at mem (effective_addr base arg) payload, refl,
+          write_bytes_at_length mem (effective_addr base arg) payload)
+
+-- The effective address grows exactly with the static offset.
+pub effective_addr_offset_add :
+    (base : U32) (align off k : Nat)
+    → effective_addr base (record { align = align; offset = off + k })
+      ≡ effective_addr base (record { align = align; offset = off }) + k
+unfolding effective_addr
+effective_addr_offset_add base align off k =
+    let ea : Nat = effective_addr base (record { align = align; offset = off }) in
+    grind only (ea, k)
+
+-- The effective address is at least the static offset.
+pub effective_addr_ge_offset :
+    (base : U32) (arg : MemArg) → arg.offset ≤ effective_addr base arg
+unfolding effective_addr
+effective_addr_ge_offset base arg =
+    let ea : Nat = effective_addr base arg in
+    grind only (ea, arg.offset)

@@ -1,0 +1,71 @@
+-- JitCallSigFaces: exact faces of the JIT entry signature checks
+-- `func_result_types` and `valid_jit_call_sig`. JIT entry bricks
+-- need: unresolved entries fail, a resolved entry is valid exactly
+-- when arguments match parameters pointwise and at most one result
+-- is declared (the single return-slot convention).
+from VerifiedWasmSpec.Semantics use WasmVal
+from VerifiedWasmSpec.Syntax use FuncBody, FuncType, WasmModule
+from VerifiedWasmSpec.X86JitSpec use
+    func_result_types, valid_jit_call_sig, vals_match_types
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use List, Nat, false, none, refl, some, true, ◌&&◌, ◌≡◌
+use X86.Std.List
+
+-- Result types of an unresolved function are none.
+pub func_result_types_invalid_func :
+    (m : WasmModule) (idx : Nat)
+    → List.get? m.funcs idx ≡ none
+    → func_result_types m idx ≡ none
+unfolding func_result_types
+func_result_types_invalid_func m idx h = rw h refl
+
+-- Result types resolve through the function's type index exactly.
+pub func_result_types_resolved :
+    (m : WasmModule) (idx : Nat) (fb : FuncBody) (ft : FuncType)
+    → List.get? m.funcs idx ≡ some fb
+    → List.get? m.types fb.type_idx ≡ some ft
+    → func_result_types m idx ≡ some ft.results
+unfolding func_result_types
+func_result_types_resolved m idx fb ft hfunc htype = rw (hfunc, htype) refl
+
+-- An unresolved entry is never a valid JIT call signature.
+pub valid_jit_call_sig_invalid_func :
+    (m : WasmModule) (idx : Nat) (args : List WasmVal)
+    → List.get? m.funcs idx ≡ none
+    → valid_jit_call_sig m idx args ≡ false
+unfolding valid_jit_call_sig
+valid_jit_call_sig_invalid_func m idx args h = rw h refl
+
+-- A resolved entry is valid exactly under the two gates: argument
+-- types match parameters and at most one result is declared.
+pub valid_jit_call_sig_exact :
+    (m : WasmModule) (idx : Nat) (args : List WasmVal)
+    (fb : FuncBody) (ft : FuncType)
+    → List.get? m.funcs idx ≡ some fb
+    → List.get? m.types fb.type_idx ≡ some ft
+    → valid_jit_call_sig m idx args
+      ≡ vals_match_types args ft.params && (List.length ft.results ≤ᵇ 1)
+unfolding valid_jit_call_sig
+valid_jit_call_sig_exact m idx args fb ft hfunc htype = rw (hfunc, htype) refl
+
+-- Validity implies the single-return-slot bound on results.
+pub valid_jit_call_sig_results_le_one :
+    (m : WasmModule) (idx : Nat) (args : List WasmVal)
+    (fb : FuncBody) (ft : FuncType)
+    → List.get? m.funcs idx ≡ some fb
+    → List.get? m.types fb.type_idx ≡ some ft
+    → valid_jit_call_sig m idx args ≡ true
+    → (List.length ft.results ≤ᵇ 1) ≡ true
+valid_jit_call_sig_results_le_one m idx args fb ft hfunc htype h =
+    grind (valid_jit_call_sig_exact m idx args fb ft hfunc htype, h)
+
+-- Validity implies the arguments match the parameters pointwise.
+pub valid_jit_call_sig_args_match :
+    (m : WasmModule) (idx : Nat) (args : List WasmVal)
+    (fb : FuncBody) (ft : FuncType)
+    → List.get? m.funcs idx ≡ some fb
+    → List.get? m.types fb.type_idx ≡ some ft
+    → valid_jit_call_sig m idx args ≡ true
+    → vals_match_types args ft.params ≡ true
+valid_jit_call_sig_args_match m idx args fb ft hfunc htype h =
+    grind (valid_jit_call_sig_exact m idx args fb ft hfunc htype, h)

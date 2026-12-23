@@ -1,0 +1,69 @@
+-- Exact evaluation of the total i32 binary operators: add/sub/mul and
+-- the bitwise and/or/xor always succeed with the exact machine word,
+-- and shifts/rotates mask the count modulo 32 exactly as specified.
+from VerifiedWasmSpec.Semantics use Result, eval_i32_binop
+from VerifiedWasmSpec.Syntax use I32BinOp, U32
+from X86.Arith.Scalar use ShiftOp-apply
+use X86.Base.Bits
+from X86.Syntax.General use ShiftOp
+use X86.Std.BitVec
+from X86.Init use
+    addBits, modNat, mulBits, refl, subBits,
+    ◌%◌, ◌&&&◌, ◌*◌, ◌+◌, ◌-◌, ◌^^^◌, ◌≡◌, ◌|||◌
+
+pub i32_binop_add_sub_exact :
+    (a b c d : U32)
+    → (eval_i32_binop I32BinOp.add a b ≡ Result.ok (a + b))
+      × (eval_i32_binop I32BinOp.sub c d ≡ Result.ok (c - d))
+unfolding eval_i32_binop
+i32_binop_add_sub_exact a b c d =
+    let sum : Result U32 = eval_i32_binop I32BinOp.add a b in
+    (refl, refl)
+
+pub i32_binop_mul_and_exact :
+    (a b c d : U32)
+    → (eval_i32_binop I32BinOp.mul a b ≡ Result.ok (a * b))
+      × (eval_i32_binop I32BinOp.and c d ≡ Result.ok (c &&& d))
+unfolding eval_i32_binop
+i32_binop_mul_and_exact a b c d =
+    let prod : Result U32 = eval_i32_binop I32BinOp.mul a b in
+    (refl, refl)
+
+pub i32_binop_or_xor_exact :
+    (a b c d : U32)
+    → (eval_i32_binop I32BinOp.or a b ≡ Result.ok (a ||| b))
+      × (eval_i32_binop I32BinOp.xor c d ≡ Result.ok (c ^^^ d))
+unfolding eval_i32_binop
+i32_binop_or_xor_exact a b c d =
+    let disj : Result U32 = eval_i32_binop I32BinOp.or a b in
+    (refl, refl)
+
+pub i32_binop_shift_exact :
+    (a b c d : U32)
+    → (eval_i32_binop I32BinOp.shl a b
+        ≡ Result.ok (ShiftOp-apply a (Bits.toNat b % 32) ShiftOp.shl))
+      × (eval_i32_binop I32BinOp.shr_u c d
+        ≡ Result.ok (ShiftOp-apply c (Bits.toNat d % 32) ShiftOp.shr))
+      × (eval_i32_binop I32BinOp.shr_s a d
+        ≡ Result.ok (ShiftOp-apply a (Bits.toNat d % 32) ShiftOp.sar))
+unfolding eval_i32_binop
+i32_binop_shift_exact a b c d =
+    let shifted : Result U32 = eval_i32_binop I32BinOp.shl a b in
+    (refl, refl, refl)
+
+pub i32_binop_rotate_exact :
+    (a b c d : U32)
+    → (eval_i32_binop I32BinOp.rotl a b
+        ≡ Result.ok (ShiftOp-apply a (Bits.toNat b % 32) ShiftOp.rol))
+      × (eval_i32_binop I32BinOp.rotr c d
+        ≡ Result.ok (ShiftOp-apply c (Bits.toNat d % 32) ShiftOp.ror))
+unfolding eval_i32_binop
+i32_binop_rotate_exact a b c d =
+    let rotated : Result U32 = eval_i32_binop I32BinOp.rotl a b in
+    (refl, refl)
+
+pub i32_binop_add_of_sum :
+    (a b r : U32) → a + b ≡ r
+    → eval_i32_binop I32BinOp.add a b ≡ Result.ok r
+unfolding eval_i32_binop
+i32_binop_add_of_sum a b r h = rw h refl

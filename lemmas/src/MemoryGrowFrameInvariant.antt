@@ -1,0 +1,285 @@
+-- Memory-size/grow execution invariant for the frozen small-step
+-- semantics: the exact `VerifiedWasmSpec.Semantics.exec_instr`
+-- outcome of `memory_size` and `memory_grow` for every stack
+-- shape, memory length and page cap, including the precise
+-- success/failure-value frontier of grow.
+--
+-- Consumer: Stage-2 interpreter dispatch and Stage-3 JIT
+-- memory-management lowering proofs. Those proofs need the whole
+-- outcome at once: `memory_size` always continues, pushing the
+-- current page count `length mem / 65536` with the store verbatim;
+-- `memory_grow` pops the page delta and either -- exactly when
+-- `cur + delta <= max_pages` -- appends `delta * 65536` zero bytes
+-- and pushes the old page count `cur`, or -- exactly when the cap
+-- would be exceeded -- leaves the store literally unchanged and
+-- pushes `0xFFFFFFFF`. Grow is not a trap on cap overflow, and it
+-- fails (`InvalidModule`) only on a bad stack shape. Globals, the
+-- page cap, locals, control frames and call depth never move.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `MemGrowBounds` proves byte-length algebra of the growth
+--     append and the checked store path in isolation. It does not
+--     execute `memory_grow`: no stack effect, no result value, no
+--     failure-value frontier, no bad-stack failure.
+--   * `MemLoadStoreAlgebra` is load/store byte algebra; size/grow
+--     outcomes are outside it.
+--   * `TrapStoreInvariant` proves every `Fail` returns the input
+--     store; it does not say grow's cap overflow is a value
+--     (`0xFFFFFFFF`), not a trap, nor what success pushes.
+--   * `LocalGlobalCheckAlgebra`/`DefaultValAlgebra` concern
+--     validation-time typing and value shapes, not execution.
+-- Here the subject is the execution outcome itself, in both
+-- directions: the guard determines the outcome, and an observed
+-- outcome determines which side of the guard produced it.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Store, Trap, WasmVal, exec_instr, zero_bytes
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, U64, WasmModule
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    List, Nat, [], addNat, divNat, false, mulNat, refl, suc, true, zero,
+    ◌#◌, ◌++◌, ◌+◌, ◌*◌, ◌/◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap
+use X86.Std.List
+from VerifiedWasmLemmas.MemorySizeGrowInvariant use memory_grow_success_exact, memory_grow_failure_value_exact, memory_size_exact
+-- Length of an append, by induction on the prefix.
+append_bytes_length :
+    (xs ys : List Byte)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+append_bytes_length [] ys =
+    let empty_mem : List Byte = [] in
+    let key_fact :
+        List.length (empty_mem ++ ys)
+        ≡ List.length empty_mem + List.length ys =
+        grind in
+    key_fact
+append_bytes_length (x ∷ xs) ys =
+    let key_fact :
+        List.length (xs ++ ys) ≡ List.length xs + List.length ys =
+        append_bytes_length xs ys in
+    grind only key_fact
+-- The zero-filled growth suffix has exactly the requested length.
+zero_bytes_length_exact :
+    (n : Nat) → List.length (zero_bytes n) ≡ n
+unfolding zero_bytes
+zero_bytes_length_exact zero =
+    let key_fact : List.length (zero_bytes zero) ≡ zero = refl in
+    key_fact
+zero_bytes_length_exact (suc k) =
+    let key_fact : List.length (zero_bytes k) ≡ k =
+        zero_bytes_length_exact k in
+    ap suc key_fact
+-- Appending nothing is the identity (zero-page grow).
+append_bytes_nil :
+    (xs : List Byte) → xs ++ [] ≡ xs
+append_bytes_nil [] =
+    let empty_mem : List Byte = [] in
+    let key_fact : empty_mem ++ [] ≡ empty_mem = refl in
+    key_fact
+append_bytes_nil (x ∷ xs) =
+    let key_fact : xs ++ [] ≡ xs = append_bytes_nil xs in
+    grind only key_fact
+-- `memory_size` pushes exactly the current page count
+-- `length mem / 65536` as an i32, store verbatim, frame fields
+-- except stack untouched, continuation `rest`.
+pub memory_grow_success_invariant :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (d : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 d ∷ tl
+    → (List.length s.mem / 65536 + Bits.toNat d ≤ᵇ s.max_pages)
+      ≡ true
+    → (s' : Store) × (fr' : Frame) × (code : InstrSeq)
+      × (exec_instr m Instr.memory_grow rest s fr
+          ≡ InstrOutcome.Next s' fr' code)
+      × (s'.mem ≡ s.mem ++ zero_bytes (Bits.toNat d * 65536))
+      × (List.length s'.mem
+          ≡ List.length s.mem + Bits.toNat d * 65536)
+      × (s'.globals ≡ s.globals)
+      × (s'.max_pages ≡ s.max_pages)
+      × (fr'.stack
+          ≡ WasmVal.v32 (Bits.ofNat 32 (List.length s.mem / 65536))
+            ∷ tl)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+memory_grow_success_invariant m rest s fr d tl h hguard =
+    let key_fact :
+        List.length (s.mem ++ zero_bytes (Bits.toNat d * 65536))
+        ≡ List.length s.mem + Bits.toNat d * 65536 =
+        rw (append_bytes_length s.mem
+              (zero_bytes (Bits.toNat d * 65536)),
+            zero_bytes_length_exact (Bits.toNat d * 65536)) refl in
+    (record s { mem = s.mem ++ zero_bytes (Bits.toNat d * 65536) },
+     record fr
+       { stack =
+           WasmVal.v32 (Bits.ofNat 32 (List.length s.mem / 65536))
+           ∷ tl },
+     rest,
+     memory_grow_success_exact m rest s fr d tl h hguard,
+     refl, key_fact, refl, refl, refl, refl, refl, refl, refl)
+-- Grow failure-value invariant: the returned store is the input
+-- store itself (memory, globals, page cap all literally
+-- unchanged) and the pushed value is exactly `0xFFFFFFFF`.
+pub memory_grow_failure_invariant :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (d : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 d ∷ tl
+    → (List.length s.mem / 65536 + Bits.toNat d ≤ᵇ s.max_pages)
+      ≡ false
+    → (s' : Store) × (fr' : Frame) × (code : InstrSeq)
+      × (exec_instr m Instr.memory_grow rest s fr
+          ≡ InstrOutcome.Next s' fr' code)
+      × (s' ≡ s)
+      × (s'.mem ≡ s.mem)
+      × (s'.globals ≡ s.globals)
+      × (s'.max_pages ≡ s.max_pages)
+      × (fr'.stack ≡ WasmVal.v32 (0xFFFFFFFF # 32) ∷ tl)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+memory_grow_failure_invariant m rest s fr d tl h hguard =
+    let key_fact :
+        exec_instr m Instr.memory_grow rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr { stack = WasmVal.v32 (0xFFFFFFFF # 32) ∷ tl })
+            rest =
+        memory_grow_failure_value_exact m rest s fr d tl h hguard in
+    (s, record fr { stack = WasmVal.v32 (0xFFFFFFFF # 32) ∷ tl },
+     rest, key_fact, refl, refl, refl, refl,
+     refl, refl, refl, refl, refl)
+-- Bad stack shapes are grow's only failure: empty stack, or a
+-- non-i32 delta on top, fails with `InvalidModule`, input store.
+pub memory_grow_bad_stack_fail_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (a : U64) (tl : List WasmVal)
+    → (fr.stack ≡ []
+        → exec_instr m Instr.memory_grow rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (fr.stack ≡ WasmVal.v64 a ∷ tl
+          → exec_instr m Instr.memory_grow rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule)
+unfolding exec_instr
+memory_grow_bad_stack_fail_exact m rest s fr a tl =
+    let key_fact :
+        fr.stack ≡ []
+        → exec_instr m Instr.memory_grow rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        λ h. rw h refl in
+    (key_fact, λ h. rw h refl)
+-- The grow failure frontier, backwards: any failure is the
+-- bad-stack-shape failure with input store and `InvalidModule`.
+-- Cap overflow never appears here -- it is the `0xFFFFFFFF`
+-- value outcome above, not a trap.
+pub memory_grow_fail_iff_bad_shape :
+    (m : WasmModule) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m Instr.memory_grow rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (e ≡ Trap.InvalidModule)
+unfolding exec_instr
+memory_grow_fail_iff_bad_shape m rest s s' fr e h =
+    let key_fact : (s' ≡ s) × (e ≡ Trap.InvalidModule) = grind in
+    key_fact
+-- Growing by zero pages (when the current size is within the
+-- cap) is the identity on the store and pushes the current page
+-- count: the boundary point of the success frontier.
+pub memory_grow_zero_delta_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 (0 # 32) ∷ tl
+    → (List.length s.mem / 65536 + Bits.toNat (0 # 32) ≤ᵇ s.max_pages)
+      ≡ true
+    → exec_instr m Instr.memory_grow rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr
+            { stack =
+                WasmVal.v32
+                  (Bits.ofNat 32 (List.length s.mem / 65536))
+                ∷ tl })
+          rest
+unfolding exec_instr zero_bytes X86.Std.BitVec.toNat
+    X86.Std.BitVec.ofNat
+memory_grow_zero_delta_exact m rest s fr tl h hguard =
+    let success :
+        exec_instr m Instr.memory_grow rest s fr
+        ≡ InstrOutcome.Next
+            (record s
+              { mem =
+                  s.mem ++ zero_bytes (Bits.toNat (0 # 32) * 65536) })
+            (record fr
+              { stack =
+                  WasmVal.v32
+                    (Bits.ofNat 32 (List.length s.mem / 65536))
+                  ∷ tl })
+            rest =
+        memory_grow_success_exact m rest s fr (0 # 32) tl h hguard in
+    grind (success, append_bytes_nil s.mem)
+-- `memory_size` and a successful `memory_grow` agree on the
+-- current page count: both push exactly
+-- `Bits.ofNat 32 (length mem / 65536)` for the same store.
+pub memory_size_grow_result_agree :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (d : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 d ∷ tl
+    → (List.length s.mem / 65536 + Bits.toNat d ≤ᵇ s.max_pages)
+      ≡ true
+    → (exec_instr m Instr.memory_size rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr
+              { stack =
+                  WasmVal.v32
+                    (Bits.ofNat 32 (List.length s.mem / 65536))
+                  ∷ fr.stack })
+            rest)
+      × (exec_instr m Instr.memory_grow rest s fr
+          ≡ InstrOutcome.Next
+              (record s
+                { mem = s.mem ++ zero_bytes (Bits.toNat d * 65536) })
+              (record fr
+                { stack =
+                    WasmVal.v32
+                      (Bits.ofNat 32 (List.length s.mem / 65536))
+                    ∷ tl })
+              rest)
+memory_size_grow_result_agree m rest s fr d tl h hguard =
+    let key_fact :
+        exec_instr m Instr.memory_size rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr
+              { stack =
+                  WasmVal.v32
+                    (Bits.ofNat 32 (List.length s.mem / 65536))
+                  ∷ fr.stack })
+            rest =
+        (memory_size_exact m rest s fr).0 in
+    (key_fact,
+     memory_grow_success_exact m rest s fr d tl h hguard)
+-- A grow continuation (either side of the frontier) preserves
+-- globals, page cap, locals, control frames and call depth,
+-- stated backwards from an observed outcome.
+pub memory_grow_next_invariant :
+    (m : WasmModule) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code : InstrSeq)
+    → exec_instr m Instr.memory_grow rest s fr
+      ≡ InstrOutcome.Next s' fr' code
+    → (s'.globals ≡ s.globals)
+      × (s'.max_pages ≡ s.max_pages)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+memory_grow_next_invariant m rest s s' fr fr' code h =
+    let key_fact :
+        (s'.globals ≡ s.globals)
+        × (s'.max_pages ≡ s.max_pages)
+        × (fr'.locals ≡ fr.locals)
+        × (fr'.ctrls ≡ fr.ctrls)
+        × (fr'.call_depth ≡ fr.call_depth)
+        × (code ≡ rest) = grind in
+    key_fact

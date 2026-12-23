@@ -1,0 +1,272 @@
+-- Memory-access execution invariant for the frozen small-step
+-- semantics: the exact `VerifiedWasmSpec.Semantics.exec_instr`
+-- outcome of `mem_load` and `mem_store` for every stack shape,
+-- address, width and memory contents, including the precise
+-- failure frontier.
+--
+-- Consumer: Stage-2 interpreter dispatch and Stage-3 JIT
+-- load/store lowering proofs (including the SFI bounds-check
+-- lowering). Those proofs need the whole outcome at once: a load
+-- pushes exactly `decode_load_val` of the checked bytes and
+-- returns the store verbatim; a store pops value and address,
+-- writes exactly the checked bytes, preserves the memory length,
+-- and leaves globals and the page cap untouched; locals, control
+-- frames and call depth never move. Failure happens exactly on a
+-- bad stack shape (`InvalidModule`) or an out-of-bounds effective
+-- address (`OutOfBoundsMemory`) -- no other trap, and never a
+-- partial write.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `MemLoadStoreAlgebra` proves length/bounds algebra of the
+--     byte-level operations (`mem_load_bytes`/`mem_store_bytes`
+--     in isolation). It does not execute the instruction: no stack
+--     effect, no decode push, no globals/page-cap preservation,
+--     no bad-stack frontier.
+--   * `MemGrowBounds` proves growth lengths and that a successful
+--     checked store preserves length, again at byte level, not as
+--     an `exec_instr` outcome with frame conditions.
+--   * `TrapStoreInvariant` proves every `Fail` returns the input
+--     store for all opcodes; it does not classify a load/store
+--     failure as bad-shape versus out-of-bounds, nor give the
+--     successful outcome.
+--   * `LocalGlobalCheckAlgebra`/`DefaultValAlgebra` concern
+--     validation-time typing and value shapes, not execution.
+-- Here the subject is the execution outcome itself, in both
+-- directions: sufficient conditions for success/failure and the
+-- backwards classification of an observed outcome.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Result, Store, Trap, WasmVal, decode_load_val,
+    effective_addr, encode_store_val, exec_instr, mem_byte_width,
+    mem_load_bytes, mem_store_bytes, write_bytes_at
+from VerifiedWasmSpec.Syntax use
+    Instr, InstrSeq, MemArg, MemWidth, U32, U64, ValType, WasmModule
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    List, Nat, [], addNat, false, refl, suc, true, zero, ◌+◌, ◌∷◌,
+    ◌≡◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, ◌∙◌
+use X86.Std.List
+-- In-place byte update preserves memory length, at any index.
+set_bytes_length :
+    (mem : List Byte) (idx : Nat) (b : Byte)
+    → List.length (List.set mem idx b) ≡ List.length mem
+set_bytes_length [] idx b =
+    let empty_mem : List Byte = [] in
+    let key_fact :
+        List.length (List.set empty_mem idx b)
+        ≡ List.length empty_mem =
+        refl in
+    key_fact
+set_bytes_length (x ∷ mem) zero b =
+    let key_fact :
+        List.length (List.set (x ∷ mem) zero b)
+        ≡ List.length (x ∷ mem) =
+        refl in
+    key_fact
+set_bytes_length (x ∷ mem) (suc idx) b =
+    let key_fact :
+        List.length (List.set mem idx b) ≡ List.length mem =
+        set_bytes_length mem idx b in
+    ap suc key_fact
+-- Writing a payload in place never changes the memory length.
+write_bytes_length :
+    (mem : List Byte) (idx : Nat) (payload : List Byte)
+    → List.length (write_bytes_at mem idx payload)
+      ≡ List.length mem
+unfolding write_bytes_at
+write_bytes_length mem idx [] =
+    let key_fact :
+        List.length (write_bytes_at mem idx [])
+        ≡ List.length mem =
+        refl in
+    key_fact
+write_bytes_length mem idx (b ∷ bs) =
+    let key_fact :
+        List.length (write_bytes_at (List.set mem idx b) (suc idx) bs)
+        ≡ List.length (List.set mem idx b) =
+        write_bytes_length (List.set mem idx b) (suc idx) bs in
+    key_fact ∙ set_bytes_length mem idx b
+-- A successful checked store therefore preserves memory length
+-- exactly: only `memory_grow` can change it.
+store_bytes_ok_length :
+    (mem out : List Byte) (addr : U32) (arg : MemArg)
+    (payload : List Byte)
+    → mem_store_bytes mem addr arg payload ≡ Result.ok out
+    → List.length out ≡ List.length mem
+unfolding mem_store_bytes
+store_bytes_ok_length mem out addr arg payload h =
+    let key_fact :
+        List.length (write_bytes_at mem (effective_addr addr arg) payload)
+        ≡ List.length mem =
+        write_bytes_length mem (effective_addr addr arg) payload in
+    grind_qf key_fact
+-- A load whose checked byte read succeeds pushes exactly the
+-- decoded value over the stack tail, store verbatim, code `rest`.
+pub mem_store_ok_invariant :
+    (m : WasmModule) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (rest : InstrSeq) (s : Store) (fr : Frame)
+    (val : WasmVal) (addr : U32) (tl : List WasmVal)
+    (new_mem : List Byte)
+    → fr.stack ≡ val ∷ WasmVal.v32 addr ∷ tl
+    → mem_store_bytes s.mem addr arg (encode_store_val w val)
+      ≡ Result.ok new_mem
+    → (s' : Store) × (fr' : Frame) × (code : InstrSeq)
+      × (exec_instr m (Instr.mem_store ty w arg) rest s fr
+          ≡ InstrOutcome.Next s' fr' code)
+      × (s'.mem ≡ new_mem)
+      × (List.length s'.mem ≡ List.length s.mem)
+      × (s'.globals ≡ s.globals)
+      × (s'.max_pages ≡ s.max_pages)
+      × (fr'.stack ≡ tl)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+mem_store_ok_invariant m ty w arg rest s fr val addr tl new_mem h hstore =
+    let key_fact :
+        exec_instr m (Instr.mem_store ty w arg) rest s fr
+        ≡ InstrOutcome.Next (record s { mem = new_mem })
+            (record fr { stack = tl }) rest =
+        rw (h, hstore) refl in
+    (record s { mem = new_mem }, record fr { stack = tl }, rest,
+     key_fact, refl,
+     store_bytes_ok_length s.mem new_mem addr arg
+       (encode_store_val w val) hstore,
+     refl, refl, refl, refl, refl, refl, refl)
+-- In bounds, the stored memory is exactly the in-place write of
+-- the encoded value at the effective address.
+pub mem_store_inbounds_exact :
+    (m : WasmModule) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (rest : InstrSeq) (s : Store) (fr : Frame)
+    (val : WasmVal) (addr : U32) (tl : List WasmVal)
+    → fr.stack ≡ val ∷ WasmVal.v32 addr ∷ tl
+    → (effective_addr addr arg
+        + List.length (encode_store_val w val)
+        ≤ᵇ List.length s.mem) ≡ true
+    → exec_instr m (Instr.mem_store ty w arg) rest s fr
+      ≡ InstrOutcome.Next
+          (record s
+            { mem =
+                write_bytes_at s.mem (effective_addr addr arg)
+                  (encode_store_val w val) })
+          (record fr { stack = tl }) rest
+unfolding exec_instr mem_store_bytes
+mem_store_inbounds_exact m ty w arg rest s fr val addr tl h hguard =
+    let key_fact :
+        exec_instr m (Instr.mem_store ty w arg) rest s fr
+        ≡ InstrOutcome.Next
+            (record s
+              { mem =
+                  write_bytes_at s.mem (effective_addr addr arg)
+                    (encode_store_val w val) })
+            (record fr { stack = tl }) rest =
+        grind in
+    key_fact
+-- A store whose checked byte write traps fails with exactly that
+-- trap reason and the input store: no partial write leaks.
+pub mem_store_trap_exact :
+    (m : WasmModule) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (rest : InstrSeq) (s : Store) (fr : Frame)
+    (val : WasmVal) (addr : U32) (tl : List WasmVal) (t : Trap)
+    → fr.stack ≡ val ∷ WasmVal.v32 addr ∷ tl
+    → mem_store_bytes s.mem addr arg (encode_store_val w val)
+      ≡ Result.trap t
+    → exec_instr m (Instr.mem_store ty w arg) rest s fr
+      ≡ InstrOutcome.Fail s t
+unfolding exec_instr
+mem_store_trap_exact m ty w arg rest s fr val addr tl t h hstore =
+    let key_fact :
+        exec_instr m (Instr.mem_store ty w arg) rest s fr
+        ≡ InstrOutcome.Fail s t =
+        rw (h, hstore) refl in
+    key_fact
+-- Out of bounds, the store fails with `OutOfBoundsMemory` and
+-- the input store, whatever value was to be written.
+pub mem_store_oob_fail_exact :
+    (m : WasmModule) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (rest : InstrSeq) (s : Store) (fr : Frame)
+    (val : WasmVal) (addr : U32) (tl : List WasmVal)
+    → fr.stack ≡ val ∷ WasmVal.v32 addr ∷ tl
+    → (effective_addr addr arg
+        + List.length (encode_store_val w val)
+        ≤ᵇ List.length s.mem) ≡ false
+    → exec_instr m (Instr.mem_store ty w arg) rest s fr
+      ≡ InstrOutcome.Fail s Trap.OutOfBoundsMemory
+unfolding exec_instr mem_store_bytes
+mem_store_oob_fail_exact m ty w arg rest s fr val addr tl h hoob =
+    let key_fact :
+        exec_instr m (Instr.mem_store ty w arg) rest s fr
+        ≡ InstrOutcome.Fail s Trap.OutOfBoundsMemory =
+        grind in
+    key_fact
+-- The store failure frontier, backwards: bad stack shape
+-- (`InvalidModule`) or out of bounds (`OutOfBoundsMemory`),
+-- always with the input store. No other trap from a store.
+pub mem_store_fail_classification :
+    (m : WasmModule) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (rest : InstrSeq) (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m (Instr.mem_store ty w arg) rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s)
+      × ((e ≡ Trap.InvalidModule) ⊎ (e ≡ Trap.OutOfBoundsMemory))
+unfolding exec_instr mem_store_bytes
+mem_store_fail_classification m ty w arg rest s s' fr e h =
+    let key_fact :
+        (s' ≡ s)
+        × ((e ≡ Trap.InvalidModule) ⊎ (e ≡ Trap.OutOfBoundsMemory)) =
+        grind in
+    key_fact
+-- Bad stack shapes fail the store with `InvalidModule`: empty
+-- stack, a lone value with no address, or a non-i32 address.
+pub mem_store_bad_stack_fail_exact :
+    (m : WasmModule) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (rest : InstrSeq) (s : Store) (fr : Frame)
+    (val : WasmVal) (a : U64) (tl : List WasmVal)
+    → (fr.stack ≡ []
+        → exec_instr m (Instr.mem_store ty w arg) rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (fr.stack ≡ val ∷ []
+          → exec_instr m (Instr.mem_store ty w arg) rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (fr.stack ≡ val ∷ WasmVal.v64 a ∷ tl
+          → exec_instr m (Instr.mem_store ty w arg) rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule)
+unfolding exec_instr
+mem_store_bad_stack_fail_exact m ty w arg rest s fr val a tl =
+    let key_fact :
+        fr.stack ≡ val ∷ WasmVal.v64 a ∷ tl
+        → exec_instr m (Instr.mem_store ty w arg) rest s fr
+          ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        λ h. grind in
+    (λ h. rw h refl, λ h. grind, key_fact)
+-- A successful store preserves memory length, globals and page
+-- cap and never moves locals/control-frames/call-depth, stated
+-- backwards from an observed continuation.
+pub mem_store_next_invariant :
+    (m : WasmModule) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (rest : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code : InstrSeq)
+    → exec_instr m (Instr.mem_store ty w arg) rest s fr
+      ≡ InstrOutcome.Next s' fr' code
+    → (List.length s'.mem ≡ List.length s.mem)
+      × (s'.globals ≡ s.globals)
+      × (s'.max_pages ≡ s.max_pages)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+mem_store_next_invariant m ty w arg rest s s' fr fr' code h =
+    let key_fact :
+        (s'.globals ≡ s.globals)
+        × (s'.max_pages ≡ s.max_pages)
+        × (fr'.locals ≡ fr.locals)
+        × (fr'.ctrls ≡ fr.ctrls)
+        × (fr'.call_depth ≡ fr.call_depth)
+        × (code ≡ rest) = grind in
+    (grind (store_bytes_ok_length s.mem),
+     key_fact.0, key_fact.1, key_fact.2, key_fact.3, key_fact.4,
+     key_fact.5)

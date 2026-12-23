@@ -1,0 +1,225 @@
+-- LocalGlobalFrame: frame laws for locals and globals in the frozen
+-- operational semantics.
+--
+-- LocalGlobalTyping proves which local/global accesses the validator
+-- accepts, but nothing upstream proves what the interpreter observes:
+-- that `local.set` followed by `local.get` of the same slot forwards
+-- the stored value, that accesses to other slots are framed out,
+-- that `local.tee` both stores and keeps the value on the stack, and
+-- that sequential sets to distinct slots commute while a repeated
+-- set to one slot overwrites.  These are the facts Stage-2
+-- local/global socket proofs and any register-allocation argument
+-- over `Frame.locals` / `Store.globals` consume.  Proved here by
+-- induction on the slot list, composed through the frozen
+-- `exec_instr` arms for local.get/set/tee and global.get/set.
+from VerifiedWasmSpec.Semantics use Frame, InstrOutcome, Store, WasmVal, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+use X86.Std.List
+from X86.Init use
+    List, Nat, addNat, refl, some, suc, zero, [], ◌<◌, ◌≡◌, ◌∷◌
+
+-- Reading the slot just written forwards the stored value.
+get_set_same :
+    (xs : List WasmVal) (i : Nat) (v : WasmVal)
+    → i < List.length xs
+    → List.get? (List.set xs i v) i ≡ some v
+get_set_same [] i v h = absurd omega
+get_set_same (x ∷ xs) zero v h = refl
+get_set_same (x ∷ xs) (suc i) v h = get_set_same xs i v (omega only h)
+
+-- Reading an earlier slot after a write is framed out.
+get_set_before :
+    (xs : List WasmVal) (i j : Nat) (v : WasmVal)
+    → j < i
+    → List.get? (List.set xs i v) j ≡ List.get? xs j
+get_set_before [] i j v h = refl
+get_set_before (x ∷ xs) zero j v h = absurd omega
+get_set_before (x ∷ xs) (suc i) zero v h = refl
+get_set_before (x ∷ xs) (suc i) (suc j) v h =
+    get_set_before xs i j v (omega only h)
+
+-- Reading a later slot after a write is framed out.
+get_set_after :
+    (xs : List WasmVal) (i j : Nat) (v : WasmVal)
+    → i < j
+    → List.get? (List.set xs i v) j ≡ List.get? xs j
+get_set_after [] i j v h = refl
+get_set_after (x ∷ xs) zero zero v h = absurd omega
+get_set_after (x ∷ xs) zero (suc j) v h = refl
+get_set_after (x ∷ xs) (suc i) zero v h = absurd omega
+get_set_after (x ∷ xs) (suc i) (suc j) v h =
+    get_set_after xs i j v (omega only h)
+
+-- Writing a slot never changes the number of slots, so every
+-- previously valid index stays valid after any sequence of sets.
+set_length :
+    (xs : List WasmVal) (i : Nat) (v : WasmVal)
+    → List.length (List.set xs i v) ≡ List.length xs
+set_length [] i v = refl
+set_length (x ∷ xs) zero v = refl
+set_length (x ∷ xs) (suc i) v = grind (set_length xs i v)
+
+-- Overwrite: a second write to the same slot erases the first,
+-- at any index, inside or past the end of the slot list.
+set_set_same :
+    (xs : List WasmVal) (i : Nat) (v w : WasmVal)
+    → List.set (List.set xs i v) i w ≡ List.set xs i w
+set_set_same [] i v w = refl
+set_set_same (x ∷ xs) zero v w = refl
+set_set_same (x ∷ xs) (suc i) v w = grind (set_set_same xs i v w)
+
+-- Commutation: writes to distinct slots (earlier slot first in the
+-- statement) can be reordered without changing the slot list.  This
+-- is the reordering law behind local-slot scheduling.
+set_set_commute :
+    (xs : List WasmVal) (i j : Nat) (v w : WasmVal)
+    → i < j
+    → List.set (List.set xs i v) j w ≡ List.set (List.set xs j w) i v
+set_set_commute [] i j v w h = refl
+set_set_commute (x ∷ xs) zero zero v w h = absurd omega
+set_set_commute (x ∷ xs) zero (suc j) v w h = refl
+set_set_commute (x ∷ xs) (suc i) zero v w h = absurd omega
+set_set_commute (x ∷ xs) (suc i) (suc j) v w h =
+    grind (set_set_commute xs i j v w (omega only h))
+
+-- Exec-level forwarding: after `local.set i` stores the stack top,
+-- `local.get i` pushes exactly that value back, restoring the
+-- original stack shape with the updated locals.
+pub local_set_then_get :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (i : Nat) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → i < List.length fr.locals
+    → exec_instr m (Instr.local_get i) rest s
+        (record fr { locals = List.set fr.locals i v; stack = tl })
+      ≡ InstrOutcome.Next s
+          (record fr { locals = List.set fr.locals i v; stack = v ∷ tl }) rest
+unfolding exec_instr
+local_set_then_get m s fr rest i v tl hstack hfit =
+    grind (get_set_same fr.locals i v hfit,
+           set_length fr.locals i v, hstack)
+
+-- Exec-level frame: `local.get j` after `local.set i` (j before i)
+-- pushes the original value of slot j, unaffected by the write.
+pub local_set_then_get_before :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (i j : Nat) (v w : WasmVal) (tl : List WasmVal)
+    → j < i
+    → List.get? fr.locals j ≡ some w
+    → exec_instr m (Instr.local_get j) rest s
+        (record fr { locals = List.set fr.locals i v; stack = tl })
+      ≡ InstrOutcome.Next s
+          (record fr { locals = List.set fr.locals i v; stack = w ∷ tl }) rest
+unfolding exec_instr
+local_set_then_get_before m s fr rest i j v w tl hlt hget =
+    grind (get_set_before fr.locals i j v hlt, hget)
+
+-- Exec-level frame, other order: `local.get j` after `local.set i`
+-- (i before j) also pushes the original value of slot j.
+pub local_set_then_get_after :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (i j : Nat) (v w : WasmVal) (tl : List WasmVal)
+    → i < j
+    → List.get? fr.locals j ≡ some w
+    → exec_instr m (Instr.local_get j) rest s
+        (record fr { locals = List.set fr.locals i v; stack = tl })
+      ≡ InstrOutcome.Next s
+          (record fr { locals = List.set fr.locals i v; stack = w ∷ tl }) rest
+unfolding exec_instr
+local_set_then_get_after m s fr rest i j v w tl hlt hget =
+    grind (get_set_after fr.locals i j v hlt, hget)
+
+-- `local.tee i` is exactly `local.set i` composed with keeping the
+-- value: the resulting frame has the updated slot and the original
+-- stack, so a following `local.get i` pushes a second copy.
+pub local_tee_then_get :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (i : Nat) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → i < List.length fr.locals
+    → exec_instr m (Instr.local_tee i) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { locals = List.set fr.locals i v }) rest
+    × exec_instr m (Instr.local_get i) rest s
+          (record fr { locals = List.set fr.locals i v })
+        ≡ InstrOutcome.Next s
+            (record fr { locals = List.set fr.locals i v
+                        ; stack = v ∷ (v ∷ tl) }) rest
+unfolding exec_instr
+local_tee_then_get m s fr rest i v tl hstack hfit =
+    (grind (hstack), grind (get_set_same fr.locals i v hfit, hstack))
+
+-- Sequential local sets to distinct slots commute at the exec
+-- level: storing w to slot j then v to slot i (i before j) reaches
+-- the same locals as the opposite order, with both values consumed.
+pub local_set_set_commute :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (i j : Nat) (v w : WasmVal) (tl : List WasmVal)
+    → i < j
+    → exec_instr m (Instr.local_set i) rest s
+        (record fr { locals = List.set fr.locals j w; stack = v ∷ tl })
+      ≡ InstrOutcome.Next s
+          (record fr { locals = List.set (List.set fr.locals i v) j w
+                      ; stack = tl }) rest
+unfolding exec_instr
+local_set_set_commute m s fr rest i j v w tl hlt =
+    grind (set_set_commute fr.locals i j v w hlt,
+           set_length fr.locals i v, set_length fr.locals j w)
+
+-- A repeated local set overwrites: the second stored value is the
+-- one a later get observes, the first is unobservable.
+pub local_set_overwrite_get :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (i : Nat) (v w : WasmVal) (tl : List WasmVal)
+    → i < List.length fr.locals
+    → exec_instr m (Instr.local_get i) rest s
+        (record fr { locals = List.set (List.set fr.locals i v) i w
+                    ; stack = tl })
+      ≡ InstrOutcome.Next s
+          (record fr { locals = List.set fr.locals i w; stack = w ∷ tl }) rest
+unfolding exec_instr
+local_set_overwrite_get m s fr rest i v w tl hfit =
+    grind (set_set_same fr.locals i v w, get_set_same fr.locals i w hfit)
+
+-- Global forwarding: after `global.set i`, `global.get i` pushes
+-- exactly the stored value; the store's memory and page cap are
+-- untouched by either instruction.
+pub global_set_then_get :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (i : Nat) (v : WasmVal)
+    → i < List.length s.globals
+    → exec_instr m (Instr.global_get i) rest
+        (record s { globals = List.set s.globals i v }) fr
+      ≡ InstrOutcome.Next (record s { globals = List.set s.globals i v })
+          (record fr { stack = v ∷ fr.stack }) rest
+    × (record s { globals = List.set s.globals i v }).mem ≡ s.mem
+    × (record s { globals = List.set s.globals i v }).max_pages ≡ s.max_pages
+unfolding exec_instr
+global_set_then_get m s fr rest i v hfit =
+    (grind (get_set_same s.globals i v hfit), refl, refl)
+
+-- Global frame: `global.get j` after `global.set i` (distinct
+-- slots, either order packaged as the two inequalities) pushes the
+-- original value of global j.
+pub global_set_then_get_frame :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (i j : Nat) (v w : WasmVal)
+    → List.get? s.globals j ≡ some w
+    → (j < i)
+    → exec_instr m (Instr.global_get j) rest
+        (record s { globals = List.set s.globals i v }) fr
+      ≡ InstrOutcome.Next (record s { globals = List.set s.globals i v })
+          (record fr { stack = w ∷ fr.stack }) rest
+unfolding exec_instr
+global_set_then_get_frame m s fr rest i j v w hget hlt =
+    grind (get_set_before s.globals i j v hlt, hget)
+
+-- Slot-count invariant: any single local or global write preserves
+-- the number of slots, so index validity is stable across writes.
+pub set_preserves_slot_count :
+    (xs : List WasmVal) (i j : Nat) (v w : WasmVal)
+    → List.length (List.set (List.set xs i v) j w) ≡ List.length xs
+    × List.length (List.set xs i v) ≡ List.length xs
+set_preserves_slot_count xs i j v w =
+    (grind (set_length (List.set xs i v) j w, set_length xs i v),
+     set_length xs i v)

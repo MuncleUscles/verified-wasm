@@ -1,0 +1,255 @@
+//! Validate runs of locals, constants and integer arithmetic with the operand types in one register.
+//!
+//! `window` packs the type bytes of the topmost operands, newest in the low byte, and zero is an
+//! empty slot. It holds eight, and a run ends rather than lose the oldest. A run accepts an
+//! instruction only if the window alone shows that it is well typed. It declines everything else, so
+//! the general validator stays the only place that rejects a module.
+use crate::leb128::{decode_u32_leb128, s64_after_opcode, signed_word_leb128, word_at};
+use crate::types::{IntBinKind, IntRelKind, IntUnKind, MemLoadKind, MemStoreKind, WasmOp};
+
+/// The shortest instruction with an immediate. Longer immediates check their own bounds.
+const LOOKAHEAD: usize = 2;
+const I32: u32 = 0x7F;
+const I64: u32 = 0x7E;
+
+/// What an instruction with no immediate does to the window. Its result takes the slot of its
+/// deepest operand.
+#[derive(Clone, Copy)]
+struct Rule {
+    op: WasmOp,
+    mask: u32,
+    operands: u32,
+    /// Bits that the other operands occupy.
+    shift: u32,
+    /// Turns the type of the deepest operand into the type of the result.
+    flip: u32,
+}
+
+const fn unary(from: u32, to: u32, op: WasmOp) -> Rule {
+    Rule { op, mask: 0xFF, operands: from, shift: 0, flip: from ^ to }
+}
+
+const fn binary(from: u32, to: u32, op: WasmOp) -> Rule {
+    Rule { op, mask: 0xFFFF, operands: (from & 0xFF) * 0x101, shift: 8, flip: from ^ to }
+}
+
+/// Its operands never match, so the run declines the instruction.
+const OTHER: Rule = Rule { op: WasmOp::Unreachable, mask: 0, operands: 1, shift: 0, flip: 0 };
+
+const FIRST_RULE: u8 = 0x45;
+/// The integer instructions from `i32.eqz` to `i64.extend_i32_u`, in the order of their opcodes.
+static RULES: [Rule; 105] = [
+    unary(I32, I32, WasmOp::I32Eqz),
+    binary(I32, I32, WasmOp::I32Rel(IntRelKind::Eq)),
+    binary(I32, I32, WasmOp::I32Rel(IntRelKind::Ne)),
+    binary(I32, I32, WasmOp::I32Rel(IntRelKind::LtS)),
+    binary(I32, I32, WasmOp::I32Rel(IntRelKind::LtU)),
+    binary(I32, I32, WasmOp::I32Rel(IntRelKind::GtS)),
+    binary(I32, I32, WasmOp::I32Rel(IntRelKind::GtU)),
+    binary(I32, I32, WasmOp::I32Rel(IntRelKind::LeS)),
+    binary(I32, I32, WasmOp::I32Rel(IntRelKind::LeU)),
+    binary(I32, I32, WasmOp::I32Rel(IntRelKind::GeS)),
+    binary(I32, I32, WasmOp::I32Rel(IntRelKind::GeU)),
+    unary(I64, I32, WasmOp::I64Eqz),
+    binary(I64, I32, WasmOp::I64Rel(IntRelKind::Eq)),
+    binary(I64, I32, WasmOp::I64Rel(IntRelKind::Ne)),
+    binary(I64, I32, WasmOp::I64Rel(IntRelKind::LtS)),
+    binary(I64, I32, WasmOp::I64Rel(IntRelKind::LtU)),
+    binary(I64, I32, WasmOp::I64Rel(IntRelKind::GtS)),
+    binary(I64, I32, WasmOp::I64Rel(IntRelKind::GtU)),
+    binary(I64, I32, WasmOp::I64Rel(IntRelKind::LeS)),
+    binary(I64, I32, WasmOp::I64Rel(IntRelKind::LeU)),
+    binary(I64, I32, WasmOp::I64Rel(IntRelKind::GeS)),
+    binary(I64, I32, WasmOp::I64Rel(IntRelKind::GeU)),
+    OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER,
+    OTHER, OTHER, OTHER,
+    unary(I32, I32, WasmOp::I32Un(IntUnKind::Clz)),
+    unary(I32, I32, WasmOp::I32Un(IntUnKind::Ctz)),
+    unary(I32, I32, WasmOp::I32Un(IntUnKind::Popcnt)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::Add)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::Sub)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::Mul)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::DivS)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::DivU)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::RemS)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::RemU)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::And)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::Or)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::Xor)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::Shl)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::ShrS)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::ShrU)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::Rotl)),
+    binary(I32, I32, WasmOp::I32Bin(IntBinKind::Rotr)),
+    unary(I64, I64, WasmOp::I64Un(IntUnKind::Clz)),
+    unary(I64, I64, WasmOp::I64Un(IntUnKind::Ctz)),
+    unary(I64, I64, WasmOp::I64Un(IntUnKind::Popcnt)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::Add)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::Sub)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::Mul)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::DivS)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::DivU)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::RemS)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::RemU)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::And)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::Or)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::Xor)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::Shl)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::ShrS)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::ShrU)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::Rotl)),
+    binary(I64, I64, WasmOp::I64Bin(IntBinKind::Rotr)),
+    OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER,
+    OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER,
+    OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER,
+    OTHER,
+    unary(I64, I32, WasmOp::I32WrapI64),
+    OTHER, OTHER, OTHER, OTHER,
+    unary(I32, I64, WasmOp::I64ExtendI32S),
+    unary(I32, I64, WasmOp::I64ExtendI32U),
+];
+
+/// The operand type, the result type, whether there are two operands, and the instruction of a
+/// numeric opcode, unless it is a float one.
+pub fn numeric_signature(op: u8) -> Option<(u8, u8, bool, WasmOp)> {
+    if op < FIRST_RULE || op > 0xAD { return None; }
+    let rule = &RULES[(op - FIRST_RULE) as usize];
+    if rule.mask == 0 { return None; }
+    let input = (rule.operands & 0xFF) as u8;
+    Some((input, input ^ (rule.flip & 0xFF) as u8, rule.shift != 0, rule.op))
+}
+
+/// The loads from opcode 0x28 on, with their result type and largest alignment. A zero type
+/// declines the float loads.
+static LOADS: [(MemLoadKind, u32, u8); 14] = [
+    (MemLoadKind::I32Load, I32, 2),
+    (MemLoadKind::I64Load, I64, 3),
+    (MemLoadKind::I32Load, 0, 0),
+    (MemLoadKind::I32Load, 0, 0),
+    (MemLoadKind::I32Load8S, I32, 0),
+    (MemLoadKind::I32Load8U, I32, 0),
+    (MemLoadKind::I32Load16S, I32, 1),
+    (MemLoadKind::I32Load16U, I32, 1),
+    (MemLoadKind::I64Load8S, I64, 0),
+    (MemLoadKind::I64Load8U, I64, 0),
+    (MemLoadKind::I64Load16S, I64, 1),
+    (MemLoadKind::I64Load16U, I64, 1),
+    (MemLoadKind::I64Load32S, I64, 2),
+    (MemLoadKind::I64Load32U, I64, 2),
+];
+
+/// The stores from opcode 0x36 on, with the type of the stored operand and the largest alignment.
+static STORES: [(MemStoreKind, u32, u8); 9] = [
+    (MemStoreKind::I32Store, I32, 2),
+    (MemStoreKind::I64Store, I64, 3),
+    (MemStoreKind::I32Store, 0, 0),
+    (MemStoreKind::I32Store, 0, 0),
+    (MemStoreKind::I32Store8, I32, 0),
+    (MemStoreKind::I32Store16, I32, 1),
+    (MemStoreKind::I64Store8, I64, 0),
+    (MemStoreKind::I64Store16, I64, 1),
+    (MemStoreKind::I64Store32, I64, 2),
+];
+
+#[derive(Drop)]
+pub struct NumericRun {
+    pub ops: Vec<WasmOp>,
+    /// The first byte that the run declined.
+    pub pos: usize,
+    pub window: u64,
+    /// Every slot that was ever in use, so its length is the peak height.
+    pub seen: u64,
+}
+
+#[inline]
+pub fn window_len(window: u64) -> usize {
+    ((71 - window.leading_zeros()) / 8) as usize
+}
+
+#[inline(never)]
+pub fn validate_numeric_run(
+    expr: &[u8],
+    start: usize,
+    locals: &[u8],
+    mut ops: Vec<WasmOp>,
+    operands: u64,
+    has_mem: bool,
+) -> NumericRun {
+    let mut pos = start;
+    let mut window = operands;
+    let mut seen = operands;
+    let Some(last) = expr.len().checked_sub(LOOKAHEAD) else {
+        return NumericRun { ops, pos, window, seen };
+    };
+    // An index below this bound is a one byte LEB128 too.
+    let near = if locals.len() > 128 { 128 } else { locals.len() };
+    while pos <= last {
+        let op = expr[pos];
+        let imm = expr[pos + 1];
+        if op == 0x20 {
+            let idx = imm as usize;
+            if window.wrapping_shr(56) != 0 || idx >= near { break; }
+            window = window.wrapping_shl(8) | (locals[idx] as u64);
+            seen |= window;
+            ops.push(WasmOp::LocalGet(imm as u32));
+            pos += 2;
+        } else if op >= FIRST_RULE && op <= 0xAD {
+            let rule = &RULES[(op - FIRST_RULE) as usize];
+            if (window & 0xFFFF_FFFF) as u32 & rule.mask != rule.operands { break; }
+            window = window.wrapping_shr(rule.shift) ^ rule.flip as u64;
+            ops.push(rule.op);
+            pos += 1;
+        } else if op == 0x41 {
+            if window.wrapping_shr(56) != 0 { break; }
+            let (bits, next) = if imm < 0x80 {
+                (((imm ^ 0x40) as u32).wrapping_sub(64), pos.wrapping_add(2))
+            } else {
+                // The word holds the opcode too, and then at least the five bytes of any constant.
+                let Some(word) = word_at(expr, pos) else { break; };
+                let (value, len) = signed_word_leb128(word.wrapping_shr(8));
+                let bits = (value.cast_unsigned() & 0xFFFF_FFFF) as u32;
+                // A fifth byte is canonical exactly when the value fits in 32 bits.
+                if len > 5 || bits.cast_signed() as i64 != value { break; }
+                (bits, pos.wrapping_add(len).wrapping_add(1))
+            };
+            window = window.wrapping_shl(8) | 0x7F;
+            seen |= window;
+            ops.push(WasmOp::I32Const(bits));
+            pos = next;
+        } else if op == 0x21 || op == 0x22 {
+            let idx = imm as usize;
+            if idx >= near || (window & 0xFF) != locals[idx] as u64 { break; }
+            if op == 0x21 {
+                window = window.wrapping_shr(8);
+                ops.push(WasmOp::LocalSet(imm as u32));
+            } else {
+                ops.push(WasmOp::LocalTee(imm as u32));
+            }
+            pos += 2;
+        } else if op == 0x42 {
+            if window.wrapping_shr(56) != 0 { break; }
+            let Some((value, next)) = s64_after_opcode(expr, pos, imm) else { break; };
+            window = window.wrapping_shl(8) | 0x7E;
+            seen |= window;
+            ops.push(WasmOp::I64Const(value.cast_unsigned()));
+            pos = next;
+        } else if op >= 0x28 && op <= 0x35 {
+            let (kind, ty, max_align) = LOADS[(op - 0x28) as usize];
+            if !has_mem || ty == 0 || imm > max_align || window & 0xFF != 0x7F { break; }
+            let Ok((offset, next)) = decode_u32_leb128(expr, pos + 2) else { break; };
+            window ^= (0x7F ^ ty) as u64;
+            ops.push(WasmOp::MemLoad { kind, offset });
+            pos = next;
+        } else if op >= 0x36 && op <= 0x3E {
+            let (kind, ty, max_align) = STORES[(op - 0x36) as usize];
+            if !has_mem || ty == 0 || imm > max_align || window & 0xFFFF != (0x7F00 | ty) as u64 { break; }
+            let Ok((offset, next)) = decode_u32_leb128(expr, pos + 2) else { break; };
+            window = window.wrapping_shr(16);
+            ops.push(WasmOp::MemStore { kind, offset });
+            pos = next;
+        } else {
+            break;
+        }
+    }
+    NumericRun { ops, pos, window, seen }
+}

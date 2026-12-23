@@ -1,0 +1,342 @@
+//! Fast unboxed x86-64 emitter helpers shared by `jit_fast_compile` (Stage-1 Rung 5) and `jit_rung8` (Stage-3 Rung 8).
+pub use crate::x86_enc::{CondCode, REX_W, Reg};
+
+#[inline(always)]
+pub fn emit(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(bytes);
+}
+
+#[inline(always)]
+pub fn put8(buf: &mut Vec<u8>, b: u8) {
+    buf.push(b);
+}
+
+pub fn modrm_checked(mode: u8, reg: u8, rm: u8) -> u8
+    requires { (mode < 4) × (reg < 8) × (rm < 8) }
+    
+{
+    mode * 64 + reg * 8 + rm
+}
+
+pub fn modrm_rr(reg: Reg, rm: Reg) -> u8 {
+    modrm_checked(3, reg.code() & 7, rm.code() & 7)
+}
+
+pub fn modrm_disp32(reg: Reg, base: Reg) -> u8 {
+    modrm_checked(2, reg.code() & 7, base.code() & 7)
+}
+
+/// System V AMD64 Prologue: `push rbx; push rbp; mov rbx, rdi` (`LoweringProofs.prologue_bytes`).
+pub fn emit_sysv_prologue(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x53, 0x55, 0x48, 0x89, 0xFB]);
+}
+
+/// System V AMD64 Epilogue: `pop rbp; pop rbx; ret` (`LoweringProofs.epilogue_bytes`).
+pub fn emit_sysv_epilogue(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x5D, 0x5B, 0xC3]);
+}
+
+pub fn emit_push(code: &mut Vec<u8>, r: Reg) {
+    code.push(0x50 + (r.code() & 7));
+}
+
+pub fn emit_pop(code: &mut Vec<u8>, r: Reg) {
+    code.push(0x58 + (r.code() & 7));
+}
+
+pub fn emit_ret(code: &mut Vec<u8>) {
+    code.push(0xC3);
+}
+
+pub fn emit_mov64_rr(code: &mut Vec<u8>, dst: Reg, src: Reg) {
+    code.extend_from_slice(&[REX_W, 0x89, modrm_rr(src, dst)]);
+}
+
+pub fn emit_mov32_rr(code: &mut Vec<u8>, dst: Reg, src: Reg) {
+    code.extend_from_slice(&[0x89, modrm_rr(src, dst)]);
+}
+
+pub fn emit_mov_imm32(code: &mut Vec<u8>, dst: Reg, imm: u32) {
+    let b = imm.to_le_bytes();
+    code.extend_from_slice(&[0xB8 | (dst.code() & 7), b[0], b[1], b[2], b[3]]);
+}
+
+pub fn emit_mov_imm64(code: &mut Vec<u8>, dst: Reg, imm: u64) {
+    let b = imm.to_le_bytes();
+    code.extend_from_slice(&[REX_W, 0xB8 | (dst.code() & 7), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+}
+
+pub fn emit_movsxd_64_32(code: &mut Vec<u8>, dst: Reg, src: Reg) {
+    code.extend_from_slice(&[REX_W, 0x63, modrm_rr(dst, src)]);
+}
+
+pub fn emit_movzx_eax_al(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x0F, 0xB6, 0xC0]);
+}
+
+pub fn emit_movsx_eax_al(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x0F, 0xBE, 0xC0]);
+}
+
+pub fn emit_movsx_rax_al(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[REX_W, 0x0F, 0xBE, 0xC0]);
+}
+
+pub fn emit_movzx_eax_ax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x0F, 0xB7, 0xC0]);
+}
+
+pub fn emit_movsx_eax_ax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x0F, 0xBF, 0xC0]);
+}
+
+pub fn emit_movsx_rax_ax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[REX_W, 0x0F, 0xBF, 0xC0]);
+}
+
+/// `[base + disp32]` 64-bit load (`base` must not be `Rsp`, e.g. `Rbx`, `Rbp`, `Rsi`).
+pub fn emit_load64_disp32(code: &mut Vec<u8>, dst: Reg, base: Reg, disp: i32) {
+    let b = disp.to_le_bytes();
+    code.extend_from_slice(&[REX_W, 0x8B, modrm_disp32(dst, base), b[0], b[1], b[2], b[3]]);
+}
+
+pub fn emit_load32_disp32(code: &mut Vec<u8>, dst: Reg, base: Reg, disp: i32) {
+    let b = disp.to_le_bytes();
+    code.extend_from_slice(&[0x8B, modrm_disp32(dst, base), b[0], b[1], b[2], b[3]]);
+}
+
+pub fn emit_store64_disp32(code: &mut Vec<u8>, base: Reg, disp: i32, src: Reg) {
+    let b = disp.to_le_bytes();
+    code.extend_from_slice(&[REX_W, 0x89, modrm_disp32(src, base), b[0], b[1], b[2], b[3]]);
+}
+
+pub fn emit_add64_imm32(code: &mut Vec<u8>, dst: Reg, imm: i32) {
+    let b = imm.to_le_bytes();
+    code.extend_from_slice(&[REX_W, 0x81, modrm_checked(3, 0, dst.code() & 7), b[0], b[1], b[2], b[3]]);
+}
+
+pub fn emit_sub64_imm32(code: &mut Vec<u8>, dst: Reg, imm: i32) {
+    let b = imm.to_le_bytes();
+    code.extend_from_slice(&[REX_W, 0x81, modrm_checked(3, 5, dst.code() & 7), b[0], b[1], b[2], b[3]]);
+}
+
+pub fn emit_cmp64_imm32(code: &mut Vec<u8>, reg: Reg, imm: i32) {
+    let b = imm.to_le_bytes();
+    code.extend_from_slice(&[REX_W, 0x81, modrm_checked(3, 7, reg.code() & 7), b[0], b[1], b[2], b[3]]);
+}
+
+pub fn emit_cmp32_imm32(code: &mut Vec<u8>, reg: Reg, imm: u32) {
+    let b = imm.to_le_bytes();
+    code.extend_from_slice(&[0x81, modrm_checked(3, 7, reg.code() & 7), b[0], b[1], b[2], b[3]]);
+}
+
+pub fn emit_alu32_rr(code: &mut Vec<u8>, op_byte: u8, dst: Reg, src: Reg) {
+    code.extend_from_slice(&[op_byte, modrm_rr(src, dst)]);
+}
+
+pub fn emit_alu64_rr(code: &mut Vec<u8>, op_byte: u8, dst: Reg, src: Reg) {
+    code.extend_from_slice(&[REX_W, op_byte, modrm_rr(src, dst)]);
+}
+
+pub fn emit_imul32(code: &mut Vec<u8>, dst: Reg, src: Reg) {
+    code.extend_from_slice(&[0x0F, 0xAF, modrm_rr(dst, src)]);
+}
+
+pub fn emit_imul64(code: &mut Vec<u8>, dst: Reg, src: Reg) {
+    code.extend_from_slice(&[REX_W, 0x0F, 0xAF, modrm_rr(dst, src)]);
+}
+
+pub fn emit_cdq(code: &mut Vec<u8>) {
+    code.push(0x99);
+}
+
+pub fn emit_cqo(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[REX_W, 0x99]);
+}
+
+pub fn emit_div32(code: &mut Vec<u8>, src: Reg) {
+    code.extend_from_slice(&[0xF7, modrm_checked(3, 6, src.code() & 7)]);
+}
+
+pub fn emit_idiv32(code: &mut Vec<u8>, src: Reg) {
+    code.extend_from_slice(&[0xF7, modrm_checked(3, 7, src.code() & 7)]);
+}
+
+pub fn emit_div64(code: &mut Vec<u8>, src: Reg) {
+    code.extend_from_slice(&[REX_W, 0xF7, modrm_checked(3, 6, src.code() & 7)]);
+}
+
+pub fn emit_idiv64(code: &mut Vec<u8>, src: Reg) {
+    code.extend_from_slice(&[REX_W, 0xF7, modrm_checked(3, 7, src.code() & 7)]);
+}
+pub fn emit_shift_cl32(code: &mut Vec<u8>, subop: u8, dst: Reg) {
+    code.extend_from_slice(&[0xD3, modrm_checked(3, subop & 7, dst.code() & 7)]);
+}
+pub fn emit_shift_cl64(code: &mut Vec<u8>, subop: u8, dst: Reg) {
+    code.extend_from_slice(&[REX_W, 0xD3, modrm_checked(3, subop & 7, dst.code() & 7)]);
+}
+pub fn emit_shr64_imm8(code: &mut Vec<u8>, dst: Reg, imm: u8) {
+    code.extend_from_slice(&[REX_W, 0xC1, modrm_checked(3, 5, dst.code() & 7), imm & 63]);
+}
+pub fn emit_shl64_imm8(code: &mut Vec<u8>, dst: Reg, imm: u8) {
+    code.extend_from_slice(&[REX_W, 0xC1, modrm_checked(3, 4, dst.code() & 7), imm & 63]);
+}
+pub fn emit_shr32_imm8(code: &mut Vec<u8>, dst: Reg, imm: u8) {
+    code.extend_from_slice(&[0xC1, modrm_checked(3, 5, dst.code() & 7), imm & 31]);
+}
+pub fn emit_test32(code: &mut Vec<u8>, a: Reg, b: Reg) {
+    code.extend_from_slice(&[0x85, modrm_rr(b, a)]);
+}
+pub fn emit_test64(code: &mut Vec<u8>, a: Reg, b: Reg) {
+    code.extend_from_slice(&[REX_W, 0x85, modrm_rr(b, a)]);
+}
+pub fn emit_cmp32(code: &mut Vec<u8>, dst: Reg, src: Reg) {
+    code.extend_from_slice(&[0x39, modrm_rr(src, dst)]);
+}
+pub fn emit_cmp64(code: &mut Vec<u8>, dst: Reg, src: Reg) {
+    code.extend_from_slice(&[REX_W, 0x39, modrm_rr(src, dst)]);
+}
+
+pub fn emit_cmp64_disp32(code: &mut Vec<u8>, reg: Reg, base: Reg, disp: i32) {
+    let b = disp.to_le_bytes();
+    code.extend_from_slice(&[REX_W, 0x3B, modrm_disp32(reg, base), b[0], b[1], b[2], b[3]]);
+}
+
+pub fn emit_setcc_al(code: &mut Vec<u8>, cc: CondCode) {
+    code.extend_from_slice(&[0x0F, 0x90 + (cc.nib() & 0x0F), 0xC0]);
+}
+pub fn emit_bsr32_eax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x0F, 0xBD, 0xC0]);
+}
+pub fn emit_bsf32_eax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x0F, 0xBC, 0xC0]);
+}
+pub fn emit_bsr64_rax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[REX_W, 0x0F, 0xBD, 0xC0]);
+}
+pub fn emit_bsf64_rax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[REX_W, 0x0F, 0xBC, 0xC0]);
+}
+
+/// SFI SIB `[rdx + rax]` Guest Linear-Memory Accessors (`X86EncoderProofs.sfi_*_rdx_rax_decodes`).
+pub fn emit_sfi_load8u_eax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x0F, 0xB6, 0x04, 0x02]);
+}
+pub fn emit_sfi_load16u_eax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x0F, 0xB7, 0x04, 0x02]);
+}
+pub fn emit_sfi_load32_eax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x8B, 0x04, 0x02]);
+}
+pub fn emit_sfi_load64_rax(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[REX_W, 0x8B, 0x04, 0x02]);
+}
+pub fn emit_sfi_store8_cl(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x88, 0x0C, 0x02]);
+}
+pub fn emit_sfi_store16_cx(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x66, 0x89, 0x0C, 0x02]);
+}
+pub fn emit_sfi_store32_ecx(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x89, 0x0C, 0x02]);
+}
+pub fn emit_sfi_store64_rcx(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[REX_W, 0x89, 0x0C, 0x02]);
+}
+
+/// Emits `jmp rel32` placeholder and returns the 4-byte displacement patch offset.
+pub fn emit_jmp_rel32_placeholder(code: &mut Vec<u8>) -> usize {
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    if code.len() < 4 { return 0; }
+    code.len() - 4
+}
+
+/// Emits `jcc rel32` placeholder and returns the 4-byte displacement patch offset.
+pub fn emit_jcc_rel32_placeholder(code: &mut Vec<u8>, cc: CondCode) -> usize {
+    code.extend_from_slice(&[0x0F, 0x80 | (cc.nib() & 0x0F), 0, 0, 0, 0]);
+    if code.len() < 4 { return 0; }
+    code.len() - 4
+}
+
+/// Emits `call rel32` placeholder and returns the 4-byte displacement patch offset.
+pub fn emit_call_rel32_placeholder(code: &mut Vec<u8>) -> usize {
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
+    if code.len() < 4 { return 0; }
+    code.len() - 4
+}
+
+pub fn patch_rel32(code: &mut [u8], patch_pos: usize, target_pos: usize) -> bool {
+    let Some(after) = patch_pos.checked_add(4) else {
+        return false;
+    };
+    if after > code.len() || target_pos > (i32::MAX as usize) || after > (i32::MAX as usize) {
+        return false;
+    }
+    // Both positions are bounded by i32::MAX, so their difference fits.
+    let b = (target_pos as i32).wrapping_sub(after as i32).to_le_bytes();
+    code[patch_pos] = b[0];
+    code[patch_pos + 1] = b[1];
+    code[patch_pos + 2] = b[2];
+    code[patch_pos + 3] = b[3];
+    true
+}
+
+// Materialize RHS in CX and LHS in AX, consuming only uncached slots.
+pub fn emit_binary32_inputs(code: &mut Vec<u8>, cached: bool) {
+    if cached {
+        code.extend_from_slice(&[0x89,0xc1, 0x48,0x83,0xee,8, 0x8b,0x06]);
+    } else {
+        code.extend_from_slice(&[0x48,0x83,0xee,16, 0x8b,0x4e,8, 0x8b,0x06]);
+    }
+}
+
+pub fn emit_binary64_inputs(code: &mut Vec<u8>, cached: bool) {
+    if cached {
+        code.extend_from_slice(&[0x48,0x89,0xc1, 0x48,0x83,0xee,8, 0x48,0x8b,0x06]);
+    } else {
+        code.extend_from_slice(&[0x48,0x83,0xee,16, 0x48,0x8b,0x4e,8, 0x48,0x8b,0x06]);
+    }
+}
+
+pub fn emit_vpush_rax(code: &mut Vec<u8>) {
+    // mov [rsi], rax; add rsi, 8
+    code.extend_from_slice(&[0x48,0x89,0x06, 0x48,0x83,0xc6,8]);
+}
+
+pub fn emit_vpop_reg(code: &mut Vec<u8>, dst: Reg) {
+    code.extend_from_slice(&[0x48,0x83,0xee,8, 0x48,0x8b,modrm_checked(0, dst.code() & 7, 6)]);
+}
+
+pub fn emit_vpop32_reg(code: &mut Vec<u8>, dst: Reg) {
+    code.extend_from_slice(&[0x48,0x83,0xee,8, 0x8b,modrm_checked(0, dst.code() & 7, 6)]);
+}
+
+pub fn emit_word(code: &mut Vec<u8>, opcode: u8, value: u32) {
+    let b = value.to_le_bytes();
+    code.extend_from_slice(&[opcode, b[0], b[1], b[2], b[3]]);
+}
+
+pub fn emit_stack_to_local(code: &mut Vec<u8>, disp: i32, tee: bool) {
+    let b = disp.to_le_bytes();
+    if tee {
+        code.extend_from_slice(&[0x48,0x8b,0x86,0xf8,0xff,0xff,0xff,0x48,0x89,0x85,b[0],b[1],b[2],b[3]]);
+    } else {
+        code.extend_from_slice(&[0x48,0x83,0xee,8,0x48,0x8b,6,0x48,0x89,0x85,b[0],b[1],b[2],b[3]]);
+    }
+}
+
+pub fn emit_rel32_result(code: &mut Vec<u8>, cached: bool, cc: CondCode) {
+    if cached {
+        code.extend_from_slice(&[0x89,0xc1, 0x48,0x83,0xee,8, 0x8b,0x06,0x39,0xc8,0x0f,0x90 | (cc.nib() & 15),0xc0,0x0f,0xb6,0xc0]);
+    } else {
+        code.extend_from_slice(&[0x48,0x83,0xee,16, 0x8b,0x4e,8, 0x8b,0x06,0x39,0xc8,0x0f,0x90 | (cc.nib() & 15),0xc0,0x0f,0xb6,0xc0]);
+    }
+}
+
+pub fn emit_binary32_pair(code: &mut Vec<u8>, cached: bool, op: u8, rm: u8) {
+    if cached {
+        code.extend_from_slice(&[0x89,0xc1, 0x48,0x83,0xee,8, 0x8b,0x06,op,rm]);
+    } else {
+        code.extend_from_slice(&[0x48,0x83,0xee,16, 0x8b,0x4e,8, 0x8b,0x06,op,rm]);
+    }
+}

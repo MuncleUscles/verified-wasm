@@ -1,0 +1,375 @@
+-- Nested extended constant-expression trees. This socket pins
+-- the building blocks of the recursive composition, anchored
+-- directly to the frozen W3C spec: one tree node (opcode 0/1/2
+-- are i32 add/sub/mul over typed WasmVal operands, through the
+-- frozen eval_i32_binop, anything else rejects), one nested node
+-- (inner i32 binop feeding an outer one; inner rejection rejects
+-- the whole), and one global.get leaf (immutable, type-matching,
+-- in range). eval_tree below is the recursive evaluation: const
+-- and global.get leaves, add/sub/mul and bad nodes, inside-out,
+-- wrapping modulo 2^32 at every node, rejection propagating to
+-- every enclosing node; tree_add/sub/mul_node_w3c tie its nodes
+-- to the same frozen eval_i32_binop.
+from VerifiedWasmSpec.Semantics use
+    Result, WasmVal, default_val, eval_i32_binop
+from VerifiedWasmSpec.Syntax use
+    GlobalType, I32BinOp, U32, ValType, eqValType
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Init use Bool, List, Nat, Option, [], addBits, addNat,
+    eqBool, false, modNat, mulBits, mulNat, none, refl, some,
+    subBits, subNat, suc, true, zero,
+    if◌then◌else◌, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌<◌, ◌==◌, ◌≡◌, ◌≤◌, ◌∷◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+
+-- A constant-expression tree. `bad op` is any operator outside
+-- the extended-const whitelist (division, remainder, float
+-- arithmetic, ...), named by its code.
+pub data ConstTree : Type 0 where
+  lit : Nat → ConstTree
+  glob : Nat → ConstTree
+  bad : Nat → ConstTree
+  add sub mul : ConstTree → ConstTree → ConstTree
+
+-- Globals for global.get leaves: (mutable, value) pairs.
+pub global_leaf : List (Bool × Nat) → Nat → Option Nat
+global_leaf gs i =
+    elim (List.get? gs i) [
+      | none ↦ none
+      | some g ↦
+          if g.0 then none else some (g.1 % 4294967296)
+    ]
+
+-- Recursive evaluation, wrapping modulo 2^32 at every node;
+-- a rejected subtree rejects every enclosing node.
+pub eval_tree : List (Bool × Nat) → ConstTree → Option Nat
+eval_tree gs (ConstTree.lit v) = some (v % 4294967296)
+eval_tree gs (ConstTree.glob i) = global_leaf gs i
+eval_tree gs (ConstTree.bad _) = none
+eval_tree gs (ConstTree.add a b) =
+    elim (eval_tree gs a) [
+      | none ↦ none
+      | some x ↦ elim (eval_tree gs b) [
+          | none ↦ none
+          | some y ↦ some ((x + y) % 4294967296)
+        ]
+    ]
+eval_tree gs (ConstTree.sub a b) =
+    elim (eval_tree gs a) [
+      | none ↦ none
+      | some x ↦ elim (eval_tree gs b) [
+          | none ↦ none
+          | some y ↦
+              some ((x + 4294967296 - (y % 4294967296))
+                % 4294967296)
+        ]
+    ]
+eval_tree gs (ConstTree.mul a b) =
+    elim (eval_tree gs a) [
+      | none ↦ none
+      | some x ↦ elim (eval_tree gs b) [
+          | none ↦ none
+          | some y ↦ some ((x * y) % 4294967296)
+        ]
+    ]
+
+pub max_nat : Nat → Nat → Nat
+max_nat a b = if a ≤ᵇ b then b else a
+
+pub tree_size : ConstTree → Nat
+tree_size (ConstTree.lit _) = 1
+tree_size (ConstTree.glob _) = 1
+tree_size (ConstTree.bad _) = 1
+tree_size (ConstTree.add a b) = suc (tree_size a + tree_size b)
+tree_size (ConstTree.sub a b) = suc (tree_size a + tree_size b)
+tree_size (ConstTree.mul a b) = suc (tree_size a + tree_size b)
+
+pub tree_depth : ConstTree → Nat
+tree_depth (ConstTree.lit _) = 1
+tree_depth (ConstTree.glob _) = 1
+tree_depth (ConstTree.bad _) = 1
+tree_depth (ConstTree.add a b) =
+    suc (max_nat (tree_depth a) (tree_depth b))
+tree_depth (ConstTree.sub a b) =
+    suc (max_nat (tree_depth a) (tree_depth b))
+tree_depth (ConstTree.mul a b) =
+    suc (max_nat (tree_depth a) (tree_depth b))
+
+-- The value type a stored value carries, in the frozen ValType
+-- vocabulary, for checking a global.get leaf against the
+-- global's declared type.
+abbrev val_type_of : WasmVal → ValType
+val_type_of v =
+    elim v [
+      | WasmVal.v32 _ ↦ ValType.i32
+      | WasmVal.v64 _ ↦ ValType.i64
+      | WasmVal.vf32 _ ↦ ValType.f32
+      | WasmVal.vf64 _ ↦ ValType.f64
+      | WasmVal.vv128 _ ↦ ValType.v128
+    ]
+
+-- The reference node judgment, opcode by opcode, through the
+-- frozen evaluator. Operands of the wrong value type reject:
+-- extended-const arithmetic is typed, with no coercion.
+abbrev reference_node : Nat → WasmVal → WasmVal → Option WasmVal
+reference_node opcode a b =
+    elim opcode [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.add x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+      | suc k0 ↦
+    elim k0 [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.sub x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+      | suc k1 ↦
+    elim k1 [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.mul x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+      | suc k2 ↦
+      none ] ] ]
+
+-- The reference global.get leaf judgment: declared type and
+-- stored value at the same index, immutable, type-matching.
+abbrev reference_get :
+    List GlobalType → List WasmVal → Nat → Option WasmVal
+reference_get tys vals idx =
+    elim (List.get? tys idx) [
+      | none ↦ none
+      | some gt ↦
+          if gt.mutable then none
+          else elim (List.get? vals idx) [
+            | none ↦ none
+            | some v ↦
+                if val_type_of v == val_type_of (default_val gt.val_type) then some v else none
+          ]
+    ]
+
+pub record Stage2ExtendedConstTreeExtSocket : Type 0 where
+  pub eval_node : Nat → WasmVal → WasmVal → Option WasmVal
+  pub eval_nested_node :
+    I32BinOp → I32BinOp → U32 → U32 → U32 → Option U32
+  pub global_leaf_const :
+    List GlobalType → List WasmVal → Nat → Option WasmVal
+  pub exact_eval_node :
+    (opcode : Nat) (a b : WasmVal)
+    → eval_node opcode a b ≡
+      elim opcode [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.add x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+        | suc k0 ↦
+      elim k0 [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.sub x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+        | suc k1 ↦
+      elim k1 [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.mul x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+        | suc k2 ↦
+        none ] ] ]
+  pub exact_eval_nested_node :
+    (outer inner : I32BinOp) (a b c : U32)
+    → eval_nested_node outer inner a b c ≡
+      elim (eval_i32_binop inner a b) [
+        | Result.ok x ↦
+            elim (eval_i32_binop outer x c) [
+              | Result.ok y ↦ some y
+              | Result.trap _ ↦ none
+            ]
+        | Result.trap _ ↦ none
+      ]
+  pub exact_global_leaf_const :
+    (tys : List GlobalType) (vals : List WasmVal) (idx : Nat)
+    → global_leaf_const tys vals idx ≡
+      elim (List.get? tys idx) [
+        | none ↦ none
+        | some gt ↦
+            if gt.mutable then none
+            else elim (List.get? vals idx) [
+              | none ↦ none
+              | some v ↦
+                  if val_type_of v == val_type_of (default_val gt.val_type) then some v else none
+            ]
+      ]
+
+-- The witness node: the same dispatch, computed directly on
+-- the operand bits with the wrapping bit operations.
+abbrev witness_node : Nat → WasmVal → WasmVal → Option WasmVal
+witness_node zero (WasmVal.v32 x) (WasmVal.v32 y) =
+    some (WasmVal.v32 (x + y))
+witness_node (suc zero) (WasmVal.v32 x) (WasmVal.v32 y) =
+    some (WasmVal.v32 (x - y))
+witness_node (suc (suc zero)) (WasmVal.v32 x) (WasmVal.v32 y) =
+    some (WasmVal.v32 (x * y))
+witness_node _ _ _ = none
+
+witness_node_correct :
+    (opcode : Nat) (a b : WasmVal)
+    → witness_node opcode a b ≡ reference_node opcode a b
+unfolding eval_i32_binop
+witness_node_correct zero (WasmVal.v32 x) (WasmVal.v32 y) = cc
+witness_node_correct (suc zero) (WasmVal.v32 x) (WasmVal.v32 y) = cc
+witness_node_correct (suc (suc zero))
+    (WasmVal.v32 x) (WasmVal.v32 y) = refl
+witness_node_correct _ _ _ = cc
+
+-- The witness nested node: inner frozen evaluation feeding the
+-- outer one, a trap at either level rejecting the whole node.
+abbrev witness_nested :
+    I32BinOp → I32BinOp → U32 → U32 → U32 → Option U32
+witness_nested outer inner a b c =
+    elim (eval_i32_binop inner a b) [
+      | Result.ok x ↦
+          elim (eval_i32_binop outer x c) [
+            | Result.ok y ↦ some y
+            | Result.trap _ ↦ none
+          ]
+      | Result.trap _ ↦ none
+    ]
+
+-- The witness global leaf: walk declared types and stored
+-- values in lockstep to the requested index.
+abbrev witness_get :
+    List GlobalType → List WasmVal → Nat → Option WasmVal
+witness_get [] _ _ = none
+witness_get (_ ∷ _) [] _ = none
+witness_get (gt ∷ _) (v ∷ _) zero =
+    if gt.mutable then none
+    else if val_type_of v == val_type_of (default_val gt.val_type) then some v else none
+witness_get (_ ∷ tys) (_ ∷ vals) (suc idx) =
+    witness_get tys vals idx
+
+witness_get_correct :
+    (tys : List GlobalType) (vals : List WasmVal) (idx : Nat)
+    → witness_get tys vals idx ≡ reference_get tys vals idx
+witness_get_correct [] vals idx = cc
+witness_get_correct (gt ∷ tys) [] zero = grind_qf
+witness_get_correct (gt ∷ tys) [] (suc idx) = grind_qf
+witness_get_correct (gt ∷ tys) (v ∷ vals) zero = cc
+witness_get_correct (gt ∷ tys) (v ∷ vals) (suc idx) =
+    witness_get_correct tys vals idx
+
+pub socket_witness : Stage2ExtendedConstTreeExtSocket
+socket_witness = record {
+    eval_node = witness_node;
+    eval_nested_node = witness_nested;
+    global_leaf_const = witness_get;
+    exact_eval_node = witness_node_correct;
+    exact_eval_nested_node = λ outer inner a b c. refl;
+    exact_global_leaf_const = witness_get_correct
+}
+
+-- The recursive tree evaluation agrees with the frozen W3C
+-- evaluator at every add/sub/mul node over literal leaves:
+-- per-node wraparound in eval_tree is exactly eval_i32_binop.
+pub tree_add_node_w3c : (gs : List (Bool × Nat)) (x y : U32) →
+    eval_tree gs (ConstTree.add (ConstTree.lit (BitVec.toNat x)) (ConstTree.lit (BitVec.toNat y)))
+      ≡ elim (eval_i32_binop I32BinOp.add x y) [ Result.ok v ↦ some (BitVec.toNat v) | Result.trap _ ↦ none ]
+unfolding eval_tree eval_i32_binop X86.Std.BitVec.add X86.Std.BitVec.ofNat X86.Std.BitVec.toNat
+tree_add_node_w3c gs x y = grind_qf only (BitVec.toNat_lt x, BitVec.toNat_lt y)
+
+pub tree_sub_node_w3c : (gs : List (Bool × Nat)) (x y : U32) →
+    eval_tree gs (ConstTree.sub (ConstTree.lit (BitVec.toNat x)) (ConstTree.lit (BitVec.toNat y)))
+      ≡ elim (eval_i32_binop I32BinOp.sub x y) [ Result.ok v ↦ some (BitVec.toNat v) | Result.trap _ ↦ none ]
+unfolding eval_tree eval_i32_binop X86.Std.BitVec.sub X86.Std.BitVec.ofNat X86.Std.BitVec.toNat
+tree_sub_node_w3c gs x y = grind_qf only (BitVec.toNat_lt x, BitVec.toNat_lt y)
+
+pub tree_mul_node_w3c : (gs : List (Bool × Nat)) (x y : U32) →
+    eval_tree gs (ConstTree.mul (ConstTree.lit (BitVec.toNat x)) (ConstTree.lit (BitVec.toNat y)))
+      ≡ elim (eval_i32_binop I32BinOp.mul x y) [ Result.ok v ↦ some (BitVec.toNat v) | Result.trap _ ↦ none ]
+unfolding eval_tree eval_i32_binop X86.Std.BitVec.mul X86.Std.BitVec.ofNat X86.Std.BitVec.toNat
+tree_mul_node_w3c gs x y = grind_qf only (BitVec.toNat_lt x, BitVec.toNat_lt y)
+
+-- Face theorems.
+-- Rejection propagation: a rejected left or right subtree
+-- rejects the whole node, for each operator.
+pub add_left_rejects : (gs : List (Bool × Nat)) →
+    (a b : ConstTree) → eval_tree gs a ≡ none →
+    eval_tree gs (ConstTree.add a b) ≡ none
+unfolding eval_tree
+add_left_rejects gs a b h = rw h refl
+
+pub add_right_rejects : (gs : List (Bool × Nat)) →
+    (a b : ConstTree) → (x : Nat) →
+    eval_tree gs a ≡ some x → eval_tree gs b ≡ none →
+    eval_tree gs (ConstTree.add a b) ≡ none
+unfolding eval_tree
+add_right_rejects gs a b x ha hb = rw (ha, hb) refl
+
+pub sub_left_rejects : (gs : List (Bool × Nat)) →
+    (a b : ConstTree) → eval_tree gs a ≡ none →
+    eval_tree gs (ConstTree.sub a b) ≡ none
+unfolding eval_tree
+sub_left_rejects gs a b h = rw h refl
+
+pub mul_right_rejects : (gs : List (Bool × Nat)) →
+    (a b : ConstTree) → (x : Nat) →
+    eval_tree gs a ≡ some x → eval_tree gs b ≡ none →
+    eval_tree gs (ConstTree.mul a b) ≡ none
+unfolding eval_tree
+mul_right_rejects gs a b x ha hb = rw (ha, hb) refl
+
+-- A bad operator buried anywhere rejects the whole tree.
+pub bad_buried_rejects : (gs : List (Bool × Nat)) → (op : Nat) →
+    eval_tree gs
+      (ConstTree.mul (ConstTree.add (ConstTree.lit 1)
+        (ConstTree.bad op)) (ConstTree.lit 7)) ≡ none
+unfolding eval_tree
+bad_buried_rejects gs op = refl
+
+-- Global leaves: immutable reads its value, mutable and
+-- out-of-range reject, also nested inside a tree.
+pub immutable_leaf_reads : (gs : List (Bool × Nat)) →
+    eval_tree ((false, 40) ∷ gs)
+      (ConstTree.add (ConstTree.glob 0) (ConstTree.lit 2))
+      ≡ some 42
+unfolding eval_tree global_leaf
+immutable_leaf_reads gs = refl
+
+pub mutable_leaf_rejects : (gs : List (Bool × Nat)) →
+    eval_tree ((true, 40) ∷ gs)
+      (ConstTree.add (ConstTree.glob 0) (ConstTree.lit 2))
+      ≡ none
+unfolding eval_tree global_leaf
+mutable_leaf_rejects gs = refl
+
+pub out_of_range_leaf_rejects : (i : Nat) →
+    eval_tree [] (ConstTree.glob i) ≡ none
+unfolding eval_tree global_leaf
+out_of_range_leaf_rejects i = refl
+
+
+-- Wraparound at intermediate nodes: (2^32-1 + 1) wraps to 0
+-- before the multiply, and (0 - 1) wraps before doubling.
+pub intermediate_add_wraps : (gs : List (Bool × Nat)) →
+    eval_tree gs
+      (ConstTree.mul (ConstTree.add (ConstTree.lit 4294967295)
+        (ConstTree.lit 1)) (ConstTree.lit 12345)) ≡ some 0
+unfolding eval_tree
+intermediate_add_wraps gs = refl
+
+pub intermediate_sub_wraps : (gs : List (Bool × Nat)) →
+    eval_tree gs
+      (ConstTree.mul (ConstTree.sub (ConstTree.lit 0)
+        (ConstTree.lit 1)) (ConstTree.lit 2)) ≡ some 4294967294
+unfolding eval_tree
+intermediate_sub_wraps gs = refl
+
+
+-- A deep concrete tree with a global leaf: (6+g)*7-(100-58)=280 at g=40.
+pub deep_tree_example : (gs : List (Bool × Nat)) →
+    eval_tree ((false, 40) ∷ gs) (ConstTree.sub (ConstTree.mul (ConstTree.add (ConstTree.lit 6) (ConstTree.glob 0)) (ConstTree.lit 7)) (ConstTree.sub (ConstTree.lit 100) (ConstTree.lit 58))) ≡ some 280
+unfolding eval_tree global_leaf
+deep_tree_example gs = refl
+
+-- Determinism: one tree, one value.
+pub eval_deterministic : (gs : List (Bool × Nat)) →
+    (t : ConstTree) → (x y : Nat) →
+    eval_tree gs t ≡ some x → eval_tree gs t ≡ some y → x ≡ y
+eval_deterministic gs t x y h1 h2 = cc
+
+-- Size and depth: positive, and depth bounded by size.
+pub size_positive : (t : ConstTree) → 0 < tree_size t
+unfolding tree_size
+size_positive (ConstTree.lit _) = omega
+size_positive (ConstTree.glob _) = omega
+size_positive (ConstTree.bad _) = omega
+size_positive (ConstTree.add a b) = omega
+size_positive (ConstTree.sub a b) = omega
+size_positive (ConstTree.mul a b) = omega
+
+pub depth_le_size : (t : ConstTree) → tree_depth t ≤ tree_size t
+unfolding tree_depth tree_size max_nat
+depth_le_size (ConstTree.lit _) = omega
+depth_le_size (ConstTree.glob _) = omega
+depth_le_size (ConstTree.bad _) = omega
+depth_le_size (ConstTree.add a b) = grind_qf only (depth_le_size a, depth_le_size b)
+depth_le_size (ConstTree.sub a b) = grind_qf only (depth_le_size a, depth_le_size b)
+depth_le_size (ConstTree.mul a b) = grind_qf only (depth_le_size a, depth_le_size b)
+

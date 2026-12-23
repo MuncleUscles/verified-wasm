@@ -1,0 +1,249 @@
+from X86.Init use List, Nat, Option, [], addBits, false, mulBits, none, refl, some, subBits, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.Path use sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use I32BinOp, I64BinOp, Instr, InstrSeq, U32, U64, ValType, WasmModule
+from VerifiedWasmSpec.Semantics use ExecOutcome, Frame, Result, StepResult, Store, Trap, WasmVal, apply_fuel, eval_i32_binop, eval_i64_binop, exec_instr, run_steps, step
+from VerifiedWasmSpec.Validation use StackState, ValCtx, check_instr, check_seq, empty_stack, pop_list, pop_one, push_list, step_sig
+
+-- The contract requires the decoder to enforce the constant opcode whitelist. These two folds are
+-- total even outside that domain. Evaluation discards intermediate stores
+-- only on exit, since step can read a store produced by a previous step.
+abbrev pub Values : Type 0
+Values = Result (List WasmVal)
+
+abbrev project_result : ExecOutcome → Values
+project_result r = r.result
+
+pub eval_ext_const : Nat → WasmModule → Nat → Store → Frame → InstrSeq → Values
+eval_ext_const zero _ _ _ _ _ = Result.trap Trap.OutOfFuel
+eval_ext_const (suc n) m f s fr code =
+  elim (step m f s fr code) [
+    | StepResult.Running g t r k ↦ eval_ext_const n m g t r k
+    | StepResult.Returned _ _ vs ↦ Result.ok vs
+    | StepResult.Trapped _ _ err ↦ Result.trap err
+  ]
+
+-- Compare a result-only continuation to the projection of a full run.
+resume_result : (a : Nat → Store → Frame → InstrSeq → Values) →
+  (b : Nat → Store → Frame → InstrSeq → ExecOutcome) →
+  ((g : Nat) (t : Store) (r : Frame) (k : InstrSeq) → a g t r k ≡ (b g t r k).result) →
+  (x : StepResult) →
+  (elim x [
+    | StepResult.Running g t r k ↦ a g t r k
+    | StepResult.Returned _ _ vs ↦ Result.ok vs
+    | StepResult.Trapped _ _ err ↦ Result.trap err
+  ]) ≡ project_result (elim x [
+    | StepResult.Running g t r k ↦ b g t r k
+    | StepResult.Returned g t vs ↦ record { result = Result.ok vs; store = t; rem_fuel = g }
+    | StepResult.Trapped g t err ↦ record { result = Result.trap err; store = t; rem_fuel = g }
+  ])
+resume_result a b ih (StepResult.Running g t r k) = ih g t r k
+resume_result a b ih (StepResult.Returned g t vs) = refl
+resume_result a b ih (StepResult.Trapped g t err) = refl
+
+-- Independent result observations agree, including on traps. The running
+-- case reduces the budget and transports both observations to the next state.
+pub eval_deterministic : (n : Nat) (m : WasmModule) (f : Nat) (s : Store) (fr : Frame) (code : InstrSeq) →
+  (x y : Values) → eval_ext_const n m f s fr code ≡ x → (run_steps n m f s fr code).result ≡ y → x ≡ y
+unfolding eval_ext_const run_steps
+eval_deterministic zero m f s fr code x y p q = sym p ∙ q
+eval_deterministic (suc n) m f s fr code x y p q =
+  sym p ∙ (resume_result (eval_ext_const n m) (run_steps n m)
+    (λ g t r k. eval_deterministic n m g t r k (eval_ext_const n m g t r k) (run_steps n m g t r k).result refl refl)
+    (step m f s fr code) ∙ q)
+
+-- Quantification over all code includes every Core expression, in particular
+-- all five literal forms and global.get with arbitrary import indices.
+pub core_agreement : (n : Nat) (m : WasmModule) (f : Nat) (s : Store) (fr : Frame) (code : InstrSeq) →
+  eval_ext_const n m f s fr code ≡ (run_steps n m f s fr code).result
+core_agreement n m f s fr code =
+  eval_deterministic n m f s fr code (eval_ext_const n m f s fr code) (run_steps n m f s fr code).result refl refl
+
+pub check_ext_const : ValCtx → InstrSeq → StackState → Option StackState
+check_ext_const c InstrSeq.snil st = some st
+check_ext_const c (InstrSeq.scons i k) st =
+  elim (check_instr c i st) [ none ↦ none | some t ↦ check_ext_const c k t ]
+
+resume_check : (a b : StackState → Option StackState) → ((st : StackState) → a st ≡ b st) →
+  (x : Option StackState) →
+  (elim x [ none ↦ none | some t ↦ a t ]) ≡ (elim x [ none ↦ none | some t ↦ b t ])
+resume_check a b ih none = refl
+resume_check a b ih (some st) = ih st
+
+pub stack_agreement : (c : ValCtx) (code : InstrSeq) (st : StackState) →
+  check_ext_const c code st ≡ check_seq c code st
+unfolding check_ext_const check_seq
+stack_agreement c InstrSeq.snil st = refl
+stack_agreement c (InstrSeq.scons i k) st =
+  resume_check (check_ext_const c k) (check_seq c k) (λ t. stack_agreement c k t) (check_instr c i st)
+
+pub record Stage2ExtendedConstEvalExtSocket : Type 0 where
+  pub evaluate : Nat → WasmModule → Nat → Store → Frame → InstrSeq → Result (List WasmVal)
+  pub check : ValCtx → InstrSeq → StackState → Option StackState
+  pub conservative : (n : Nat) → (m : WasmModule) → (f : Nat) → (s : Store) → (fr : Frame) → (code : InstrSeq) →
+    evaluate n m f s fr code ≡ (run_steps n m f s fr code).result
+  pub preserves : (c : ValCtx) → (code : InstrSeq) → (st : StackState) →
+    check c code st ≡ check_seq c code st
+
+pub socket_witness : Stage2ExtendedConstEvalExtSocket
+socket_witness = record {
+  evaluate = eval_ext_const;
+  check = check_ext_const;
+  conservative = core_agreement;
+  preserves = stack_agreement
+}
+
+-- Uniqueness is independent of the implementation. Instantiate either
+-- argument with socket_witness to obtain determinism for eval_ext_const.
+pub deterministic : (a b : Stage2ExtendedConstEvalExtSocket) →
+  (n : Nat) (m : WasmModule) (f : Nat) (s : Store) (fr : Frame) (code : InstrSeq) →
+  (x y : Values) → a.evaluate n m f s fr code ≡ x → b.evaluate n m f s fr code ≡ y → x ≡ y
+deterministic a b n m f s fr code x y p q =
+  (sym p ∙ a.conservative n m f s fr code) ∙ sym (sym q ∙ b.conservative n m f s fr code)
+
+-- Intrinsically typed arithmetic trees. A global leaf carries the two
+-- lookup facts supplied by import matching. No assumption about evaluation
+-- or stack checking is needed. Postfix emission takes an arbitrary suffix.
+abbrev pub start : List WasmVal → Frame
+start vs = record { locals = []; stack = vs; ctrls = []; call_depth = zero }
+
+pub data E32 (c : ValCtx) (s : Store) : Type 0 where
+  lit : U32 → E32 c s
+  imported : (i : Nat) (x : U32) →
+    List.get? c.globals i ≡ some (record { val_type = ValType.i32; mutable = false }) →
+    List.get? s.globals i ≡ some (WasmVal.v32 x) → E32 c s
+  plus minus times : E32 c s → E32 c s → E32 c s
+
+pub emit32 : {c : ValCtx} {s : Store} → E32 c s → InstrSeq → InstrSeq
+emit32 (E32.lit x) k = InstrSeq.scons (Instr.i32_const x) k
+emit32 (E32.imported i x h p) k = InstrSeq.scons (Instr.global_get i) k
+emit32 (E32.plus a b) k = emit32 a (emit32 b (InstrSeq.scons (Instr.i32_binop I32BinOp.add) k))
+emit32 (E32.minus a b) k = emit32 a (emit32 b (InstrSeq.scons (Instr.i32_binop I32BinOp.sub) k))
+emit32 (E32.times a b) k = emit32 a (emit32 b (InstrSeq.scons (Instr.i32_binop I32BinOp.mul) k))
+
+pub value32 : {c : ValCtx} {s : Store} → E32 c s → U32
+value32 (E32.lit x) = x
+value32 (E32.imported i x h p) = x
+value32 (E32.plus a b) = value32 a + value32 b
+value32 (E32.minus a b) = value32 a - value32 b
+value32 (E32.times a b) = value32 a * value32 b
+
+pub budget32 : {c : ValCtx} {s : Store} → E32 c s → Nat → Nat
+budget32 (E32.lit x) n = suc n
+budget32 (E32.imported i x h p) n = suc n
+budget32 (E32.plus a b) n = budget32 a (budget32 b (suc n))
+budget32 (E32.minus a b) n = budget32 a (budget32 b (suc n))
+budget32 (E32.times a b) n = budget32 a (budget32 b (suc n))
+
+pub typing32 : (c : ValCtx) (s : Store) (e : E32 c s) (k : InstrSeq) (st : StackState) →
+  check_seq c (emit32 e k) st ≡ check_seq c k (push_list [ ValType.i32 ] st)
+unfolding emit32 check_seq check_instr step_sig pop_list pop_one push_list
+typing32 c s (E32.lit x) k st = refl
+typing32 c s (E32.imported i x h p) k st = rw h refl
+typing32 c s (E32.plus a b) k st =
+  let tail = InstrSeq.scons (Instr.i32_binop I32BinOp.add) k in
+  typing32 c s a (emit32 b tail) st ∙ typing32 c s b tail (push_list [ ValType.i32 ] st)
+typing32 c s (E32.minus a b) k st =
+  let tail = InstrSeq.scons (Instr.i32_binop I32BinOp.sub) k in
+  typing32 c s a (emit32 b tail) st ∙ typing32 c s b tail (push_list [ ValType.i32 ] st)
+typing32 c s (E32.times a b) k st =
+  let tail = InstrSeq.scons (Instr.i32_binop I32BinOp.mul) k in
+  typing32 c s a (emit32 b tail) st ∙ typing32 c s b tail (push_list [ ValType.i32 ] st)
+
+pub execution32 : (c : ValCtx) (s : Store) (e : E32 c s) (k : InstrSeq) (m : WasmModule) (n : Nat) (vs : List WasmVal) →
+  eval_ext_const (budget32 e n) m (budget32 e n) s (start vs) (emit32 e k) ≡
+  eval_ext_const n m n s (start (WasmVal.v32 (value32 e) ∷ vs)) k
+unfolding emit32 value32 budget32 eval_ext_const step apply_fuel exec_instr eval_i32_binop
+execution32 c s (E32.lit x) k m n vs = refl
+execution32 c s (E32.imported i x h p) k m n vs = rw p refl
+execution32 c s (E32.plus a b) k m n vs =
+  let tail = InstrSeq.scons (Instr.i32_binop I32BinOp.add) k in
+  execution32 c s a (emit32 b tail) m (budget32 b (suc n)) vs ∙
+    execution32 c s b tail m (suc n) (WasmVal.v32 (value32 a) ∷ vs)
+execution32 c s (E32.minus a b) k m n vs =
+  let tail = InstrSeq.scons (Instr.i32_binop I32BinOp.sub) k in
+  execution32 c s a (emit32 b tail) m (budget32 b (suc n)) vs ∙
+    execution32 c s b tail m (suc n) (WasmVal.v32 (value32 a) ∷ vs)
+execution32 c s (E32.times a b) k m n vs =
+  let tail = InstrSeq.scons (Instr.i32_binop I32BinOp.mul) k in
+  execution32 c s a (emit32 b tail) m (budget32 b (suc n)) vs ∙
+    execution32 c s b tail m (suc n) (WasmVal.v32 (value32 a) ∷ vs)
+
+pub preservation32 : (c : ValCtx) (s : Store) (e : E32 c s) (m : WasmModule) →
+  (check_ext_const c (emit32 e InstrSeq.snil) empty_stack ≡ some (push_list [ ValType.i32 ] empty_stack)) ×
+  (eval_ext_const (budget32 e 1) m (budget32 e 1) s (start []) (emit32 e InstrSeq.snil) ≡ Result.ok [ WasmVal.v32 (value32 e) ])
+unfolding check_seq eval_ext_const step
+preservation32 c s e m =
+  (stack_agreement c (emit32 e InstrSeq.snil) empty_stack ∙ typing32 c s e InstrSeq.snil empty_stack,
+   execution32 c s e InstrSeq.snil m 1 [])
+
+pub data E64 (c : ValCtx) (s : Store) : Type 0 where
+  lit : U64 → E64 c s
+  imported : (i : Nat) (x : U64) →
+    List.get? c.globals i ≡ some (record { val_type = ValType.i64; mutable = false }) →
+    List.get? s.globals i ≡ some (WasmVal.v64 x) → E64 c s
+  plus minus times : E64 c s → E64 c s → E64 c s
+
+pub emit64 : {c : ValCtx} {s : Store} → E64 c s → InstrSeq → InstrSeq
+emit64 (E64.lit x) k = InstrSeq.scons (Instr.i64_const x) k
+emit64 (E64.imported i x h p) k = InstrSeq.scons (Instr.global_get i) k
+emit64 (E64.plus a b) k = emit64 a (emit64 b (InstrSeq.scons (Instr.i64_binop I64BinOp.add) k))
+emit64 (E64.minus a b) k = emit64 a (emit64 b (InstrSeq.scons (Instr.i64_binop I64BinOp.sub) k))
+emit64 (E64.times a b) k = emit64 a (emit64 b (InstrSeq.scons (Instr.i64_binop I64BinOp.mul) k))
+
+pub value64 : {c : ValCtx} {s : Store} → E64 c s → U64
+value64 (E64.lit x) = x
+value64 (E64.imported i x h p) = x
+value64 (E64.plus a b) = value64 a + value64 b
+value64 (E64.minus a b) = value64 a - value64 b
+value64 (E64.times a b) = value64 a * value64 b
+
+pub budget64 : {c : ValCtx} {s : Store} → E64 c s → Nat → Nat
+budget64 (E64.lit x) n = suc n
+budget64 (E64.imported i x h p) n = suc n
+budget64 (E64.plus a b) n = budget64 a (budget64 b (suc n))
+budget64 (E64.minus a b) n = budget64 a (budget64 b (suc n))
+budget64 (E64.times a b) n = budget64 a (budget64 b (suc n))
+
+pub typing64 : (c : ValCtx) (s : Store) (e : E64 c s) (k : InstrSeq) (st : StackState) →
+  check_seq c (emit64 e k) st ≡ check_seq c k (push_list [ ValType.i64 ] st)
+unfolding emit64 check_seq check_instr step_sig pop_list pop_one push_list
+typing64 c s (E64.lit x) k st = refl
+typing64 c s (E64.imported i x h p) k st = rw h refl
+typing64 c s (E64.plus a b) k st =
+  let tail = InstrSeq.scons (Instr.i64_binop I64BinOp.add) k in
+  typing64 c s a (emit64 b tail) st ∙ typing64 c s b tail (push_list [ ValType.i64 ] st)
+typing64 c s (E64.minus a b) k st =
+  let tail = InstrSeq.scons (Instr.i64_binop I64BinOp.sub) k in
+  typing64 c s a (emit64 b tail) st ∙ typing64 c s b tail (push_list [ ValType.i64 ] st)
+typing64 c s (E64.times a b) k st =
+  let tail = InstrSeq.scons (Instr.i64_binop I64BinOp.mul) k in
+  typing64 c s a (emit64 b tail) st ∙ typing64 c s b tail (push_list [ ValType.i64 ] st)
+
+pub execution64 : (c : ValCtx) (s : Store) (e : E64 c s) (k : InstrSeq) (m : WasmModule) (n : Nat) (vs : List WasmVal) →
+  eval_ext_const (budget64 e n) m (budget64 e n) s (start vs) (emit64 e k) ≡
+  eval_ext_const n m n s (start (WasmVal.v64 (value64 e) ∷ vs)) k
+unfolding emit64 value64 budget64 eval_ext_const step apply_fuel exec_instr eval_i64_binop
+execution64 c s (E64.lit x) k m n vs = refl
+execution64 c s (E64.imported i x h p) k m n vs = rw p refl
+execution64 c s (E64.plus a b) k m n vs =
+  let tail = InstrSeq.scons (Instr.i64_binop I64BinOp.add) k in
+  execution64 c s a (emit64 b tail) m (budget64 b (suc n)) vs ∙
+    execution64 c s b tail m (suc n) (WasmVal.v64 (value64 a) ∷ vs)
+execution64 c s (E64.minus a b) k m n vs =
+  let tail = InstrSeq.scons (Instr.i64_binop I64BinOp.sub) k in
+  execution64 c s a (emit64 b tail) m (budget64 b (suc n)) vs ∙
+    execution64 c s b tail m (suc n) (WasmVal.v64 (value64 a) ∷ vs)
+execution64 c s (E64.times a b) k m n vs =
+  let tail = InstrSeq.scons (Instr.i64_binop I64BinOp.mul) k in
+  execution64 c s a (emit64 b tail) m (budget64 b (suc n)) vs ∙
+    execution64 c s b tail m (suc n) (WasmVal.v64 (value64 a) ∷ vs)
+
+pub preservation64 : (c : ValCtx) (s : Store) (e : E64 c s) (m : WasmModule) →
+  (check_ext_const c (emit64 e InstrSeq.snil) empty_stack ≡ some (push_list [ ValType.i64 ] empty_stack)) ×
+  (eval_ext_const (budget64 e 1) m (budget64 e 1) s (start []) (emit64 e InstrSeq.snil) ≡ Result.ok [ WasmVal.v64 (value64 e) ])
+unfolding check_seq eval_ext_const step
+preservation64 c s e m =
+  (stack_agreement c (emit64 e InstrSeq.snil) empty_stack ∙ typing64 c s e InstrSeq.snil empty_stack,
+   execution64 c s e InstrSeq.snil m 1 [])
+

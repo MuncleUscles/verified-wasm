@@ -1,0 +1,68 @@
+-- Exact typing rules for local/global access instructions: the
+-- `check_instr` outcome is fully determined by the context lookup and,
+-- for globals, the mutability flag. Validator sockets cite these
+-- instead of unfolding the mutual typechecker per access.
+from VerifiedWasmSpec.Syntax use GlobalType, Instr, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, pop_one, push_list, step_sig
+from X86.Init use Nat, [], false, none, refl, some, true, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+pub check_local_get_some :
+    (ctx : ValCtx) (idx : Nat) (t : ValType) (st : StackState)
+    → List.get? ctx.locals idx ≡ some t
+    → check_instr ctx (Instr.local_get idx) st ≡ some (push_list [ t ] st)
+unfolding check_instr
+check_local_get_some ctx idx t st h = rw h refl
+
+pub check_local_get_none :
+    (ctx : ValCtx) (idx : Nat) (st : StackState)
+    → List.get? ctx.locals idx ≡ none
+    → check_instr ctx (Instr.local_get idx) st ≡ none
+unfolding check_instr
+check_local_get_none ctx idx st h = rw h refl
+
+pub check_local_set_some :
+    (ctx : ValCtx) (idx : Nat) (t : ValType) (st : StackState)
+    → List.get? ctx.locals idx ≡ some t
+    → check_instr ctx (Instr.local_set idx) st ≡ pop_one t st
+unfolding check_instr
+check_local_set_some ctx idx t st h = rw h refl
+
+pub check_local_tee_some :
+    (ctx : ValCtx) (idx : Nat) (t : ValType) (st : StackState)
+    → List.get? ctx.locals idx ≡ some t
+    → check_instr ctx (Instr.local_tee idx) st ≡ step_sig [ t ] [ t ] st
+unfolding check_instr
+check_local_tee_some ctx idx t st h = rw h refl
+
+pub check_global_get_some :
+    (ctx : ValCtx) (idx : Nat) (gt : GlobalType) (st : StackState)
+    → List.get? ctx.globals idx ≡ some gt
+    → check_instr ctx (Instr.global_get idx) st
+      ≡ some (push_list [ gt.val_type ] st)
+unfolding check_instr
+check_global_get_some ctx idx gt st h = rw h refl
+
+pub check_global_get_none :
+    (ctx : ValCtx) (idx : Nat) (st : StackState)
+    → List.get? ctx.globals idx ≡ none
+    → check_instr ctx (Instr.global_get idx) st ≡ none
+unfolding check_instr
+check_global_get_none ctx idx st h = rw h refl
+
+-- Immutable globals reject `global.set` regardless of the stack.
+pub check_global_set_immutable :
+    (ctx : ValCtx) (idx : Nat) (gt : GlobalType) (st : StackState)
+    → List.get? ctx.globals idx ≡ some gt → gt.mutable ≡ false
+    → check_instr ctx (Instr.global_set idx) st ≡ none
+unfolding check_instr
+check_global_set_immutable ctx idx gt st h hm = rw (h, hm) refl
+
+-- Mutable globals consume exactly their declared type.
+pub check_global_set_mutable :
+    (ctx : ValCtx) (idx : Nat) (gt : GlobalType) (st : StackState)
+    → List.get? ctx.globals idx ≡ some gt → gt.mutable ≡ true
+    → check_instr ctx (Instr.global_set idx) st ≡ pop_one gt.val_type st
+unfolding check_instr
+check_global_set_mutable ctx idx gt st h hm = rw (h, hm) refl

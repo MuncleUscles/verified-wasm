@@ -1,0 +1,183 @@
+-- Relaxed SIMD permits choosing by individual mask bits for every lane shape.
+-- Commit to that choice even on mixed mask lanes. The argument after the
+-- 0xfd prefix is the decoded unsigned subopcode, not its first LEB byte.
+from VerifiedWasmSpec.Semantics use eval_simd_binop
+from VerifiedWasmSpec.Syntax use SimdOp, V128
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Init use List, Nat, refl, ◌#◌, ◌<◌, ◌≤◌, ◌^◌, ◌&&&◌, ◌|||◌, ◌^^^◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+from Prim.Native.Nat use bit_and, bit_or, bit_xor
+from native.Bits use
+    bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow,
+    eq_of_test_bit-eq, test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-bit_xor
+from native.Bool use leb
+from native.Nat use mod-eq_of_lt as reduce_bounded
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use map
+from std.Path use ap, sym, ◌∙◌
+
+-- At a set bit of b, b XOR mask is the complement of mask. At a clear
+-- bit of b the second AND is already zero. This writes the entire
+-- bitselect specification in the frozen binary SIMD vocabulary.
+pub record Stage2RelaxedLaneSelectExtSocket : Type 0 where
+  pub select : Nat → V128 → V128 → V128 → V128
+  pub i8x16 : (a b mask : V128) → select 265 a b mask ≡
+      eval_simd_binop SimdOp.v128_or (eval_simd_binop SimdOp.v128_and a mask)
+        (eval_simd_binop SimdOp.v128_and b (eval_simd_binop SimdOp.v128_xor b mask))
+  pub i16x8 : (a b mask : V128) → select 266 a b mask ≡
+      eval_simd_binop SimdOp.v128_or (eval_simd_binop SimdOp.v128_and a mask)
+        (eval_simd_binop SimdOp.v128_and b (eval_simd_binop SimdOp.v128_xor b mask))
+  pub i32x4 : (a b mask : V128) → select 267 a b mask ≡
+      eval_simd_binop SimdOp.v128_or (eval_simd_binop SimdOp.v128_and a mask)
+        (eval_simd_binop SimdOp.v128_and b (eval_simd_binop SimdOp.v128_xor b mask))
+  pub i64x2 : (a b mask : V128) → select 268 a b mask ≡
+      eval_simd_binop SimdOp.v128_or (eval_simd_binop SimdOp.v128_and a mask)
+        (eval_simd_binop SimdOp.v128_and b (eval_simd_binop SimdOp.v128_xor b mask))
+
+abbrev reference : V128 → V128 → V128 → V128
+reference a b mask =
+    eval_simd_binop SimdOp.v128_or (eval_simd_binop SimdOp.v128_and a mask)
+      (eval_simd_binop SimdOp.v128_and b (eval_simd_binop SimdOp.v128_xor b mask))
+
+-- The witness takes a different route. Flip precisely the bits of b
+-- at which a and b differ and the mask is set.
+abbrev blend : V128 → V128 → V128 → V128
+blend a b mask = b ^^^ ((a ^^^ b) &&& mask)
+
+abbrev digit : V128 → Nat → Bool
+digit x i = test_bit (Bits.toNat x) i
+
+value_and : (a b : V128) → Bits.toNat (a &&& b) ≡ bit_and (Bits.toNat a) (Bits.toNat b)
+unfolding BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+value_and a b =
+    let bound : bit_and (Bits.toNat a) (Bits.toNat b) < 2 ^ 128 =
+      omega only (bit_and-le_left (Bits.toNat a) (Bits.toNat b), BitVec.toNat_lt a) in
+    reduce_bounded bound
+
+value_or : (a b : V128) → Bits.toNat (a ||| b) ≡ bit_or (Bits.toNat a) (Bits.toNat b)
+unfolding BitVec.◌|||◌ BitVec.toNat BitVec.ofNat
+value_or a b = reduce_bounded (bit_or-lt-two-pow 128 _ _ (BitVec.toNat_lt a) (BitVec.toNat_lt b))
+
+value_xor : (a b : V128) → Bits.toNat (a ^^^ b) ≡ bit_xor (Bits.toNat a) (Bits.toNat b)
+unfolding BitVec.◌^^^◌ BitVec.toNat BitVec.ofNat
+value_xor a b = reduce_bounded (bit_xor-lt-two-pow 128 _ _ (BitVec.toNat_lt a) (BitVec.toNat_lt b))
+
+and_digit : (a b : V128) (i : Nat) → digit (a &&& b) i ≡ (digit a i && digit b i)
+and_digit a b i = ap (λ n. test_bit n i) (value_and a b) ∙ test_bit-bit_and (Bits.toNat a) (Bits.toNat b) i
+
+or_digit : (a b : V128) (i : Nat) → digit (a ||| b) i ≡ (digit a i || digit b i)
+or_digit a b i = ap (λ n. test_bit n i) (value_or a b) ∙ test_bit-bit_or (Bits.toNat a) (Bits.toNat b) i
+
+xor_digit : (a b : V128) (i : Nat) → digit (a ^^^ b) i ≡ not (beq (digit a i) (digit b i))
+xor_digit a b i = ap (λ n. test_bit n i) (value_xor a b) ∙ test_bit-bit_xor (Bits.toNat a) (Bits.toNat b) i
+
+-- Compare both word expressions to an independent Boolean multiplexer.
+flip_bit : (a b m : Bool) → not (beq b (not (beq a b) && m)) ≡ cond m a b
+flip_bit false false false = refl
+flip_bit false false true = refl
+flip_bit false true false = refl
+flip_bit false true true = refl
+flip_bit true false false = refl
+flip_bit true false true = refl
+flip_bit true true false = refl
+flip_bit true true true = refl
+
+merge_bit : (a b m : Bool) → ((a && m) || (b && not (beq b m))) ≡ cond m a b
+merge_bit false false false = refl
+merge_bit false false true = refl
+merge_bit false true false = refl
+merge_bit false true true = refl
+merge_bit true false false = refl
+merge_bit true false true = refl
+merge_bit true true false = refl
+merge_bit true true true = refl
+
+blend_digit : (a b m : V128) (i : Nat) → digit (blend a b m) i ≡ cond (digit m i) (digit a i) (digit b i)
+blend_digit a b m i =
+    xor_digit b ((a ^^^ b) &&& m) i ∙
+      rw (and_digit (a ^^^ b) m i) (rw (xor_digit a b i) (flip_bit (digit a i) (digit b i) (digit m i)))
+
+reference_digit : (a b m : V128) (i : Nat) → digit (reference a b m) i ≡ cond (digit m i) (digit a i) (digit b i)
+unfolding eval_simd_binop
+reference_digit a b m i =
+    or_digit (a &&& m) (b &&& (b ^^^ m)) i ∙
+      rw (and_digit a m i, and_digit b (b ^^^ m) i)
+        (rw (xor_digit b m i) (merge_bit (digit a i) (digit b i) (digit m i)))
+
+same_digits : (a b : V128) → ((i : Nat) → digit a i ≡ digit b i) → a ≡ b
+same_digits a b equal = BitVec.ext a b (eq_of_test_bit-eq (Bits.toNat a) (Bits.toNat b) equal)
+
+blend_correct : (a b m : V128) → blend a b m ≡ reference a b m
+blend_correct a b m = same_digits _ _ λ i. blend_digit a b m i ∙ sym (reference_digit a b m i)
+
+pub socket_witness : Stage2RelaxedLaneSelectExtSocket
+socket_witness = record {
+    select = λ _. blend;
+    i8x16 = blend_correct;
+    i16x8 = blend_correct;
+    i32x4 = blend_correct;
+    i64x2 = blend_correct
+}
+
+-- Turn the four concrete subopcode obligations into the interval contract
+-- of the dispatch helper. No width-dependent mask restriction is required.
+dispatch : (s : Stage2RelaxedLaneSelectExtSocket) (op : Nat) (a b m : V128)
+    → 265 ≤ op → op ≤ 268 → s.select op a b m ≡ reference a b m
+dispatch s op a b m lo hi =
+    by_cases (leb op 265)
+      (λ first. let at8 : op ≡ 265 = grind_qf only (lo, first) in rw at8 (s.i8x16 a b m))
+      (λ later. by_cases (leb op 266)
+        (λ second. let at16 : op ≡ 266 = grind_qf only (later, second) in rw at16 (s.i16x8 a b m))
+        (λ tail. by_cases (leb op 267)
+          (λ third. let at32 : op ≡ 267 = grind_qf only (tail, third) in rw at32 (s.i32x4 a b m))
+          (λ last. let at64 : op ≡ 268 = grind_qf only (tail, last, hi) in rw at64 (s.i64x2 a b m))))
+
+-- Observable bit law for every inhabitant of the socket, including any
+-- later implementation. Bits above the word width are zero on both sides.
+pub Pin : (s : Stage2RelaxedLaneSelectExtSocket) (op : Nat) (a b m : V128) (i : Nat)
+    → 265 ≤ op → op ≤ 268
+    → digit (s.select op a b m) i ≡ cond (digit m i) (digit a i) (digit b i)
+Pin s op a b m i lo hi =
+    ap (λ x. digit x i) (dispatch s op a b m lo hi) ∙ reference_digit a b m i
+
+combine_bit : (a b m n : Bool) → cond n (cond m a b) b ≡ cond (m && n) a b
+combine_bit a b false false = refl
+combine_bit a b false true = refl
+combine_bit a b true false = refl
+combine_bit a b true true = refl
+
+-- Two successive choices sharing the fallback operand can use one AND
+-- and one selection. The two decoded lane widths may differ.
+pub combine_masks : (s : Stage2RelaxedLaneSelectExtSocket) (p q : Nat) (a b m n : V128)
+    → 265 ≤ p → p ≤ 268 → 265 ≤ q → q ≤ 268
+    → s.select q (s.select p a b m) b n ≡ s.select q a b (eval_simd_binop SimdOp.v128_and m n)
+unfolding eval_simd_binop
+combine_masks s p q a b m n p0 p1 q0 q1 =
+    same_digits _ _ λ i.
+      Pin s q (s.select p a b m) b n i q0 q1 ∙
+      ap (λ x. cond (digit n i) x (digit b i)) (Pin s p a b m i p0 p1) ∙
+      combine_bit (digit a i) (digit b i) (digit m i) (digit n i) ∙
+      ap (λ bit. cond bit (digit a i) (digit b i)) (sym (and_digit m n i)) ∙
+      sym (Pin s q a b (m &&& n) i q0 q1)
+
+-- Byte-array interface of the proposed Rattle helper, in Wasm byte order.
+-- The fixed array type supplies the lengths and the u8 element bounds.
+abbrev pack : List Nat → V128
+pack bytes = Bits.ofBytes 128 (map (λ x. x # 8) bytes)
+
+abbrev unpack : V128 → List Nat
+unpack x = map (λ byte. Bits.toNat byte) (Bits.toBytes x)
+
+abbrev pub MatchesRelaxedLaneselect : Nat → List Nat → List Nat → List Nat → List Nat → Type 0
+MatchesRelaxedLaneselect op a b mask result =
+    (s : Stage2RelaxedLaneSelectExtSocket) → result ≡ unpack (s.select op (pack a) (pack b) (pack mask))
+
+-- A byte implementation can discharge the universal postcondition by
+-- showing equality to the frozen expression once.
+pub matches_of_reference : (op : Nat) (a b mask result : List Nat)
+    → 265 ≤ op → op ≤ 268
+    → result ≡ unpack (reference (pack a) (pack b) (pack mask))
+    → MatchesRelaxedLaneselect op a b mask result
+matches_of_reference op a b mask result lo hi exact s =
+    exact ∙ ap unpack (sym (dispatch s op (pack a) (pack b) (pack mask) lo hi))

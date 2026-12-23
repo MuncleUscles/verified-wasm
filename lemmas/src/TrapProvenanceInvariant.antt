@@ -1,0 +1,500 @@
+-- Exact trap-reason provenance for the frozen small-step semantics.
+--
+-- Consumer: trap landing pads and JIT exit decoding. When execution
+-- traps, the host/JIT must decode *which* instruction family produced
+-- that exact reason -- e.g. an `OutOfBoundsMemory` exit must be charged
+-- to a load/store guard, a `DivByZero`/`IntegerOverflow` exit to the
+-- integer divide/remainder lowering, `CallStackExhausted` to a direct
+-- call's depth check -- and must be able to rule out every other
+-- opcode as the source. This module proves that decoding table once,
+-- for every opcode, so landing/exit proofs cite it instead of
+-- re-opening `exec_instr` (and the ALU/memory helpers under it) at
+-- every use site.
+--
+-- Distinction from the nearest carried predecessors:
+--   * `TrapStoreInvariant` proves the store a `Fail`/`Trapped`
+--     carries equals the input store (store equality). It is silent
+--     about which instruction produced which reason: any opcode may
+--     fail with any reason as far as that invariant states.
+--   * `StepClassificationInvariant` classifies the *sources of a
+--     step result* (zero-fuel `scons`, a failing instruction, control
+--     unwinding, return). It treats the failing instruction as an
+--     opaque `exec_instr ... Fail s' e` and never refines `e` against
+--     the instruction: it cannot exclude, say, a `mem_load` as the
+--     source of `DivByZero`, or a binop as the source of
+--     `OutOfBoundsMemory`.
+--   * `DivRemTrapAlgebra` characterises the ALU helpers in isolation
+--     (a zero divisor traps `DivByZero` in `eval_i32_binop` /
+--     `eval_i64_binop`). It says nothing about `exec_instr`: not that
+--     divide/remainder binops are the *only* instruction-level source
+--     of `DivByZero`/`IntegerOverflow`, nor anything about the other
+--     reasons.
+-- Here the missing refinement itself is the theorem: exhaustive case
+-- analysis over the frozen `exec_instr`, unfolding the integer ALU
+-- (`eval_i32_binop`/`eval_i64_binop`/`wasm_sdiv`/`wasm_srem`) and the
+-- memory helpers (`mem_load_bytes`/`mem_store_bytes`) so their trap
+-- reasons are visible, shows each non-`InvalidModule` reason has an
+-- exact, small set of possible source instructions (for
+-- `IntegerOverflow`, only signed division at either width), that
+-- `exec_instr` never fails with `OutOfFuel` (fuel is charged by
+-- `step`, not by instructions), and the table is then lifted through
+-- `step`: `OutOfFuel` arises exactly from the zero-fuel `scons`
+-- source, and every other trapped reason comes from a funded
+-- instruction failure carrying that same reason and hence the same
+-- provenance. (`InvalidModule` is deliberately not classified: it is
+-- the catch-all for ill-typed stacks/indices across most opcodes, so
+-- it has no small provenance set.)
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Result, StepResult, Store, Trap,
+    apply_fuel, eval_i32_binop, eval_i64_binop, exec_instr,
+    mem_load_bytes, mem_store_bytes, run_steps, step,
+    wasm_sdiv, wasm_srem
+from VerifiedWasmSpec.Syntax use
+    I32BinOp, I64BinOp, Instr, InstrSeq, MemArg, MemWidth, ValType,
+    WasmModule
+from X86.Init use Nat, refl, suc, zero, ◌≡◌, ◌≢◌
+from std.Logic use inl, inr, ◌⊎◌
+
+-- `DivByZero` provenance: only the four divide/remainder binops, at
+-- either width, can fail with `DivByZero`. In particular no memory,
+-- control, call or float/SIMD instruction is a possible source, and
+-- within the binops only `div_s`/`div_u`/`rem_s`/`rem_u` are.
+pub exec_fail_divbyzero_provenance :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' Trap.DivByZero
+    → ((ins ≡ Instr.i32_binop I32BinOp.div_s)
+       ⊎ (ins ≡ Instr.i32_binop I32BinOp.div_u)
+       ⊎ (ins ≡ Instr.i32_binop I32BinOp.rem_s)
+       ⊎ (ins ≡ Instr.i32_binop I32BinOp.rem_u))
+      ⊎ ((ins ≡ Instr.i64_binop I64BinOp.div_s)
+       ⊎ (ins ≡ Instr.i64_binop I64BinOp.div_u)
+       ⊎ (ins ≡ Instr.i64_binop I64BinOp.rem_s)
+       ⊎ (ins ≡ Instr.i64_binop I64BinOp.rem_u))
+unfolding exec_instr eval_i32_binop eval_i64_binop wasm_sdiv wasm_srem mem_load_bytes mem_store_bytes
+exec_fail_divbyzero_provenance m Instr.nop rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.unreachable rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.drop rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.select rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.i32_eqz rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.i64_eqz rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.i32_wrap_i64 rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.i64_extend_i32_s rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.i64_extend_i32_u rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.memory_size rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.memory_grow rest s s' fr h = grind
+exec_fail_divbyzero_provenance m Instr.return_instr rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.i32_const _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.i64_const _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.f32_const _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.f64_const _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.v128_const _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.i32_unop _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.i32_binop _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.i32_relop _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.i64_unop _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.i64_binop _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.i64_relop _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.f32_binop _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.f64_binop _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.simd_binop _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.local_get _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.local_set _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.local_tee _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.global_get _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.global_set _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.br l) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.br_if l) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.call _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.call_indirect _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.mem_load _ _ _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.mem_store _ _ _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.block _ _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.loop _ _) rest s s' fr h = grind
+exec_fail_divbyzero_provenance m (Instr.if_else _ _ _) rest s s' fr h = grind
+-- `IntegerOverflow` provenance, the sharpest row of the table: only
+-- signed division (the `INT_MIN / -1` corner of `wasm_sdiv`), at
+-- either width. Unsigned division and both remainders never overflow.
+pub exec_fail_overflow_provenance :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame)
+    → exec_instr m ins rest s fr
+      ≡ InstrOutcome.Fail s' Trap.IntegerOverflow
+    → (ins ≡ Instr.i32_binop I32BinOp.div_s)
+      ⊎ (ins ≡ Instr.i64_binop I64BinOp.div_s)
+unfolding exec_instr eval_i32_binop eval_i64_binop wasm_sdiv wasm_srem mem_load_bytes mem_store_bytes
+exec_fail_overflow_provenance m Instr.nop rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.unreachable rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.drop rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.select rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.i32_eqz rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.i64_eqz rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.i32_wrap_i64 rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.i64_extend_i32_s rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.i64_extend_i32_u rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.memory_size rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.memory_grow rest s s' fr h = grind
+exec_fail_overflow_provenance m Instr.return_instr rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.i32_const _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.i64_const _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.f32_const _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.f64_const _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.v128_const _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.i32_unop _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.i32_binop _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.i32_relop _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.i64_unop _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.i64_binop _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.i64_relop _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.f32_binop _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.f64_binop _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.simd_binop _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.local_get _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.local_set _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.local_tee _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.global_get _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.global_set _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.br l) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.br_if l) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.call _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.call_indirect _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.mem_load _ _ _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.mem_store _ _ _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.block _ _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.loop _ _) rest s s' fr h = grind
+exec_fail_overflow_provenance m (Instr.if_else _ _ _) rest s s' fr h = grind
+-- `OutOfBoundsMemory` provenance: only a load or a store (with its
+-- exact value type, width and memory argument recovered). No ALU,
+-- control or call instruction can be charged with a bounds fault.
+pub exec_fail_oob_provenance :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame)
+    → exec_instr m ins rest s fr
+      ≡ InstrOutcome.Fail s' Trap.OutOfBoundsMemory
+    → ((ty : ValType) × (w : MemWidth) × (arg : MemArg)
+        × (ins ≡ Instr.mem_load ty w arg))
+      ⊎ ((ty : ValType) × (w : MemWidth) × (arg : MemArg)
+        × (ins ≡ Instr.mem_store ty w arg))
+unfolding exec_instr eval_i32_binop eval_i64_binop wasm_sdiv wasm_srem mem_load_bytes mem_store_bytes
+exec_fail_oob_provenance m Instr.nop rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.unreachable rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.drop rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.select rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.i32_eqz rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.i64_eqz rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.i32_wrap_i64 rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.i64_extend_i32_s rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.i64_extend_i32_u rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.memory_size rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.memory_grow rest s s' fr h = grind
+exec_fail_oob_provenance m Instr.return_instr rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.i32_const _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.i64_const _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.f32_const _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.f64_const _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.v128_const _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.i32_unop _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.i32_binop _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.i32_relop _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.i64_unop _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.i64_binop _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.i64_relop _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.f32_binop _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.f64_binop _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.simd_binop _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.local_get _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.local_set _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.local_tee _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.global_get _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.global_set _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.br l) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.br_if l) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.call _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.call_indirect _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.mem_load _ _ _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.mem_store _ _ _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.block _ _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.loop _ _) rest s s' fr h = grind
+exec_fail_oob_provenance m (Instr.if_else _ _ _) rest s s' fr h = grind
+-- `IndirectCallMismatch` provenance: only `call_indirect`, with its
+-- exact type index recovered.
+pub exec_fail_indirect_mismatch_provenance :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame)
+    → exec_instr m ins rest s fr
+      ≡ InstrOutcome.Fail s' Trap.IndirectCallMismatch
+    → (idx : Nat) × (ins ≡ Instr.call_indirect idx)
+unfolding exec_instr eval_i32_binop eval_i64_binop wasm_sdiv wasm_srem mem_load_bytes mem_store_bytes
+exec_fail_indirect_mismatch_provenance m Instr.nop rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.unreachable rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.drop rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.select rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.i32_eqz rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.i64_eqz rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.i32_wrap_i64 rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.i64_extend_i32_s rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.i64_extend_i32_u rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.memory_size rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.memory_grow rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m Instr.return_instr rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.i32_const _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.i64_const _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.f32_const _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.f64_const _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.v128_const _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.i32_unop _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.i32_binop _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.i32_relop _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.i64_unop _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.i64_binop _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.i64_relop _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.f32_binop _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.f64_binop _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.simd_binop _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.local_get _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.local_set _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.local_tee _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.global_get _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.global_set _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.br l) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.br_if l) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.call _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.call_indirect _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.mem_load _ _ _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.mem_store _ _ _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.block _ _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.loop _ _) rest s s' fr h = grind
+exec_fail_indirect_mismatch_provenance m (Instr.if_else _ _ _) rest s s' fr h = grind
+-- `CallStackExhausted` provenance: only a direct `call` (its depth
+-- check against `MAX_CALL_DEPTH`), with its exact function index
+-- recovered. Branch/return unwinding never exhausts the call stack.
+pub exec_fail_callstack_provenance :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame)
+    → exec_instr m ins rest s fr
+      ≡ InstrOutcome.Fail s' Trap.CallStackExhausted
+    → (idx : Nat) × (ins ≡ Instr.call idx)
+unfolding exec_instr eval_i32_binop eval_i64_binop wasm_sdiv wasm_srem mem_load_bytes mem_store_bytes
+exec_fail_callstack_provenance m Instr.nop rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.unreachable rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.drop rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.select rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.i32_eqz rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.i64_eqz rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.i32_wrap_i64 rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.i64_extend_i32_s rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.i64_extend_i32_u rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.memory_size rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.memory_grow rest s s' fr h = grind
+exec_fail_callstack_provenance m Instr.return_instr rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.i32_const _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.i64_const _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.f32_const _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.f64_const _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.v128_const _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.i32_unop _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.i32_binop _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.i32_relop _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.i64_unop _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.i64_binop _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.i64_relop _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.f32_binop _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.f64_binop _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.simd_binop _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.local_get _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.local_set _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.local_tee _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.global_get _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.global_set _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.br l) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.br_if l) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.call _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.call_indirect _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.mem_load _ _ _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.mem_store _ _ _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.block _ _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.loop _ _) rest s s' fr h = grind
+exec_fail_callstack_provenance m (Instr.if_else _ _ _) rest s s' fr h = grind
+-- `Unreachable` provenance: only the `unreachable` instruction
+-- itself; no other opcode synthesises this reason.
+pub exec_fail_unreachable_provenance :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' Trap.Unreachable
+    → ins ≡ Instr.unreachable
+unfolding exec_instr eval_i32_binop eval_i64_binop wasm_sdiv wasm_srem mem_load_bytes mem_store_bytes
+exec_fail_unreachable_provenance m Instr.nop rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.unreachable rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.drop rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.select rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.i32_eqz rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.i64_eqz rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.i32_wrap_i64 rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.i64_extend_i32_s rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.i64_extend_i32_u rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.memory_size rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.memory_grow rest s s' fr h = grind
+exec_fail_unreachable_provenance m Instr.return_instr rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.i32_const _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.i64_const _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.f32_const _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.f64_const _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.v128_const _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.i32_unop _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.i32_binop _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.i32_relop _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.i64_unop _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.i64_binop _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.i64_relop _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.f32_binop _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.f64_binop _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.simd_binop _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.local_get _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.local_set _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.local_tee _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.global_get _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.global_set _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.br l) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.br_if l) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.call _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.call_indirect _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.mem_load _ _ _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.mem_store _ _ _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.block _ _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.loop _ _) rest s s' fr h = grind
+exec_fail_unreachable_provenance m (Instr.if_else _ _ _) rest s s' fr h = grind
+-- `exec_instr` never fails with `OutOfFuel`, whatever the opcode and
+-- whatever reason it does fail with: fuel exhaustion is charged by
+-- `step` before dispatch, never by an instruction. Hence an observed
+-- `OutOfFuel` trap can never be decoded as an instruction fault.
+pub exec_fail_never_out_of_fuel :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e
+    → e ≢ Trap.OutOfFuel
+unfolding exec_instr eval_i32_binop eval_i64_binop wasm_sdiv wasm_srem mem_load_bytes mem_store_bytes
+exec_fail_never_out_of_fuel m Instr.nop rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.unreachable rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.drop rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.select rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.i32_eqz rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.i64_eqz rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.i32_wrap_i64 rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.i64_extend_i32_s rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.i64_extend_i32_u rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.memory_size rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.memory_grow rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m Instr.return_instr rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.i32_const _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.i64_const _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.f32_const _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.f64_const _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.v128_const _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.i32_unop _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.i32_binop _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.i32_relop _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.i64_unop _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.i64_binop _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.i64_relop _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.f32_binop _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.f64_binop _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.simd_binop _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.local_get _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.local_set _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.local_tee _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.global_get _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.global_set _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.br l) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.br_if l) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.call _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.call_indirect _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.mem_load _ _ _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.mem_store _ _ _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.block _ _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.loop _ _) rest s s' fr e h = grind
+exec_fail_never_out_of_fuel m (Instr.if_else _ _ _) rest s s' fr e h = grind
+
+-- Converse exactness for the two unconditional sources: `unreachable`
+-- and `call_indirect` do not merely *can* produce their reasons --
+-- they always fail with exactly that reason and the input store, for
+-- every module, continuation and frame. Together with the two
+-- provenance rows above, these reasons are therefore an exact
+-- two-way decode of those instructions.
+pub exec_unreachable_indirect_exact :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → (exec_instr m Instr.unreachable rest s fr
+        ≡ InstrOutcome.Fail s Trap.Unreachable)
+      × (exec_instr m (Instr.call_indirect idx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.IndirectCallMismatch)
+unfolding exec_instr
+exec_unreachable_indirect_exact m idx rest s fr = (refl, refl)
+
+-- Lift through `step`, with the reason refined: a trapping step is
+-- either the zero-fuel `OutOfFuel` source on nonempty code (exact
+-- fuel, remaining fuel, reason and code shape), or a funded failing
+-- instruction outcome with the exact same reason, one fuel unit
+-- charged -- and, by `exec_fail_never_out_of_fuel`, that reason is
+-- never `OutOfFuel`. So `OutOfFuel` at the step level decodes
+-- uniquely to fuel exhaustion, and every other trapped reason
+-- decodes to an instruction failure to which the provenance rows
+-- above apply verbatim.
+pub step_trapped_reason_provenance :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr : Frame)
+    (code : InstrSeq) (e : Trap)
+    → step m fuel s fr code ≡ StepResult.Trapped rem s' e
+    → ((ins : Instr) × (rest : InstrSeq)
+        × (fuel ≡ zero) × (rem ≡ zero) × (e ≡ Trap.OutOfFuel)
+        × (code ≡ InstrSeq.scons ins rest))
+      ⊎ ((f : Nat) × (ins : Instr) × (rest : InstrSeq)
+        × (fuel ≡ suc f) × (rem ≡ f)
+        × (code ≡ InstrSeq.scons ins rest)
+        × (exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e)
+        × (e ≢ Trap.OutOfFuel))
+unfolding step apply_fuel
+step_trapped_reason_provenance m fuel rem s s' fr InstrSeq.snil e h = grind
+step_trapped_reason_provenance m zero rem s s' fr
+    (InstrSeq.scons ins rest) e h =
+    inl (ins, rest, refl, grind, grind, refl)
+step_trapped_reason_provenance m (suc f) rem s s' fr
+    (InstrSeq.scons ins rest) e h =
+    let exact :
+        (exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e)
+        × (rem ≡ f) = grind in
+    inr (f, ins, rest, refl, exact.1, refl, exact.0,
+         exec_fail_never_out_of_fuel m ins rest s s' fr e exact.0)
+
+-- First-step trap of a budgeted run, reason-decoded: if the very
+-- first `step` traps with `DivByZero`, then `run_steps` reports
+-- exactly that trap (whatever budget remains) and the faulting
+-- instruction was one of the eight divide/remainder binops -- the
+-- provenance row survives the `run_steps` boundary, so a host that
+-- only observes the run outcome can still charge the fault to the
+-- divide/remainder lowering. (Only the first step is decoded this
+-- way; later steps are reached through `Running` continuations.)
+pub run_steps_first_trap_divbyzero_provenance :
+    (budget : Nat) (m : WasmModule) (fuel rem : Nat)
+    (s s' : Store) (fr : Frame) (ins : Instr) (rest : InstrSeq)
+    → step m fuel s fr (InstrSeq.scons ins rest)
+      ≡ StepResult.Trapped rem s' Trap.DivByZero
+    → (run_steps (suc budget) m fuel s fr (InstrSeq.scons ins rest)
+        ≡ record { result = Result.trap Trap.DivByZero
+                 ; store = s' ; rem_fuel = rem })
+      × (((ins ≡ Instr.i32_binop I32BinOp.div_s)
+          ⊎ (ins ≡ Instr.i32_binop I32BinOp.div_u)
+          ⊎ (ins ≡ Instr.i32_binop I32BinOp.rem_s)
+          ⊎ (ins ≡ Instr.i32_binop I32BinOp.rem_u))
+         ⊎ ((ins ≡ Instr.i64_binop I64BinOp.div_s)
+          ⊎ (ins ≡ Instr.i64_binop I64BinOp.div_u)
+          ⊎ (ins ≡ Instr.i64_binop I64BinOp.rem_s)
+          ⊎ (ins ≡ Instr.i64_binop I64BinOp.rem_u)))
+unfolding run_steps step apply_fuel
+run_steps_first_trap_divbyzero_provenance budget m zero rem s s' fr ins rest h =
+    grind
+run_steps_first_trap_divbyzero_provenance budget m (suc f) rem s s' fr ins rest h =
+    let exact :
+        (exec_instr m ins rest s fr
+          ≡ InstrOutcome.Fail s' Trap.DivByZero)
+        × (rem ≡ f) = grind in
+    (rw h refl,
+     exec_fail_divbyzero_provenance m ins rest s s' fr exact.0)

@@ -1,0 +1,247 @@
+-- CallFrameCompose: call entry, function-frame exit, and their
+-- composition in the frozen operational semantics.
+--
+-- CallTyping proves which calls the validator accepts and
+-- TrapUnwindAlgebra proves trap/return terminality, but nothing
+-- upstream characterizes the frame discipline itself: that a call
+-- moves exactly the parameter window off the caller stack into the
+-- callee locals (in declaration order, followed by default-valued
+-- declared locals), saves the caller locals and residual stack in a
+-- `func_k` control frame, increments the call depth by exactly one,
+-- and that exhausting the callee body restores the caller frame
+-- with exactly the result window spliced onto the residual stack
+-- and the depth decremented back.  The depth-limit and invalid
+-- index traps are exact.  These are the facts Stage-2 call/return
+-- socket proofs consume instead of re-unfolding `exec_instr`/`step`.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, StepResult,
+    Store, Trap, WasmVal, default_val, exec_instr, step
+from VerifiedWasmSpec.Syntax use FuncBody, FuncType, Instr, InstrSeq, ValType, WasmModule
+from X86.Base.Prelude use compareNat, leb_iff, ◌≤ᵇ◌
+use X86.Std.List
+from std.List use reverse-cons, reverse-reverse
+from X86.Init use
+    List, Nat, addNat, false, none, refl, some, subNat, suc, true, zero, [],
+    ◌++◌, ◌+◌, ◌-◌, ◌≤◌, ◌≡◌, ◌∷◌
+
+-- Length of an append, by induction on the prefix.
+length_append :
+    (xs ys : List WasmVal)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append [] ys = grind
+length_append (x ∷ xs) ys = grind (length_append xs ys)
+
+-- Default-valued declared locals keep the declared count.
+length_map_default :
+    (ts : List ValType)
+    → List.length (List.map default_val ts) ≡ List.length ts
+length_map_default [] = refl
+length_map_default (t ∷ ts) = grind (length_map_default ts)
+
+-- Taking a fitting prefix yields exactly the requested count.
+length_take :
+    (n : Nat) (xs : List WasmVal)
+    → n ≤ List.length xs
+    → List.length (List.take n xs) ≡ n
+length_take zero xs h = refl
+length_take (suc n) [] h = absurd omega
+length_take (suc n) (x ∷ xs) h = grind (length_take n xs (omega only h))
+
+-- Reversal preserves length, via the accumulator form.
+length_reverse :
+    (xs : List WasmVal)
+    → List.length (List.reverse xs) ≡ List.length xs
+length_reverse [] = refl
+length_reverse (x ∷ xs) =
+    grind (reverse-cons x xs, length_reverse xs,
+           length_append (List.reverse xs) [ x ])
+
+-- The parameter window and the residual stack partition the caller
+-- stack: splicing them back is the identity.  This is what makes
+-- call/return stack restoration exact rather than approximate.
+take_drop_append :
+    (n : Nat) (xs : List WasmVal)
+    → List.take n xs ++ List.drop n xs ≡ xs
+take_drop_append zero xs = refl
+take_drop_append (suc n) [] = refl
+take_drop_append (suc n) (x ∷ xs) = grind (take_drop_append n xs)
+
+-- Call entry, exact frame discipline: under the depth limit, with
+-- the callee and its type resolved, `call` enters the callee body
+-- with locals = arguments (parameter window, declaration order)
+-- followed by default declared locals, an empty operand stack, a
+-- `func_k` frame saving caller locals and residual stack, and
+-- depth incremented by exactly one.  The store is untouched.
+pub call_entry :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (fidx : Nat) (callee : FuncBody) (ft : FuncType)
+    → (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false
+    → List.get? m.funcs fidx ≡ some callee
+    → List.get? m.types callee.type_idx ≡ some ft
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Next s
+          (record
+            { locals = List.reverse (List.take (List.length ft.params) fr.stack)
+                ++ List.map default_val callee.locals
+            ; stack = []
+            ; ctrls = record
+                { kind = CtrlKind.func_k (List.length ft.results) fr.locals
+                ; saved_stack = List.drop (List.length ft.params) fr.stack
+                ; rest_code = rest } ∷ fr.ctrls
+            ; call_depth = suc fr.call_depth })
+          callee.body
+unfolding exec_instr
+call_entry m s fr rest fidx callee ft hdepth hfunc htype =
+    grind (hdepth, hfunc, htype)
+
+-- Depth limit is exact: at or past `MAX_CALL_DEPTH` a call traps
+-- `CallStackExhausted` before any index resolution, store intact.
+pub call_depth_limit_traps :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq) (fidx : Nat)
+    → (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ true
+    → exec_instr m (Instr.call fidx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.CallStackExhausted
+    × 64 ≤ fr.call_depth
+unfolding exec_instr MAX_CALL_DEPTH
+call_depth_limit_traps m s fr rest fidx hdepth =
+    (grind (hdepth),
+     grind (hdepth, leb_iff MAX_CALL_DEPTH fr.call_depth))
+
+-- An unresolvable function index traps `InvalidModule` exactly
+-- (under the depth limit), never a partial frame push.
+pub call_invalid_func_traps :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq) (fidx : Nat)
+    → (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false
+    → List.get? m.funcs fidx ≡ none
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+call_invalid_func_traps m s fr rest fidx hdepth hfunc =
+    grind (hdepth, hfunc)
+
+-- An unresolvable callee type index traps `InvalidModule` exactly.
+pub call_invalid_type_traps :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (fidx : Nat) (callee : FuncBody)
+    → (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false
+    → List.get? m.funcs fidx ≡ some callee
+    → List.get? m.types callee.type_idx ≡ none
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+call_invalid_type_traps m s fr rest fidx callee hdepth hfunc htype =
+    grind (hdepth, hfunc, htype)
+
+-- Callee locals count: parameters plus declared locals, exactly,
+-- whenever the caller stack actually holds the parameter window.
+-- Every valid local index of the callee is therefore in range.
+pub call_locals_count :
+    (fr : Frame) (callee : FuncBody) (ft : FuncType)
+    → List.length ft.params ≤ List.length fr.stack
+    → List.length (List.reverse (List.take (List.length ft.params) fr.stack)
+        ++ List.map default_val callee.locals)
+      ≡ List.length ft.params + List.length callee.locals
+call_locals_count fr callee ft hfit =
+    rw (length_append (List.reverse (List.take (List.length ft.params) fr.stack))
+          (List.map default_val callee.locals),
+        length_reverse (List.take (List.length ft.params) fr.stack),
+        length_take (List.length ft.params) fr.stack hfit,
+        length_map_default callee.locals) refl
+
+-- Argument order: reversing the callee's argument locals recovers
+-- exactly the caller stack's parameter window (top-first), so the
+-- first declared parameter is the deepest value of the window.
+pub call_args_order :
+    (fr : Frame) (ft : FuncType)
+    → List.reverse (List.reverse (List.take (List.length ft.params) fr.stack))
+      ≡ List.take (List.length ft.params) fr.stack
+    × List.take (List.length ft.params) fr.stack
+        ++ List.drop (List.length ft.params) fr.stack
+      ≡ fr.stack
+call_args_order fr ft =
+    (reverse-reverse (List.take (List.length ft.params) fr.stack), take_drop_append (List.length ft.params) fr.stack)
+
+-- Function-frame exit: exhausting a body whose innermost control
+-- frame is `func_k` restores the saved caller locals, splices
+-- exactly the result window onto the saved residual stack, pops
+-- the control frame, and decrements the depth by exactly one,
+-- resuming at the saved continuation with fuel unchanged.
+pub func_frame_exit :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (arity : Nat) (saved_locals : List WasmVal)
+    (saved_stack : List WasmVal) (rest_code : InstrSeq)
+    (rest_ctrls : List CtrlFrame)
+    → fr.ctrls ≡ record
+        { kind = CtrlKind.func_k arity saved_locals
+        ; saved_stack = saved_stack
+        ; rest_code = rest_code } ∷ rest_ctrls
+    → step m fuel s fr InstrSeq.snil
+      ≡ StepResult.Running fuel s
+          (record fr
+            { locals = saved_locals
+            ; stack = List.take arity fr.stack ++ saved_stack
+            ; ctrls = rest_ctrls
+            ; call_depth = fr.call_depth - 1 })
+          rest_code
+unfolding step
+func_frame_exit m fuel s fr arity saved_locals saved_stack rest_code rest_ctrls hctrls =
+    grind (hctrls, take_drop_append arity fr.stack)
+
+-- Call/return composition: entering a call and then exhausting the
+-- callee body with result values `vals` on its stack restores the
+-- caller exactly -- caller locals back, result window spliced onto
+-- the residual caller stack (parameter window consumed), control
+-- stack and call depth back to their pre-call values, resuming at
+-- the instruction after the call.  No other frame state leaks.
+pub call_return_compose :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (rest : InstrSeq) (ft : FuncType) (declared : List ValType) (vals : List WasmVal)
+    → step m fuel s
+        (record
+          { locals = List.reverse (List.take (List.length ft.params) fr.stack)
+              ++ List.map default_val declared
+          ; stack = vals
+          ; ctrls = record
+              { kind = CtrlKind.func_k (List.length ft.results) fr.locals
+              ; saved_stack = List.drop (List.length ft.params) fr.stack
+              ; rest_code = rest } ∷ fr.ctrls
+          ; call_depth = suc fr.call_depth })
+        InstrSeq.snil
+      ≡ StepResult.Running fuel s
+          (record fr
+            { stack = List.take (List.length ft.results) vals
+                ++ List.drop (List.length ft.params) fr.stack })
+          rest
+unfolding step
+call_return_compose m fuel s fr rest ft declared vals =
+    grind (take_drop_append (List.length ft.params) fr.stack,
+           length_map_default declared)
+
+-- Nested call depth: a call issued from inside a callee frame
+-- (depth already incremented by the outer call) enters its own
+-- callee at depth + 2 with the outer `func_k` frame preserved
+-- beneath the new one, so the matching exits unwind in LIFO order.
+pub nested_call_depth :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq)
+    (fidx : Nat) (callee : FuncBody) (ft : FuncType)
+    (outer : CtrlFrame)
+    → (MAX_CALL_DEPTH ≤ᵇ suc fr.call_depth) ≡ false
+    → List.get? m.funcs fidx ≡ some callee
+    → List.get? m.types callee.type_idx ≡ some ft
+    → exec_instr m (Instr.call fidx) rest s
+        (record fr { call_depth = suc fr.call_depth
+                   ; ctrls = outer ∷ fr.ctrls })
+      ≡ InstrOutcome.Next s
+          (record
+            { locals = List.reverse (List.take (List.length ft.params) fr.stack)
+                ++ List.map default_val callee.locals
+            ; stack = []
+            ; ctrls = record
+                { kind = CtrlKind.func_k (List.length ft.results) fr.locals
+                ; saved_stack = List.drop (List.length ft.params) fr.stack
+                ; rest_code = rest } ∷ (outer ∷ fr.ctrls)
+            ; call_depth = suc (suc fr.call_depth) })
+          callee.body
+unfolding exec_instr
+nested_call_depth m s fr rest fidx callee ft outer hdepth hfunc htype =
+    grind (hdepth, hfunc, htype)

@@ -1,0 +1,276 @@
+-- Multi-memory indexed load/store: `i32.load $m` / `i32.store
+-- $m` name their memory explicitly in a module with several
+-- memories (Core 2.0 loads and stores only ever touch the one
+-- memory). The judgment is over the module's list of memories:
+-- the indexed memory is read or written at the effective
+-- address with the frozen bounds discipline (trap
+-- `OutOfBoundsMemory` exactly when the accessed range leaves
+-- that memory, `InvalidModule` for an unknown memory index),
+-- and every other memory is framed out unchanged. The
+-- reference states this against the frozen vocabulary
+-- (`mem_load_bytes`, `mem_store_bytes`, `write_bytes_at`,
+-- `Result`, `Trap`); the witness resolves the index by walking
+-- the memory list and routes the access through the frozen
+-- single-memory primitives. The extra theorems pin every
+-- inhabitant: the frame law for stores at a different index,
+-- readback at the stored index, trapping on overflow and on
+-- unknown indices for both operations, and a concrete
+-- store-then-load round trip across two memories.
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, effective_addr, mem_load_bytes, mem_store_bytes,
+    write_bytes_at
+from VerifiedWasmSpec.Syntax use MemArg
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Init use
+    Bool, List, Nat, Option, [], addNat, false, none, refl, some,
+    suc, true, zero, if◌then◌else◌, ◌#◌, ◌&&◌, ◌+◌, ◌<◌, ◌≤◌,
+    ◌≡◌, ◌∷◌
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from std.Path use ap, sym, ◌∙◌
+
+-- Resolve a memory index in the module's memory list.
+unfoldable pub read_mem : List (List Byte) → Nat
+    → Option (List Byte)
+read_mem = elim [
+  | [] ↦ λ i. none
+  | m ∷ (ms → recRead) ↦ elim [
+      zero ↦ some m | suc i ↦ recRead i ]
+  ]
+
+-- Replace the memory at an index, leaving the rest of the list
+-- untouched; an out-of-range index changes nothing.
+unfoldable pub update_mem : List (List Byte) → Nat → List Byte
+    → List (List Byte)
+update_mem = elim [
+  | [] ↦ λ i v. []
+  | m ∷ (ms → recUpdate) ↦ elim [
+      | zero ↦ λ v. v ∷ ms
+      | suc i ↦ λ v. m ∷ recUpdate i v
+    ]
+  ]
+
+-- Frame law: updating one index never changes what another
+-- index reads, with no validity assumption on either index.
+pub read_other :
+    (ms : List (List Byte)) (i j : Nat) (v : List Byte)
+    → (i ≡ j → Prim.⊥)
+    → read_mem (update_mem ms i v) j ≡ read_mem ms j
+unfolding read_mem update_mem
+read_other [] _ _ _ _ = cc
+read_other (_ ∷ _) zero zero _ ne = absurd (ne omega)
+read_other (_ ∷ _) zero (suc _) _ _ = cc
+read_other (_ ∷ _) (suc _) zero _ _ = cc
+read_other (_ ∷ ms) (suc i) (suc j) v ne =
+    read_other ms i j v (λ eq. ne (ap suc eq))
+
+-- Readback: updating an in-range index makes exactly the new
+-- memory readable there.
+pub read_same :
+    (ms : List (List Byte)) (i : Nat) (v : List Byte)
+    → i < List.length ms
+    → read_mem (update_mem ms i v) i ≡ some v
+unfolding read_mem update_mem List.length
+read_same [] _ _ h = absurd (omega only h)
+read_same (_ ∷ _) zero _ _ = cc
+read_same (_ ∷ ms) (suc i) v h =
+    read_same ms i v (omega only h)
+
+pub record Stage2MultiMemoryLoadStoreExtSocket : Type 0 where
+  pub load_mem :
+    List (List Byte) → Nat → Nat → Nat → Result (List Byte)
+  pub store_mem :
+    List (List Byte) → Nat → Nat → List Byte
+    → Result (List (List Byte))
+  pub exact_load :
+    (ms : List (List Byte)) (idx addr width : Nat)
+    → load_mem ms idx addr width
+      ≡ (elim (read_mem ms idx) [
+          | none ↦ Result.trap Trap.InvalidModule
+          | some mem ↦
+              if leb (addr + width) (List.length mem)
+              then Result.ok
+                (List.take width (List.drop addr mem))
+              else Result.trap Trap.OutOfBoundsMemory
+        ])
+  pub exact_store :
+    (ms : List (List Byte)) (idx addr : Nat)
+    (payload : List Byte)
+    → store_mem ms idx addr payload
+      ≡ (elim (read_mem ms idx) [
+          | none ↦ Result.trap Trap.InvalidModule
+          | some mem ↦
+              if leb (addr + List.length payload)
+                  (List.length mem)
+              then Result.ok
+                (update_mem ms idx
+                  (write_bytes_at mem addr payload))
+              else Result.trap Trap.OutOfBoundsMemory
+        ])
+
+-- The witness resolves the index, then accesses that memory
+-- through the frozen primitives at base 0 with the address
+-- carried in the `MemArg` offset.
+abbrev witness_load :
+    List (List Byte) → Nat → Nat → Nat → Result (List Byte)
+witness_load ms idx addr width =
+    elim (read_mem ms idx) [
+      | none ↦ Result.trap Trap.InvalidModule
+      | some mem ↦ mem_load_bytes mem (0 # 32)
+          (record { align = 0; offset = addr }) width
+    ]
+
+abbrev witness_store :
+    List (List Byte) → Nat → Nat → List Byte
+    → Result (List (List Byte))
+witness_store ms idx addr payload =
+    elim (read_mem ms idx) [
+      | none ↦ Result.trap Trap.InvalidModule
+      | some mem ↦
+          elim (mem_store_bytes mem (0 # 32)
+                  (record { align = 0; offset = addr })
+                  payload) [
+            | Result.trap err ↦ Result.trap err
+            | Result.ok mem_after ↦
+                Result.ok (update_mem ms idx mem_after)
+          ]
+    ]
+
+witness_load_correct :
+    (ms : List (List Byte)) (idx addr width : Nat)
+    → witness_load ms idx addr width
+      ≡ (elim (read_mem ms idx) [
+          | none ↦ Result.trap Trap.InvalidModule
+          | some mem ↦
+              if leb (addr + width) (List.length mem)
+              then Result.ok
+                (List.take width (List.drop addr mem))
+              else Result.trap Trap.OutOfBoundsMemory
+        ])
+unfolding mem_load_bytes effective_addr BitVec.toNat BitVec.ofNat
+witness_load_correct ms idx addr width =
+    grind_qf (read_mem ms idx)
+
+witness_store_correct :
+    (ms : List (List Byte)) (idx addr : Nat)
+    (payload : List Byte)
+    → witness_store ms idx addr payload
+      ≡ (elim (read_mem ms idx) [
+          | none ↦ Result.trap Trap.InvalidModule
+          | some mem ↦
+              if leb (addr + List.length payload)
+                  (List.length mem)
+              then Result.ok
+                (update_mem ms idx
+                  (write_bytes_at mem addr payload))
+              else Result.trap Trap.OutOfBoundsMemory
+        ])
+unfolding mem_store_bytes effective_addr BitVec.toNat BitVec.ofNat
+witness_store_correct ms idx addr payload =
+    grind_qf (read_mem ms idx)
+
+pub socket_witness : Stage2MultiMemoryLoadStoreExtSocket
+socket_witness = record {
+    load_mem = witness_load;
+    store_mem = witness_store;
+    exact_load = witness_load_correct;
+    exact_store = witness_store_correct
+}
+
+-- Unknown memory index: both operations trap InvalidModule
+-- before any bounds question arises.
+pub load_unknown :
+    (s : Stage2MultiMemoryLoadStoreExtSocket)
+    (ms : List (List Byte)) (idx addr width : Nat)
+    → read_mem ms idx ≡ none
+    → s.load_mem ms idx addr width
+      ≡ Result.trap Trap.InvalidModule
+load_unknown s ms idx addr width h =
+    s.exact_load ms idx addr width ∙ rw h cc
+
+pub store_unknown :
+    (s : Stage2MultiMemoryLoadStoreExtSocket)
+    (ms : List (List Byte)) (idx addr : Nat)
+    (payload : List Byte)
+    → read_mem ms idx ≡ none
+    → s.store_mem ms idx addr payload
+      ≡ Result.trap Trap.InvalidModule
+store_unknown s ms idx addr payload h =
+    s.exact_store ms idx addr payload ∙ rw h cc
+
+-- Overflow on the indexed memory traps OutOfBoundsMemory for
+-- both operations, however large the other memories are.
+pub load_oob :
+    (s : Stage2MultiMemoryLoadStoreExtSocket)
+    (ms : List (List Byte)) (idx addr width : Nat)
+    (mem : List Byte)
+    → read_mem ms idx ≡ some mem
+    → List.length mem < addr + width
+    → s.load_mem ms idx addr width
+      ≡ Result.trap Trap.OutOfBoundsMemory
+load_oob s ms idx addr width mem hidx h =
+    s.exact_load ms idx addr width
+      ∙ rw (hidx,
+            (leb-eq-false_iff (addr + width)
+                (List.length mem)).1 (omega only h))
+          cc
+
+pub store_oob :
+    (s : Stage2MultiMemoryLoadStoreExtSocket)
+    (ms : List (List Byte)) (idx addr : Nat)
+    (payload : List Byte) (mem : List Byte)
+    → read_mem ms idx ≡ some mem
+    → List.length mem < addr + List.length payload
+    → s.store_mem ms idx addr payload
+      ≡ Result.trap Trap.OutOfBoundsMemory
+store_oob s ms idx addr payload mem hidx h =
+    s.exact_store ms idx addr payload
+      ∙ rw (hidx,
+            (leb-eq-false_iff (addr + List.length payload)
+                (List.length mem)).1 (omega only h))
+          cc
+
+-- In-bounds store, for every inhabitant: exactly the indexed
+-- memory is replaced by the reference write.
+pub store_ok :
+    (s : Stage2MultiMemoryLoadStoreExtSocket)
+    (ms : List (List Byte)) (idx addr : Nat)
+    (payload : List Byte) (mem : List Byte)
+    → read_mem ms idx ≡ some mem
+    → addr + List.length payload ≤ List.length mem
+    → s.store_mem ms idx addr payload
+      ≡ Result.ok
+          (update_mem ms idx (write_bytes_at mem addr payload))
+store_ok s ms idx addr payload mem hidx h =
+    s.exact_store ms idx addr payload
+      ∙ rw (hidx,
+            (leb-eq-true_iff (addr + List.length payload)
+                (List.length mem)).1 (omega only h))
+          cc
+
+-- Concrete round trip across two memories: storing two bytes
+-- into memory 1 leaves memory 0 byte-for-byte unchanged, and
+-- loading them back from memory 1 returns exactly those bytes.
+pub store_concrete :
+    (s : Stage2MultiMemoryLoadStoreExtSocket)
+    → s.store_mem [ [ 1 # 8, 2 # 8 ], [ 3 # 8, 4 # 8, 5 # 8 ] ]
+        1 1 [ 9 # 8, 8 # 8 ]
+      ≡ Result.ok
+          [ [ 1 # 8, 2 # 8 ], [ 3 # 8, 9 # 8, 8 # 8 ] ]
+unfolding read_mem update_mem write_bytes_at
+store_concrete s =
+    store_ok s [ [ 1 # 8, 2 # 8 ], [ 3 # 8, 4 # 8, 5 # 8 ] ]
+      1 1 [ 9 # 8, 8 # 8 ] [ 3 # 8, 4 # 8, 5 # 8 ] cc omega
+      ∙ cc
+
+pub load_concrete :
+    (s : Stage2MultiMemoryLoadStoreExtSocket)
+    → s.load_mem [ [ 1 # 8, 2 # 8 ], [ 3 # 8, 9 # 8, 8 # 8 ] ]
+        1 1 2
+      ≡ Result.ok [ 9 # 8, 8 # 8 ]
+unfolding read_mem
+load_concrete s =
+    s.exact_load [ [ 1 # 8, 2 # 8 ], [ 3 # 8, 9 # 8, 8 # 8 ] ]
+      1 1 2 ∙ cc

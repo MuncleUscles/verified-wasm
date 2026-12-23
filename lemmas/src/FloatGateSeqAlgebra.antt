@@ -1,0 +1,329 @@
+-- Shared float-gate sequence algebra for the frozen validation
+-- predicates `seq_floats_ok` / `instr_floats_ok` together with
+-- `bt_allowed` / `type_allowed`: with floats enabled every
+-- sequence, instruction, block type and value type passes the
+-- gate; with floats disabled the float constants, float binops,
+-- float-typed memory accesses and float block types are rejected
+-- while integer, SIMD and control instructions still pass.
+-- This module is about the `seq_floats_ok` predicate algebra
+-- itself (cons decomposition, singleton sequences, rejection
+-- propagation and monotonicity in the enable flag), not about
+-- float evaluation gating or engine-configuration validation.
+-- Downstream float-free profile checks, block/loop/if body
+-- assembly and `validate_module_cfg` socket proofs can cite the
+-- enabled/disabled faces and the monotonicity law below instead
+-- of re-expanding the mutually recursive gate predicates.
+from VerifiedWasmSpec.Syntax use
+    BlockType, FloatBinOp, I32BinOp, Instr, InstrSeq, MemArg,
+    MemWidth, SimdOp, U32, U64, V128, ValType
+from VerifiedWasmSpec.Validation use
+    bt_allowed, instr_floats_ok, seq_floats_ok, type_allowed
+from X86.Init use Bool, Nat, false, refl, true, ◌&&◌, ◌≡◌
+
+-- Conjunction elimination/introduction for gate booleans, by
+-- case split on the components.
+and_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_left false _ h = absurd (cc only h)
+and_left true _ _ = refl
+
+and_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_right false _ h = absurd (cc only h)
+and_right true _ h = h
+
+and_intro : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and_intro _ _ ha hb = rw (ha, hb) refl
+
+and_false_right : (a : Bool) → (a && false) ≡ false
+and_false_right false = refl
+and_false_right true = refl
+
+and_true_right : (a : Bool) → (a && true) ≡ a
+and_true_right false = refl
+and_true_right true = refl
+
+-- Every block type and value type is allowed once floats are
+-- enabled, including the float ones.
+bt_allowed_true : (bt : BlockType) → bt_allowed true bt ≡ true
+unfolding bt_allowed
+bt_allowed_true BlockType.empty = refl
+bt_allowed_true (BlockType.val ValType.i32) = refl
+bt_allowed_true (BlockType.val ValType.i64) = refl
+bt_allowed_true (BlockType.val ValType.f32) = refl
+bt_allowed_true (BlockType.val ValType.f64) = refl
+bt_allowed_true (BlockType.val ValType.v128) = refl
+bt_allowed_true (BlockType.type_idx _) = refl
+
+type_allowed_true : (t : ValType) → type_allowed true t ≡ true
+unfolding type_allowed
+type_allowed_true ValType.i32 = refl
+type_allowed_true ValType.i64 = refl
+type_allowed_true ValType.f32 = refl
+type_allowed_true ValType.f64 = refl
+type_allowed_true ValType.v128 = refl
+
+-- With floats enabled the whole mutually recursive gate passes:
+-- every sequence and every instruction, however deeply nested
+-- in blocks, loops and conditionals.  Proved by mutual
+-- induction over the sequence/instruction syntax.
+mutual
+  unfolding seq_floats_ok instr_floats_ok
+  seq_floats_ok_true :
+      (s : InstrSeq) → seq_floats_ok true s ≡ true
+  seq_floats_ok_true InstrSeq.snil = refl
+  seq_floats_ok_true (InstrSeq.scons h t) =
+      and_intro (instr_floats_ok true h) (seq_floats_ok true t)
+        (instr_floats_ok_true h) (seq_floats_ok_true t)
+  instr_floats_ok_true :
+      (i : Instr) → instr_floats_ok true i ≡ true
+  instr_floats_ok_true (Instr.mem_load ty _ _) =
+      type_allowed_true ty
+  instr_floats_ok_true (Instr.mem_store ty _ _) =
+      type_allowed_true ty
+  instr_floats_ok_true (Instr.block bt b) =
+      and_intro (bt_allowed true bt) (seq_floats_ok true b)
+        (bt_allowed_true bt) (seq_floats_ok_true b)
+  instr_floats_ok_true (Instr.loop bt b) =
+      and_intro (bt_allowed true bt) (seq_floats_ok true b)
+        (bt_allowed_true bt) (seq_floats_ok_true b)
+  instr_floats_ok_true (Instr.if_else bt tb eb) =
+      and_intro (bt_allowed true bt && seq_floats_ok true tb)
+        (seq_floats_ok true eb)
+        (and_intro (bt_allowed true bt)
+          (seq_floats_ok true tb)
+          (bt_allowed_true bt) (seq_floats_ok_true tb))
+        (seq_floats_ok_true eb)
+  instr_floats_ok_true _ = refl
+
+-- Enabled face of the gate, bundled: with the flag set, every
+-- sequence, instruction, block type and value type is allowed,
+-- so a float-enabled profile never rejects on float grounds.
+pub seq_floats_ok_enabled_all :
+    (s : InstrSeq) (i : Instr) (bt : BlockType) (t : ValType)
+    → (seq_floats_ok true s ≡ true)
+      × (instr_floats_ok true i ≡ true)
+      × (bt_allowed true bt ≡ true)
+      × (type_allowed true t ≡ true)
+seq_floats_ok_enabled_all s i bt t =
+    (seq_floats_ok_true s, instr_floats_ok_true i,
+     bt_allowed_true bt, type_allowed_true t)
+
+-- Monotonicity in the enable flag: anything allowed with
+-- floats disabled stays allowed with floats enabled, at the
+-- sequence, instruction, block-type and value-type levels.
+-- (The enabled gate in fact allows everything; monotonicity is
+-- the form profile-refinement proofs consume.)
+pub seq_floats_ok_mono :
+    (s : InstrSeq) (i : Instr) (bt : BlockType) (t : ValType)
+    → (seq_floats_ok false s ≡ true
+       → seq_floats_ok true s ≡ true)
+      × (instr_floats_ok false i ≡ true
+         → instr_floats_ok true i ≡ true)
+      × (bt_allowed false bt ≡ true
+         → bt_allowed true bt ≡ true)
+      × (type_allowed false t ≡ true
+         → type_allowed true t ≡ true)
+seq_floats_ok_mono s i bt t =
+    (λ _. seq_floats_ok_true s,
+     λ _. instr_floats_ok_true i,
+     λ _. bt_allowed_true bt,
+     λ _. type_allowed_true t)
+
+-- Cons decomposition of the sequence gate: a cons sequence
+-- passes exactly when its head instruction and its tail both
+-- pass, in either mode.  All four directions are bundled so
+-- body-assembly proofs need not unfold `seq_floats_ok`.
+pub seq_floats_ok_cons_faces :
+    (fl : Bool) (h : Instr) (t : InstrSeq)
+    → (seq_floats_ok fl (InstrSeq.scons h t)
+       ≡ (instr_floats_ok fl h && seq_floats_ok fl t))
+      × (seq_floats_ok fl (InstrSeq.scons h t) ≡ true
+         → instr_floats_ok fl h ≡ true)
+      × (seq_floats_ok fl (InstrSeq.scons h t) ≡ true
+         → seq_floats_ok fl t ≡ true)
+      × (instr_floats_ok fl h ≡ true
+         → seq_floats_ok fl t ≡ true
+         → seq_floats_ok fl (InstrSeq.scons h t) ≡ true)
+unfolding seq_floats_ok
+seq_floats_ok_cons_faces fl h t =
+    (refl,
+     λ ok. and_left (instr_floats_ok fl h)
+             (seq_floats_ok fl t) ok,
+     λ ok. and_right (instr_floats_ok fl h)
+             (seq_floats_ok fl t) ok,
+     λ hh ht. and_intro (instr_floats_ok fl h)
+                (seq_floats_ok fl t) hh ht)
+
+-- A singleton sequence passes exactly when its sole instruction
+-- does; the empty sequence always passes, in either mode.
+pub seq_floats_ok_singleton_faces :
+    (fl : Bool) (i : Instr)
+    → (seq_floats_ok fl InstrSeq.snil ≡ true)
+      × (seq_floats_ok fl (InstrSeq.scons i InstrSeq.snil)
+         ≡ instr_floats_ok fl i)
+      × (seq_floats_ok fl (InstrSeq.scons i InstrSeq.snil)
+           ≡ true
+         → instr_floats_ok fl i ≡ true)
+      × (instr_floats_ok fl i ≡ true
+         → seq_floats_ok fl (InstrSeq.scons i InstrSeq.snil)
+           ≡ true)
+unfolding seq_floats_ok
+seq_floats_ok_singleton_faces fl i =
+    (refl,
+     and_true_right (instr_floats_ok fl i),
+     λ ok. and_left (instr_floats_ok fl i) true ok,
+     λ hi. and_intro (instr_floats_ok fl i) true hi refl)
+
+-- Disabled face, float instructions: with floats off, every
+-- float constant and float binop is rejected whatever its bits
+-- or operator, and a sequence headed by one is rejected
+-- whatever follows it.
+pub seq_floats_ok_disabled_float_instrs :
+    (a : U32) (b : U64) (op : FloatBinOp) (t : InstrSeq)
+    → (instr_floats_ok false (Instr.f32_const a) ≡ false)
+      × (instr_floats_ok false (Instr.f64_const b) ≡ false)
+      × (instr_floats_ok false (Instr.f32_binop op) ≡ false)
+      × (instr_floats_ok false (Instr.f64_binop op) ≡ false)
+      × (seq_floats_ok false
+           (InstrSeq.scons (Instr.f32_const a) t) ≡ false)
+      × (seq_floats_ok false
+           (InstrSeq.scons (Instr.f64_binop op) t) ≡ false)
+unfolding instr_floats_ok seq_floats_ok
+seq_floats_ok_disabled_float_instrs a b op t =
+    (refl, refl, refl, refl, refl, refl)
+
+-- Disabled face, non-float instructions: integer and SIMD
+-- constants and operations, control instructions and the memory
+-- size/grow instructions all still pass with floats off, so a
+-- float-free profile keeps the full integer instruction set.
+pub seq_floats_ok_disabled_nonfloat_instrs :
+    (a : U32) (b : U64) (v : V128) (op : I32BinOp)
+    (sop : SimdOp) (idx : Nat)
+    → (instr_floats_ok false (Instr.i32_const a) ≡ true)
+      × (instr_floats_ok false (Instr.i64_const b) ≡ true)
+      × (instr_floats_ok false (Instr.v128_const v) ≡ true)
+      × (instr_floats_ok false (Instr.i32_binop op) ≡ true)
+      × (instr_floats_ok false (Instr.simd_binop sop) ≡ true)
+      × (instr_floats_ok false Instr.nop ≡ true)
+      × (instr_floats_ok false Instr.unreachable ≡ true)
+      × (instr_floats_ok false Instr.drop ≡ true)
+      × (instr_floats_ok false Instr.select ≡ true)
+      × (instr_floats_ok false Instr.memory_size ≡ true)
+      × (instr_floats_ok false Instr.memory_grow ≡ true)
+      × (instr_floats_ok false (Instr.local_get idx) ≡ true)
+      × (instr_floats_ok false (Instr.call idx) ≡ true)
+unfolding instr_floats_ok
+seq_floats_ok_disabled_nonfloat_instrs a b v op sop idx =
+    (refl, refl, refl, refl, refl, refl, refl,
+     refl, refl, refl, refl, refl, refl)
+
+-- Block-type and value-type gate faces: only the float types
+-- are gated, exactly by the flag; the empty block type, type
+-- indices and the integer/SIMD types are always allowed.
+pub bt_type_allowed_faces :
+    (fl : Bool) (idx : Nat)
+    → (bt_allowed fl BlockType.empty ≡ true)
+      × (bt_allowed fl (BlockType.type_idx idx) ≡ true)
+      × (bt_allowed fl (BlockType.val ValType.i32) ≡ true)
+      × (bt_allowed fl (BlockType.val ValType.i64) ≡ true)
+      × (bt_allowed fl (BlockType.val ValType.v128) ≡ true)
+      × (bt_allowed fl (BlockType.val ValType.f32) ≡ fl)
+      × (bt_allowed fl (BlockType.val ValType.f64) ≡ fl)
+      × (type_allowed fl ValType.i32 ≡ true)
+      × (type_allowed fl ValType.i64 ≡ true)
+      × (type_allowed fl ValType.v128 ≡ true)
+      × (type_allowed fl ValType.f32 ≡ fl)
+      × (type_allowed fl ValType.f64 ≡ fl)
+unfolding bt_allowed type_allowed
+bt_type_allowed_faces fl idx =
+    (refl, refl, refl, refl, refl, refl,
+     refl, refl, refl, refl, refl, refl)
+
+-- Structured instructions under the gate: a float block type
+-- rejects the whole block/loop/conditional with floats off,
+-- whatever the bodies; and a block that passes in either mode
+-- has an allowed block type and a passing body.
+pub seq_floats_ok_block_faces :
+    (fl : Bool) (bt : BlockType) (body tb eb : InstrSeq)
+    → (instr_floats_ok false
+         (Instr.block (BlockType.val ValType.f32) body)
+       ≡ false)
+      × (instr_floats_ok false
+           (Instr.loop (BlockType.val ValType.f64) body)
+         ≡ false)
+      × (instr_floats_ok false
+           (Instr.if_else (BlockType.val ValType.f32) tb eb)
+         ≡ false)
+      × (instr_floats_ok fl (Instr.block bt body) ≡ true
+         → (bt_allowed fl bt ≡ true)
+           × (seq_floats_ok fl body ≡ true))
+      × (instr_floats_ok fl (Instr.loop bt body) ≡ true
+         → (bt_allowed fl bt ≡ true)
+           × (seq_floats_ok fl body ≡ true))
+      × (instr_floats_ok fl (Instr.if_else bt tb eb) ≡ true
+         → (bt_allowed fl bt ≡ true)
+           × (seq_floats_ok fl tb ≡ true)
+           × (seq_floats_ok fl eb ≡ true))
+unfolding instr_floats_ok bt_allowed
+seq_floats_ok_block_faces fl bt body tb eb =
+    (refl, refl, refl,
+     λ ok. (and_left (bt_allowed fl bt)
+              (seq_floats_ok fl body) ok,
+            and_right (bt_allowed fl bt)
+              (seq_floats_ok fl body) ok),
+     λ ok. (and_left (bt_allowed fl bt)
+              (seq_floats_ok fl body) ok,
+            and_right (bt_allowed fl bt)
+              (seq_floats_ok fl body) ok),
+     λ ok. let both = and_left
+              (bt_allowed fl bt && seq_floats_ok fl tb)
+              (seq_floats_ok fl eb) ok in
+           (and_left (bt_allowed fl bt)
+              (seq_floats_ok fl tb) both,
+            and_right (bt_allowed fl bt)
+              (seq_floats_ok fl tb) both,
+            and_right
+              (bt_allowed fl bt && seq_floats_ok fl tb)
+              (seq_floats_ok fl eb) ok))
+
+-- Memory instructions are gated exactly by their value type:
+-- float loads/stores are rejected with floats off, integer and
+-- SIMD ones pass, and the width/argument never matter.
+pub seq_floats_ok_mem_faces :
+    (fl : Bool) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    → (instr_floats_ok fl (Instr.mem_load ty w arg)
+       ≡ type_allowed fl ty)
+      × (instr_floats_ok fl (Instr.mem_store ty w arg)
+         ≡ type_allowed fl ty)
+      × (instr_floats_ok false
+           (Instr.mem_load ValType.f32 w arg) ≡ false)
+      × (instr_floats_ok false
+           (Instr.mem_store ValType.f64 w arg) ≡ false)
+      × (instr_floats_ok false
+           (Instr.mem_load ValType.i32 w arg) ≡ true)
+      × (instr_floats_ok false
+           (Instr.mem_store ValType.v128 w arg) ≡ true)
+unfolding instr_floats_ok type_allowed
+seq_floats_ok_mem_faces fl ty w arg =
+    (refl, refl, refl, refl, refl, refl)
+
+-- Rejection propagation: if the tail of a sequence is rejected
+-- the whole sequence is rejected whatever the head, and a
+-- rejected head likewise dooms the sequence; so no float
+-- instruction can hide anywhere in a passing sequence.
+pub seq_floats_ok_reject_propagates :
+    (fl : Bool) (h : Instr) (t : InstrSeq)
+    → (seq_floats_ok fl t ≡ false
+       → seq_floats_ok fl (InstrSeq.scons h t) ≡ false)
+      × (instr_floats_ok fl h ≡ false
+         → seq_floats_ok fl (InstrSeq.scons h t) ≡ false)
+      × (seq_floats_ok fl (InstrSeq.scons h t) ≡ true
+         → (instr_floats_ok fl h ≡ true)
+           × (seq_floats_ok fl t ≡ true))
+unfolding seq_floats_ok
+seq_floats_ok_reject_propagates fl h t =
+    (λ ht. rw ht (and_false_right (instr_floats_ok fl h)),
+     λ hh. rw hh refl,
+     λ ok. (and_left (instr_floats_ok fl h)
+              (seq_floats_ok fl t) ok,
+            and_right (instr_floats_ok fl h)
+              (seq_floats_ok fl t) ok))

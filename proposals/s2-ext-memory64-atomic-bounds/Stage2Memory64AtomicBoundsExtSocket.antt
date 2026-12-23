@@ -1,0 +1,59 @@
+from X86.Init use Bool, Nat, addNat, false, modNat, mulNat, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌%◌, ◌*◌, ◌+◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use max_align_log2, width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Stage-2 memory64 atomic access bounds: an atomic load, store
+-- or read-modify-write on a 64-bit memory traps unless the
+-- effective address is naturally aligned to the access width and
+-- the whole access fits pages * 65536 bytes, with mathematical
+-- exclusive ends. Nat inputs are the unsigned magnitudes of the
+-- i64 address and offset. Alignment is decided by the frozen
+-- max_align_log2 discipline: the address must be a multiple of
+-- mem_byte_width w.
+
+pub atomic_ok_of : Nat → MemWidth → Nat → Nat → Bool
+atomic_ok_of pages w addr offset =
+    width_valid_for ValType.i64 MemWidth.w64
+    && ((addr + offset) % mem_byte_width w ≤ᵇ 0)
+    && (addr + offset + mem_byte_width w ≤ᵇ pages * 65536)
+
+pub record Stage2Memory64AtomicBoundsExtSocket : Type 0 where
+  pub atomic_ok : Nat → MemWidth → Nat → Nat → Bool
+  pub exact_atomic_ok : (pages : Nat) → (w : MemWidth) →
+    (addr : Nat) → (offset : Nat) →
+    atomic_ok pages w addr offset ≡
+      (width_valid_for ValType.i64 MemWidth.w64
+       && ((addr + offset) % mem_byte_width w ≤ᵇ 0)
+       && (addr + offset + mem_byte_width w
+           ≤ᵇ pages * (8192 * mem_byte_width MemWidth.w64))
+       && (max_align_log2 w ≤ᵇ 3))
+
+pub socket_witness : Stage2Memory64AtomicBoundsExtSocket
+unfolding atomic_ok_of mem_byte_width max_align_log2
+socket_witness = record {
+  atomic_ok = atomic_ok_of;
+  exact_atomic_ok = λ pages w addr offset. grind_qf
+}
+
+pub atomic_aligned_in_bounds :
+    atomic_ok_of 1 MemWidth.w64 65528 0 ≡ true
+unfolding atomic_ok_of mem_byte_width width_valid_for
+atomic_aligned_in_bounds = refl
+
+pub atomic_misaligned_rejected :
+    atomic_ok_of 1 MemWidth.w64 65529 0 ≡ false
+unfolding atomic_ok_of mem_byte_width width_valid_for
+atomic_misaligned_rejected = refl
+
+pub atomic_past_end_rejected :
+    atomic_ok_of 1 MemWidth.w32 65536 0 ≡ false
+unfolding atomic_ok_of mem_byte_width width_valid_for
+atomic_past_end_rejected = refl
+
+pub atomic_byte_always_aligned :
+    atomic_ok_of 1 MemWidth.w8_u 65535 0 ≡ true
+unfolding atomic_ok_of mem_byte_width width_valid_for
+atomic_byte_always_aligned = refl

@@ -1,0 +1,157 @@
+-- Exact fibers of the integer comparison operators: every relop result
+-- is the word 0 or the word 1, eq/ne split the operand space exactly,
+-- lt/gt and le/ge are argument swaps of each other, the diagonal is
+-- fully classified, and a strict comparison excludes its mirror.
+from VerifiedWasmSpec.Semantics use eval_i32_relop, eval_i64_relop
+from VerifiedWasmSpec.Syntax use I32RelOp, I64RelOp, U32, U64
+use X86.Base.Bits
+from X86.Init use Bool, eqBits, false, inl, inr, refl, true, ◌!=◌, ◌#◌, ◌==◌, ◌≡◌, ◌⊎◌
+use X86.Std.BitVec
+from std.Logic use ◌↔◌
+
+-- The boolean-to-word embedding lands in the two-element fiber {0, 1},
+-- and each fiber element determines the boolean exactly.
+ofBool32_fiber : (b : Bool) → (Bits.ofBool 32 b ≡ 0 # 32) ⊎ (Bits.ofBool 32 b ≡ 1 # 32)
+unfolding Bits.ofBool
+ofBool32_fiber true = inr refl
+ofBool32_fiber false = inl refl
+
+ofBool32_eq_one : (b : Bool) → Bits.ofBool 32 b ≡ 1 # 32 → b ≡ true
+unfolding Bits.ofBool BitVec.ofNat
+ofBool32_eq_one true _ = refl
+ofBool32_eq_one false bad = grind bad
+
+ofBool32_eq_zero : (b : Bool) → Bits.ofBool 32 b ≡ 0 # 32 → b ≡ false
+unfolding Bits.ofBool BitVec.ofNat
+ofBool32_eq_zero true bad = grind bad
+ofBool32_eq_zero false _ = refl
+
+ofBool32_of_true : (b : Bool) → b ≡ true → Bits.ofBool 32 b ≡ 1 # 32
+unfolding Bits.ofBool
+ofBool32_of_true b h = rw h refl
+
+ofBool32_of_false : (b : Bool) → b ≡ false → Bits.ofBool 32 b ≡ 0 # 32
+unfolding Bits.ofBool
+ofBool32_of_false b h = rw h refl
+
+-- Every i32 and i64 relop, at every pair of operands, returns exactly
+-- the word 0 or the word 1: no other result is reachable.
+pub relop_result_fiber : (op32 : I32RelOp) (a b : U32) (op64 : I64RelOp) (c d : U64)
+    → ((eval_i32_relop op32 a b ≡ 0 # 32) ⊎ (eval_i32_relop op32 a b ≡ 1 # 32))
+      × ((eval_i64_relop op64 c d ≡ 0 # 32) ⊎ (eval_i64_relop op64 c d ≡ 1 # 32))
+unfolding eval_i32_relop eval_i64_relop
+relop_result_fiber op32 a b op64 c d = (i32_fiber op32, i64_fiber op64)
+  where
+    i32_fiber :
+        (op : I32RelOp) → (eval_i32_relop op a b ≡ 0 # 32) ⊎ (eval_i32_relop op a b ≡ 1 # 32)
+    i32_fiber I32RelOp.eq = ofBool32_fiber (a == b)
+    i32_fiber I32RelOp.ne = ofBool32_fiber (a != b)
+    i32_fiber I32RelOp.lt_s = ofBool32_fiber (Bits.slt a b)
+    i32_fiber I32RelOp.lt_u = ofBool32_fiber (Bits.ult a b)
+    i32_fiber I32RelOp.gt_s = ofBool32_fiber (Bits.slt b a)
+    i32_fiber I32RelOp.gt_u = ofBool32_fiber (Bits.ult b a)
+    i32_fiber I32RelOp.le_s = ofBool32_fiber (Bits.sle a b)
+    i32_fiber I32RelOp.le_u = ofBool32_fiber (Bits.ule a b)
+    i32_fiber I32RelOp.ge_s = ofBool32_fiber (Bits.sle b a)
+    i32_fiber I32RelOp.ge_u = ofBool32_fiber (Bits.ule b a)
+
+    i64_fiber :
+        (op : I64RelOp) → (eval_i64_relop op c d ≡ 0 # 32) ⊎ (eval_i64_relop op c d ≡ 1 # 32)
+    i64_fiber I64RelOp.eq = ofBool32_fiber (c == d)
+    i64_fiber I64RelOp.ne = ofBool32_fiber (c != d)
+    i64_fiber I64RelOp.lt_s = ofBool32_fiber (Bits.slt c d)
+    i64_fiber I64RelOp.lt_u = ofBool32_fiber (Bits.ult c d)
+    i64_fiber I64RelOp.gt_s = ofBool32_fiber (Bits.slt d c)
+    i64_fiber I64RelOp.gt_u = ofBool32_fiber (Bits.ult d c)
+    i64_fiber I64RelOp.le_s = ofBool32_fiber (Bits.sle c d)
+    i64_fiber I64RelOp.le_u = ofBool32_fiber (Bits.ule c d)
+    i64_fiber I64RelOp.ge_s = ofBool32_fiber (Bits.sle d c)
+    i64_fiber I64RelOp.ge_u = ofBool32_fiber (Bits.ule d c)
+
+-- The eq and ne fibers partition the i32 operand space: eq returns 1
+-- exactly on the diagonal test, 0 exactly off it, and ne is the exact
+-- complement in both fibers.
+pub i32_eq_ne_fibers : (a b : U32)
+    → ((eval_i32_relop I32RelOp.eq a b ≡ 1 # 32) ↔ ((a == b) ≡ true))
+      × ((eval_i32_relop I32RelOp.eq a b ≡ 0 # 32) ↔ ((a == b) ≡ false))
+      × ((eval_i32_relop I32RelOp.ne a b ≡ 1 # 32) ↔ ((a != b) ≡ true))
+      × ((eval_i32_relop I32RelOp.ne a b ≡ 0 # 32) ↔ ((a != b) ≡ false))
+unfolding eval_i32_relop
+i32_eq_ne_fibers a b = ((ofBool32_eq_one (a == b), ofBool32_of_true (a == b)),
+    (ofBool32_eq_zero (a == b), ofBool32_of_false (a == b)),
+    (ofBool32_eq_one (a != b), ofBool32_of_true (a != b)), (ofBool32_eq_zero (a != b),
+    ofBool32_of_false (a != b)))
+
+-- Exactly one of i64 eq / ne returns 1, and the other returns 0: the
+-- pair is a two-way classification of equality, with no third outcome.
+pub i64_eq_ne_exactly_one : (c d : U64)
+    → ((eval_i64_relop I64RelOp.eq c d ≡ 1 # 32) × (eval_i64_relop I64RelOp.ne c d ≡ 0 # 32))
+      ⊎ ((eval_i64_relop I64RelOp.eq c d ≡ 0 # 32) × (eval_i64_relop I64RelOp.ne c d ≡ 1 # 32))
+unfolding eval_i64_relop
+i64_eq_ne_exactly_one c d = split (c == d) refl
+  where
+    split : (t : Bool)
+        → (c == d) ≡ t
+        → ((Bits.ofBool 32 (c == d) ≡ 1 # 32) × (Bits.ofBool 32 (c != d) ≡ 0 # 32))
+          ⊎ ((Bits.ofBool 32 (c == d) ≡ 0 # 32) × (Bits.ofBool 32 (c != d) ≡ 1 # 32))
+    split true h = inl (ofBool32_of_true (c == d) h, ofBool32_of_false (c != d) (grind_qf h))
+    split false h = inr (ofBool32_of_false (c == d) h, ofBool32_of_true (c != d) (grind_qf h))
+
+-- gt and ge are exactly lt and le with the operands exchanged, in both
+-- the signed and unsigned readings, at i64 width.
+pub i64_order_swaps : (c d : U64)
+    → (eval_i64_relop I64RelOp.gt_u c d ≡ eval_i64_relop I64RelOp.lt_u d c)
+      × (eval_i64_relop I64RelOp.ge_u c d ≡ eval_i64_relop I64RelOp.le_u d c)
+      × (eval_i64_relop I64RelOp.gt_s c d ≡ eval_i64_relop I64RelOp.lt_s d c)
+      × (eval_i64_relop I64RelOp.ge_s c d ≡ eval_i64_relop I64RelOp.le_s d c)
+unfolding eval_i64_relop
+i64_order_swaps c d = (grind_qf, grind_qf, grind_qf, grind_qf)
+
+-- The i32 diagonal is fully classified: eq, le and ge (both readings)
+-- return 1 on equal operands, while ne, lt and gt return 0.
+pub i32_diagonal : (a : U32)
+    → (eval_i32_relop I32RelOp.eq a a ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.ne a a ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.lt_s a a ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.lt_u a a ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.gt_s a a ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.gt_u a a ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.le_s a a ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.le_u a a ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.ge_s a a ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.ge_u a a ≡ 1 # 32)
+unfolding eval_i32_relop Bits.slt Bits.ult Bits.sle Bits.ule Bits.ofBool
+i32_diagonal a =
+    (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+ult_mirror : (x y : U32) → Bits.ult x y ≡ true → (Bits.ult y x ≡ false) × (Bits.ule y x ≡ false)
+unfolding Bits.ult Bits.ule
+ult_mirror x y h = grind h
+
+slt_mirror : (x y : U32) → Bits.slt x y ≡ true → (Bits.slt y x ≡ false) × (Bits.sle y x ≡ false)
+unfolding Bits.slt Bits.sle
+slt_mirror x y h = grind h
+
+-- A strict unsigned or signed comparison returning 1 excludes every
+-- mirror comparison: gt, ge and the reversed le all return 0.
+pub i32_strict_excludes_mirror : (a b : U32)
+    → ((eval_i32_relop I32RelOp.lt_u a b ≡ 1 # 32)
+        → (eval_i32_relop I32RelOp.gt_u a b ≡ 0 # 32)
+          × (eval_i32_relop I32RelOp.ge_u a b ≡ 0 # 32)
+          × (eval_i32_relop I32RelOp.le_u b a ≡ 0 # 32))
+      × ((eval_i32_relop I32RelOp.lt_s a b ≡ 1 # 32)
+          → (eval_i32_relop I32RelOp.gt_s a b ≡ 0 # 32)
+            × (eval_i32_relop I32RelOp.ge_s a b ≡ 0 # 32)
+            × (eval_i32_relop I32RelOp.le_s b a ≡ 0 # 32))
+unfolding eval_i32_relop
+i32_strict_excludes_mirror a b =
+    (λ h.
+        let t = ofBool32_eq_one (Bits.ult a b) h in
+        (ofBool32_of_false (Bits.ult b a) (ult_mirror a b t).0,
+          ofBool32_of_false (Bits.ule b a) (ult_mirror a b t).1,
+          ofBool32_of_false (Bits.ule b a) (ult_mirror a b t).1),
+      λ h.
+        let t = ofBool32_eq_one (Bits.slt a b) h in
+        (ofBool32_of_false (Bits.slt b a) (slt_mirror a b t).0,
+          ofBool32_of_false (Bits.sle b a) (slt_mirror a b t).1,
+          ofBool32_of_false (Bits.sle b a) (slt_mirror a b t).1))

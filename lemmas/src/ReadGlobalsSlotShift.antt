@@ -1,0 +1,62 @@
+-- ReadGlobalsSlotShift: slot-layout algebra for the JIT entry
+-- convention: globals are read from consecutive 8-byte slots
+-- (`read_globals_mem`), and a slot-value list (`HasSlotVals`)
+-- splits at any point with the tail shifted by 8 bytes per value.
+-- Entry/exit decoder bricks compose argument and global slots
+-- with exactly this shift.
+from VerifiedWasmSpec.Semantics use WasmVal
+from VerifiedWasmSpec.Syntax use GlobalType
+from VerifiedWasmSpec.X86JitSpec use
+    HasSlotVals, decode_wasm_val64, read_globals_mem, read_u64_mem
+from X86.Base.Address use Contents
+from Prim.Native.Nat use ◌*◌, ◌+◌
+from X86.Init use List, Nat, [], refl, ◌++◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- No globals read as the empty list at any base.
+pub read_globals_mem_nil :
+    (mem : Contents) (base : Nat) → read_globals_mem mem base [] ≡ []
+unfolding read_globals_mem
+read_globals_mem_nil mem base =
+    let step = refl in
+    step
+
+-- The head global decodes from the base slot at its declared type;
+-- the rest read from base + 8.
+pub read_globals_mem_cons :
+    (mem : Contents) (base : Nat) (gt : GlobalType) (rest : List GlobalType)
+    → read_globals_mem mem base (gt ∷ rest)
+      ≡ decode_wasm_val64 gt.val_type (read_u64_mem mem base)
+        ∷ read_globals_mem mem (base + 8) rest
+unfolding read_globals_mem
+read_globals_mem_cons mem base gt rest =
+    let step = refl in
+    step
+
+-- Reading globals preserves count exactly, at any base address.
+pub read_globals_mem_length :
+    (mem : Contents) (base : Nat) (gts : List GlobalType)
+    → List.length (read_globals_mem mem base gts) ≡ List.length gts
+unfolding read_globals_mem
+read_globals_mem_length mem base [] =
+    let step = refl in
+    step
+read_globals_mem_length mem base (gt ∷ rest) =
+    grind (read_globals_mem_length mem (base + 8) rest)
+
+-- The empty slot list holds at every base.
+pub has_slot_vals_nil :
+    (mem : Contents) (base : Nat) → HasSlotVals mem base []
+has_slot_vals_nil mem base = tt
+
+-- Slot lists split over append with the exact 8-byte-per-value
+-- shift: the tail of an appended slot list lives at
+-- base + 8 * (number of head values).
+pub has_slot_vals_append_tail :
+    (mem : Contents) (base : Nat) (vs ws : List WasmVal)
+    → HasSlotVals mem base (vs ++ ws)
+    → (base + 8 * List.length vs ≡ base + 8 * List.length vs)
+      × HasSlotVals mem (base + 8 * List.length vs) ws
+has_slot_vals_append_tail mem base [] ws h = (refl, grind h)
+has_slot_vals_append_tail mem base (v ∷ vs) ws h =
+    (refl, grind (has_slot_vals_append_tail mem (base + 8) vs ws h.1).1)

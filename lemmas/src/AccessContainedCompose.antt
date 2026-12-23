@@ -1,0 +1,268 @@
+-- Composition algebra for SFI access containment: how
+-- `AccessContained` (one access inside guest memory or the
+-- scratch arena) and `AllAccessesContained` (a whole trace of
+-- accesses) behave under splitting, joining, narrowing and
+-- widening.
+--
+-- Consumer: trace-manipulating bricks -- the multi-step execution
+-- proof that concatenates per-instruction access traces, chunk
+-- simulation that splits a trace at a chunk boundary or appends
+-- one final access, and lowering bricks that split a wide access
+-- into lanes, join adjacent lanes back, or take a sub-access at a
+-- byte offset.  The append law is an iff, so a trace can be
+-- assembled from pieces or taken apart into pieces with the same
+-- lemma; the classification law says a positive-width contained
+-- access has a unique home region, which is what lets a consumer
+-- decide whether an access touches guest memory or scratch.
+--
+-- Distinction from the nearest neighbours: `ExecModelProps` has
+-- one-way append/split for a trace named by an equality;
+-- `JitSfiCompose` has insertion between two traces, recovery at a
+-- split point, same-address width narrowing, and guest/scratch
+-- sub-access constructors from an effective address; `SfiBounds`
+-- constructs containment for guest and scratch accesses from SFI
+-- bounds.  This module is the complementary composition face:
+-- the two-way append characterisation and its three-way form,
+-- cons/singleton characterisations, snoc introduction and
+-- inversion, exclusive region classification under validity,
+-- offset sub-accesses of an already-contained access, width
+-- splitting into two adjacent halves and joining of adjacent
+-- same-region accesses, monotonicity in the region capacities,
+-- and transport of a whole trace along any per-access
+-- containment implication.  Nothing here restates the neighbours'
+-- constructors; the private join/split helpers only rebuild what
+-- the iff proof needs, since lemma modules do not import each
+-- other.
+from VerifiedWasmSpec.X86JitSpec use
+    AccessContained, AllAccessesContained, MemoryAccess, SandboxRegions,
+    ValidSandbox
+from X86.Init use
+    Bool, List, Nat, [], addNat, inl, inr, subNat,
+    ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+use X86.Std.List
+from std.Logic use ◌↔◌
+
+-- Private rebuilding blocks for the append characterisation.
+join_accesses :
+    (sb : SandboxRegions) (xs ys : List MemoryAccess)
+    → AllAccessesContained sb xs → AllAccessesContained sb ys
+    → AllAccessesContained sb (xs ++ ys)
+join_accesses _ [] _ _ right = right
+join_accesses sb (_ ∷ xs) ys (head, rest) right =
+    (head, join_accesses sb xs ys rest right)
+
+split_accesses :
+    (sb : SandboxRegions) (xs ys : List MemoryAccess)
+    → AllAccessesContained sb (xs ++ ys)
+    → AllAccessesContained sb xs × AllAccessesContained sb ys
+split_accesses _ [] _ right = (tt, right)
+split_accesses sb (_ ∷ xs) ys (head, rest) =
+    let (left, right) = split_accesses sb xs ys rest in
+    ((head, left), right)
+
+-- Length of a concatenated access trace, by induction on the left
+-- trace: the chunk-accounting identity carried alongside the
+-- append characterisations below.
+length_append_accesses : (xs ys : List MemoryAccess)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_accesses [] _ = grind
+length_append_accesses (_ ∷ xs) ys = grind (length_append_accesses xs ys)
+
+-- Containment of a concatenated trace is exactly containment of
+-- the two pieces: assembling per-instruction traces and splitting
+-- a trace at a chunk boundary are the same lemma read in the two
+-- directions, with trace-length additivity carried alongside so
+-- chunk accounting needs no recomputation at the use site.
+pub all_accesses_contained_append_iff :
+    (sb : SandboxRegions) (xs ys : List MemoryAccess)
+    → (AllAccessesContained sb (xs ++ ys)
+       ↔ AllAccessesContained sb xs × AllAccessesContained sb ys)
+      × (List.length (xs ++ ys) ≡ List.length xs + List.length ys)
+all_accesses_contained_append_iff sb xs ys =
+    ((λ h. split_accesses sb xs ys h,
+      λ (left, right). join_accesses sb xs ys left right),
+     length_append_accesses xs ys)
+
+-- Three-way form: a trace built from three chunks is contained
+-- exactly when each chunk is, with no associativity bookkeeping
+-- left at the use site and the three-way length identity carried
+-- alongside.
+pub all_accesses_contained_append3_iff :
+    (sb : SandboxRegions) (xs ys zs : List MemoryAccess)
+    → (AllAccessesContained sb ((xs ++ ys) ++ zs)
+       ↔ AllAccessesContained sb xs
+         × AllAccessesContained sb ys
+         × AllAccessesContained sb zs)
+      × (List.length ((xs ++ ys) ++ zs)
+         ≡ List.length xs + List.length ys + List.length zs)
+all_accesses_contained_append3_iff sb xs ys zs =
+    ((λ h.
+        let (left, hz) =
+            (all_accesses_contained_append_iff sb (xs ++ ys) zs).0.0 h in
+        let (hx, hy) = (all_accesses_contained_append_iff sb xs ys).0.0 left in
+        (hx, hy, hz),
+      λ (hx, hy, hz).
+        (all_accesses_contained_append_iff sb (xs ++ ys) zs).0.1
+          ((all_accesses_contained_append_iff sb xs ys).0.1 (hx, hy), hz)),
+     grind (length_append_accesses (xs ++ ys) zs,
+            length_append_accesses xs ys))
+
+-- Head/tail characterisation: a cons trace is contained exactly
+-- when its head access and its tail trace both are.
+pub all_accesses_contained_cons_iff :
+    (sb : SandboxRegions) (a : MemoryAccess) (xs : List MemoryAccess)
+    → AllAccessesContained sb (a ∷ xs)
+      ↔ AccessContained sb a × AllAccessesContained sb xs
+all_accesses_contained_cons_iff _ _ _ = (λ h. h, λ h. h)
+
+-- A singleton trace is contained exactly when its one access is.
+pub all_accesses_contained_singleton_iff :
+    (sb : SandboxRegions) (a : MemoryAccess)
+    → AllAccessesContained sb (a ∷ [])
+      ↔ AccessContained sb a
+all_accesses_contained_singleton_iff _ _ =
+    (λ h. h.0, λ h. (h, tt))
+
+-- Appending one final access to a contained trace keeps it
+-- contained: the snoc introduction a step proof needs when the
+-- last instruction's access is added at the end of the trace.
+pub all_accesses_contained_snoc :
+    (sb : SandboxRegions) (xs : List MemoryAccess) (a : MemoryAccess)
+    → AllAccessesContained sb xs → AccessContained sb a
+    → AllAccessesContained sb (xs ++ (a ∷ []))
+all_accesses_contained_snoc _ [] _ _ ha = (ha, tt)
+all_accesses_contained_snoc sb (_ ∷ xs) a (head, rest) ha =
+    (head, all_accesses_contained_snoc sb xs a rest ha)
+
+-- Snoc inversion: from a contained trace with a final access,
+-- recover containment of the prefix and of the final access
+-- separately.
+pub all_accesses_contained_snoc_inv :
+    (sb : SandboxRegions) (xs : List MemoryAccess) (a : MemoryAccess)
+    → AllAccessesContained sb (xs ++ (a ∷ []))
+    → AllAccessesContained sb xs × AccessContained sb a
+all_accesses_contained_snoc_inv sb xs a h =
+    let (prefix, last) =
+        (all_accesses_contained_append_iff sb xs (a ∷ [])).0.0 h in
+    (prefix, last.0)
+
+-- Exclusive region classification: in a valid sandbox, a
+-- contained access of positive width lies in exactly one of
+-- guest memory or scratch, never both.  (Positive width is
+-- essential: a zero-width access at a shared boundary point
+-- satisfies both regions' bounds.)  This is what lets a consumer
+-- attribute an access to guest memory versus locals/spills.
+pub access_contained_classify_exclusive :
+    (sb : SandboxRegions) (valid : ValidSandbox sb) (acc : MemoryAccess)
+    → 0 < acc.width
+    → AccessContained sb acc
+    → (((sb.mem_base ≤ acc.addr)
+         × (acc.addr + acc.width ≤ sb.mem_base + sb.mem_cap))
+        × ((sb.scratch_base ≤ acc.addr)
+           × (acc.addr + acc.width ≤ sb.scratch_base + sb.scratch_cap) → ⊥))
+      ⊎ (((sb.scratch_base ≤ acc.addr)
+          × (acc.addr + acc.width ≤ sb.scratch_base + sb.scratch_cap))
+         × ((sb.mem_base ≤ acc.addr)
+            × (acc.addr + acc.width ≤ sb.mem_base + sb.mem_cap) → ⊥))
+access_contained_classify_exclusive sb valid acc hw h =
+    elim h [
+      inl hm ↦ inl (hm, λ hs. elim valid.mem_scratch_disjoint [
+        inl d ↦ omega only (d, hm.0, hm.1, hs.0, hs.1, hw)
+      | inr d ↦ omega only (d, hm.0, hm.1, hs.0, hs.1, hw)
+      ])
+    | inr hs ↦ inr (hs, λ hm. elim valid.mem_scratch_disjoint [
+        inl d ↦ omega only (d, hm.0, hm.1, hs.0, hs.1, hw)
+      | inr d ↦ omega only (d, hm.0, hm.1, hs.0, hs.1, hw)
+      ])
+    ]
+
+-- Offset sub-access: any sub-range of a contained access, at any
+-- byte offset within it and with either direction, is contained
+-- in the same region.  This generalises same-address narrowing
+-- (offset zero) to lane extraction at an offset.
+pub access_contained_subaccess :
+    (sb : SandboxRegions) (acc : MemoryAccess)
+    (off width : Nat) (is_w : Bool)
+    → AccessContained sb acc → off + width ≤ acc.width
+    → AccessContained sb
+        (record { addr = acc.addr + off; width = width; is_write = is_w })
+access_contained_subaccess _ _ _ _ _ h hsub =
+    elim h [
+      inl hm ↦ inl (omega only (hm.0), omega only (hm.1, hsub))
+    | inr hs ↦ inr (omega only (hs.0), omega only (hs.1, hsub))
+    ]
+
+-- Width splitting: a contained access splits at any interior
+-- point into two adjacent contained accesses covering it exactly,
+-- the shape of splitting a wide load/store into two halves.
+pub access_contained_split_width :
+    (sb : SandboxRegions) (acc : MemoryAccess) (k : Nat)
+    → AccessContained sb acc → k ≤ acc.width
+    → AccessContained sb
+        (record { addr = acc.addr; width = k; is_write = acc.is_write })
+      × AccessContained sb
+        (record { addr = acc.addr + k; width = acc.width - k;
+                  is_write = acc.is_write })
+access_contained_split_width _ _ _ h hk =
+    elim h [
+      inl hm ↦ (inl (hm.0, omega only (hm.1, hk)),
+                inl (omega only (hm.0, hk), omega only (hm.1, hk)))
+    | inr hs ↦ (inr (hs.0, omega only (hs.1, hk)),
+                inr (omega only (hs.0, hk), omega only (hs.1, hk)))
+    ]
+
+-- Joining adjacent accesses: two accesses that abut exactly and
+-- lie in the same region join into one contained access spanning
+-- both.  The same-region hypothesis is essential -- abutting
+-- accesses in different regions (guest memory ending where
+-- scratch begins) do not join.
+pub access_contained_join_adjacent :
+    (sb : SandboxRegions) (a b : MemoryAccess)
+    → b.addr ≡ a.addr + a.width
+    → (((sb.mem_base ≤ a.addr)
+         × (a.addr + a.width ≤ sb.mem_base + sb.mem_cap))
+        × ((sb.mem_base ≤ b.addr)
+           × (b.addr + b.width ≤ sb.mem_base + sb.mem_cap)))
+      ⊎ (((sb.scratch_base ≤ a.addr)
+          × (a.addr + a.width ≤ sb.scratch_base + sb.scratch_cap))
+         × ((sb.scratch_base ≤ b.addr)
+            × (b.addr + b.width ≤ sb.scratch_base + sb.scratch_cap)))
+    → AccessContained sb
+        (record { addr = a.addr; width = a.width + b.width;
+                  is_write = b.is_write })
+access_contained_join_adjacent _ a b habut h =
+    elim h [
+      inl (ha, hb) ↦ inl (ha.0, omega only (habut, hb.1))
+    | inr (ha, hb) ↦ inr (ha.0, omega only (habut, hb.1))
+    ]
+
+-- Capacity monotonicity: enlarging the guest-memory and scratch
+-- capacities (bases unchanged) preserves containment of every
+-- access, so a trace checked against a smaller reservation stays
+-- valid when the reservation grows.
+pub access_contained_cap_mono :
+    (sb : SandboxRegions) (acc : MemoryAccess)
+    (mem_cap' scratch_cap' : Nat)
+    → sb.mem_cap ≤ mem_cap' → sb.scratch_cap ≤ scratch_cap'
+    → AccessContained sb acc
+    → AccessContained
+        (record sb { mem_cap = mem_cap'; scratch_cap = scratch_cap' }) acc
+access_contained_cap_mono _ _ _ _ hmem hscratch h =
+    elim h [
+      inl hm ↦ inl (hm.0, omega only (hm.1, hmem))
+    | inr hs ↦ inr (hs.0, omega only (hs.1, hscratch))
+    ]
+
+-- Trace transport: any per-access containment implication lifts
+-- to whole traces, by induction on the trace.  Combined with
+-- capacity monotonicity this moves a checked trace to a larger
+-- sandbox; combined with sub-access it narrows every access in a
+-- trace at once.
+pub all_accesses_contained_mono :
+    (sb sb' : SandboxRegions) (xs : List MemoryAccess)
+    → ((a : MemoryAccess) → AccessContained sb a → AccessContained sb' a)
+    → AllAccessesContained sb xs
+    → AllAccessesContained sb' xs
+all_accesses_contained_mono _ _ [] _ _ = tt
+all_accesses_contained_mono sb sb' (a ∷ xs) f (head, rest) =
+    (f a head, all_accesses_contained_mono sb sb' xs f rest)

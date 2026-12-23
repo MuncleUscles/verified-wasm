@@ -1,0 +1,75 @@
+-- ApplyFuelFaces: exact constructor faces of `apply_fuel`, the
+-- boundary where an instruction outcome becomes a step result with
+-- the remaining fuel attached. CallDepthFuelBounds records that the
+-- fuel survives; these lemmas pin which StepResult constructor each
+-- outcome lands in and that the attached fuel is recoverable, for
+-- step/run_steps composition bricks.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, StepResult, Store, Trap, WasmVal, apply_fuel,
+    step_rem_fuel
+from VerifiedWasmSpec.Syntax use InstrSeq
+from X86.Init use List, Nat, refl, ◌≡◌
+
+-- A Next outcome becomes Running with exactly the given fuel.
+pub apply_fuel_next_exact :
+    (f : Nat) (s : Store) (fr : Frame) (code : InstrSeq)
+    → apply_fuel f (InstrOutcome.Next s fr code)
+      ≡ StepResult.Running f s fr code
+unfolding apply_fuel
+apply_fuel_next_exact f s fr code =
+    let step = refl in
+    step
+
+-- A Done outcome becomes Returned, values and fuel untouched.
+pub apply_fuel_done_exact :
+    (f : Nat) (s : Store) (vals : List WasmVal)
+    → apply_fuel f (InstrOutcome.Done s vals)
+      ≡ StepResult.Returned f s vals
+unfolding apply_fuel
+apply_fuel_done_exact f s vals =
+    let step = refl in
+    step
+
+-- A Fail outcome becomes Trapped with the exact trap reason.
+pub apply_fuel_fail_exact :
+    (f : Nat) (s : Store) (e : Trap)
+    → apply_fuel f (InstrOutcome.Fail s e) ≡ StepResult.Trapped f s e
+unfolding apply_fuel
+apply_fuel_fail_exact f s e =
+    let step = refl in
+    step
+
+-- Remaining fuel reads back exactly from each StepResult constructor.
+pub step_rem_fuel_faces :
+    (f : Nat) (s : Store) (fr : Frame) (code : InstrSeq)
+    (vals : List WasmVal) (e : Trap)
+    → (step_rem_fuel (StepResult.Running f s fr code) ≡ f)
+      × (step_rem_fuel (StepResult.Returned f s vals) ≡ f)
+      × (step_rem_fuel (StepResult.Trapped f s e) ≡ f)
+unfolding step_rem_fuel
+step_rem_fuel_faces f s fr code vals e = (refl, refl, refl)
+
+-- The fuel attached by apply_fuel is recoverable from the result:
+-- equal applied outcomes at the same instruction outcome had equal fuel.
+pub apply_fuel_fuel_injective :
+    (f g : Nat) (o : InstrOutcome)
+    → apply_fuel f o ≡ apply_fuel g o → f ≡ g
+unfolding apply_fuel step_rem_fuel
+apply_fuel_fuel_injective f g (InstrOutcome.Next s fr code) h =
+    let key_fact = h in
+    grind_qf key_fact
+apply_fuel_fuel_injective f g (InstrOutcome.Done s vals) h =
+    let key_fact = h in
+    grind_qf key_fact
+apply_fuel_fuel_injective f g (InstrOutcome.Fail s e) h =
+    let key_fact = h in
+    grind_qf key_fact
+
+-- Distinct outcomes stay distinct after fuel is attached: a failing
+-- instruction can never be read back as a return at the same fuel.
+pub apply_fuel_fail_ne_done :
+    (f : Nat) (s : Store) (e : Trap) (vals : List WasmVal)
+    → apply_fuel f (InstrOutcome.Fail s e)
+      ≡ apply_fuel f (InstrOutcome.Done s vals) → ⊥
+unfolding apply_fuel
+apply_fuel_fail_ne_done f s e vals h = absurd (cc only h)

@@ -1,0 +1,377 @@
+-- Shared execution algebra for the `memory_size` and
+-- `memory_grow` arms of `exec_instr`: `memory_size` always
+-- succeeds and pushes the current page count
+-- `length mem / 65536` as an i32, touching nothing else;
+-- `memory_grow` on an i32 delta either succeeds within
+-- `max_pages` -- appending that many zero pages and pushing the
+-- *old* page count -- or fails softly by pushing -1 with the
+-- store unchanged.  It never traps on a well-typed operand;
+-- only a missing or wrongly-typed operand is
+-- `Trap.InvalidModule`.  This module characterises the exact
+-- execution outcomes; page-capacity bounds and grow-limit
+-- arithmetic belong to the capacity algebras.  Downstream
+-- memory socket and allocator proofs can cite these faces
+-- instead of re-expanding `exec_instr` at each use site.
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, WasmModule
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, InstrOutcome, Store, Trap, WasmVal, exec_instr,
+    zero_bytes
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    List, Nat, [], addNat, divNat, false, inl, inr, mulNat,
+    refl, suc, true, zero,
+    ◌#◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌∷◌, ◌≡◌
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Proofs.Basics use by_cases
+from std.Logic use ◌⊎◌
+from native.Nat use suc-add, zero-add
+from std.Path use ap, sym, ◌∙◌
+
+-- Length of an appended byte list, by induction on the prefix.
+length_append_bytes :
+    (xs ys : List Byte)
+    → List.length (xs ++ ys)
+      ≡ List.length xs + List.length ys
+length_append_bytes [] ys =
+    sym (zero-add (List.length ys))
+length_append_bytes (_ ∷ xs) ys =
+    ap suc (length_append_bytes xs ys)
+      ∙ sym (suc-add (List.length xs) (List.length ys))
+
+-- The zero fill appended by a successful grow has exactly the
+-- requested length, by induction on the byte count.
+zero_bytes_length :
+    (k : Nat) → List.length (zero_bytes k) ≡ k
+unfolding zero_bytes
+zero_bytes_length zero = refl
+zero_bytes_length (suc k) = ap suc (zero_bytes_length k)
+
+-- Executing `memory_size` always succeeds: it pushes the
+-- current page count `length mem / 65536` as an i32 on top of
+-- whatever stack was there, preserving the store, locals,
+-- control frames, call depth and continuation, and growing
+-- the stack by exactly one.
+pub memory_size_exec :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc stk : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat)
+    → (exec_instr m Instr.memory_size rest s
+         (record { locals = loc; stack = stk;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32
+                       (Bits.ofNat 32
+                         (List.length s.mem / 65536)) ∷ stk;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length
+           (WasmVal.v32
+             (Bits.ofNat 32 (List.length s.mem / 65536))
+             ∷ stk)
+         ≡ suc (List.length stk))
+unfolding exec_instr
+memory_size_exec m rest s loc stk ctrls depth = (refl, refl)
+
+-- Concrete page counts: an empty memory reports 0 pages and a
+-- one-page memory reports 1, with the rest of the store
+-- (capacity and globals) and the frame untouched.
+pub memory_size_exec_concrete :
+    (m : WasmModule) (rest : InstrSeq) (mp : Nat)
+    (gl loc stk : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (mem : List Byte)
+    → (exec_instr m Instr.memory_size rest
+         (record { mem = []; max_pages = mp; globals = gl })
+         (record { locals = loc; stack = stk;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next
+           (record { mem = []; max_pages = mp; globals = gl })
+           (record { locals = loc;
+                     stack = WasmVal.v32 (0 # 32) ∷ stk;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length mem ≡ 65536
+         → exec_instr m Instr.memory_size rest
+             (record { mem = mem; max_pages = mp;
+                       globals = gl })
+             (record { locals = loc; stack = stk;
+                       ctrls = ctrls; call_depth = depth })
+           ≡ InstrOutcome.Next
+               (record { mem = mem; max_pages = mp;
+                         globals = gl })
+               (record { locals = loc;
+                         stack = WasmVal.v32 (1 # 32) ∷ stk;
+                         ctrls = ctrls; call_depth = depth })
+               rest)
+memory_size_exec_concrete m rest mp gl loc stk ctrls depth mem =
+    ((memory_size_exec m rest
+        (record { mem = []; max_pages = mp; globals = gl })
+        loc stk ctrls depth).0,
+     λ h. (memory_size_exec m rest
+             (record { mem = mem; max_pages = mp;
+                       globals = gl })
+             loc stk ctrls depth).0
+       ∙ ap (λ n. InstrOutcome.Next
+              (record { mem = mem; max_pages = mp;
+                        globals = gl })
+              (record { locals = loc;
+                        stack = WasmVal.v32
+                          (Bits.ofNat 32 (n / 65536)) ∷ stk;
+                        ctrls = ctrls; call_depth = depth })
+              rest) h)
+
+-- Successful grow: when the requested total fits in
+-- `max_pages`, the memory grows by exactly `delta` zero pages,
+-- the *old* page count is pushed, and locals, control frames,
+-- call depth, continuation, capacity and globals are all
+-- preserved.  The new memory length is the old length plus
+-- `delta * 65536` bytes.
+pub memory_grow_exec_success :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (d : U32) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → ((List.length s.mem / 65536) + Bits.toNat d
+         ≤ᵇ s.max_pages) ≡ true
+    → (exec_instr m Instr.memory_grow rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 d ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next
+           (record s { mem = s.mem
+                         ++ zero_bytes (Bits.toNat d * 65536) })
+           (record { locals = loc;
+                     stack = WasmVal.v32
+                       (Bits.ofNat 32
+                         (List.length s.mem / 65536)) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length
+           (s.mem ++ zero_bytes (Bits.toNat d * 65536))
+         ≡ List.length s.mem + Bits.toNat d * 65536)
+      × ((record s { mem = s.mem
+                        ++ zero_bytes
+                             (Bits.toNat d * 65536) }).max_pages
+         ≡ s.max_pages)
+      × ((record s { mem = s.mem
+                        ++ zero_bytes
+                             (Bits.toNat d * 65536) }).globals
+         ≡ s.globals)
+unfolding exec_instr
+memory_grow_exec_success m rest s loc d tl ctrls depth h =
+    (rw h refl,
+     length_append_bytes s.mem
+       (zero_bytes (Bits.toNat d * 65536))
+       ∙ ap (λ n. List.length s.mem + n)
+           (zero_bytes_length (Bits.toNat d * 65536)),
+     refl, refl)
+
+-- Failed grow is soft: when the requested total exceeds
+-- `max_pages`, execution still continues with -1 pushed, the
+-- store completely unchanged and the frame preserved -- it is
+-- not a trap.
+pub memory_grow_exec_failure :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (d : U32) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → ((List.length s.mem / 65536) + Bits.toNat d
+         ≤ᵇ s.max_pages) ≡ false
+    → (exec_instr m Instr.memory_grow rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 d ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (0xFFFFFFFF # 32)
+                       ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length (WasmVal.v32 (0xFFFFFFFF # 32) ∷ tl)
+         ≡ List.length (WasmVal.v32 d ∷ tl))
+unfolding exec_instr
+memory_grow_exec_failure m rest s loc d tl ctrls depth h =
+    (rw h refl, refl)
+
+-- Grow dichotomy: on an i32 delta, `memory_grow` always
+-- continues -- either the success outcome (grown store, old
+-- page count pushed) or the soft-failure outcome (same store,
+-- -1 pushed).  There is no trapping outcome.
+pub memory_grow_exec_dichotomy :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (d : U32) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → (exec_instr m Instr.memory_grow rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 d ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next
+           (record s { mem = s.mem
+                         ++ zero_bytes (Bits.toNat d * 65536) })
+           (record { locals = loc;
+                     stack = WasmVal.v32
+                       (Bits.ofNat 32
+                         (List.length s.mem / 65536)) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      ⊎ (exec_instr m Instr.memory_grow rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 d ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32 (0xFFFFFFFF # 32)
+                         ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+memory_grow_exec_dichotomy m rest s loc d tl ctrls depth =
+    by_cases ((List.length s.mem / 65536) + Bits.toNat d
+                ≤ᵇ s.max_pages)
+      (λ h. inl (memory_grow_exec_success m rest s loc d tl
+                   ctrls depth h).0)
+      (λ h. inr (memory_grow_exec_failure m rest s loc d tl
+                   ctrls depth h).0)
+
+-- A missing or wrongly-typed grow operand is a validation
+-- failure, not a soft failure: empty stack, i64 head and f32
+-- head all fail with `Trap.InvalidModule`, store unchanged.
+-- (`memory_size` has no such face: it needs no operand.)
+pub memory_grow_exec_invalid :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (x : U32)
+    → (exec_instr m Instr.memory_grow rest s
+         (record { locals = loc; stack = [];
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.memory_grow rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 (Bits.zext 64 x) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.memory_grow rest s
+           (record { locals = loc;
+                     stack = WasmVal.vf32 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+unfolding exec_instr
+memory_grow_exec_invalid m rest s loc tl ctrls depth x =
+    (refl, refl, refl)
+
+-- Growing by zero pages: when the current size is within
+-- capacity, a zero delta succeeds, pushes the current page
+-- count and appends no bytes, so the memory length is
+-- unchanged.
+pub memory_grow_exec_zero_delta :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat)
+    → ((List.length s.mem / 65536) ≤ᵇ s.max_pages) ≡ true
+    → (exec_instr m Instr.memory_grow rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 (0 # 32) ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next
+           (record s { mem = s.mem
+                         ++ zero_bytes
+                              (Bits.toNat (0 # 32) * 65536) })
+           (record { locals = loc;
+                     stack = WasmVal.v32
+                       (Bits.ofNat 32
+                         (List.length s.mem / 65536)) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length
+           (s.mem ++ zero_bytes (Bits.toNat (0 # 32) * 65536))
+         ≡ List.length s.mem)
+unfolding BitVec.toNat BitVec.ofNat
+memory_grow_exec_zero_delta m rest s loc tl ctrls depth h =
+    let ok = memory_grow_exec_success m rest s loc (0 # 32)
+               tl ctrls depth (grind (h)) in
+    (ok.0, grind (ok.1))
+
+-- Size and successful grow agree on the page count: the value
+-- `memory_size` pushes is exactly the old-size value a
+-- successful `memory_grow` pushes, over the same store.
+pub memory_size_grow_agree :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (d : U32)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → ((List.length s.mem / 65536) + Bits.toNat d
+         ≤ᵇ s.max_pages) ≡ true
+    → (exec_instr m Instr.memory_size rest s
+         (record { locals = loc; stack = tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32
+                       (Bits.ofNat 32
+                         (List.length s.mem / 65536)) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (exec_instr m Instr.memory_grow rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 d ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next
+             (record s { mem = s.mem
+                           ++ zero_bytes
+                                (Bits.toNat d * 65536) })
+             (record { locals = loc;
+                       stack = WasmVal.v32
+                         (Bits.ofNat 32
+                           (List.length s.mem / 65536)) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+memory_size_grow_agree m rest s loc tl d ctrls depth h =
+    ((memory_size_exec m rest s loc tl ctrls depth).0,
+     (memory_grow_exec_success m rest s loc d tl ctrls depth
+        h).0)
+
+-- The pushed old page count does not depend on the delta: two
+-- successful grows by different deltas over the same store
+-- push the same value, differing only in how many zero pages
+-- were appended.
+pub memory_grow_exec_pushed_independent :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (d1 d2 : U32)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → ((List.length s.mem / 65536) + Bits.toNat d1
+         ≤ᵇ s.max_pages) ≡ true
+    → ((List.length s.mem / 65536) + Bits.toNat d2
+         ≤ᵇ s.max_pages) ≡ true
+    → (exec_instr m Instr.memory_grow rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 d1 ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next
+           (record s { mem = s.mem
+                         ++ zero_bytes
+                              (Bits.toNat d1 * 65536) })
+           (record { locals = loc;
+                     stack = WasmVal.v32
+                       (Bits.ofNat 32
+                         (List.length s.mem / 65536)) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (exec_instr m Instr.memory_grow rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 d2 ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next
+             (record s { mem = s.mem
+                           ++ zero_bytes
+                                (Bits.toNat d2 * 65536) })
+             (record { locals = loc;
+                       stack = WasmVal.v32
+                         (Bits.ofNat 32
+                           (List.length s.mem / 65536)) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+memory_grow_exec_pushed_independent
+    m rest s loc tl d1 d2 ctrls depth h1 h2 =
+    ((memory_grow_exec_success m rest s loc d1 tl ctrls depth
+        h1).0,
+     (memory_grow_exec_success m rest s loc d2 tl ctrls depth
+        h2).0)

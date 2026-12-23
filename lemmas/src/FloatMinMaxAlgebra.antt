@@ -1,0 +1,269 @@
+-- Float minimum/maximum algebra for the spec's `eval_f32_binop` /
+-- `eval_f64_binop` at `FloatBinOp.min` and `FloatBinOp.max`.  Unlike
+-- the arithmetic float ops, min/max are not delegated straight to the
+-- x86 model: the spec first propagates NaN to the canonical NaN, then
+-- resolves the signed-zero pair by the W3C rule (min prefers -0, max
+-- prefers +0), and only then canonicalizes the model result.
+--
+-- Consumer: the Stage-2 f32/f64 min/max interpreter sockets and the
+-- Stage-3 JIT float lowering, which must reproduce this branch order
+-- (NaN test, then signed-zero pair, then model) bit-exactly instead
+-- of emitting a bare x86 `minss`/`maxss` (which returns the second
+-- operand on unordered or equal-zero inputs).  The theorems below are
+-- the three faces such a lowering cites: NaN absorption with the
+-- result itself certified NaN, the signed-zero pair resolved the
+-- same way in either operand order with min/max provably distinct,
+-- and every min/max result already a fixed point of `canonicalize`,
+-- so no second canonicalization pass is needed downstream.
+--
+-- Distinction from the nearest predecessors: the credited
+-- FloatBinOpAlgebra proves only that a NaN operand (either side,
+-- stated with `||`) makes min and max the canonical NaN, plus the
+-- copysign mask formula; it says nothing about signed zeros, about
+-- the result being NaN, or about canonicalize fixed points.  The
+-- credited FloatNanClosureAlgebra likewise covers canonicalize
+-- closure and NaN absorption for the arithmetic ops and min/max, but
+-- not the signed-zero branch that sits between the NaN test and the
+-- model call.  CanonNanAlgebra classifies `is_nan` and
+-- `canonicalize` in isolation and never unfolds the min/max branch
+-- order.  This module is exactly that branch order: what the
+-- zero-pair test does when the NaN test has already failed, and why
+-- the value that emerges needs no further canonicalization.
+from VerifiedWasmSpec.Semantics use
+    CANON_F32_NAN, CANON_F64_NAN, canonicalize_f32, canonicalize_f64,
+    canon_f32_is_nan, canon_f64_is_nan, eval_f32_binop, eval_f64_binop,
+    is_nan_f32, is_nan_f64
+from VerifiedWasmSpec.Syntax use FloatBinOp, U32, U64
+use X86.Base.Bits
+from X86.Init use
+    eqBits, false, inl, inr, refl, true,
+    ◌#◌, ◌&&◌, ◌==◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use by_cases
+
+-- Neither signed zero is a NaN, at either precision: the exponent
+-- field of a zero is all-clear, so the NaN test fails on its first
+-- conjunct regardless of the sign bit.  These ground facts are
+-- helpers only; the exported zero-pair theorems quantify over the
+-- operand pair instead.
+is_nan_f32_pos_zero : is_nan_f32 (0 # 32) ≡ false
+unfolding is_nan_f32 Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.ofNat BitVec.◌>>>◌
+is_nan_f32_pos_zero = refl
+
+is_nan_f32_neg_zero : is_nan_f32 (0x80000000 # 32) ≡ false
+unfolding is_nan_f32 Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.ofNat BitVec.◌>>>◌
+is_nan_f32_neg_zero = refl
+
+is_nan_f64_pos_zero : is_nan_f64 (0 # 64) ≡ false
+unfolding is_nan_f64 Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.ofNat BitVec.◌>>>◌
+is_nan_f64_pos_zero = refl
+
+is_nan_f64_neg_zero : is_nan_f64 (0x8000000000000000 # 64) ≡ false
+unfolding is_nan_f64 Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.ofNat BitVec.◌>>>◌
+is_nan_f64_neg_zero = refl
+
+-- NaN absorption, raw form: a NaN on either side makes both min and
+-- max the canonical NaN, whatever the other operand is.  The case
+-- split is on which side carries the NaN; on the right-side case
+-- the left operand must still be split, because the spec's test is
+-- `is_nan a || is_nan b` evaluated left to right.
+f32_nan_min_max :
+    (a b : U32)
+    → (is_nan_f32 a ≡ true) ⊎ (is_nan_f32 b ≡ true)
+    → (eval_f32_binop FloatBinOp.min a b ≡ CANON_F32_NAN)
+      × (eval_f32_binop FloatBinOp.max a b ≡ CANON_F32_NAN)
+unfolding eval_f32_binop
+f32_nan_min_max a b h =
+    elim h
+      [ inl ha ↦ (grind ha, grind ha)
+      | inr hb ↦
+          by_cases (is_nan_f32 a)
+            (λ ha. (grind ha, grind ha))
+            (λ ha. (grind (ha, hb), grind (ha, hb))) ]
+
+f64_nan_min_max :
+    (a b : U64)
+    → (is_nan_f64 a ≡ true) ⊎ (is_nan_f64 b ≡ true)
+    → (eval_f64_binop FloatBinOp.min a b ≡ CANON_F64_NAN)
+      × (eval_f64_binop FloatBinOp.max a b ≡ CANON_F64_NAN)
+unfolding eval_f64_binop
+f64_nan_min_max a b h =
+    elim h
+      [ inl ha ↦ (grind ha, grind ha)
+      | inr hb ↦
+          by_cases (is_nan_f64 a)
+            (λ ha. (grind ha, grind ha))
+            (λ ha. (grind (ha, hb), grind (ha, hb))) ]
+
+-- NaN closure, f32: absorption plus certification that both results
+-- are themselves NaN (they are the canonical pattern), so a consumer
+-- chaining another float op sees a NaN input, not merely a bit
+-- pattern that happens to equal the canonical one.
+pub f32_min_max_nan_closure :
+    (a b : U32)
+    → (is_nan_f32 a ≡ true) ⊎ (is_nan_f32 b ≡ true)
+    → (eval_f32_binop FloatBinOp.min a b ≡ CANON_F32_NAN)
+      × (eval_f32_binop FloatBinOp.max a b ≡ CANON_F32_NAN)
+      × (is_nan_f32 (eval_f32_binop FloatBinOp.min a b) ≡ true)
+      × (is_nan_f32 (eval_f32_binop FloatBinOp.max a b) ≡ true)
+f32_min_max_nan_closure a b h =
+    let p : (eval_f32_binop FloatBinOp.min a b ≡ CANON_F32_NAN)
+            × (eval_f32_binop FloatBinOp.max a b ≡ CANON_F32_NAN) =
+        f32_nan_min_max a b h in
+    (p.0, p.1, rw p.0 canon_f32_is_nan, rw p.1 canon_f32_is_nan)
+
+-- NaN closure, f64: same four conclusions at double precision.
+pub f64_min_max_nan_closure :
+    (a b : U64)
+    → (is_nan_f64 a ≡ true) ⊎ (is_nan_f64 b ≡ true)
+    → (eval_f64_binop FloatBinOp.min a b ≡ CANON_F64_NAN)
+      × (eval_f64_binop FloatBinOp.max a b ≡ CANON_F64_NAN)
+      × (is_nan_f64 (eval_f64_binop FloatBinOp.min a b) ≡ true)
+      × (is_nan_f64 (eval_f64_binop FloatBinOp.max a b) ≡ true)
+f64_min_max_nan_closure a b h =
+    let p : (eval_f64_binop FloatBinOp.min a b ≡ CANON_F64_NAN)
+            × (eval_f64_binop FloatBinOp.max a b ≡ CANON_F64_NAN) =
+        f64_nan_min_max a b h in
+    (p.0, p.1, rw p.0 canon_f64_is_nan, rw p.1 canon_f64_is_nan)
+
+-- Signed-zero pair, raw form: when the operands are the two zeros
+-- in either order, min is -0 and max is +0.  The x86 model alone
+-- would return the second operand for both, so the spec's explicit
+-- pair test -- reached only because neither zero is a NaN -- is
+-- load-bearing in both orders.
+f32_zero_pair_values :
+    (a b : U32)
+    → ((a ≡ (0 # 32)) × (b ≡ (0x80000000 # 32)))
+      ⊎ ((a ≡ (0x80000000 # 32)) × (b ≡ (0 # 32)))
+    → (eval_f32_binop FloatBinOp.min a b ≡ (0x80000000 # 32))
+      × (eval_f32_binop FloatBinOp.max a b ≡ (0 # 32))
+unfolding eval_f32_binop
+f32_zero_pair_values a b h =
+    elim h
+      [ inl p ↦
+          (grind (p.0, p.1, is_nan_f32_pos_zero, is_nan_f32_neg_zero),
+           grind (p.0, p.1, is_nan_f32_pos_zero, is_nan_f32_neg_zero))
+      | inr p ↦
+          (grind (p.0, p.1, is_nan_f32_pos_zero, is_nan_f32_neg_zero),
+           grind (p.0, p.1, is_nan_f32_pos_zero, is_nan_f32_neg_zero)) ]
+
+f64_zero_pair_values :
+    (a b : U64)
+    → ((a ≡ (0 # 64)) × (b ≡ (0x8000000000000000 # 64)))
+      ⊎ ((a ≡ (0x8000000000000000 # 64)) × (b ≡ (0 # 64)))
+    → (eval_f64_binop FloatBinOp.min a b ≡ (0x8000000000000000 # 64))
+      × (eval_f64_binop FloatBinOp.max a b ≡ (0 # 64))
+unfolding eval_f64_binop
+f64_zero_pair_values a b h =
+    elim h
+      [ inl p ↦
+          (grind (p.0, p.1, is_nan_f64_pos_zero, is_nan_f64_neg_zero),
+           grind (p.0, p.1, is_nan_f64_pos_zero, is_nan_f64_neg_zero))
+      | inr p ↦
+          (grind (p.0, p.1, is_nan_f64_pos_zero, is_nan_f64_neg_zero),
+           grind (p.0, p.1, is_nan_f64_pos_zero, is_nan_f64_neg_zero)) ]
+
+-- Signed-zero resolution, f32, exported form: the pair values, the
+-- fact that min and max genuinely differ on this input (the sign
+-- bit is observable, so a lowering cannot merge the two ops), and
+-- that neither result is a NaN, so the next op's NaN test sees the
+-- zero branch's output as an ordinary zero.
+pub f32_zero_pair_min_max :
+    (a b : U32)
+    → ((a ≡ (0 # 32)) × (b ≡ (0x80000000 # 32)))
+      ⊎ ((a ≡ (0x80000000 # 32)) × (b ≡ (0 # 32)))
+    → (eval_f32_binop FloatBinOp.min a b ≡ (0x80000000 # 32))
+      × (eval_f32_binop FloatBinOp.max a b ≡ (0 # 32))
+      × (eval_f32_binop FloatBinOp.min a b
+          ≢ eval_f32_binop FloatBinOp.max a b)
+      × (is_nan_f32 (eval_f32_binop FloatBinOp.min a b) ≡ false)
+      × (is_nan_f32 (eval_f32_binop FloatBinOp.max a b) ≡ false)
+unfolding eval_f32_binop BitVec.ofNat
+f32_zero_pair_min_max a b h =
+    let p : (eval_f32_binop FloatBinOp.min a b ≡ (0x80000000 # 32))
+            × (eval_f32_binop FloatBinOp.max a b ≡ (0 # 32)) =
+        f32_zero_pair_values a b h in
+    (p.0, p.1, λ contra. grind (p.0, p.1, contra),
+     rw p.0 is_nan_f32_neg_zero, rw p.1 is_nan_f32_pos_zero)
+
+-- Signed-zero resolution, f64: same five conclusions at double
+-- precision.
+pub f64_zero_pair_min_max :
+    (a b : U64)
+    → ((a ≡ (0 # 64)) × (b ≡ (0x8000000000000000 # 64)))
+      ⊎ ((a ≡ (0x8000000000000000 # 64)) × (b ≡ (0 # 64)))
+    → (eval_f64_binop FloatBinOp.min a b ≡ (0x8000000000000000 # 64))
+      × (eval_f64_binop FloatBinOp.max a b ≡ (0 # 64))
+      × (eval_f64_binop FloatBinOp.min a b
+          ≢ eval_f64_binop FloatBinOp.max a b)
+      × (is_nan_f64 (eval_f64_binop FloatBinOp.min a b) ≡ false)
+      × (is_nan_f64 (eval_f64_binop FloatBinOp.max a b) ≡ false)
+unfolding eval_f64_binop BitVec.ofNat
+f64_zero_pair_min_max a b h =
+    let p : (eval_f64_binop FloatBinOp.min a b
+              ≡ (0x8000000000000000 # 64))
+            × (eval_f64_binop FloatBinOp.max a b ≡ (0 # 64)) =
+        f64_zero_pair_values a b h in
+    (p.0, p.1, λ contra. grind (p.0, p.1, contra),
+     rw p.0 is_nan_f64_neg_zero, rw p.1 is_nan_f64_pos_zero)
+
+-- Canonicalize fixed point, f32: for arbitrary operands, both the
+-- min and the max result are already fixed by `canonicalize_f32`.
+-- The proof follows the spec's branch order: a NaN operand yields
+-- the canonical pattern, which canonicalize fixes because it is a
+-- NaN; the zero pair yields a signed zero, which canonicalize fixes
+-- because it is not a NaN; otherwise the result is by construction
+-- a canonicalize output, and canonicalize is idempotent there.
+pub f32_min_max_canonicalize_fixed :
+    (a b : U32)
+    → (canonicalize_f32 (eval_f32_binop FloatBinOp.min a b)
+        ≡ eval_f32_binop FloatBinOp.min a b)
+      × (canonicalize_f32 (eval_f32_binop FloatBinOp.max a b)
+          ≡ eval_f32_binop FloatBinOp.max a b)
+unfolding eval_f32_binop canonicalize_f32
+f32_min_max_canonicalize_fixed a b =
+    by_cases (is_nan_f32 a)
+      (λ ha. (grind (ha, canon_f32_is_nan),
+              grind (ha, canon_f32_is_nan)))
+      (λ ha.
+        by_cases (is_nan_f32 b)
+          (λ hb. (grind (ha, hb, canon_f32_is_nan),
+                  grind (ha, hb, canon_f32_is_nan)))
+          (λ hb.
+            by_cases
+              (((a == 0x80000000 # 32) && (b == 0 # 32))
+                || ((a == 0 # 32) && (b == 0x80000000 # 32)))
+              (λ hz.
+                (grind (ha, hb, hz, is_nan_f32_neg_zero),
+                 grind (ha, hb, hz, is_nan_f32_pos_zero)))
+              (λ hz.
+                (grind (ha, hb, hz, canon_f32_is_nan),
+                 grind (ha, hb, hz, canon_f32_is_nan)))))
+
+-- Canonicalize fixed point, f64: same branch-order argument at
+-- double precision.
+pub f64_min_max_canonicalize_fixed :
+    (a b : U64)
+    → (canonicalize_f64 (eval_f64_binop FloatBinOp.min a b)
+        ≡ eval_f64_binop FloatBinOp.min a b)
+      × (canonicalize_f64 (eval_f64_binop FloatBinOp.max a b)
+          ≡ eval_f64_binop FloatBinOp.max a b)
+unfolding eval_f64_binop canonicalize_f64
+f64_min_max_canonicalize_fixed a b =
+    by_cases (is_nan_f64 a)
+      (λ ha. (grind (ha, canon_f64_is_nan),
+              grind (ha, canon_f64_is_nan)))
+      (λ ha.
+        by_cases (is_nan_f64 b)
+          (λ hb. (grind (ha, hb, canon_f64_is_nan),
+                  grind (ha, hb, canon_f64_is_nan)))
+          (λ hb.
+            by_cases
+              (((a == 0x8000000000000000 # 64) && (b == 0 # 64))
+                || ((a == 0 # 64) && (b == 0x8000000000000000 # 64)))
+              (λ hz.
+                (grind (ha, hb, hz, is_nan_f64_neg_zero),
+                 grind (ha, hb, hz, is_nan_f64_pos_zero)))
+              (λ hz.
+                (grind (ha, hb, hz, canon_f64_is_nan),
+                 grind (ha, hb, hz, canon_f64_is_nan)))))

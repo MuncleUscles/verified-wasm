@@ -1,0 +1,436 @@
+-- Shared shift/rotate count algebra for the frozen Wasm integer
+-- semantics: `eval_i32_binop` / `eval_i64_binop` reduce the shift
+-- count modulo the operand width (32 / 64) before applying
+-- `ShiftOp-apply`, so every shift and rotate depends on the count
+-- word only through that residue.  This module packages the
+-- consequences downstream shift/rotate socket and lowering proofs
+-- repeatedly need: count congruence, width periodicity (including
+-- arbitrary multiples of the width), reduction to the canonical
+-- in-range representative, trap-freedom of the five shift/rotate
+-- operations at both widths, and the zero-count identity.
+-- Division/remainder are deliberately excluded: they trap, and
+-- their count-like operand is a divisor, not a reduced count.
+from VerifiedWasmSpec.Syntax use I32BinOp, I64BinOp, U32, U64
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, eval_i32_binop, eval_i64_binop
+from X86.Arith.Scalar use ShiftOp-apply
+from X86.Syntax.General use ShiftOp
+use X86.Base.Bits
+from X86.Init use
+    Nat, addBits, addNat, inl, inr, modNat, mulNat, refl,
+    ◌#◌, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌^◌
+use X86.Std.BitVec
+from native.Bits use bit_or-zero
+from std.Path use ap, sym
+
+
+-- Adding one full width to a 32-bit count word leaves its residue
+-- modulo 32 unchanged, even when the addition wraps the word:
+-- the wrap subtracts 2^32, itself a multiple of 32.
+count32_add_width :
+    (b : U32) → Bits.toNat (b + (32 # 32)) % 32 ≡ Bits.toNat b % 32
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+count32_add_width b =
+    let bound : Bits.toNat b < 2 ^ 32 = BitVec.toNat_lt b in
+    omega only bound
+
+-- The same holds for any multiple of the width, however large the
+-- multiplier: only the residue of the count word matters.
+count32_add_multiple :
+    (b : U32) (k : Nat)
+    → Bits.toNat (b + Bits.ofNat 32 (32 * k)) % 32
+      ≡ Bits.toNat b % 32
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+count32_add_multiple b k =
+    let bound : Bits.toNat b < 2 ^ 32 = BitVec.toNat_lt b in
+    omega only bound
+
+-- The canonical representative of a count residue has that same
+-- residue: reduction to the in-range count is idempotent.
+count32_canonical :
+    (b : U32)
+    → Bits.toNat (Bits.ofNat 32 (Bits.toNat b % 32)) % 32
+      ≡ Bits.toNat b % 32
+unfolding BitVec.toNat BitVec.ofNat
+count32_canonical b =
+    let bound : Bits.toNat b < 2 ^ 32 = BitVec.toNat_lt b in
+    omega only bound
+
+
+-- Adding one full width to a 64-bit count word leaves its residue
+-- modulo 64 unchanged, even when the addition wraps the word:
+-- the wrap subtracts 2^64, itself a multiple of 64.
+count64_add_width :
+    (b : U64) → Bits.toNat (b + (64 # 64)) % 64 ≡ Bits.toNat b % 64
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+count64_add_width b =
+    let bound : Bits.toNat b < 2 ^ 64 = BitVec.toNat_lt b in
+    omega only bound
+
+-- The same holds for any multiple of the width, however large the
+-- multiplier: only the residue of the count word matters.
+count64_add_multiple :
+    (b : U64) (k : Nat)
+    → Bits.toNat (b + Bits.ofNat 64 (64 * k)) % 64
+      ≡ Bits.toNat b % 64
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+count64_add_multiple b k =
+    let bound : Bits.toNat b < 2 ^ 64 = BitVec.toNat_lt b in
+    omega only bound
+
+-- The canonical representative of a count residue has that same
+-- residue: reduction to the in-range count is idempotent.
+count64_canonical :
+    (b : U64)
+    → Bits.toNat (Bits.ofNat 64 (Bits.toNat b % 64)) % 64
+      ≡ Bits.toNat b % 64
+unfolding BitVec.toNat BitVec.ofNat
+count64_canonical b =
+    let bound : Bits.toNat b < 2 ^ 64 = BitVec.toNat_lt b in
+    omega only bound
+
+
+-- Count congruence at width 32: two count words with the same
+-- residue modulo 32 drive all five shift/rotate operations to
+-- identical results, for every shifted value.
+pub i32_shift_count_congruent :
+    (a b c : U32) → Bits.toNat b % 32 ≡ Bits.toNat c % 32
+    → (eval_i32_binop I32BinOp.shl a b ≡ eval_i32_binop I32BinOp.shl a c)
+      × (eval_i32_binop I32BinOp.shr_s a b ≡ eval_i32_binop I32BinOp.shr_s a c)
+      × (eval_i32_binop I32BinOp.shr_u a b ≡ eval_i32_binop I32BinOp.shr_u a c)
+      × (eval_i32_binop I32BinOp.rotl a b ≡ eval_i32_binop I32BinOp.rotl a c)
+      × (eval_i32_binop I32BinOp.rotr a b ≡ eval_i32_binop I32BinOp.rotr a c)
+unfolding eval_i32_binop
+i32_shift_count_congruent a b c h =
+    let e0 : eval_i32_binop I32BinOp.shl a b ≡ eval_i32_binop I32BinOp.shl a c =
+        rw h refl in
+    let e1 : eval_i32_binop I32BinOp.shr_s a b ≡ eval_i32_binop I32BinOp.shr_s a c =
+        rw h refl in
+    let e2 : eval_i32_binop I32BinOp.shr_u a b ≡ eval_i32_binop I32BinOp.shr_u a c =
+        rw h refl in
+    let e3 : eval_i32_binop I32BinOp.rotl a b ≡ eval_i32_binop I32BinOp.rotl a c =
+        rw h refl in
+    let e4 : eval_i32_binop I32BinOp.rotr a b ≡ eval_i32_binop I32BinOp.rotr a c =
+        rw h refl in
+    (e0, e1, e2, e3, e4)
+
+
+-- Count congruence at width 64: two count words with the same
+-- residue modulo 64 drive all five shift/rotate operations to
+-- identical results, for every shifted value.
+pub i64_shift_count_congruent :
+    (a b c : U64) → Bits.toNat b % 64 ≡ Bits.toNat c % 64
+    → (eval_i64_binop I64BinOp.shl a b ≡ eval_i64_binop I64BinOp.shl a c)
+      × (eval_i64_binop I64BinOp.shr_s a b ≡ eval_i64_binop I64BinOp.shr_s a c)
+      × (eval_i64_binop I64BinOp.shr_u a b ≡ eval_i64_binop I64BinOp.shr_u a c)
+      × (eval_i64_binop I64BinOp.rotl a b ≡ eval_i64_binop I64BinOp.rotl a c)
+      × (eval_i64_binop I64BinOp.rotr a b ≡ eval_i64_binop I64BinOp.rotr a c)
+unfolding eval_i64_binop
+i64_shift_count_congruent a b c h =
+    let e0 : eval_i64_binop I64BinOp.shl a b ≡ eval_i64_binop I64BinOp.shl a c =
+        rw h refl in
+    let e1 : eval_i64_binop I64BinOp.shr_s a b ≡ eval_i64_binop I64BinOp.shr_s a c =
+        rw h refl in
+    let e2 : eval_i64_binop I64BinOp.shr_u a b ≡ eval_i64_binop I64BinOp.shr_u a c =
+        rw h refl in
+    let e3 : eval_i64_binop I64BinOp.rotl a b ≡ eval_i64_binop I64BinOp.rotl a c =
+        rw h refl in
+    let e4 : eval_i64_binop I64BinOp.rotr a b ≡ eval_i64_binop I64BinOp.rotr a c =
+        rw h refl in
+    (e0, e1, e2, e3, e4)
+
+
+-- Width periodicity at width 32: adding one full width to
+-- the count word changes none of the five shift/rotate results.
+pub i32_shift_count_periodic :
+    (a b : U32)
+    → (eval_i32_binop I32BinOp.shl a (b + (32 # 32)) ≡ eval_i32_binop I32BinOp.shl a b)
+      × (eval_i32_binop I32BinOp.shr_s a (b + (32 # 32)) ≡ eval_i32_binop I32BinOp.shr_s a b)
+      × (eval_i32_binop I32BinOp.shr_u a (b + (32 # 32)) ≡ eval_i32_binop I32BinOp.shr_u a b)
+      × (eval_i32_binop I32BinOp.rotl a (b + (32 # 32)) ≡ eval_i32_binop I32BinOp.rotl a b)
+      × (eval_i32_binop I32BinOp.rotr a (b + (32 # 32)) ≡ eval_i32_binop I32BinOp.rotr a b)
+i32_shift_count_periodic a b =
+    let residue = count32_add_width b in
+    let agree = i32_shift_count_congruent a (b + (32 # 32)) b residue in
+    agree
+
+
+-- Width periodicity at width 32: adding any multiple of the width to
+-- the count word changes none of the five shift/rotate results.
+pub i32_shift_count_multiple_periodic :
+    (a b : U32) (k : Nat)
+    → (eval_i32_binop I32BinOp.shl a (b + Bits.ofNat 32 (32 * k)) ≡ eval_i32_binop I32BinOp.shl a b)
+      × (eval_i32_binop I32BinOp.shr_s a (b + Bits.ofNat 32 (32 * k)) ≡ eval_i32_binop I32BinOp.shr_s a b)
+      × (eval_i32_binop I32BinOp.shr_u a (b + Bits.ofNat 32 (32 * k)) ≡ eval_i32_binop I32BinOp.shr_u a b)
+      × (eval_i32_binop I32BinOp.rotl a (b + Bits.ofNat 32 (32 * k)) ≡ eval_i32_binop I32BinOp.rotl a b)
+      × (eval_i32_binop I32BinOp.rotr a (b + Bits.ofNat 32 (32 * k)) ≡ eval_i32_binop I32BinOp.rotr a b)
+i32_shift_count_multiple_periodic a b k =
+    let residue = count32_add_multiple b k in
+    let agree = i32_shift_count_congruent a (b + Bits.ofNat 32 (32 * k)) b residue in
+    agree
+
+
+-- Canonical reduction at width 32: every shift/rotate result is
+-- already obtained from the in-range count `toNat b % 32`, so a
+-- downstream proof may assume its count is below the width.
+pub i32_shift_count_canonical :
+    (a b : U32)
+    → (eval_i32_binop I32BinOp.shl a b ≡ eval_i32_binop I32BinOp.shl a (Bits.ofNat 32 (Bits.toNat b % 32)))
+      × (eval_i32_binop I32BinOp.shr_s a b ≡ eval_i32_binop I32BinOp.shr_s a (Bits.ofNat 32 (Bits.toNat b % 32)))
+      × (eval_i32_binop I32BinOp.shr_u a b ≡ eval_i32_binop I32BinOp.shr_u a (Bits.ofNat 32 (Bits.toNat b % 32)))
+      × (eval_i32_binop I32BinOp.rotl a b ≡ eval_i32_binop I32BinOp.rotl a (Bits.ofNat 32 (Bits.toNat b % 32)))
+      × (eval_i32_binop I32BinOp.rotr a b ≡ eval_i32_binop I32BinOp.rotr a (Bits.ofNat 32 (Bits.toNat b % 32)))
+i32_shift_count_canonical a b =
+    let residue = count32_canonical b in
+    let agree =
+        i32_shift_count_congruent a b
+          (Bits.ofNat 32 (Bits.toNat b % 32)) (sym residue) in
+    agree
+
+
+-- Width periodicity at width 64: adding one full width to
+-- the count word changes none of the five shift/rotate results.
+pub i64_shift_count_periodic :
+    (a b : U64)
+    → (eval_i64_binop I64BinOp.shl a (b + (64 # 64)) ≡ eval_i64_binop I64BinOp.shl a b)
+      × (eval_i64_binop I64BinOp.shr_s a (b + (64 # 64)) ≡ eval_i64_binop I64BinOp.shr_s a b)
+      × (eval_i64_binop I64BinOp.shr_u a (b + (64 # 64)) ≡ eval_i64_binop I64BinOp.shr_u a b)
+      × (eval_i64_binop I64BinOp.rotl a (b + (64 # 64)) ≡ eval_i64_binop I64BinOp.rotl a b)
+      × (eval_i64_binop I64BinOp.rotr a (b + (64 # 64)) ≡ eval_i64_binop I64BinOp.rotr a b)
+i64_shift_count_periodic a b =
+    let residue = count64_add_width b in
+    let agree = i64_shift_count_congruent a (b + (64 # 64)) b residue in
+    agree
+
+
+-- Width periodicity at width 64: adding any multiple of the width to
+-- the count word changes none of the five shift/rotate results.
+pub i64_shift_count_multiple_periodic :
+    (a b : U64) (k : Nat)
+    → (eval_i64_binop I64BinOp.shl a (b + Bits.ofNat 64 (64 * k)) ≡ eval_i64_binop I64BinOp.shl a b)
+      × (eval_i64_binop I64BinOp.shr_s a (b + Bits.ofNat 64 (64 * k)) ≡ eval_i64_binop I64BinOp.shr_s a b)
+      × (eval_i64_binop I64BinOp.shr_u a (b + Bits.ofNat 64 (64 * k)) ≡ eval_i64_binop I64BinOp.shr_u a b)
+      × (eval_i64_binop I64BinOp.rotl a (b + Bits.ofNat 64 (64 * k)) ≡ eval_i64_binop I64BinOp.rotl a b)
+      × (eval_i64_binop I64BinOp.rotr a (b + Bits.ofNat 64 (64 * k)) ≡ eval_i64_binop I64BinOp.rotr a b)
+i64_shift_count_multiple_periodic a b k =
+    let residue = count64_add_multiple b k in
+    let agree = i64_shift_count_congruent a (b + Bits.ofNat 64 (64 * k)) b residue in
+    agree
+
+
+-- Canonical reduction at width 64: every shift/rotate result is
+-- already obtained from the in-range count `toNat b % 64`, so a
+-- downstream proof may assume its count is below the width.
+pub i64_shift_count_canonical :
+    (a b : U64)
+    → (eval_i64_binop I64BinOp.shl a b ≡ eval_i64_binop I64BinOp.shl a (Bits.ofNat 64 (Bits.toNat b % 64)))
+      × (eval_i64_binop I64BinOp.shr_s a b ≡ eval_i64_binop I64BinOp.shr_s a (Bits.ofNat 64 (Bits.toNat b % 64)))
+      × (eval_i64_binop I64BinOp.shr_u a b ≡ eval_i64_binop I64BinOp.shr_u a (Bits.ofNat 64 (Bits.toNat b % 64)))
+      × (eval_i64_binop I64BinOp.rotl a b ≡ eval_i64_binop I64BinOp.rotl a (Bits.ofNat 64 (Bits.toNat b % 64)))
+      × (eval_i64_binop I64BinOp.rotr a b ≡ eval_i64_binop I64BinOp.rotr a (Bits.ofNat 64 (Bits.toNat b % 64)))
+i64_shift_count_canonical a b =
+    let residue = count64_canonical b in
+    let agree =
+        i64_shift_count_congruent a b
+          (Bits.ofNat 64 (Bits.toNat b % 64)) (sym residue) in
+    agree
+
+
+-- Trap-freedom at width 32: no shift or rotate traps, for any
+-- shifted value, any count word (including zero), and any trap
+-- reason -- unlike the division/remainder operations.
+pub i32_shift_ops_never_trap :
+    (a b : U32) (t : Trap)
+    → (eval_i32_binop I32BinOp.shl a b ≢ Result.trap t) × (eval_i32_binop I32BinOp.shr_s a b ≢ Result.trap t) × (eval_i32_binop I32BinOp.shr_u a b ≢ Result.trap t) × (eval_i32_binop I32BinOp.rotl a b ≢ Result.trap t) × (eval_i32_binop I32BinOp.rotr a b ≢ Result.trap t)
+unfolding eval_i32_binop
+i32_shift_ops_never_trap a b t =
+    let e0 : eval_i32_binop I32BinOp.shl a b ≢ Result.trap t =
+        λ h. absurd (cc only h) in
+    let e1 : eval_i32_binop I32BinOp.shr_s a b ≢ Result.trap t =
+        λ h. absurd (cc only h) in
+    let e2 : eval_i32_binop I32BinOp.shr_u a b ≢ Result.trap t =
+        λ h. absurd (cc only h) in
+    let e3 : eval_i32_binop I32BinOp.rotl a b ≢ Result.trap t =
+        λ h. absurd (cc only h) in
+    let e4 : eval_i32_binop I32BinOp.rotr a b ≢ Result.trap t =
+        λ h. absurd (cc only h) in
+    (e0, e1, e2, e3, e4)
+
+
+-- Trap-freedom at width 64: no shift or rotate traps, for any
+-- shifted value, any count word (including zero), and any trap
+-- reason -- unlike the division/remainder operations.
+pub i64_shift_ops_never_trap :
+    (a b : U64) (t : Trap)
+    → (eval_i64_binop I64BinOp.shl a b ≢ Result.trap t) × (eval_i64_binop I64BinOp.shr_s a b ≢ Result.trap t) × (eval_i64_binop I64BinOp.shr_u a b ≢ Result.trap t) × (eval_i64_binop I64BinOp.rotl a b ≢ Result.trap t) × (eval_i64_binop I64BinOp.rotr a b ≢ Result.trap t)
+unfolding eval_i64_binop
+i64_shift_ops_never_trap a b t =
+    let e0 : eval_i64_binop I64BinOp.shl a b ≢ Result.trap t =
+        λ h. absurd (cc only h) in
+    let e1 : eval_i64_binop I64BinOp.shr_s a b ≢ Result.trap t =
+        λ h. absurd (cc only h) in
+    let e2 : eval_i64_binop I64BinOp.shr_u a b ≢ Result.trap t =
+        λ h. absurd (cc only h) in
+    let e3 : eval_i64_binop I64BinOp.rotl a b ≢ Result.trap t =
+        λ h. absurd (cc only h) in
+    let e4 : eval_i64_binop I64BinOp.rotr a b ≢ Result.trap t =
+        λ h. absurd (cc only h) in
+    (e0, e1, e2, e3, e4)
+
+
+-- Zero-count identity at width 32: shifting or rotating by zero
+-- returns the operand unchanged, for all five operations; for the
+-- rotates this is the full-width complementary shift vanishing.
+pub i32_shift_zero_count :
+    (a : U32)
+    → (eval_i32_binop I32BinOp.shl a (0 # 32) ≡ Result.ok a) × (eval_i32_binop I32BinOp.shr_s a (0 # 32) ≡ Result.ok a) × (eval_i32_binop I32BinOp.shr_u a (0 # 32) ≡ Result.ok a) × (eval_i32_binop I32BinOp.rotl a (0 # 32) ≡ Result.ok a) × (eval_i32_binop I32BinOp.rotr a (0 # 32) ≡ Result.ok a)
+unfolding eval_i32_binop ShiftOp-apply BitVec.◌<<<◌ BitVec.◌>>>◌
+    BitVec.◌|||◌ Bits.sshiftRight BitVec.sshiftRight BitVec.getLsbD
+    BitVec.~~~◌ BitVec.ofNat BitVec.toNat
+i32_shift_zero_count a =
+    let e0 : ShiftOp-apply a (Bits.toNat (0 # 32) % 32) ShiftOp.shl ≡ a =
+        BitVec.ext _ _ (omega (BitVec.toNat_lt a)) in
+    let e1 : ShiftOp-apply a (Bits.toNat (0 # 32) % 32) ShiftOp.sar ≡ a =
+        BitVec.ext _ _ (grind (BitVec.toNat_lt a)) in
+    let e2 : ShiftOp-apply a (Bits.toNat (0 # 32) % 32) ShiftOp.shr ≡ a =
+        BitVec.ext _ _ (omega (BitVec.toNat_lt a)) in
+    let e3 : ShiftOp-apply a (Bits.toNat (0 # 32) % 32) ShiftOp.rol ≡ a =
+        BitVec.ext _ _ (grind (bit_or-zero _, BitVec.toNat_lt a)) in
+    let e4 : ShiftOp-apply a (Bits.toNat (0 # 32) % 32) ShiftOp.ror ≡ a =
+        BitVec.ext _ _ (grind (bit_or-zero _, BitVec.toNat_lt a)) in
+    (ap Result.ok e0, ap Result.ok e1, ap Result.ok e2, ap Result.ok e3, ap Result.ok e4)
+
+
+-- Zero-count identity at width 64: shifting or rotating by zero
+-- returns the operand unchanged, for all five operations; for the
+-- rotates this is the full-width complementary shift vanishing.
+pub i64_shift_zero_count :
+    (a : U64)
+    → (eval_i64_binop I64BinOp.shl a (0 # 64) ≡ Result.ok a) × (eval_i64_binop I64BinOp.shr_s a (0 # 64) ≡ Result.ok a) × (eval_i64_binop I64BinOp.shr_u a (0 # 64) ≡ Result.ok a) × (eval_i64_binop I64BinOp.rotl a (0 # 64) ≡ Result.ok a) × (eval_i64_binop I64BinOp.rotr a (0 # 64) ≡ Result.ok a)
+unfolding eval_i64_binop ShiftOp-apply BitVec.◌<<<◌ BitVec.◌>>>◌
+    BitVec.◌|||◌ Bits.sshiftRight BitVec.sshiftRight BitVec.getLsbD
+    BitVec.~~~◌ BitVec.ofNat BitVec.toNat
+i64_shift_zero_count a =
+    let e0 : ShiftOp-apply a (Bits.toNat (0 # 64) % 64) ShiftOp.shl ≡ a =
+        BitVec.ext _ _ (omega (BitVec.toNat_lt a)) in
+    let e1 : ShiftOp-apply a (Bits.toNat (0 # 64) % 64) ShiftOp.sar ≡ a =
+        BitVec.ext _ _ (grind (BitVec.toNat_lt a)) in
+    let e2 : ShiftOp-apply a (Bits.toNat (0 # 64) % 64) ShiftOp.shr ≡ a =
+        BitVec.ext _ _ (omega (BitVec.toNat_lt a)) in
+    let e3 : ShiftOp-apply a (Bits.toNat (0 # 64) % 64) ShiftOp.rol ≡ a =
+        BitVec.ext _ _ (grind (bit_or-zero _, BitVec.toNat_lt a)) in
+    let e4 : ShiftOp-apply a (Bits.toNat (0 # 64) % 64) ShiftOp.ror ≡ a =
+        BitVec.ext _ _ (grind (bit_or-zero _, BitVec.toNat_lt a)) in
+    (ap Result.ok e0, ap Result.ok e1, ap Result.ok e2, ap Result.ok e3, ap Result.ok e4)
+
+
+-- The reduced count at width 32 is genuinely in range, its
+-- canonical word carries exactly that residue, and the left shift
+-- by the original count agrees with the shift by the reduced one.
+pub i32_shift_count_reduced_bound :
+    (a b : U32)
+    → (Bits.toNat b % 32 < 32)
+      × (Bits.toNat (Bits.ofNat 32 (Bits.toNat b % 32))
+         ≡ Bits.toNat b % 32)
+      × (eval_i32_binop I32BinOp.shl a b
+         ≡ eval_i32_binop I32BinOp.shl a (Bits.ofNat 32 (Bits.toNat b % 32)))
+unfolding BitVec.toNat BitVec.ofNat
+i32_shift_count_reduced_bound a b =
+    let bound : Bits.toNat b % 32 < 32 =
+        omega only (BitVec.toNat_lt b) in
+    let residue = count32_canonical b in
+    let carried :
+        Bits.toNat (Bits.ofNat 32 (Bits.toNat b % 32))
+        ≡ Bits.toNat b % 32 =
+        omega only (residue, BitVec.toNat_lt b) in
+    let agree = (i32_shift_count_canonical a b).0 in
+    (bound, carried, agree)
+
+
+-- The reduced count at width 64 is genuinely in range, its
+-- canonical word carries exactly that residue, and the left shift
+-- by the original count agrees with the shift by the reduced one.
+pub i64_shift_count_reduced_bound :
+    (a b : U64)
+    → (Bits.toNat b % 64 < 64)
+      × (Bits.toNat (Bits.ofNat 64 (Bits.toNat b % 64))
+         ≡ Bits.toNat b % 64)
+      × (eval_i64_binop I64BinOp.shl a b
+         ≡ eval_i64_binop I64BinOp.shl a (Bits.ofNat 64 (Bits.toNat b % 64)))
+unfolding BitVec.toNat BitVec.ofNat
+i64_shift_count_reduced_bound a b =
+    let bound : Bits.toNat b % 64 < 64 =
+        omega only (BitVec.toNat_lt b) in
+    let residue = count64_canonical b in
+    let carried :
+        Bits.toNat (Bits.ofNat 64 (Bits.toNat b % 64))
+        ≡ Bits.toNat b % 64 =
+        omega only (residue, BitVec.toNat_lt b) in
+    let agree = (i64_shift_count_canonical a b).0 in
+    (bound, carried, agree)
+
+
+-- Classification at width 32: any operation that is one of the
+-- five shifts/rotates is width-periodic in its count and never
+-- traps, stated for an abstract operation rather than per opcode.
+pub i32_shift_op_classify :
+    (op : I32BinOp) (a b : U32)
+    → (op ≡ I32BinOp.shl) ⊎ (op ≡ I32BinOp.shr_s) ⊎ (op ≡ I32BinOp.shr_u) ⊎ (op ≡ I32BinOp.rotl) ⊎ (op ≡ I32BinOp.rotr)
+    → (eval_i32_binop op a (b + (32 # 32)) ≡ eval_i32_binop op a b)
+      × ((t : Trap) → eval_i32_binop op a b ≢ Result.trap t)
+i32_shift_op_classify op a b which =
+    elim which [
+      | inl e ↦
+          let periodic = (i32_shift_count_periodic a b).0 in
+          let safe = λ (t : Trap). (i32_shift_ops_never_trap a b t).0 in
+          (rw e periodic, λ (t : Trap). rw e (safe t))
+      | inr (inl e) ↦
+          let periodic = (i32_shift_count_periodic a b).1 in
+          let safe = λ (t : Trap). (i32_shift_ops_never_trap a b t).1 in
+          (rw e periodic, λ (t : Trap). rw e (safe t))
+      | inr (inr (inl e)) ↦
+          let periodic = (i32_shift_count_periodic a b).2 in
+          let safe = λ (t : Trap). (i32_shift_ops_never_trap a b t).2 in
+          (rw e periodic, λ (t : Trap). rw e (safe t))
+      | inr (inr (inr (inl e))) ↦
+          let periodic = (i32_shift_count_periodic a b).3 in
+          let safe = λ (t : Trap). (i32_shift_ops_never_trap a b t).3 in
+          (rw e periodic, λ (t : Trap). rw e (safe t))
+      | inr (inr (inr (inr e))) ↦
+          let periodic = (i32_shift_count_periodic a b).4 in
+          let safe = λ (t : Trap). (i32_shift_ops_never_trap a b t).4 in
+          (rw e periodic, λ (t : Trap). rw e (safe t))
+    ]
+
+
+-- Classification at width 64: any operation that is one of the
+-- five shifts/rotates is width-periodic in its count and never
+-- traps, stated for an abstract operation rather than per opcode.
+pub i64_shift_op_classify :
+    (op : I64BinOp) (a b : U64)
+    → (op ≡ I64BinOp.shl) ⊎ (op ≡ I64BinOp.shr_s) ⊎ (op ≡ I64BinOp.shr_u) ⊎ (op ≡ I64BinOp.rotl) ⊎ (op ≡ I64BinOp.rotr)
+    → (eval_i64_binop op a (b + (64 # 64)) ≡ eval_i64_binop op a b)
+      × ((t : Trap) → eval_i64_binop op a b ≢ Result.trap t)
+i64_shift_op_classify op a b which =
+    elim which [
+      | inl e ↦
+          let periodic = (i64_shift_count_periodic a b).0 in
+          let safe = λ (t : Trap). (i64_shift_ops_never_trap a b t).0 in
+          (rw e periodic, λ (t : Trap). rw e (safe t))
+      | inr (inl e) ↦
+          let periodic = (i64_shift_count_periodic a b).1 in
+          let safe = λ (t : Trap). (i64_shift_ops_never_trap a b t).1 in
+          (rw e periodic, λ (t : Trap). rw e (safe t))
+      | inr (inr (inl e)) ↦
+          let periodic = (i64_shift_count_periodic a b).2 in
+          let safe = λ (t : Trap). (i64_shift_ops_never_trap a b t).2 in
+          (rw e periodic, λ (t : Trap). rw e (safe t))
+      | inr (inr (inr (inl e))) ↦
+          let periodic = (i64_shift_count_periodic a b).3 in
+          let safe = λ (t : Trap). (i64_shift_ops_never_trap a b t).3 in
+          (rw e periodic, λ (t : Trap). rw e (safe t))
+      | inr (inr (inr (inr e))) ↦
+          let periodic = (i64_shift_count_periodic a b).4 in
+          let safe = λ (t : Trap). (i64_shift_ops_never_trap a b t).4 in
+          (rw e periodic, λ (t : Trap). rw e (safe t))
+    ]

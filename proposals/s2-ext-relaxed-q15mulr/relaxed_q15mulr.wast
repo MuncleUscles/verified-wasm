@@ -1,0 +1,46 @@
+;; Oracle lanes only where every permitted relaxed choice agrees:
+;; the saturating (-32768)*(-32768) corner and negative exact ties
+;; are refinement-dependent and pinned in the .antt contract.
+;; Scalar lane extracts keep oracle invokes in i32 form.
+(module
+  (func $qa (result v128)
+    (i16x8.relaxed_q15mulr_s
+      (v128.const i16x8 16384 32767 -32768 -16384 1 1 1000 -2)
+      (v128.const i16x8 16384 32767 32767 -16384 16384 16383 -2000 16384)))
+  (func $qb (result v128)
+    (i16x8.relaxed_q15mulr_s
+      (v128.const i16x8 -32768 -32768 32767 0 -1 2 -2 12345)
+      (v128.const i16x8 16384 32767 16384 32767 -16384 16384 16384 0)))
+  (func (export "qa0") (result i32) (i16x8.extract_lane_s 0 (call $qa)))
+  (func (export "qa1") (result i32) (i16x8.extract_lane_s 1 (call $qa)))
+  (func (export "qa2") (result i32) (i16x8.extract_lane_s 2 (call $qa)))
+  (func (export "qa3") (result i32) (i16x8.extract_lane_s 3 (call $qa)))
+  (func (export "qa4") (result i32) (i16x8.extract_lane_s 4 (call $qa)))
+  (func (export "qa5") (result i32) (i16x8.extract_lane_s 5 (call $qa)))
+  (func (export "qa6") (result i32) (i16x8.extract_lane_s 6 (call $qa)))
+  (func (export "qa7") (result i32) (i16x8.extract_lane_s 7 (call $qa)))
+  (func (export "qb0") (result i32) (i16x8.extract_lane_s 0 (call $qb)))
+  (func (export "qb1") (result i32) (i16x8.extract_lane_s 1 (call $qb)))
+  (func (export "qb2") (result i32) (i16x8.extract_lane_s 2 (call $qb)))
+  (func (export "qb3") (result i32) (i16x8.extract_lane_s 3 (call $qb)))
+  (func (export "qb4") (result i32) (i16x8.extract_lane_s 4 (call $qb)))
+  (func (export "qb5") (result i32) (i16x8.extract_lane_s 5 (call $qb)))
+  (func (export "qb6") (result i32) (i16x8.extract_lane_s 6 (call $qb)))
+  (func (export "qb7") (result i32) (i16x8.extract_lane_s 7 (call $qb))))
+
+(assert_return (invoke "qa0") (i32.const 8192))
+(assert_return (invoke "qa1") (i32.const 32766))
+(assert_return (invoke "qa2") (i32.const -32767))
+(assert_return (invoke "qa3") (i32.const 8192))
+(assert_return (invoke "qa4") (i32.const 1))
+(assert_return (invoke "qa5") (i32.const 0))
+(assert_return (invoke "qa6") (i32.const -61))
+(assert_return (invoke "qa7") (i32.const -1))
+(assert_return (invoke "qb0") (i32.const -16384))
+(assert_return (invoke "qb1") (i32.const -32767))
+(assert_return (invoke "qb2") (i32.const 16384))
+(assert_return (invoke "qb3") (i32.const 0))
+(assert_return (invoke "qb4") (i32.const 1))
+(assert_return (invoke "qb5") (i32.const 1))
+(assert_return (invoke "qb6") (i32.const -1))
+(assert_return (invoke "qb7") (i32.const 0))

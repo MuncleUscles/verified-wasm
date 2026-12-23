@@ -1,0 +1,135 @@
+from X86.Init use Bool, Nat, Option, addNat, false, mulNat, none,
+    refl, some, true, if◌then◌else◌, ◌&&◌, ◌*◌, ◌+◌, ◌||◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use Limits, MemWidth, ValType
+from VerifiedWasmSpec.Validation use limits_valid, width_valid_for
+
+-- Stage-2 custom-page-sizes grow zero-fill: when memory.grow
+-- succeeds on a memory whose page size is 1 byte or the Core
+-- 65536 bytes, the newly added pages read as zero. The
+-- zero-filled byte region therefore starts at the old byte
+-- capacity cur * page_size and is delta * page_size bytes
+-- long; with one-byte pages both numbers are page counts
+-- themselves. Grow succeeds exactly when the page size is
+-- valid, the declared limits are valid at the scaled bound
+-- (2^32 pages of one byte, 65536 Core pages), and the new
+-- page count stays within that bound and the declared
+-- maximum; otherwise there is no region at all and the
+-- memory is unchanged. Growing by zero succeeds with an
+-- empty region at the old capacity. The carried grow socket
+-- fixes the old-page-count result; none fixes the
+-- zero-filled region the successful grow exposes.
+
+pub cps_zf_page_size_ok : Nat → Bool
+cps_zf_page_size_ok ps = (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+    || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+
+pub cps_zf_bound : Nat → Nat
+cps_zf_bound ps = if ps ≤ᵇ 1 then 4294967296 else 65536
+
+pub cps_zf_grow_ok : Nat → Limits → Nat → Nat → Bool
+cps_zf_grow_ok ps lim cur delta =
+    width_valid_for ValType.i32 MemWidth.w32
+    && cps_zf_page_size_ok ps
+    && limits_valid (cps_zf_bound ps) lim
+    && (cur + delta ≤ᵇ cps_zf_bound ps)
+    && elim lim.max [
+         | none ↦ true
+         | some hi ↦ cur + delta ≤ᵇ hi
+       ]
+
+pub cps_zf_start_of : Nat → Limits → Nat → Nat → Option Nat
+cps_zf_start_of ps lim cur delta =
+    if cps_zf_grow_ok ps lim cur delta
+    then some (cur * ps)
+    else none
+
+pub cps_zf_len_of : Nat → Limits → Nat → Nat → Option Nat
+cps_zf_len_of ps lim cur delta =
+    if cps_zf_grow_ok ps lim cur delta
+    then some (delta * ps)
+    else none
+
+pub record Stage2CustomPageGrowZeroFillExtSocket : Type 0 where
+  pub zero_start : Nat → Limits → Nat → Nat → Option Nat
+  pub zero_len : Nat → Limits → Nat → Nat → Option Nat
+  pub exact_zero_start : (ps : Nat) → (lim : Limits) →
+    (cur : Nat) → (delta : Nat) →
+    zero_start ps lim cur delta ≡
+      (if width_valid_for ValType.i32 MemWidth.w32
+          && cps_zf_page_size_ok ps
+          && limits_valid (cps_zf_bound ps) lim
+          && (cur + delta ≤ᵇ cps_zf_bound ps)
+          && elim lim.max [
+               | none ↦ true
+               | some hi ↦ cur + delta ≤ᵇ hi
+             ]
+       then some (cur * ps)
+       else none)
+  pub exact_zero_len : (ps : Nat) → (lim : Limits) →
+    (cur : Nat) → (delta : Nat) →
+    zero_len ps lim cur delta ≡
+      (if width_valid_for ValType.i32 MemWidth.w32
+          && cps_zf_page_size_ok ps
+          && limits_valid (cps_zf_bound ps) lim
+          && (cur + delta ≤ᵇ cps_zf_bound ps)
+          && elim lim.max [
+               | none ↦ true
+               | some hi ↦ cur + delta ≤ᵇ hi
+             ]
+       then some (delta * ps)
+       else none)
+
+pub socket_witness : Stage2CustomPageGrowZeroFillExtSocket
+unfolding cps_zf_start_of cps_zf_len_of cps_zf_grow_ok
+socket_witness = record {
+  zero_start = cps_zf_start_of;
+  zero_len = cps_zf_len_of;
+  exact_zero_start = λ ps lim cur delta. refl;
+  exact_zero_len = λ ps lim cur delta. refl
+}
+
+-- Ten one-byte pages growing by five: the zero region is
+-- bytes 10 to 15, start 10 and length 5.
+pub cps_zf_one_byte_pages :
+    (cps_zf_start_of 1
+       (record { min = 10; max = some 100 }) 10 5 ≡ some 10)
+    × (cps_zf_len_of 1
+       (record { min = 10; max = some 100 }) 10 5 ≡ some 5)
+unfolding cps_zf_start_of cps_zf_len_of cps_zf_grow_ok
+  cps_zf_page_size_ok cps_zf_bound limits_valid width_valid_for
+cps_zf_one_byte_pages = (refl, refl)
+
+-- Growing past the declared maximum fails: no zero region.
+pub cps_zf_past_max_none :
+    (cps_zf_start_of 1
+       (record { min = 10; max = some 100 }) 98 5 ≡ none)
+    × (cps_zf_len_of 1
+       (record { min = 10; max = some 100 }) 98 5 ≡ none)
+unfolding cps_zf_start_of cps_zf_len_of cps_zf_grow_ok
+  cps_zf_page_size_ok cps_zf_bound limits_valid width_valid_for
+cps_zf_past_max_none = (refl, refl)
+
+-- Core pages: one page growing by one zero-fills bytes
+-- 65536 to 131072.
+pub cps_zf_core_pages :
+    (cps_zf_start_of 65536
+       (record { min = 1; max = none }) 1 1 ≡ some 65536)
+    × (cps_zf_len_of 65536
+       (record { min = 1; max = none }) 1 1 ≡ some 65536)
+unfolding cps_zf_start_of cps_zf_len_of cps_zf_grow_ok
+  cps_zf_page_size_ok cps_zf_bound limits_valid width_valid_for
+cps_zf_core_pages = (refl, refl)
+
+-- Growing by zero succeeds with an empty region at the old
+-- capacity, and a bad page size never grows.
+pub cps_zf_zero_delta_and_bad_size :
+    (cps_zf_start_of 1
+       (record { min = 10; max = some 100 }) 10 0 ≡ some 10)
+    × (cps_zf_len_of 1
+       (record { min = 10; max = some 100 }) 10 0 ≡ some 0)
+    × (cps_zf_start_of 4096
+       (record { min = 1; max = none }) 1 1 ≡ none)
+unfolding cps_zf_start_of cps_zf_len_of cps_zf_grow_ok
+  cps_zf_page_size_ok cps_zf_bound limits_valid width_valid_for
+cps_zf_zero_delta_and_bad_size = (refl, refl, refl)

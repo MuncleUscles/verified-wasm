@@ -1,0 +1,157 @@
+-- Stage-1 wide-arithmetic validation: the typing judgment for
+-- i64.add128 / i64.sub128 and i64.mul_wide_s / i64.mul_wide_u
+-- against the frozen operand-stack state. The four-limb forms
+-- pop [i64, i64, i64, i64] (a_lo, a_hi, b_lo, b_hi, top last)
+-- and push [i64, i64] (result lo, then hi); the wide multiply
+-- forms pop [i64, i64] and push [i64, i64]. Both judgments are
+-- exactly the frozen step_sig transition, so values below the
+-- operands are preserved untouched and any missing or mistyped
+-- operand rejects. The Stage-2 wide-arithmetic sockets fix the
+-- evaluation of already-validated operands; this socket fixes
+-- the Stage-1 stack-typing judgment itself.
+from X86.Init use Option, [], none, refl, some, ◌∷◌, ◌≡◌
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, pop_list, pop_one, push_list, step_sig
+
+pub check_wide_add_sub128 : StackState → Option StackState
+check_wide_add_sub128 st =
+    step_sig
+      [ ValType.i64, ValType.i64, ValType.i64, ValType.i64 ]
+      [ ValType.i64, ValType.i64 ] st
+
+pub check_wide_mul_wide : StackState → Option StackState
+check_wide_mul_wide st =
+    step_sig
+      [ ValType.i64, ValType.i64 ]
+      [ ValType.i64, ValType.i64 ] st
+
+pub record Stage1WideArithmeticValidationExtSocket : Type 0 where
+  pub check_add_sub128 : StackState → Option StackState
+  pub check_mul_wide : StackState → Option StackState
+  pub exact_add_sub128 : (st : StackState) →
+    check_add_sub128 st ≡
+      step_sig
+        [ ValType.i64, ValType.i64, ValType.i64, ValType.i64 ]
+        [ ValType.i64, ValType.i64 ] st
+  pub exact_mul_wide : (st : StackState) →
+    check_mul_wide st ≡
+      step_sig
+        [ ValType.i64, ValType.i64 ]
+        [ ValType.i64, ValType.i64 ] st
+
+pub socket_witness : Stage1WideArithmeticValidationExtSocket
+unfolding check_wide_add_sub128 check_wide_mul_wide
+socket_witness = record {
+  check_add_sub128 = check_wide_add_sub128;
+  check_mul_wide = check_wide_mul_wide;
+  exact_add_sub128 = λ st. refl;
+  exact_mul_wide = λ st. refl
+}
+
+-- Exactly the four i64 limbs: accepted, two i64 results remain.
+pub add_sub128_exact_stack_accepted :
+    check_wide_add_sub128
+      (push_list
+        [ ValType.i64, ValType.i64, ValType.i64, ValType.i64 ]
+        empty_stack)
+      ≡ some (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+unfolding check_wide_add_sub128 step_sig pop_list pop_one push_list
+add_sub128_exact_stack_accepted = refl
+
+-- A value below the four limbs is preserved under the results.
+pub add_sub128_extra_stack_preserved :
+    check_wide_add_sub128
+      (push_list
+        [ ValType.f64, ValType.i64, ValType.i64,
+          ValType.i64, ValType.i64 ]
+        empty_stack)
+      ≡ some
+          (push_list
+            [ ValType.f64, ValType.i64, ValType.i64 ] empty_stack)
+unfolding check_wide_add_sub128 step_sig pop_list pop_one push_list
+add_sub128_extra_stack_preserved = refl
+
+-- Only three limbs supplied: the fourth pop rejects.
+pub add_sub128_missing_limb_rejected :
+    check_wide_add_sub128
+      (push_list
+        [ ValType.i64, ValType.i64, ValType.i64 ] empty_stack)
+      ≡ none
+unfolding check_wide_add_sub128 step_sig pop_list pop_one push_list
+add_sub128_missing_limb_rejected = refl
+
+-- An i32 in the top limb position rejects.
+pub add_sub128_i32_limb_rejected :
+    check_wide_add_sub128
+      (push_list
+        [ ValType.i64, ValType.i64, ValType.i64, ValType.i32 ]
+        empty_stack)
+      ≡ none
+unfolding check_wide_add_sub128 step_sig pop_list pop_one push_list
+add_sub128_i32_limb_rejected = refl
+
+-- An f64 in the bottom limb position rejects once reached.
+pub add_sub128_f64_limb_rejected :
+    check_wide_add_sub128
+      (push_list
+        [ ValType.f64, ValType.i64, ValType.i64, ValType.i64 ]
+        empty_stack)
+      ≡ none
+unfolding check_wide_add_sub128 step_sig pop_list pop_one push_list
+add_sub128_f64_limb_rejected = refl
+
+-- Empty operand stack rejects.
+pub add_sub128_empty_stack_rejected :
+    check_wide_add_sub128 empty_stack ≡ none
+unfolding check_wide_add_sub128 step_sig pop_list pop_one push_list
+add_sub128_empty_stack_rejected = refl
+
+-- Exactly two i64 factors: accepted, two i64 results remain.
+pub mul_wide_exact_stack_accepted :
+    check_wide_mul_wide
+      (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+      ≡ some (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+unfolding check_wide_mul_wide step_sig pop_list pop_one push_list
+mul_wide_exact_stack_accepted = refl
+
+-- A value below the two factors is preserved under the results.
+pub mul_wide_extra_stack_preserved :
+    check_wide_mul_wide
+      (push_list
+        [ ValType.i32, ValType.i64, ValType.i64 ] empty_stack)
+      ≡ some
+          (push_list
+            [ ValType.i32, ValType.i64, ValType.i64 ] empty_stack)
+unfolding check_wide_mul_wide step_sig pop_list pop_one push_list
+mul_wide_extra_stack_preserved = refl
+
+-- A single factor is not enough for the wide multiply.
+pub mul_wide_missing_factor_rejected :
+    check_wide_mul_wide
+      (push_list [ ValType.i64 ] empty_stack)
+      ≡ none
+unfolding check_wide_mul_wide step_sig pop_list pop_one push_list
+mul_wide_missing_factor_rejected = refl
+
+-- An f64 factor rejects.
+pub mul_wide_f64_factor_rejected :
+    check_wide_mul_wide
+      (push_list [ ValType.i64, ValType.f64 ] empty_stack)
+      ≡ none
+unfolding check_wide_mul_wide step_sig pop_list pop_one push_list
+mul_wide_f64_factor_rejected = refl
+
+-- An i32 factor in the bottom position rejects.
+pub mul_wide_i32_factor_rejected :
+    check_wide_mul_wide
+      (push_list [ ValType.i32, ValType.i64 ] empty_stack)
+      ≡ none
+unfolding check_wide_mul_wide step_sig pop_list pop_one push_list
+mul_wide_i32_factor_rejected = refl
+
+-- Empty operand stack rejects the wide multiply too.
+pub mul_wide_empty_stack_rejected :
+    check_wide_mul_wide empty_stack ≡ none
+unfolding check_wide_mul_wide step_sig pop_list pop_one push_list
+mul_wide_empty_stack_rejected = refl

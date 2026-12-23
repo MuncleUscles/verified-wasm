@@ -1,0 +1,256 @@
+//! Speculative lowering with the original checked entry as the cold path.
+use crate::types::{IntBinKind, IntUnKind, MemLoadKind, VerifiedFunc, WasmOp};
+use crate::jit_calls::*;
+use crate::jit_emit::*;
+use crate::jit_pins::{Pins, reg};
+use crate::x86_enc_fast::*;
+use crate::jit::CTX_OFF_GLOBALS_BASE;
+
+// Inline a terminal expression call, optionally followed by a global
+// assignment and parameter return. Check both frames and all fuel before
+// changing any state. The ordinary entry reproduces any intermediate trap.
+pub fn shallow(code: &mut Vec<u8>, f: &VerifiedFunc, funcs: &[VerifiedFunc]) -> bool {
+    let ops = &f.ops;
+    if f.num_results != 1 || !entry_compare(f) || ops.len() < 7 { return false; }
+    let WasmOp::If { false_pc, .. } = ops[3] else { return false; };
+    let alt = false_pc as usize;
+    if alt < 7 || alt > 48 || alt > ops.len() { return false; }
+    let WasmOp::ElseJump { end_pc } = ops[alt - 1] else { return false; };
+    if tail_kind(f, end_pc as usize, 1) != 1 { return false; }
+    let n = f.num_params;
+    let mut call = alt - 2;
+    let mut result = None;
+    if let WasmOp::LocalGet(x) = ops[alt - 2] {
+        if alt < 9 || x >= n { return false; }
+        let WasmOp::GlobalSet(g) = ops[alt - 3] else { return false; };
+        result = Some((g, n - x));
+        call = alt - 4;
+    }
+    if call >= ops.len() { return false; }
+    let WasmOp::Call { func_idx } = ops[call] else { return false; };
+    if func_idx as usize >= funcs.len() { return false; }
+    let leaf = &funcs[func_idx as usize];
+    if call_plan(ops, 4, call, leaf) != 1 { return false; }
+    let Some(cc) = compare_args(code, f) else { return false; };
+    let miss = inverse_jump(code, cc);
+    emit(code, &[0x49, 0x83, 0xfb, 1]);
+    let depth = emit_jcc_rel32_placeholder(code, CondCode::BelowEq);
+    let space = frame_bytes(leaf).wrapping_add(((n & 3) * 8).cast_signed());
+    // The fast arm precedes the ordinary frame check, so cover both.
+    let caller = frame_bytes(f);
+    lea(code, Reg::Rdi, Reg::Rbp, if caller > space { caller } else { space });
+    emit(code, &[0x4c, 0x39, 0xe7]);
+    let scratch = emit_jcc_rel32_placeholder(code, CondCode::Above);
+    let ticks = (((alt - 1) & 63) as u8).wrapping_add(fuel_span(leaf, 0));
+    emit(code, &[0x49, 0x83, 0xfa, ticks]);
+    let fuel = emit_jcc_rel32_placeholder(code, CondCode::Below);
+    emit(code, &[0x49, 0x83, 0xea, ticks]);
+    emit_mov64_rr(code, Reg::Rsi, Reg::Rax);
+    if n >= 2 { emit(code, &[0x49, 0x89, 0xc9]); }
+    if n == 3 { emit(code, &[0x49, 0x89, 0xd0]); }
+    let globals = inline_expr(code, ops, 4, call, leaf, n);
+    if let Some((g, rank)) = result {
+        if !globals { emit_load64_disp8(code, Reg::Rdi, Reg::Rbx, CTX_OFF_GLOBALS_BASE); }
+        emit_store64_disp8(code, Reg::Rdi, crate::jit_pins::slot(g), Reg::Rax);
+        match rank {
+            1 => emit_mov64_rr(code, Reg::Rax, Reg::Rsi),
+            2 => emit(code, &[0x4c, 0x89, 0xc8]),
+            _ => emit(code, &[0x4c, 0x89, 0xc0]),
+        }
+    }
+    emit_ret(code);
+    let slow = code.len();
+    patch_rel32(code, miss, slow) && patch_rel32(code, depth, slow)
+        && patch_rel32(code, scratch, slow) && patch_rel32(code, fuel, slow)
+}
+
+// EAX still holds the guarded trip count. Enter the second copy on odd
+// counts. The two copies execute in guest order even for overlapping ranges.
+pub fn paired(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize,
+    p: Pins, index: u32, step: u32, modulus: u32) -> bool {
+    if start >= end || end > ops.len() || end - start < 4 || step == 0 || step > 63 { return false; }
+    let stride = (step & 63) as u8;
+    let mut body = start;
+    let mut pointer = false;
+    let mut single = false;
+    // The first assigned local is pinned in EDI. Keep the last computed
+    // guest address there on exit, including when the loop runs only once.
+    if let WasmOp::LocalGet(base) = ops[start] {
+        if let WasmOp::LocalSet(tmp) = ops[start + 3] {
+            if base != index && base != tmp && reg(p, tmp) == 7 && ops[start + 1] == WasmOp::LocalGet(index)
+                && ops[start + 2] == WasmOp::I32Bin(IntBinKind::Add) {
+                pointer = true;
+                single = true;
+                let mut i = start + 4;
+                while i < end && i < ops.len() {
+                    if ops[i] == WasmOp::LocalSet(base) || ops[i] == WasmOp::LocalSet(tmp) { pointer = false; }
+                    if let WasmOp::LocalGet(x) = ops[i] {
+                        if x == index || reg(p, x) == 9 { single = false; }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    let combined = pointer && single;
+    let m = if combined { modulus } else { 0 };
+    if pointer {
+        let WasmOp::LocalGet(base) = ops[start] else { return false; };
+        emit_load32_disp8(code, Reg::Rdi, Reg::Rbp, crate::jit_pins::slot(base));
+        emit(code, &[0x42, 0x8d, 0x3c, 0x07]);
+        body = start + 4;
+    }
+    if combined {
+        // Neither index nor limit is read by the body. Compute the exit
+        // index once and count ceil(trips/2) pairs in the dead limit pin.
+        emit(code, &[0x6b, 0xc8, stride, 0x41, 0x01, 0xc8]);
+        emit(code, &[0x41, 0x89, 0xc1, 0x41, 0xd1, 0xe9, 0x41, 0x83, 0xd1, 0]);
+    }
+    if m != 0 {
+        emit(code, &[0x41, 0xbd]);
+        emit(code, &m.to_le_bytes());
+    }
+    emit(code, &[0xa8, 1]);
+    let odd = emit_jcc_rel32_placeholder(code, CondCode::Ne);
+    let top = code.len();
+    if !iteration(code, ops, body, end, p, m) { return false; }
+    if !combined { emit(code, &[0x41, 0x83, 0xc0, stride]); }
+    if pointer { emit(code, &[0x83, 0xc7, stride]); }
+    let second = code.len();
+    if !patch_rel32(code, odd, second) { return false; }
+    if !iteration(code, ops, body, end, p, m) { return false; }
+    if pointer { emit(code, &[0x83, 0xc7, stride]); }
+    if combined {
+        emit(code, &[0x41, 0xff, 0xc9]);
+        let back = emit_jcc_rel32_placeholder(code, CondCode::Ne);
+        if !patch_rel32(code, back, top) { return false; }
+    } else {
+        emit(code, &[0x41, 0x83, 0xc0, stride, 0x45, 0x39, 0xc8]);
+        if !loop_back(code, top) { return false; }
+    }
+    if pointer { emit(code, &[0x83, 0xef, stride]); }
+    true
+}
+
+// Defer unsigned remainders through a sequence of additions modulo m.
+// Only ESI and R11D may change. Each starts below 2^16 and each add
+// at most doubles the bound, so even 14 unreduced adds fit in u32.
+// Both destinations must be reduced before the next copy or loop exit.
+pub fn reduction_guard(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize,
+    p: Pins, slow: usize) -> u32 {
+    if end > ops.len() || start >= end || end - start < 22 { return 0; }
+    let mut i = start + 4;
+    let mut m: u32 = 0;
+    let mut x = u32::MAX;
+    let mut y = u32::MAX;
+    let mut count: u32 = 0;
+    while i < end && i < ops.len() {
+        if end - i < 6 || ops.len() - i < 6 || count >= 14 { return 0; }
+        let WasmOp::LocalGet(dst) = ops[i] else { return 0; };
+        let WasmOp::LocalGet(src) = ops[i + 1] else { return 0; };
+        let r = reg(p, dst);
+        if r == 6 { x = dst; } else if r == 11 { y = dst; } else { return 0; }
+        let s = reg(p, src);
+        if s == 7 {
+            let WasmOp::MemLoad { kind: MemLoadKind::I32Load8U, .. } = ops[i + 2] else { return 0; };
+            i += 1;
+        } else if s != 6 && s != 11 { return 0; }
+        if i >= ops.len() || ops.len() - i < 6 || i > end || end - i < 6 { return 0; }
+        let WasmOp::I32Const(v) = ops[i + 3] else { return 0; };
+        if v == 0 || v > 65536 || (m != 0 && m != v) { return 0; }
+        if ops[i + 2] != WasmOp::I32Bin(IntBinKind::Add)
+            || ops[i + 4] != WasmOp::I32Bin(IntBinKind::RemU) || ops[i + 5] != WasmOp::LocalSet(dst) { return 0; }
+        m = v;
+        count += 1;
+        i += 6;
+    }
+    if x == u32::MAX || y == u32::MAX || i != end { return 0; }
+    emit_load32_disp8(code, Reg::Rax, Reg::Rbp, crate::jit_pins::slot(x));
+    put8(code, 0x0b);
+    address(code, 0, Reg::Rbp, crate::jit_pins::slot(y));
+    emit_cmp32_imm32(code, Reg::Rax, 65535);
+    let high = emit_jcc_rel32_placeholder(code, CondCode::Above);
+    if !patch_rel32(code, high, slow) { return 0; }
+    m
+}
+
+fn iteration(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize, p: Pins, m: u32) -> bool {
+    if m == 0 { return crate::jit_loops::body(code, ops, start, end, p, 0); }
+    let mut i = start;
+    while i < end && i < ops.len() {
+        if ops.len() - i < 6 { return false; }
+        let WasmOp::LocalGet(dst) = ops[i] else { return false; };
+        let WasmOp::LocalGet(src) = ops[i + 1] else { return false; };
+        let r = reg(p, dst);
+        let mut s = reg(p, src);
+        if s == 7 {
+            let WasmOp::MemLoad { kind, offset } = ops[i + 2] else { return false; };
+            crate::jit_pins::load(code, 0, 7, kind, offset);
+            s = 0;
+            i += 1;
+        }
+        update_rhs(code, 0x03, r, s, 0);
+        if i > end || end - i < 6 { return false; }
+        i += 6;
+    }
+    // EDX:EAX / R13D, moving the two remainders back into their pins.
+    emit(code, &[0x89, 0xf0, 0x31, 0xd2, 0x41, 0xf7, 0xf5, 0x89, 0xd6]);
+    emit(code, &[0x44, 0x89, 0xd8, 0x31, 0xd2, 0x41, 0xf7, 0xf5, 0x41, 0x89, 0xd3]);
+    i == end
+}
+
+// Accept only complete x = (...(x op y) op z...) statements. Reading
+// x again would need its pre-assignment value. No entry, trap, or
+// observable side effect can occur inside the resulting fuel span.
+pub fn update_op(op: WasmOp) -> u8 {
+    match op {
+        WasmOp::I32Bin(IntBinKind::Add) => 0x03,
+        WasmOp::I32Bin(IntBinKind::Xor) => 0x33,
+        WasmOp::I32Bin(IntBinKind::Sub) => 0x2b,
+        WasmOp::I32Bin(IntBinKind::And) => 0x23,
+        WasmOp::I32Bin(IntBinKind::Or) => 0x0b,
+        _ => 0,
+    }
+}
+
+pub fn update_end(ops: &[WasmOp], start: usize) -> usize {
+    let mut end = start;
+    while end < ops.len() {
+        let WasmOp::LocalGet(x) = ops[end] else { break; };
+        let mut i = end + 1;
+        while i < ops.len() && ops.len() - i >= 2 {
+            let op = ops[i + 1];
+            match ops[i] {
+                WasmOp::LocalGet(y) => {
+                    if y == x || update_op(op) == 0 { break; }
+                }
+                WasmOp::I32Const(_) => {
+                    if op != WasmOp::I32Bin(IntBinKind::Rotr) && op != WasmOp::I32Bin(IntBinKind::Rotl) { break; }
+                }
+                _ => { break; },
+            }
+            i += 2;
+        }
+        if i >= ops.len() || i <= end + 1 || ops[i] != WasmOp::LocalSet(x) { break; }
+        if i < start || i - start >= 0x7fff_ffff { break; }
+        end = i + 1;
+    }
+    end
+}
+
+
+// ctz(x | odd) is zero. Elide that subtree and the identity operation
+// around a single nontrapping unary expression on the right.
+pub fn zero_lhs(ops: &[WasmOp], k: usize, end: usize) -> bool {
+    if end > ops.len() || k >= end || end - k < 7 { return false; }
+    let WasmOp::LocalGet(_) = ops[k] else { return false; };
+    let WasmOp::I32Const(mask) = ops[k + 1] else { return false; };
+    if mask & 1 == 0 || ops[k + 2] != WasmOp::I32Bin(IntBinKind::Or)
+        || ops[k + 3] != WasmOp::I32Un(IntUnKind::Ctz) { return false; }
+    let WasmOp::LocalGet(_) = ops[k + 4] else { return false; };
+    let WasmOp::I32Un(_) = ops[k + 5] else { return false; };
+    match ops[k + 6] {
+        WasmOp::I32Bin(IntBinKind::Add) | WasmOp::I32Bin(IntBinKind::Xor) | WasmOp::I32Bin(IntBinKind::Or) => true,
+        _ => false,
+    }
+}

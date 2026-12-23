@@ -1,0 +1,378 @@
+-- Step invariant for the JIT spec's `ModelWp`: the fuel-indexed,
+-- total no-fault weakest precondition of a whole machine run, which
+-- at each successor step either has arrived at the stop address,
+-- cannot fetch/decode the next instruction (precondition `⊥`), or
+-- continues through one dispatched instruction's `ProgWp` into the
+-- remaining fuel with the two access traces concatenated.
+--
+-- Consumer: chunk-simulation bricks (`SimulatesChunkOnModel`),
+-- whose termination component is exactly an existential
+-- `ModelWp steps ... (λ _ _. Unit {0})`, and whole-function
+-- `ModelWp` proofs that peel one step at a time.  The laws below
+-- are the one-step unfoldings of `ModelWp` itself in both
+-- directions (zero fuel, successor at the stop address, successor
+-- with unanswerable fetch, successor dispatching one instruction),
+-- plus postcondition weakening for arbitrary fuel -- proved by
+-- induction on the fuel, through a request-structure induction
+-- over the dispatched `Prog` -- and the trace-append
+-- reassociation of postconditions that weakening then makes free.
+-- A caller never has to unfold `ModelWp` or its `elim` on the
+-- stop-address test and the fetch result at the use site.
+--
+-- Distinction from the nearest neighbours: `ProgWpAlgebra` is the
+-- one-instruction `Prog` layer `ModelWp` consumes; here the
+-- subject is the fuel/step recursion over whole machine states,
+-- and the `ProgWp` weakening used inside is a private step of the
+-- fuel induction, not an exported `Prog` law.  `ModelWpBudget`
+-- accounts fuel quantities; this module states no budget bound,
+-- only what one step (and weakening at any fuel) means.
+-- `ModelRunCompose` / `ExecutesOnModelAlgebra` compose the
+-- existential run relation; `ModelWp` is the universal
+-- all-nondeterminism face, so fetch failure appears as an
+-- unprovable precondition rather than a missing run.
+-- `JitRunConsumer` consumes finished runs at the entry/exit
+-- convention; nothing here mentions entry states or exit decoding.
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    MemoryAccess, ModelWp, ProgWp, SandboxRegions, X86MachineState,
+    bytes_to_accesses, fetch_decode_at_rip, flat_translate,
+    loc_to_accesses, read_code_loc
+from X86.Base.Address use
+    Contents, Contents-read, Contents-write, Loc, Loc-place
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use
+    List, Nat, Option, [], addBits, eqBits, false, mulNat, none, refl, some,
+    suc, true, zero, ◌++◌, ◌*◌, ◌+◌, ◌==◌, ◌≡◌
+from X86.Insn.Instr use dispatch
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Basics use by_cases
+from X86.State.Regs use Regs
+from X86.Syntax.Instr use Instr as X86Instr
+use X86.Std.List
+from std.List use append_assoc
+from std.Logic use ◌↔◌
+from std.Path use sym
+
+-- Zero fuel is exactly arrival plus the postcondition at the
+-- untouched state with an empty trace: no instruction may run, so
+-- the state must already be at the stop address, and that pair of
+-- facts is also sufficient.
+pub model_wp_zero_iff :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop_rip : U64)
+    (st : X86MachineState) (Post : X86MachineState → List MemoryAccess → Type 0)
+    → ModelWp zero cpu sb bytes stop_rip st Post
+      ↔ ((st.regs.rip ≡ stop_rip) × Post st [])
+unfolding ModelWp
+model_wp_zero_iff _ _ _ _ _ _ =
+    (λ h. (h.0, h.1), λ h. (h.0, h.1))
+
+-- Zero-fuel introduction from a computed-but-empty trace: the
+-- postcondition's trace need only be equal to `[]`, not
+-- syntactically `[]`, so a caller holding it at e.g. `acc ++ []`
+-- after a trace split can still close the zero case.
+pub model_wp_zero_intro_of_eq_trace :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop_rip : U64)
+    (st : X86MachineState) (Post : X86MachineState → List MemoryAccess → Type 0)
+    (acc : List MemoryAccess)
+    → st.regs.rip ≡ stop_rip
+    → acc ≡ []
+    → Post st acc
+    → ModelWp zero cpu sb bytes stop_rip st Post
+unfolding ModelWp
+model_wp_zero_intro_of_eq_trace _ _ _ _ st Post acc hrip hacc h =
+    (hrip, rw (sym hacc) h)
+
+-- A successor step that has already arrived is exactly the
+-- postcondition at the current state with an empty trace: the
+-- remaining fuel is irrelevant and no instruction is fetched, in
+-- either direction.
+pub model_wp_suc_at_stop_iff :
+    (k : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → (st.regs.rip == stop_rip) ≡ true
+    → ModelWp (suc k) cpu sb bytes stop_rip st Post
+      ↔ Post st []
+unfolding ModelWp
+model_wp_suc_at_stop_iff _ _ _ _ _ _ _ heq =
+    (λ h. grind (heq, h), λ h. grind (heq, h))
+
+-- The same arrival law stated with a propositional equality of
+-- instruction pointers, the form run relations (`ExecutesOnModel`
+-- arrival) hand over, instead of the boolean test `ModelWp`
+-- branches on internally.
+pub model_wp_suc_at_stop_of_rip_eq :
+    (k : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → st.regs.rip ≡ stop_rip
+    → ModelWp (suc k) cpu sb bytes stop_rip st Post
+      ↔ Post st []
+model_wp_suc_at_stop_of_rip_eq k cpu sb bytes stop_rip st Post hrip =
+    model_wp_suc_at_stop_iff k cpu sb bytes stop_rip st Post (grind hrip)
+
+-- At the stop address, zero fuel and any successor fuel have the
+-- same precondition: extra fuel cannot be spent past arrival, and
+-- arrival needs no fuel.  This is the base-case bridge a fuel
+-- induction crosses when a run stops early.
+pub model_wp_zero_suc_at_stop_iff :
+    (k : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → st.regs.rip ≡ stop_rip
+    → ModelWp zero cpu sb bytes stop_rip st Post
+      ↔ ModelWp (suc k) cpu sb bytes stop_rip st Post
+model_wp_zero_suc_at_stop_iff k cpu sb bytes stop_rip st Post hrip =
+    (λ h. (model_wp_suc_at_stop_of_rip_eq k cpu sb bytes stop_rip st Post hrip).1
+            ((model_wp_zero_iff cpu sb bytes stop_rip st Post).0 h).1,
+     λ h. (model_wp_zero_iff cpu sb bytes stop_rip st Post).1
+            (hrip,
+             (model_wp_suc_at_stop_of_rip_eq k cpu sb bytes stop_rip st Post hrip).0 h))
+
+-- Away from the stop address, an unanswerable fetch/decode makes
+-- the successor precondition unprovable under every postcondition:
+-- `ModelWp` is total no-fault, so running off the code region (or
+-- into undecodable bytes) has no precondition at all.
+pub model_wp_suc_fetch_none_absurd :
+    (k : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → (st.regs.rip == stop_rip) ≡ false
+    → fetch_decode_at_rip cpu sb bytes st.regs ≡ none
+    → ModelWp (suc k) cpu sb bytes stop_rip st Post
+    → ⊥
+unfolding ModelWp
+model_wp_suc_fetch_none_absurd _ _ _ _ _ _ _ heq hfetch h =
+    grind (heq, hfetch, h)
+
+-- The successor step law: away from the stop address with a
+-- fetched instruction, `ModelWp (suc k)` is exactly the dispatched
+-- instruction's `ProgWp` whose continuation runs the remaining
+-- `k` fuel from the successor state, with the instruction's
+-- accesses prefixed to the rest of the trace in the postcondition.
+-- Both directions: peeling one step off a proof, and assembling a
+-- proof from one instruction plus the remaining fuel.
+pub model_wp_suc_step_iff :
+    (k : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    (ins : X86Instr) (step_len : Nat)
+    → (st.regs.rip == stop_rip) ≡ false
+    → fetch_decode_at_rip cpu sb bytes st.regs ≡ some (ins, step_len)
+    → ModelWp (suc k) cpu sb bytes stop_rip st Post
+      ↔ ProgWp sb bytes
+          (dispatch ins (record { cpu = cpu; start = st.regs })
+            (record st.regs { rip = st.regs.rip + Bits.ofNat 64 step_len }))
+          st.mem
+          (λ next_r next_m a1.
+            ModelWp k cpu sb bytes stop_rip (record { regs = next_r; mem = next_m })
+              (λ final a2. Post final (a1 ++ a2)))
+unfolding ModelWp
+model_wp_suc_step_iff _ _ _ _ _ _ _ _ _ heq hfetch =
+    (λ h. grind (heq, hfetch, h), λ h. grind (heq, hfetch, h))
+
+-- Fetch case split for the weakening induction: the fetch result
+-- is generalised so each branch rewrites by its equation, the
+-- `none` branch being absurd by the law above.
+fetch_weaken_aux :
+    (sb : SandboxRegions) (bytes : List Byte) (loc : Loc)
+    (k : Option (List Byte) → Prog (Unit {0} × Regs)) (mem : Contents)
+    (Post Q : Regs → Contents → List MemoryAccess → Type 0)
+    (opt : Option (List Byte))
+    → read_code_loc sb bytes loc ≡ opt
+    → ((fetched : List Byte) → ProgWp sb bytes (k (some fetched)) mem Post
+       → ProgWp sb bytes (k (some fetched)) mem Q)
+    → ProgWp sb bytes (Prog.ask (Req.fetch loc) k) mem Post
+    → ProgWp sb bytes (Prog.ask (Req.fetch loc) k) mem Q
+unfolding ProgWp
+fetch_weaken_aux sb bytes loc k mem Post Q none heq hcont h = grind (heq, h)
+fetch_weaken_aux sb bytes loc k mem Post Q (some fetched) heq hcont h =
+    grind (heq, hcont fetched (grind (heq, h)))
+
+-- Postcondition weakening for one dispatched instruction, by
+-- induction on the request structure of its `Prog`: pure requests
+-- pass the weakened postcondition through, nondeterminism requests
+-- weaken every answer's continuation, and load/store/rmw weaken
+-- under their access-prefixed traces (a store keeping its
+-- orderedness component untouched).  Private: the exported law is
+-- the fuel-level weakening below.
+prog_wp_weaken :
+    (sb : SandboxRegions) (bytes : List Byte)
+    (p : Prog (Unit {0} × Regs)) (mem : Contents)
+    (Post Q : Regs → Contents → List MemoryAccess → Type 0)
+    → ((r : Regs) (m : Contents) (acc : List MemoryAccess) → Post r m acc → Q r m acc)
+    → ProgWp sb bytes p mem Post
+    → ProgWp sb bytes p mem Q
+unfolding ProgWp
+prog_wp_weaken sb bytes (Prog.ret (_, r)) mem Post Q hw h = hw r mem [] h
+prog_wp_weaken sb bytes (Prog.exit _) mem Post Q hw h = absurd h
+prog_wp_weaken sb bytes (Prog.ask (Req.any bound) k) mem Post Q hw h =
+    λ n hn. prog_wp_weaken sb bytes (k n) mem Post Q hw (h n hn)
+prog_wp_weaken sb bytes (Prog.ask (Req.choice _) k) mem Post Q hw h =
+    λ b. prog_wp_weaken sb bytes (k b) mem Post Q hw (h b)
+prog_wp_weaken sb bytes (Prog.ask (Req.translate la a) k) mem Post Q hw h =
+    prog_wp_weaken sb bytes (k (flat_translate sb (List.length bytes) la a)) mem Post Q hw h
+prog_wp_weaken sb bytes (Prog.ask (Req.fetch loc) k) mem Post Q hw h =
+    fetch_weaken_aux sb bytes loc k mem Post Q (read_code_loc sb bytes loc) refl
+      (λ fetched hc. prog_wp_weaken sb bytes (k (some fetched)) mem Post Q hw hc) h
+prog_wp_weaken sb bytes (Prog.ask (Req.load loc) k) mem Post Q hw h =
+    prog_wp_weaken sb bytes (k (Contents-read mem (8 * List.length loc) loc)) mem
+      (λ r' m' acc. Post r' m' (loc_to_accesses false loc ++ acc))
+      (λ r' m' acc. Q r' m' (loc_to_accesses false loc ++ acc))
+      (λ r' m' acc hp. hw r' m' (loc_to_accesses false loc ++ acc) hp) h
+prog_wp_weaken sb bytes (Prog.ask (Req.store kind bs) k) mem Post Q hw h =
+    (h.0, prog_wp_weaken sb bytes (k tt) (Contents-write mem bs)
+      (λ r' m' acc. Post r' m' (bytes_to_accesses bs ++ acc))
+      (λ r' m' acc. Q r' m' (bytes_to_accesses bs ++ acc))
+      (λ r' m' acc hp. hw r' m' (bytes_to_accesses bs ++ acc) hp) h.1)
+prog_wp_weaken sb bytes (Prog.ask (Req.rmw _ loc upd) k) mem Post Q hw h =
+    prog_wp_weaken sb bytes
+      (k (Contents-read mem (8 * List.length loc) loc))
+      (Contents-write mem (Loc-place loc (upd (Contents-read mem (8 * List.length loc) loc))))
+      (λ r' m' acc. Post r' m' ((loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc))
+      (λ r' m' acc. Q r' m' ((loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc))
+      (λ r' m' acc hp. hw r' m' ((loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc) hp) h
+prog_wp_weaken sb bytes (Prog.ask (Req.fence _) k) mem Post Q hw h =
+    prog_wp_weaken sb bytes (k tt) mem Post Q hw h
+prog_wp_weaken sb bytes (Prog.ask (Req.persist _) k) mem Post Q hw h =
+    prog_wp_weaken sb bytes (k tt) mem Post Q hw h
+prog_wp_weaken sb bytes (Prog.ask _ _) mem Post Q hw h = absurd h
+
+-- Fetch case split for the successor weakening step, generalising
+-- the fetch result exactly as in `fetch_weaken_aux`.
+model_wp_suc_weaken_aux :
+    (k : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post Q : X86MachineState → List MemoryAccess → Type 0)
+    (opt : Option (X86Instr × Nat))
+    → fetch_decode_at_rip cpu sb bytes st.regs ≡ opt
+    → (st.regs.rip == stop_rip) ≡ false
+    → ((ins : X86Instr) (step_len : Nat)
+       → fetch_decode_at_rip cpu sb bytes st.regs ≡ some (ins, step_len)
+       → ModelWp (suc k) cpu sb bytes stop_rip st Post
+       → ModelWp (suc k) cpu sb bytes stop_rip st Q)
+    → ModelWp (suc k) cpu sb bytes stop_rip st Post
+    → ModelWp (suc k) cpu sb bytes stop_rip st Q
+unfolding ModelWp
+model_wp_suc_weaken_aux k cpu sb bytes stop_rip st Post Q none hfetch heq hstep h =
+    grind (heq, hfetch, h)
+model_wp_suc_weaken_aux k cpu sb bytes stop_rip st Post Q (some (ins, step_len))
+    hfetch heq hstep h =
+    hstep ins step_len hfetch h
+
+-- Postcondition weakening at any fuel, by induction on the fuel:
+-- zero and arrival weaken the postcondition in place; a dispatched
+-- step weakens the instruction's continuation, whose remaining-
+-- fuel precondition weakens by the induction hypothesis under the
+-- access-prefixed trace.  This is the monotonicity every
+-- consumer that proves a strong postcondition and spends a weak
+-- one (containment, ABI preservation, `Unit`) relies on.
+pub model_wp_post_weaken :
+    (steps : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post Q : X86MachineState → List MemoryAccess → Type 0)
+    → ((final : X86MachineState) (acc : List MemoryAccess) → Post final acc → Q final acc)
+    → ModelWp steps cpu sb bytes stop_rip st Post
+    → ModelWp steps cpu sb bytes stop_rip st Q
+unfolding ModelWp
+model_wp_post_weaken zero cpu sb bytes stop_rip st Post Q hw h =
+    (h.0, hw st [] h.1)
+model_wp_post_weaken (suc k) cpu sb bytes stop_rip st Post Q hw h =
+    by_cases (st.regs.rip == stop_rip)
+      (λ heq. grind (heq, hw st [] (grind (heq, h))))
+      (λ heq. model_wp_suc_weaken_aux k cpu sb bytes stop_rip st Post Q
+        (fetch_decode_at_rip cpu sb bytes st.regs) refl heq
+        (λ ins step_len hfetch hstep.
+          grind (heq, hfetch,
+            prog_wp_weaken sb bytes
+              (dispatch ins (record { cpu = cpu; start = st.regs })
+                (record st.regs { rip = st.regs.rip + Bits.ofNat 64 step_len }))
+              st.mem
+              (λ next_r next_m a1.
+                ModelWp k cpu sb bytes stop_rip (record { regs = next_r; mem = next_m })
+                  (λ final a2. Post final (a1 ++ a2)))
+              (λ next_r next_m a1.
+                ModelWp k cpu sb bytes stop_rip (record { regs = next_r; mem = next_m })
+                  (λ final a2. Q final (a1 ++ a2)))
+              (λ next_r next_m a1 hcont.
+                model_wp_post_weaken k cpu sb bytes stop_rip
+                  (record { regs = next_r; mem = next_m })
+                  (λ final a2. Post final (a1 ++ a2))
+                  (λ final a2. Q final (a1 ++ a2))
+                  (λ final a2 hp. hw final (a1 ++ a2) hp) hcont)
+              (grind (heq, hfetch, hstep))))
+        h)
+
+-- Postconditions are extensional for `ModelWp`: pointwise
+-- equivalent postconditions give equivalent preconditions at the
+-- same fuel, by weakening in both directions.
+pub model_wp_post_ext_iff :
+    (steps : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post Q : X86MachineState → List MemoryAccess → Type 0)
+    → ((final : X86MachineState) (acc : List MemoryAccess) → Post final acc ↔ Q final acc)
+    → ModelWp steps cpu sb bytes stop_rip st Post
+      ↔ ModelWp steps cpu sb bytes stop_rip st Q
+model_wp_post_ext_iff steps cpu sb bytes stop_rip st Post Q hext =
+    (model_wp_post_weaken steps cpu sb bytes stop_rip st Post Q
+       (λ final acc hp. (hext final acc).0 hp),
+     model_wp_post_weaken steps cpu sb bytes stop_rip st Q Post
+       (λ final acc hq. (hext final acc).1 hq))
+
+-- Forgetting the postcondition entirely: any `ModelWp` proof is a
+-- termination-without-fault proof, the exact existential component
+-- `SimulatesChunkOnModel` asks for.  Fuel, state and code are
+-- unchanged; only the postcondition is spent.
+pub model_wp_post_unit :
+    (steps : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → ModelWp steps cpu sb bytes stop_rip st Post
+    → ModelWp steps cpu sb bytes stop_rip st (λ _ _. Unit {0})
+model_wp_post_unit steps cpu sb bytes stop_rip st Post h =
+    model_wp_post_weaken steps cpu sb bytes stop_rip st Post (λ _ _. Unit {0})
+      (λ _ _ _. tt) h
+
+-- Strengthening a postcondition by a fact that holds of every
+-- final state and trace: the strengthened precondition is no
+-- harder than the original, so bookkeeping facts (trace length
+-- bounds, containment of a fixed prefix) can be carried inside
+-- the postcondition without reproving the run.
+pub model_wp_post_conj_intro :
+    (steps : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post Q : X86MachineState → List MemoryAccess → Type 0)
+    → ((final : X86MachineState) (acc : List MemoryAccess) → Q final acc)
+    → ModelWp steps cpu sb bytes stop_rip st Post
+    → ModelWp steps cpu sb bytes stop_rip st (λ final acc. Post final acc × Q final acc)
+model_wp_post_conj_intro steps cpu sb bytes stop_rip st Post Q hq h =
+    model_wp_post_weaken steps cpu sb bytes stop_rip st Post
+      (λ final acc. Post final acc × Q final acc)
+      (λ final acc hp. (hp, hq final acc)) h
+
+-- Trace-append reassociation of postconditions: a postcondition
+-- stated over `(xs ++ ys) ++ acc` and one stated over
+-- `xs ++ (ys ++ acc)` give the same precondition at the same
+-- fuel.  This is the regrouping a two-chunk composition performs
+-- when the first chunk's trace, the second chunk's trace and the
+-- remaining trace meet in one postcondition; weakening turns the
+-- list associativity into a precondition identity.
+pub model_wp_post_append_assoc_iff :
+    (steps : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop_rip : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    (xs ys : List MemoryAccess)
+    → ModelWp steps cpu sb bytes stop_rip st (λ final acc. Post final ((xs ++ ys) ++ acc))
+      ↔ ModelWp steps cpu sb bytes stop_rip st (λ final acc. Post final (xs ++ (ys ++ acc)))
+model_wp_post_append_assoc_iff steps cpu sb bytes stop_rip st Post xs ys =
+    (model_wp_post_weaken steps cpu sb bytes stop_rip st
+       (λ final acc. Post final ((xs ++ ys) ++ acc))
+       (λ final acc. Post final (xs ++ (ys ++ acc)))
+       (λ final acc hp. rw (sym (append_assoc xs ys acc)) hp),
+     model_wp_post_weaken steps cpu sb bytes stop_rip st
+       (λ final acc. Post final (xs ++ (ys ++ acc)))
+       (λ final acc. Post final ((xs ++ ys) ++ acc))
+       (λ final acc hp. rw (append_assoc xs ys acc) hp))

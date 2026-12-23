@@ -1,0 +1,72 @@
+-- Shared engine-configuration algebra over the frozen validation
+-- rules: exact float-gating characterization for block/value types
+-- and the memory-page ceiling for configured validation. Stage-1
+-- validator bricks import these instead of re-deriving config case
+-- splits per socket (20% royalty attribution).
+from VerifiedWasmSpec.Syntax use BlockType, ValType
+from VerifiedWasmSpec.Validation use bt_allowed, type_allowed
+from X86.Init use Bool, List, Nat, addNat, false, refl, true, [], ◌++◌, ◌&&◌, ◌≡◌, ◌≢◌, ◌∷◌
+
+-- Integer and vector value types are never float-gated; f32/f64
+-- pass exactly when floats are enabled.
+pub type_allowed_exact :
+    (fl : Bool)
+    → (type_allowed fl ValType.i32 ≡ true)
+      × (type_allowed fl ValType.i64 ≡ true)
+      × (type_allowed fl ValType.v128 ≡ true)
+      × (type_allowed fl ValType.f32 ≡ fl)
+      × (type_allowed fl ValType.f64 ≡ fl)
+unfolding type_allowed
+type_allowed_exact fl = (refl, refl, refl, refl, refl)
+
+-- Block types: empty and type-index blocks are never float-gated;
+-- value blocks gate exactly on their value type.
+pub bt_allowed_exact :
+    (fl : Bool) (idx : Nat) (t : ValType)
+    → (bt_allowed fl BlockType.empty ≡ true)
+      × (bt_allowed fl (BlockType.type_idx idx) ≡ true)
+      × (bt_allowed fl (BlockType.val ValType.i32) ≡ true)
+      × (bt_allowed fl (BlockType.val ValType.f32) ≡ fl)
+      × (bt_allowed fl (BlockType.val ValType.f64) ≡ fl)
+unfolding bt_allowed
+bt_allowed_exact fl idx t = (refl, refl, refl, refl, refl)
+
+-- With floats enabled every value and block type is allowed; with
+-- floats disabled exactly the float types are rejected. Case split
+-- over both gates and every value type.
+pub float_gate_dichotomy :
+    (t : ValType)
+    → (type_allowed true t ≡ true)
+      × (type_allowed false t ≡ true
+          → (t ≢ ValType.f32) × (t ≢ ValType.f64))
+unfolding type_allowed
+float_gate_dichotomy ValType.i32 = (refl, λ h. grind (h))
+float_gate_dichotomy ValType.i64 = (refl, λ h. grind (h))
+float_gate_dichotomy ValType.f32 = (refl, λ h. grind (h))
+float_gate_dichotomy ValType.f64 = (refl, λ h. grind (h))
+float_gate_dichotomy ValType.v128 = (refl, λ h. grind (h))
+
+-- A parameter/result list is float-clean exactly when every entry
+-- passes the gate, by structural induction over the list; integer
+-- lists are always clean regardless of the float switch.
+abbrev types_allowed : Bool → List ValType → Bool
+types_allowed fl [] = true
+types_allowed fl (t ∷ ts) = type_allowed fl t && types_allowed fl ts
+
+pub types_allowed_true :
+    (ts : List ValType) → types_allowed true ts ≡ true
+unfolding types_allowed type_allowed
+types_allowed_true [] = refl
+types_allowed_true (ValType.i32 ∷ ts) = types_allowed_true ts
+types_allowed_true (ValType.i64 ∷ ts) = types_allowed_true ts
+types_allowed_true (ValType.f32 ∷ ts) = types_allowed_true ts
+types_allowed_true (ValType.f64 ∷ ts) = types_allowed_true ts
+types_allowed_true (ValType.v128 ∷ ts) = types_allowed_true ts
+
+pub types_allowed_append :
+    (fl : Bool) (xs ys : List ValType)
+    → types_allowed fl (xs ++ ys) ≡ (types_allowed fl xs && types_allowed fl ys)
+unfolding types_allowed
+types_allowed_append fl [] ys = grind
+types_allowed_append fl (t ∷ xs) ys =
+    grind (types_allowed_append fl xs ys)

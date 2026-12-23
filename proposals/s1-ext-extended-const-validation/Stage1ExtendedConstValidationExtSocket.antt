@@ -1,0 +1,186 @@
+-- Stage-1 extended-const validation: a constant expression is
+-- valid at a type exactly when it typechecks against the frozen
+-- check_seq judgment from an empty stack finishing at that type
+-- AND every instruction is on the extended-const whitelist:
+-- i32.const / i64.const, global.get of an immutable i32/i64
+-- global, and i32/i64 add/sub/mul. Division, other binops,
+-- locals, calls, memory and control instructions are rejected
+-- even when they would typecheck as ordinary code. The Stage-2
+-- s2-ext-extended-const socket evaluates expressions and its
+-- check admits arbitrary code; this socket fixes the Stage-1
+-- whitelist judgment that evaluation presupposes.
+from X86.Init use Bool, List, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌#◌, ◌&&◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use
+    GlobalType, I32BinOp, I64BinOp, Instr, InstrSeq, ValType
+from VerifiedWasmSpec.Validation use
+    ValCtx, check_instr, check_seq, empty_stack, finish_frame,
+    pop_list, pop_one, push_list, step_sig
+
+pub seq_to_list : InstrSeq → List Instr
+seq_to_list InstrSeq.snil =
+    elim InstrSeq.snil [
+      | InstrSeq.snil ↦ []
+      | InstrSeq.scons i k ↦ [ i ]
+    ]
+seq_to_list (InstrSeq.scons i k) = i ∷ seq_to_list k
+
+pub const_instr_ok : List GlobalType → Instr → Bool
+const_instr_ok globals i =
+    elim i [
+      | Instr.i32_const _ ↦ true
+      | Instr.i64_const _ ↦ true
+      | Instr.global_get idx ↦
+          elim (List.get? globals idx) [
+            | none ↦ false
+            | some gt ↦
+                (if gt.mutable then false
+                 else elim gt.val_type [
+                   | ValType.i32 ↦ true
+                   | ValType.i64 ↦ true
+                   | _ ↦ false
+                 ])
+          ]
+      | Instr.i32_binop op ↦
+          elim op [
+            | I32BinOp.add ↦ true
+            | I32BinOp.sub ↦ true
+            | I32BinOp.mul ↦ true
+            | _ ↦ false
+          ]
+      | Instr.i64_binop op ↦
+          elim op [
+            | I64BinOp.add ↦ true
+            | I64BinOp.sub ↦ true
+            | I64BinOp.mul ↦ true
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ]
+
+pub const_whitelist_seq : List GlobalType → InstrSeq → Bool
+const_whitelist_seq globals code =
+    List.all (seq_to_list code) (const_instr_ok globals)
+
+pub validate_const_expr : ValCtx → InstrSeq → ValType → Bool
+validate_const_expr ctx code ty =
+    (elim (check_seq ctx code empty_stack) [
+      | none ↦ false
+      | some out ↦ finish_frame [ ty ] out
+    ]) && const_whitelist_seq ctx.globals code
+
+pub record Stage1ExtendedConstValidationExtSocket : Type 0 where
+  pub validate : ValCtx → InstrSeq → ValType → Bool
+  pub exact_validation : (ctx : ValCtx) → (code : InstrSeq) →
+      (ty : ValType) →
+    validate ctx code ty ≡
+      ((elim (check_seq ctx code empty_stack) [
+         | none ↦ false
+         | some out ↦ finish_frame [ ty ] out
+       ]) && const_whitelist_seq ctx.globals code)
+
+pub socket_witness : Stage1ExtendedConstValidationExtSocket
+unfolding validate_const_expr
+socket_witness = record {
+  validate = validate_const_expr;
+  exact_validation = λ ctx code ty. refl
+}
+
+pub const_ctx : ValCtx
+const_ctx = record {
+  types = []; funcs = []; tables = []; mems = [];
+  globals = [
+    record { val_type = ValType.i32; mutable = false },
+    record { val_type = ValType.i64; mutable = true }
+  ];
+  locals = []; labels = []; return_ty = none
+}
+
+pub i32_add_expr_accepted :
+    validate_const_expr const_ctx
+      (InstrSeq.scons (Instr.i32_const (40 # 32))
+        (InstrSeq.scons (Instr.i32_const (2 # 32))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.add) InstrSeq.snil)))
+      ValType.i32 ≡ true
+unfolding validate_const_expr const_ctx const_whitelist_seq seq_to_list const_instr_ok
+  check_seq check_instr step_sig pop_list pop_one push_list finish_frame
+i32_add_expr_accepted = refl
+
+pub i64_mul_expr_accepted :
+    validate_const_expr const_ctx
+      (InstrSeq.scons (Instr.i64_const (6 # 64))
+        (InstrSeq.scons (Instr.i64_const (7 # 64))
+          (InstrSeq.scons (Instr.i64_binop I64BinOp.mul) InstrSeq.snil)))
+      ValType.i64 ≡ true
+unfolding validate_const_expr const_ctx const_whitelist_seq seq_to_list const_instr_ok
+  check_seq check_instr step_sig pop_list pop_one push_list finish_frame
+i64_mul_expr_accepted = refl
+
+pub immutable_global_expr_accepted :
+    validate_const_expr const_ctx
+      (InstrSeq.scons (Instr.global_get 0)
+        (InstrSeq.scons (Instr.i32_const (1 # 32))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.sub) InstrSeq.snil)))
+      ValType.i32 ≡ true
+unfolding validate_const_expr const_ctx const_whitelist_seq seq_to_list const_instr_ok
+  check_seq check_instr step_sig pop_list pop_one push_list finish_frame
+immutable_global_expr_accepted = refl
+
+-- Division typechecks as ordinary code but is not a constant
+-- instruction under extended-const.
+pub i32_div_expr_rejected :
+    validate_const_expr const_ctx
+      (InstrSeq.scons (Instr.i32_const (40 # 32))
+        (InstrSeq.scons (Instr.i32_const (2 # 32))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.div_s) InstrSeq.snil)))
+      ValType.i32 ≡ false
+unfolding validate_const_expr const_ctx const_whitelist_seq seq_to_list const_instr_ok
+  check_seq check_instr step_sig pop_list pop_one push_list finish_frame
+i32_div_expr_rejected = refl
+
+pub mutable_global_expr_rejected :
+    validate_const_expr const_ctx
+      (InstrSeq.scons (Instr.global_get 1) InstrSeq.snil)
+      ValType.i64 ≡ false
+unfolding validate_const_expr const_ctx const_whitelist_seq seq_to_list const_instr_ok
+  check_seq check_instr push_list finish_frame pop_list pop_one
+mutable_global_expr_rejected = refl
+
+pub unknown_global_expr_rejected :
+    validate_const_expr const_ctx
+      (InstrSeq.scons (Instr.global_get 5) InstrSeq.snil)
+      ValType.i32 ≡ false
+unfolding validate_const_expr const_ctx const_whitelist_seq seq_to_list const_instr_ok
+  check_seq check_instr
+unknown_global_expr_rejected = refl
+
+pub local_get_expr_rejected : (ctx : ValCtx) →
+    validate_const_expr ctx
+      (InstrSeq.scons (Instr.local_get 0) InstrSeq.snil)
+      ValType.i32 ≡ false
+unfolding validate_const_expr const_whitelist_seq seq_to_list const_instr_ok
+local_get_expr_rejected ctx = grind_qf
+
+pub empty_expr_rejected : (ctx : ValCtx) → (ty : ValType) →
+    validate_const_expr ctx InstrSeq.snil ty ≡ false
+unfolding validate_const_expr const_whitelist_seq check_seq
+  finish_frame pop_list pop_one
+empty_expr_rejected ctx ty = refl
+
+pub wrong_type_expr_rejected :
+    validate_const_expr const_ctx
+      (InstrSeq.scons (Instr.i32_const (1 # 32)) InstrSeq.snil)
+      ValType.i64 ≡ false
+unfolding validate_const_expr const_ctx const_whitelist_seq seq_to_list const_instr_ok
+  check_seq check_instr push_list finish_frame pop_list pop_one
+wrong_type_expr_rejected = refl
+
+pub leftover_stack_expr_rejected :
+    validate_const_expr const_ctx
+      (InstrSeq.scons (Instr.i32_const (1 # 32))
+        (InstrSeq.scons (Instr.i32_const (2 # 32)) InstrSeq.snil))
+      ValType.i32 ≡ false
+unfolding validate_const_expr const_ctx const_whitelist_seq seq_to_list const_instr_ok
+  check_seq check_instr push_list finish_frame pop_list pop_one
+leftover_stack_expr_rejected = refl

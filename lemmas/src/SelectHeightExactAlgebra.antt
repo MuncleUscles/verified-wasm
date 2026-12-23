@@ -1,0 +1,32 @@
+-- SelectHeightExactAlgebra: exact select typing on a concrete stack.
+-- With two matching operand types above an i32 condition, check_select
+-- succeeds leaving exactly one operand of that type over the untouched
+-- tail; mismatched operands fail. Select lowering consumes the exact
+-- height and type preservation.
+from VerifiedWasmSpec.Syntax use ValType, eqValType
+from VerifiedWasmSpec.Validation use StackState, check_select, pop_any, pop_one, push_list
+use X86.Std.List
+from X86.Init use
+    Bool, List, Option, false, none, refl, some, true, [], ◌∷◌, ◌≡◌, ◌==◌
+from std.Path use ap
+
+pub check_select_concrete_exact :
+    (t : ValType) (rest : List ValType) (p : Bool)
+    → check_select
+        (record { poly = p; stack = ValType.i32 ∷ t ∷ t ∷ rest })
+      ≡ some (record { poly = p; stack = t ∷ rest })
+unfolding check_select pop_one pop_any push_list
+check_select_concrete_exact t rest p =
+    let self_eq : (t == t) ≡ true = eqValType.beq_self t in
+    grind_qf
+
+pub check_select_mismatch_none :
+    (a b : ValType) (rest : List ValType) (p : Bool)
+    → (b == a) ≡ false
+    → check_select
+        (record { poly = p; stack = ValType.i32 ∷ a ∷ b ∷ rest })
+      ≡ none
+unfolding check_select pop_one pop_any push_list
+check_select_mismatch_none a b rest p h =
+    let neq : (b == a) ≡ false = h in
+    grind_qf

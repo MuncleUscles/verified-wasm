@@ -1,0 +1,229 @@
+-- Exact decomposition of the frozen module validator: validate_module is
+-- the conjunction of the single-memory bound, per-memory limits validity,
+-- export index validity, function-signature resolution, and per-function
+-- validation. Downstream Stage-1 proofs can extract or assemble each
+-- component without unfolding the whole validator again.
+from VerifiedWasmSpec.Syntax use
+    DataSegment, Export, FuncBody, FuncType, GlobalType, MemType,
+    TableType, WasmModule
+from VerifiedWasmSpec.Validation use
+    export_valid, limits_valid, resolve_func_sigs, validate_func, validate_module
+from X86.Init use
+    Bool, List, Option, [], false, none, refl, some, true, ◌&&◌, ◌∷◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.List
+
+and_true_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_true_left true _ _ = refl
+and_true_left false _ h = cc
+
+and_true_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_true_right true true _ = refl
+and_true_right true false h = cc
+and_true_right false _ h = cc
+
+and_false_of_left : (a b : Bool) → a ≡ false → (a && b) ≡ false
+and_false_of_left true _ h = cc
+and_false_of_left false _ _ = refl
+
+and_false_of_right : (a b : Bool) → b ≡ false → (a && b) ≡ false
+and_false_of_right true false _ = refl
+and_false_of_right true true h = cc
+and_false_of_right false _ _ = refl
+
+validate_module_eq : (m : WasmModule) →
+    validate_module m ≡
+      (List.length m.mems ≤ᵇ 1
+       && List.all m.mems (λ mt. limits_valid 65536 mt.limits)
+       && List.all m.exports (export_valid m)
+       && elim (resolve_func_sigs m.types m.funcs) [
+            | none ↦ false
+            | some sigs ↦ List.all m.funcs (validate_func m sigs)
+          ])
+unfolding validate_module
+validate_module_eq m = refl
+
+resolved_of_true : (m : WasmModule) →
+    (elim (resolve_func_sigs m.types m.funcs) [
+       | none ↦ false
+       | some sigs ↦ List.all m.funcs (validate_func m sigs)
+     ]) ≡ true →
+    (sigs : List FuncType)
+      × (resolve_func_sigs m.types m.funcs ≡ some sigs)
+      × (List.all m.funcs (validate_func m sigs) ≡ true)
+resolved_of_true m h =
+    split (resolve_func_sigs m.types m.funcs) refl h
+  where
+    split : (r : Option (List FuncType)) →
+        resolve_func_sigs m.types m.funcs ≡ r →
+        (elim r [
+           | none ↦ false
+           | some sigs ↦ List.all m.funcs (validate_func m sigs)
+         ]) ≡ true →
+        (sigs : List FuncType)
+          × (resolve_func_sigs m.types m.funcs ≡ some sigs)
+          × (List.all m.funcs (validate_func m sigs) ≡ true)
+    split none _ h = cc
+    split (some sigs) e h = (sigs, e, h)
+
+-- Component assembly: the five clauses together are sufficient.
+pub validate_module_intro :
+    (m : WasmModule) (sigs : List FuncType)
+    → (List.length m.mems ≤ᵇ 1) ≡ true
+    → List.all m.mems (λ mt. limits_valid 65536 mt.limits) ≡ true
+    → List.all m.exports (export_valid m) ≡ true
+    → resolve_func_sigs m.types m.funcs ≡ some sigs
+    → List.all m.funcs (validate_func m sigs) ≡ true
+    → validate_module m ≡ true
+unfolding validate_module
+validate_module_intro m sigs a b c d e = rw (a, b, c, d, e) refl
+
+-- With no memories, exports, or functions, the remaining sections are
+-- irrelevant to this validator and the module validates.
+pub validate_module_no_checked_sections :
+    (types : List FuncType) (tables : List TableType)
+    (globals : List GlobalType) (datas : List DataSegment)
+    → validate_module (record {
+        types = types; funcs = []; tables = tables; mems = [];
+        globals = globals; exports = []; datas = datas;
+      }) ≡ true
+unfolding resolve_func_sigs
+validate_module_no_checked_sections types tables globals datas =
+    validate_module_intro
+      (record {
+        types = types; funcs = []; tables = tables; mems = [];
+        globals = globals; exports = []; datas = datas;
+      })
+      [] refl refl refl refl refl
+
+-- Component extraction: a validating module satisfies every clause of
+-- the conjunction, and its function signatures resolve.
+pub validate_module_components :
+    (m : WasmModule) → validate_module m ≡ true
+    → (List.length m.mems ≤ᵇ 1) ≡ true
+      × List.all m.mems (λ mt. limits_valid 65536 mt.limits) ≡ true
+      × List.all m.exports (export_valid m) ≡ true
+      × ((sigs : List FuncType)
+         × (resolve_func_sigs m.types m.funcs ≡ some sigs)
+         × (List.all m.funcs (validate_func m sigs) ≡ true))
+validate_module_components m h =
+    let h2 = rw (validate_module_eq m) at h in
+    let prefix = and_true_left _ _ h2 in
+    let resolved_clause = and_true_right _ _ h2 in
+    let prefix2 = and_true_left _ _ prefix in
+    let exports_ok = and_true_right _ _ prefix in
+    let mem_bound = and_true_left _ _ prefix2 in
+    let mem_limits = and_true_right _ _ prefix2 in
+    let resolved = resolved_of_true m resolved_clause in
+    (mem_bound, mem_limits, exports_ok, resolved)
+
+two_mems_bound_false :
+    (a b : MemType) (rest : List MemType) →
+    (List.length (a ∷ b ∷ rest) ≤ᵇ 1) ≡ false
+two_mems_bound_false a b rest = grind
+
+-- Two memories already reject the module, whatever the other sections say:
+-- Core 2.0 validation here admits at most one memory.
+pub validate_module_two_mems_rejected :
+    (types : List FuncType) (funcs : List FuncBody)
+    (tables : List TableType) (globals : List GlobalType)
+    (exports : List Export) (datas : List DataSegment)
+    (a b : MemType) (rest : List MemType)
+    → validate_module (record {
+        types = types; funcs = funcs; tables = tables;
+        mems = a ∷ b ∷ rest; globals = globals;
+        exports = exports; datas = datas;
+      }) ≡ false
+validate_module_two_mems_rejected types funcs tables globals exports datas a b rest =
+    let m : WasmModule = record {
+          types = types; funcs = funcs; tables = tables;
+          mems = a ∷ b ∷ rest; globals = globals;
+          exports = exports; datas = datas;
+        } in
+    let bound_false = two_mems_bound_false a b rest in
+    let prefix_false = and_false_of_left _ _ bound_false in
+    let prefix2_false = and_false_of_left _ _ prefix_false in
+    let whole_false = and_false_of_left _ _ prefix2_false in
+    rw (validate_module_eq m) whole_false
+
+-- A single invalid export at the head of the export list rejects the
+-- module even when every memory and function clause passes.
+pub validate_module_bad_export_rejected :
+    (types : List FuncType) (funcs : List FuncBody)
+    (tables : List TableType) (mems : List MemType)
+    (globals : List GlobalType) (datas : List DataSegment)
+    (e : Export) (rest : List Export)
+    → export_valid (record {
+        types = types; funcs = funcs; tables = tables; mems = mems;
+        globals = globals; exports = e ∷ rest; datas = datas;
+      }) e ≡ false
+    → validate_module (record {
+        types = types; funcs = funcs; tables = tables; mems = mems;
+        globals = globals; exports = e ∷ rest; datas = datas;
+      }) ≡ false
+validate_module_bad_export_rejected types funcs tables mems globals datas e rest bad =
+    let m : WasmModule = record {
+          types = types; funcs = funcs; tables = tables; mems = mems;
+          globals = globals; exports = e ∷ rest; datas = datas;
+        } in
+    let exports_false :
+          List.all (e ∷ rest) (export_valid m) ≡ false =
+        and_false_of_left _ _ bad in
+    let prefix_false = and_false_of_right _ _ exports_false in
+    let whole_false = and_false_of_left _ _ prefix_false in
+    rw (validate_module_eq m) whole_false
+
+-- Unresolvable function signatures reject the module outright: some
+-- function body names a type index outside the type section.
+pub validate_module_unresolved_rejected :
+    (m : WasmModule)
+    → resolve_func_sigs m.types m.funcs ≡ none
+    → validate_module m ≡ false
+validate_module_unresolved_rejected m bad =
+    let resolved_false :
+          (elim (resolve_func_sigs m.types m.funcs) [
+             | none ↦ false
+             | some sigs ↦ List.all m.funcs (validate_func m sigs)
+           ]) ≡ false =
+        rw bad refl in
+    let whole_false = and_false_of_right _ _ resolved_false in
+    rw (validate_module_eq m) whole_false
+
+-- A sole memory whose limits exceed the 65536-page bound (or whose
+-- declared maximum is below its minimum) rejects the module.
+pub validate_module_bad_limits_rejected :
+    (types : List FuncType) (funcs : List FuncBody)
+    (tables : List TableType) (globals : List GlobalType)
+    (exports : List Export) (datas : List DataSegment)
+    (mt : MemType)
+    → limits_valid 65536 mt.limits ≡ false
+    → validate_module (record {
+        types = types; funcs = funcs; tables = tables; mems = [ mt ];
+        globals = globals; exports = exports; datas = datas;
+      }) ≡ false
+validate_module_bad_limits_rejected types funcs tables globals exports datas mt bad =
+    let m : WasmModule = record {
+          types = types; funcs = funcs; tables = tables; mems = [ mt ];
+          globals = globals; exports = exports; datas = datas;
+        } in
+    let limits_false :
+          List.all [ mt ] (λ x. limits_valid 65536 x.limits) ≡ false =
+        and_false_of_left _ _ bad in
+    let prefix_false =
+        and_false_of_right (List.length [ mt ] ≤ᵇ 1)
+          (List.all [ mt ] (λ x. limits_valid 65536 x.limits)) limits_false in
+    let prefix2_false =
+        and_false_of_left
+          ((List.length [ mt ] ≤ᵇ 1)
+           && List.all [ mt ] (λ x. limits_valid 65536 x.limits))
+          (List.all exports (export_valid m)) prefix_false in
+    let whole_false =
+        and_false_of_left
+          (((List.length [ mt ] ≤ᵇ 1)
+            && List.all [ mt ] (λ x. limits_valid 65536 x.limits))
+           && List.all exports (export_valid m))
+          (elim (resolve_func_sigs types funcs) [
+             | none ↦ false
+             | some sigs ↦ List.all funcs (validate_func m sigs)
+           ]) prefix2_false in
+    rw (validate_module_eq m) whole_false

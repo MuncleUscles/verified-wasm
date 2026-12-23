@@ -1,0 +1,190 @@
+-- Memory64 iterated growth: a chain of `n` one-page
+-- `memory.grow` steps on a memory64 memory. One grow
+-- (result, page count, zero-fill) is already covered by
+-- carried sockets; this socket is the iteration law.
+-- Each step succeeds exactly while the declared limits
+-- are valid at the 2^48-page bound and the next page
+-- stays within the declared maximum (or the 2^48-page
+-- space with no maximum); a failed step leaves the size
+-- unchanged, so the chain climbs one page per step until
+-- it reaches the cap and then stays there. The exact
+-- judgment is anchored to the frozen `limits_valid` and
+-- the frozen `MemType` limits. The witness really
+-- iterates the one-step transition `n` times and the
+-- closed form is proved by induction on `n`, not
+-- assumed. Extra theorems pin every inhabitant: exact
+-- growth below the cap, saturation at the cap, zero
+-- steps, and stuck chains under invalid limits or past
+-- the cap.
+from X86.Init use
+    Bool, Nat, Option, addNat, false, mulNat, none, refl,
+    some, suc, true, zero,
+    if◌then◌else◌, ◌&&◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from std.Path use ap, sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+
+abbrev pub grow64_chain_cap : MemType → Nat
+grow64_chain_cap mt = elim mt.limits.max
+  [ none ↦ 281474976710656 | some hi ↦ hi ]
+
+-- One one-page grow step, abstracted over the validity
+-- flag and the cap so the induction is clean.
+unfoldable pub grow64_chain_step :
+    Bool → Nat → Nat → Nat
+grow64_chain_step valid cap pages =
+    if valid && (pages + 1 ≤ᵇ cap)
+    then pages + 1 else pages
+
+unfoldable pub iter_grow64_chain :
+    Nat → Bool → Nat → Nat → Nat
+iter_grow64_chain zero valid cap pages = pages
+iter_grow64_chain (suc k) valid cap pages =
+    iter_grow64_chain k valid cap
+      (grow64_chain_step valid cap pages)
+
+-- Closed form of the iteration, by induction on steps:
+-- climb to pages + n, saturating at the cap; invalid
+-- limits or a start past the cap never move.
+pub iter_grow64_chain_eq :
+    (n : Nat) (valid : Bool) (cap pages : Nat)
+    → iter_grow64_chain n valid cap pages
+        ≡ (if valid && (pages ≤ᵇ cap)
+           then (if pages + n ≤ᵇ cap
+                 then pages + n else cap)
+           else pages)
+unfolding iter_grow64_chain grow64_chain_step
+iter_grow64_chain_eq zero valid cap pages = grind_qf
+iter_grow64_chain_eq (suc k) valid cap pages =
+    iter_grow64_chain_eq k valid cap
+        (grow64_chain_step valid cap pages)
+      ∙ grind_qf
+
+pub record Stage2Memory64GrowChainExtSocket
+    : Type 0 where
+  pub grow_chain : MemType → Nat → Nat → Nat
+  pub exact_grow_chain :
+    (mt : MemType) → (pages : Nat) → (n : Nat)
+    → grow_chain mt pages n
+        ≡ (if (limits_valid 281474976710656 mt.limits
+               && (pages ≤ᵇ elim mt.limits.max
+                     [ none ↦ 281474976710656
+                     | some hi ↦ hi ]))
+           then (if pages + n ≤ᵇ elim mt.limits.max
+                   [ none ↦ 281474976710656
+                   | some hi ↦ hi ]
+                 then pages + n
+                 else elim mt.limits.max
+                   [ none ↦ 281474976710656
+                   | some hi ↦ hi ])
+           else pages)
+
+abbrev witness_grow64_chain :
+    MemType → Nat → Nat → Nat
+witness_grow64_chain mt pages n =
+    iter_grow64_chain n
+      (limits_valid 281474976710656 mt.limits)
+      (grow64_chain_cap mt) pages
+
+witness_grow64_chain_correct :
+    (mt : MemType) → (pages : Nat) → (n : Nat)
+    → witness_grow64_chain mt pages n
+        ≡ (if (limits_valid 281474976710656 mt.limits
+               && (pages ≤ᵇ elim mt.limits.max
+                     [ none ↦ 281474976710656
+                     | some hi ↦ hi ]))
+           then (if pages + n ≤ᵇ elim mt.limits.max
+                   [ none ↦ 281474976710656
+                   | some hi ↦ hi ]
+                 then pages + n
+                 else elim mt.limits.max
+                   [ none ↦ 281474976710656
+                   | some hi ↦ hi ])
+           else pages)
+unfolding witness_grow64_chain grow64_chain_cap
+witness_grow64_chain_correct mt pages n =
+    iter_grow64_chain_eq n
+      (limits_valid 281474976710656 mt.limits)
+      (elim mt.limits.max
+        [ none ↦ 281474976710656 | some hi ↦ hi ])
+      pages
+
+pub socket_witness : Stage2Memory64GrowChainExtSocket
+socket_witness = record {
+    grow_chain = witness_grow64_chain;
+    exact_grow_chain = witness_grow64_chain_correct
+}
+
+-- Below the cap the chain grows by exactly one page
+-- per step, for every inhabitant.
+pub grow64_chain_below_cap :
+    (s : Stage2Memory64GrowChainExtSocket)
+    (mt : MemType) (pages n : Nat)
+    → limits_valid 281474976710656 mt.limits ≡ true
+    → pages + n ≤ grow64_chain_cap mt
+    → s.grow_chain mt pages n ≡ pages + n
+unfolding grow64_chain_cap
+grow64_chain_below_cap s mt pages n hvalid hle =
+    s.exact_grow_chain mt pages n
+      ∙ grind_qf only (hvalid, hle)
+
+-- A chain long enough to reach the cap ends exactly
+-- at the cap and stays there.
+pub grow64_chain_saturates :
+    (s : Stage2Memory64GrowChainExtSocket)
+    (mt : MemType) (pages n : Nat)
+    → limits_valid 281474976710656 mt.limits ≡ true
+    → pages ≤ grow64_chain_cap mt
+    → grow64_chain_cap mt ≤ pages + n
+    → s.grow_chain mt pages n ≡ grow64_chain_cap mt
+unfolding grow64_chain_cap
+grow64_chain_saturates s mt pages n hvalid hle hge =
+    s.exact_grow_chain mt pages n
+      ∙ grind_qf only (hvalid, hle, hge)
+
+-- Zero steps never change the size.
+pub grow64_chain_zero_steps :
+    (s : Stage2Memory64GrowChainExtSocket)
+    (mt : MemType) (pages : Nat)
+    → limits_valid 281474976710656 mt.limits ≡ true
+    → pages ≤ grow64_chain_cap mt
+    → s.grow_chain mt pages 0 ≡ pages
+unfolding grow64_chain_cap
+grow64_chain_zero_steps s mt pages hvalid hle =
+    s.exact_grow_chain mt pages 0
+      ∙ grind_qf only (hvalid, hle)
+
+-- Invalid limits: no step ever succeeds.
+pub grow64_chain_invalid_limits :
+    (s : Stage2Memory64GrowChainExtSocket)
+    (mt : MemType) (pages n : Nat)
+    → limits_valid 281474976710656 mt.limits ≡ false
+    → s.grow_chain mt pages n ≡ pages
+grow64_chain_invalid_limits s mt pages n hinvalid =
+    s.exact_grow_chain mt pages n
+      ∙ grind_qf only hinvalid
+
+-- Starting past the cap: every step fails atomically.
+pub grow64_chain_past_cap_stuck :
+    (s : Stage2Memory64GrowChainExtSocket)
+    (mt : MemType) (pages n : Nat)
+    → grow64_chain_cap mt < pages
+    → s.grow_chain mt pages n ≡ pages
+unfolding grow64_chain_cap
+grow64_chain_past_cap_stuck s mt pages n hgt =
+    s.exact_grow_chain mt pages n
+      ∙ grind_qf only hgt
+
+-- Byte capacity after a below-cap chain is exactly
+-- (pages + n) pages of 65536 bytes.
+pub grow64_chain_capacity_bytes :
+    (s : Stage2Memory64GrowChainExtSocket)
+    (mt : MemType) (pages n : Nat)
+    → limits_valid 281474976710656 mt.limits ≡ true
+    → pages + n ≤ grow64_chain_cap mt
+    → s.grow_chain mt pages n * 65536
+        ≡ (pages + n) * 65536
+grow64_chain_capacity_bytes s mt pages n hvalid hle =
+    ap (λ p. p * 65536)
+      (grow64_chain_below_cap s mt pages n hvalid hle)

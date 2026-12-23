@@ -1,0 +1,176 @@
+-- Shared canonical quiet-NaN lemmas for f32/f64 float socket proofs.
+-- Extracted from the merged s2-f32-canon-nan + s2-f64-canon-nan bundle
+-- proof (PR #64): the specification tests exponent/mantissa fields of
+-- the raw bits, while implementations test the same fields with shifts
+-- and masks. These lemmas bridge the two views so downstream float
+-- sockets (copysign, comparisons, conversions, min/max) can reuse the
+-- field arithmetic instead of re-deriving it.
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from VerifiedWasmSpec.Semantics use
+    CANON_F32_NAN, CANON_F64_NAN, canonicalize_f32, canonicalize_f64,
+    is_nan_f32, is_nan_f64
+use X86.Base.Bits
+from X86.Init use eqNat, if◌then◌else◌, ◌#◌, ◌!=◌, ◌==◌
+use X86.Std.BitVec
+from native.Bits use bit_and-two-pow-sub-one
+from X86.Init use false, true
+from std.Path use ◌≡◌
+
+-- The exponent field is the shifted word reduced modulo the field width.
+pub float_canon_field32_exp : (bits : ℕ) → bits < 2 ^ 32 →
+    Bits.field (bits # 32) 23 8 ≡ (bits / 8388608) % 256
+unfolding Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth
+    BitVec.ofNat BitVec.◌>>>◌
+float_canon_field32_exp bits h = omega only h
+
+-- The mantissa field is the word reduced modulo the mantissa width.
+pub float_canon_field32_mant : (bits : ℕ) → bits < 2 ^ 32 →
+    Bits.field (bits # 32) 0 23 ≡ bits % 8388608
+unfolding Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth
+    BitVec.ofNat BitVec.◌>>>◌
+float_canon_field32_mant bits h = omega only h
+
+pub float_canon_field64_exp : (bits : ℕ) → bits < 2 ^ 64 →
+    Bits.field (bits # 64) 52 11 ≡ (bits / 4503599627370496) % 2048
+unfolding Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth
+    BitVec.ofNat BitVec.◌>>>◌
+float_canon_field64_exp bits h = omega only h
+
+pub float_canon_field64_mant : (bits : ℕ) → bits < 2 ^ 64 →
+    Bits.field (bits # 64) 0 52 ≡ bits % 4503599627370496
+unfolding Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth
+    BitVec.ofNat BitVec.◌>>>◌
+float_canon_field64_mant bits h = omega only h
+
+-- A NaN input (all-ones exponent, nonzero mantissa, either sign,
+-- quiet or signaling) canonicalizes to the unique canonical quiet NaN.
+pub float_canon32_nan_unique : (bits : ℕ) → bits < 2 ^ 32 →
+    ((bits / 8388608) % 256 == 255) ≡ true →
+    ((bits % 8388608) != 0) ≡ true →
+    canonicalize_f32 (bits # 32) ≡ CANON_F32_NAN
+unfolding canonicalize_f32 is_nan_f32
+float_canon32_nan_unique bits h hexp hmant =
+    rw (float_canon_field32_exp bits h, float_canon_field32_mant bits h,
+        hexp, hmant)
+
+pub float_canon64_nan_unique : (bits : ℕ) → bits < 2 ^ 64 →
+    ((bits / 4503599627370496) % 2048 == 2047) ≡ true →
+    ((bits % 4503599627370496) != 0) ≡ true →
+    canonicalize_f64 (bits # 64) ≡ CANON_F64_NAN
+unfolding canonicalize_f64 is_nan_f64
+float_canon64_nan_unique bits h hexp hmant =
+    rw (float_canon_field64_exp bits h, float_canon_field64_mant bits h,
+        hexp, hmant)
+
+-- A non-NaN input is returned bit-for-bit: either the exponent is not
+-- all ones (finite or zero), or the mantissa is zero (infinity).
+pub float_canon32_exp_not_all_ones : (bits : ℕ) → bits < 2 ^ 32 →
+    ((bits / 8388608) % 256 == 255) ≡ false →
+    canonicalize_f32 (bits # 32) ≡ (bits # 32)
+unfolding canonicalize_f32 is_nan_f32
+float_canon32_exp_not_all_ones bits h hexp =
+    rw (float_canon_field32_exp bits h, hexp)
+      (grind_qf only (float_canon_field32_mant bits h))
+
+pub float_canon32_mant_zero : (bits : ℕ) → bits < 2 ^ 32 →
+    ((bits % 8388608) != 0) ≡ false →
+    canonicalize_f32 (bits # 32) ≡ (bits # 32)
+unfolding canonicalize_f32 is_nan_f32
+float_canon32_mant_zero bits h hmant =
+    rw (float_canon_field32_mant bits h, hmant)
+      (grind_qf only (float_canon_field32_exp bits h))
+
+pub float_canon64_exp_not_all_ones : (bits : ℕ) → bits < 2 ^ 64 →
+    ((bits / 4503599627370496) % 2048 == 2047) ≡ false →
+    canonicalize_f64 (bits # 64) ≡ (bits # 64)
+unfolding canonicalize_f64 is_nan_f64
+float_canon64_exp_not_all_ones bits h hexp =
+    rw (float_canon_field64_exp bits h, hexp)
+      (grind_qf only (float_canon_field64_mant bits h))
+
+pub float_canon64_mant_zero : (bits : ℕ) → bits < 2 ^ 64 →
+    ((bits % 4503599627370496) != 0) ≡ false →
+    canonicalize_f64 (bits # 64) ≡ (bits # 64)
+unfolding canonicalize_f64 is_nan_f64
+float_canon64_mant_zero bits h hmant =
+    rw (float_canon_field64_mant bits h, hmant)
+      (grind_qf only (float_canon_field64_exp bits h))
+
+-- The shift-and-mask selector an implementation computes on bounded
+-- integers is exactly the specification canonicalizer, at both widths.
+abbrev pub float_canon32_eval : ℕ → ℕ
+float_canon32_eval bits =
+    if ((bits / 8388608) % 256 == 255)
+      then (if (bits % 8388608 == 0) then bits else 2143289344)
+      else bits
+
+abbrev pub float_canon64_eval : ℕ → ℕ
+float_canon64_eval bits =
+    if ((bits / 4503599627370496) % 2048 == 2047)
+      then (if (bits % 4503599627370496 == 0)
+        then bits else 9221120237041090560)
+      else bits
+
+pub float_canon32_selector_eq_spec : (bits : ℕ) → bits < 2 ^ 32 →
+    canonicalize_f32 (bits # 32) ≡ (float_canon32_eval bits # 32)
+unfolding canonicalize_f32 is_nan_f32
+float_canon32_selector_eq_spec bits h =
+    grind_qf only (float_canon_field32_exp bits h,
+      float_canon_field32_mant bits h)
+
+pub float_canon64_selector_eq_spec : (bits : ℕ) → bits < 2 ^ 64 →
+    canonicalize_f64 (bits # 64) ≡ (float_canon64_eval bits # 64)
+unfolding canonicalize_f64 is_nan_f64
+float_canon64_selector_eq_spec bits h =
+    grind_qf only (float_canon_field64_exp bits h,
+      float_canon_field64_mant bits h)
+
+-- Mask tests in an implementation are field tests in the specification:
+-- masking with 2^k - 1 is reduction modulo 2^k.
+pub float_canon_exp32_mask_true : (bits : ℕ) →
+    bit_and (bits / 8388608) 255 ≡ 255 →
+    ((bits / 8388608) % 256 == 255) ≡ true
+float_canon_exp32_mask_true bits h =
+    grind_qf only (bit_and-two-pow-sub-one 8 (bits / 8388608), h)
+
+pub float_canon_exp32_mask_false : (bits : ℕ) →
+    ¬ (bit_and (bits / 8388608) 255 ≡ 255) →
+    ((bits / 8388608) % 256 == 255) ≡ false
+float_canon_exp32_mask_false bits h =
+    grind_qf only (bit_and-two-pow-sub-one 8 (bits / 8388608), h)
+
+pub float_canon_mant32_mask_nonzero : (bits : ℕ) →
+    ¬ (bit_and bits 8388607 ≡ 0) →
+    ((bits % 8388608) != 0) ≡ true
+float_canon_mant32_mask_nonzero bits h =
+    grind_qf only (bit_and-two-pow-sub-one 23 bits, h)
+
+pub float_canon_mant32_mask_zero : (bits : ℕ) →
+    bit_and bits 8388607 ≡ 0 →
+    ((bits % 8388608) != 0) ≡ false
+float_canon_mant32_mask_zero bits h =
+    grind_qf only (bit_and-two-pow-sub-one 23 bits, h)
+
+pub float_canon_exp64_mask_true : (bits : ℕ) →
+    bit_and (bits / 4503599627370496) 2047 ≡ 2047 →
+    ((bits / 4503599627370496) % 2048 == 2047) ≡ true
+float_canon_exp64_mask_true bits h =
+    grind_qf only (bit_and-two-pow-sub-one 11 (bits / 4503599627370496), h)
+
+pub float_canon_exp64_mask_false : (bits : ℕ) →
+    ¬ (bit_and (bits / 4503599627370496) 2047 ≡ 2047) →
+    ((bits / 4503599627370496) % 2048 == 2047) ≡ false
+float_canon_exp64_mask_false bits h =
+    grind_qf only (bit_and-two-pow-sub-one 11 (bits / 4503599627370496), h)
+
+pub float_canon_mant64_mask_nonzero : (bits : ℕ) →
+    ¬ (bit_and bits 4503599627370495 ≡ 0) →
+    ((bits % 4503599627370496) != 0) ≡ true
+float_canon_mant64_mask_nonzero bits h =
+    grind_qf only (bit_and-two-pow-sub-one 52 bits, h)
+
+pub float_canon_mant64_mask_zero : (bits : ℕ) →
+    bit_and bits 4503599627370495 ≡ 0 →
+    ((bits % 4503599627370496) != 0) ≡ false
+float_canon_mant64_mask_zero bits h =
+    grind_qf only (bit_and-two-pow-sub-one 52 bits, h)

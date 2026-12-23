@@ -1,0 +1,86 @@
+-- Shared memory-gate algebra over the frozen validation rules:
+-- exact `check_instr` outcomes for memory size/grow and for
+-- loads/stores under the memory-presence, width-validity, and
+-- alignment gates. Stage-1 validator bricks import these instead
+-- of unfolding the mutual typechecker per memory socket
+-- (20% royalty attribution).
+from VerifiedWasmSpec.Syntax use
+    Instr, MemArg, MemType, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, max_align_log2, push_list,
+    step_sig, width_valid_for
+from native.Bool use leb
+from X86.Init use
+    List, false, none, refl, some, true, [], ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- Without a memory, size and grow both reject regardless of the
+-- operand stack.
+pub check_memory_no_mem :
+    (ctx : ValCtx) (st : StackState)
+    → ctx.mems ≡ []
+    → (check_instr ctx Instr.memory_size st ≡ none)
+      × (check_instr ctx Instr.memory_grow st ≡ none)
+unfolding check_instr
+check_memory_no_mem ctx st h = (rw h refl, rw h refl)
+
+-- With a memory, size pushes one i32 and grow steps i32 to i32.
+pub check_memory_with_mem :
+    (ctx : ValCtx) (mt : MemType) (mts : List MemType)
+    (st : StackState)
+    → ctx.mems ≡ mt ∷ mts
+    → (check_instr ctx Instr.memory_size st
+        ≡ some (push_list [ ValType.i32 ] st))
+      × (check_instr ctx Instr.memory_grow st
+        ≡ step_sig [ ValType.i32 ] [ ValType.i32 ] st)
+unfolding check_instr
+check_memory_with_mem ctx mt mts st h = (rw h refl, rw h refl)
+
+-- Without a memory, loads and stores reject for every type,
+-- width, and memarg.
+pub check_mem_access_no_mem :
+    (ctx : ValCtx) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (st : StackState)
+    → ctx.mems ≡ []
+    → (check_instr ctx (Instr.mem_load ty w arg) st ≡ none)
+      × (check_instr ctx (Instr.mem_store ty w arg) st ≡ none)
+unfolding check_instr
+check_mem_access_no_mem ctx ty w arg st h = (rw h refl, rw h refl)
+
+-- An alignment exponent above the width ceiling rejects the
+-- access even when a memory exists.
+pub check_mem_load_align_exceeds :
+    (ctx : ValCtx) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (st : StackState)
+    → (leb arg.align (max_align_log2 w)) ≡ false
+    → check_instr ctx (Instr.mem_load ty w arg) st ≡ none
+unfolding check_instr
+check_mem_load_align_exceeds ctx ty w arg st h =
+    grind (h, leb arg.align (max_align_log2 w))
+
+-- A width invalid for the value type rejects the access even
+-- when a memory exists and the alignment is in range.
+pub check_mem_store_width_invalid :
+    (ctx : ValCtx) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (st : StackState)
+    → width_valid_for ty w ≡ false
+    → check_instr ctx (Instr.mem_store ty w arg) st ≡ none
+unfolding check_instr
+check_mem_store_width_invalid ctx ty w arg st h =
+    grind (h, width_valid_for ty w)
+
+-- When all three gates pass, a load steps i32 to the value type
+-- and a store consumes i32 plus the value type.
+pub check_mem_access_valid :
+    (ctx : ValCtx) (mt : MemType) (mts : List MemType)
+    (ty : ValType) (w : MemWidth) (arg : MemArg) (st : StackState)
+    → ctx.mems ≡ mt ∷ mts
+    → width_valid_for ty w ≡ true
+    → (leb arg.align (max_align_log2 w)) ≡ true
+    → (check_instr ctx (Instr.mem_load ty w arg) st
+        ≡ step_sig [ ValType.i32 ] [ ty ] st)
+      × (check_instr ctx (Instr.mem_store ty w arg) st
+        ≡ step_sig [ ValType.i32, ty ] [] st)
+unfolding check_instr
+check_mem_access_valid ctx mt mts ty w arg st hm hw ha =
+    (rw (hm, hw, ha) refl, rw (hm, hw, ha) refl)

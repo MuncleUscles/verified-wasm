@@ -1,0 +1,57 @@
+-- Exact typing rules for direct and indirect calls: a call checks
+-- exactly as the signature step of the resolved function type, an
+-- unknown callee rejects, and indirect calls additionally require a
+-- table and consume the i32 index first.
+from VerifiedWasmSpec.Syntax use FuncType, Instr, TableType, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, pop_one, step_sig
+from X86.Init use List, Nat, [], none, refl, some, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+pub check_call_some :
+    (ctx : ValCtx) (fidx : Nat) (ft : FuncType) (st : StackState)
+    → List.get? ctx.funcs fidx ≡ some ft
+    → check_instr ctx (Instr.call fidx) st ≡ step_sig ft.params ft.results st
+unfolding check_instr
+check_call_some ctx fidx ft st h = rw h refl
+
+pub check_call_none :
+    (ctx : ValCtx) (fidx : Nat) (st : StackState)
+    → List.get? ctx.funcs fidx ≡ none
+    → check_instr ctx (Instr.call fidx) st ≡ none
+unfolding check_instr
+check_call_none ctx fidx st h = rw h refl
+
+-- Without a table, every indirect call rejects.
+pub check_call_indirect_no_table :
+    (ctx : ValCtx) (tidx : Nat) (st : StackState)
+    → ctx.tables ≡ []
+    → check_instr ctx (Instr.call_indirect tidx) st ≡ none
+unfolding check_instr
+check_call_indirect_no_table ctx tidx st h = rw h refl
+
+-- With a table, an indirect call pops the index then steps by the
+-- resolved signature.
+pub check_call_indirect_some :
+    (ctx : ValCtx) (tidx : Nat) (tt : TableType) (tts : List TableType)
+    (ft : FuncType) (st st1 : StackState)
+    → ctx.tables ≡ tt ∷ tts
+    → pop_one ValType.i32 st ≡ some st1
+    → List.get? ctx.types tidx ≡ some ft
+    → check_instr ctx (Instr.call_indirect tidx) st
+      ≡ step_sig ft.params ft.results st1
+unfolding check_instr
+check_call_indirect_some ctx tidx tt tts ft st st1 ht hp hg =
+    rw (ht, hp, hg) refl
+
+-- An unknown type index rejects the indirect call after the index pop.
+pub check_call_indirect_unknown_type :
+    (ctx : ValCtx) (tidx : Nat) (tt : TableType) (tts : List TableType)
+    (st st1 : StackState)
+    → ctx.tables ≡ tt ∷ tts
+    → pop_one ValType.i32 st ≡ some st1
+    → List.get? ctx.types tidx ≡ none
+    → check_instr ctx (Instr.call_indirect tidx) st ≡ none
+unfolding check_instr
+check_call_indirect_unknown_type ctx tidx tt tts st st1 ht hp hg =
+    rw (ht, hp, hg) refl

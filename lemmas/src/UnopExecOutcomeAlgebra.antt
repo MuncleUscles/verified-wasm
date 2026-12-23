@@ -1,0 +1,414 @@
+-- Shared execution algebra for the unary arms of
+-- `exec_instr`: `i32_unop` / `i64_unop` replace their operand
+-- with the exact `eval_i32_unop` / `eval_i64_unop` value, and
+-- the conversions `i32_wrap_i64`, `i64_extend_i32_s` and
+-- `i64_extend_i32_u` replace theirs with the exact zero- or
+-- sign-extension the spec names.  All five always continue on
+-- a well-typed operand -- none of them traps -- preserving the
+-- store, locals, control frames, call depth, continuation and
+-- stack length; a missing or wrongly-typed operand is
+-- `Trap.InvalidModule`.  This module characterises the
+-- execution outcomes only: result bounds belong to the
+-- bit-count algebras and extension composition laws to the
+-- sign/zero-extension algebra.  Downstream unop and conversion
+-- socket proofs can cite these faces instead of re-expanding
+-- `exec_instr` at each use site.
+from X86.Arith.Lanes use leadingZeros, trailingZeros
+from VerifiedWasmSpec.Syntax use
+    I32UnOp, I64UnOp, Instr, InstrSeq, U32, U64, WasmModule
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, InstrOutcome, Store, Trap, WasmVal,
+    eval_i32_unop, eval_i64_unop, exec_instr, popcount_bits
+use X86.Base.Bits
+from X86.Init use List, Nat, [], refl, ◌#◌, ◌∷◌, ◌≡◌
+use X86.Std.BitVec
+use X86.Std.List
+from std.Path use sym, ◌∙◌
+
+-- Executing `i32_unop` on a well-typed stack replaces the
+-- head with its exact evaluated value and touches nothing
+-- else: same store, locals, control frames, call depth and
+-- continuation, and the stack length is preserved.
+pub i32_unop_exec :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (op : I32UnOp) (a : U32)
+    (tl : List WasmVal) (ctrls : List CtrlFrame) (depth : Nat)
+    → (exec_instr m (Instr.i32_unop op) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32
+                       (eval_i32_unop op a) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length
+           (WasmVal.v32 (eval_i32_unop op a) ∷ tl)
+         ≡ List.length (WasmVal.v32 a ∷ tl))
+unfolding exec_instr
+i32_unop_exec m rest s loc op a tl ctrls depth = (refl, refl)
+
+-- Executing `i64_unop` likewise replaces the i64 head with
+-- its exact evaluated value, preserving everything else.
+pub i64_unop_exec :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (op : I64UnOp) (a : U64)
+    (tl : List WasmVal) (ctrls : List CtrlFrame) (depth : Nat)
+    → (exec_instr m (Instr.i64_unop op) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v64 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v64
+                       (eval_i64_unop op a) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length
+           (WasmVal.v64 (eval_i64_unop op a) ∷ tl)
+         ≡ List.length (WasmVal.v64 a ∷ tl))
+unfolding exec_instr
+i64_unop_exec m rest s loc op a tl ctrls depth = (refl, refl)
+
+-- The concrete i32 unop outcomes: `clz`, `ctz` and `popcnt`
+-- push the leading-zero count, trailing-zero count and
+-- population count of the operand as i32 values.
+pub i32_unop_exec_ops :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (a : U32)
+    → (exec_instr m (Instr.i32_unop I32UnOp.clz) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32
+                       (Bits.ofNat 32 (leadingZeros a)) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (exec_instr m (Instr.i32_unop I32UnOp.ctz) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32
+                         (Bits.ofNat 32 (trailingZeros a))
+                         ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m (Instr.i32_unop I32UnOp.popcnt) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32
+                         (Bits.ofNat 32 (popcount_bits a))
+                         ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+unfolding exec_instr eval_i32_unop
+i32_unop_exec_ops m rest s loc tl ctrls depth a =
+    (refl, refl, refl)
+
+-- The concrete i64 unop outcomes: `clz`, `ctz` and `popcnt`
+-- push the corresponding counts as i64 values.
+pub i64_unop_exec_ops :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (a : U64)
+    → (exec_instr m (Instr.i64_unop I64UnOp.clz) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v64 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v64
+                       (Bits.ofNat 64 (leadingZeros a)) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (exec_instr m (Instr.i64_unop I64UnOp.ctz) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64
+                         (Bits.ofNat 64 (trailingZeros a))
+                         ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m (Instr.i64_unop I64UnOp.popcnt) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64
+                         (Bits.ofNat 64 (popcount_bits a))
+                         ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+unfolding exec_instr eval_i64_unop
+i64_unop_exec_ops m rest s loc tl ctrls depth a =
+    (refl, refl, refl)
+
+-- Executing `i32_wrap_i64` replaces the i64 head with its
+-- low 32 bits as an i32, preserving store, frame and stack
+-- length; it never traps on a well-typed operand.
+pub i32_wrap_i64_exec :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (a : U64) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → (exec_instr m Instr.i32_wrap_i64 rest s
+         (record { locals = loc;
+                   stack = WasmVal.v64 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (Bits.zext 32 a)
+                       ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length (WasmVal.v32 (Bits.zext 32 a) ∷ tl)
+         ≡ List.length (WasmVal.v64 a ∷ tl))
+unfolding exec_instr
+i32_wrap_i64_exec m rest s loc a tl ctrls depth = (refl, refl)
+
+-- Executing `i64_extend_i32_s` replaces the i32 head with its
+-- sign-extension to i64, preserving everything else.
+pub i64_extend_i32_s_exec :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (a : U32) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → (exec_instr m Instr.i64_extend_i32_s rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v64 (Bits.sext 64 a)
+                       ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length (WasmVal.v64 (Bits.sext 64 a) ∷ tl)
+         ≡ List.length (WasmVal.v32 a ∷ tl))
+unfolding exec_instr
+i64_extend_i32_s_exec m rest s loc a tl ctrls depth =
+    (refl, refl)
+
+-- Executing `i64_extend_i32_u` replaces the i32 head with its
+-- zero-extension to i64, preserving everything else.
+pub i64_extend_i32_u_exec :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (a : U32) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → (exec_instr m Instr.i64_extend_i32_u rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v64 (Bits.zext 64 a)
+                       ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length (WasmVal.v64 (Bits.zext 64 a) ∷ tl)
+         ≡ List.length (WasmVal.v32 a ∷ tl))
+unfolding exec_instr
+i64_extend_i32_u_exec m rest s loc a tl ctrls depth =
+    (refl, refl)
+
+-- Concrete conversion values: wrapping and both extensions
+-- send zero to zero and one to one at the target width.
+pub conversion_exec_zero_one :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat)
+    → (exec_instr m Instr.i32_wrap_i64 rest s
+         (record { locals = loc;
+                   stack = WasmVal.v64 (0 # 64) ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (0 # 32) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (exec_instr m Instr.i32_wrap_i64 rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 (1 # 64) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32 (1 # 32) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m Instr.i64_extend_i32_s rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (0 # 32) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64 (0 # 64) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m Instr.i64_extend_i32_s rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (1 # 32) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64 (1 # 64) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m Instr.i64_extend_i32_u rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (0 # 32) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64 (0 # 64) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m Instr.i64_extend_i32_u rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (1 # 32) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64 (1 # 64) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+unfolding exec_instr Bits.zext Bits.sext BitVec.ofNat
+  BitVec.setWidth BitVec.toNat BitVec.signExtend BitVec.ofInt
+  BitVec.toInt
+conversion_exec_zero_one m rest s loc tl ctrls depth =
+    (refl, refl, refl, refl, refl, refl)
+
+-- A missing or wrongly-typed operand is a validation failure
+-- for all five unary instructions: empty stack and a head of
+-- the wrong value type fail with `Trap.InvalidModule`,
+-- leaving the store unchanged.
+pub unop_exec_invalid :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (op32 : I32UnOp) (op64 : I64UnOp)
+    (a : U32) (x : U64)
+    → (exec_instr m (Instr.i32_unop op32) rest s
+         (record { locals = loc; stack = [];
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i32_unop op32) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i64_unop op64) rest s
+           (record { locals = loc; stack = [];
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i64_unop op64) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i32_wrap_i64 rest s
+           (record { locals = loc; stack = [];
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i32_wrap_i64 rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i64_extend_i32_s rest s
+           (record { locals = loc; stack = [];
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i64_extend_i32_s rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i64_extend_i32_u rest s
+           (record { locals = loc; stack = [];
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i64_extend_i32_u rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+unfolding exec_instr
+unop_exec_invalid m rest s loc tl ctrls depth op32 op64 a x =
+    (refl, refl, refl, refl, refl,
+     refl, refl, refl, refl, refl)
+
+-- Unary execution does not consult the module: all five
+-- instructions give the same outcome under any two modules
+-- for the same store and frame, so downstream proofs may
+-- transport these faces across module contexts freely.
+pub unop_exec_module_irrelevant :
+    (m1 m2 : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (op32 : I32UnOp) (op64 : I64UnOp)
+    (a : U32) (x : U64)
+    → (exec_instr m1 (Instr.i32_unop op32) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ exec_instr m2 (Instr.i32_unop op32) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth }))
+      × (exec_instr m1 (Instr.i64_unop op64) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ exec_instr m2 (Instr.i64_unop op64) rest s
+             (record { locals = loc;
+                       stack = WasmVal.v64 x ∷ tl;
+                       ctrls = ctrls; call_depth = depth }))
+      × (exec_instr m1 Instr.i32_wrap_i64 rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ exec_instr m2 Instr.i32_wrap_i64 rest s
+             (record { locals = loc;
+                       stack = WasmVal.v64 x ∷ tl;
+                       ctrls = ctrls; call_depth = depth }))
+      × (exec_instr m1 Instr.i64_extend_i32_s rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ exec_instr m2 Instr.i64_extend_i32_s rest s
+             (record { locals = loc;
+                       stack = WasmVal.v32 a ∷ tl;
+                       ctrls = ctrls; call_depth = depth }))
+      × (exec_instr m1 Instr.i64_extend_i32_u rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ exec_instr m2 Instr.i64_extend_i32_u rest s
+             (record { locals = loc;
+                       stack = WasmVal.v32 a ∷ tl;
+                       ctrls = ctrls; call_depth = depth }))
+unop_exec_module_irrelevant m1 m2 rest s loc tl ctrls depth op32 op64 a x =
+    ((i32_unop_exec m1 rest s loc op32 a tl ctrls depth).0
+       ∙ sym (i32_unop_exec m2 rest s loc op32 a tl ctrls
+                depth).0,
+     (i64_unop_exec m1 rest s loc op64 x tl ctrls depth).0
+       ∙ sym (i64_unop_exec m2 rest s loc op64 x tl ctrls
+                depth).0,
+     (i32_wrap_i64_exec m1 rest s loc x tl ctrls depth).0
+       ∙ sym (i32_wrap_i64_exec m2 rest s loc x tl ctrls
+                depth).0,
+     (i64_extend_i32_s_exec m1 rest s loc a tl ctrls depth).0
+       ∙ sym (i64_extend_i32_s_exec m2 rest s loc a tl ctrls
+                depth).0,
+     (i64_extend_i32_u_exec m1 rest s loc a tl ctrls depth).0
+       ∙ sym (i64_extend_i32_u_exec m2 rest s loc a tl ctrls
+                depth).0)

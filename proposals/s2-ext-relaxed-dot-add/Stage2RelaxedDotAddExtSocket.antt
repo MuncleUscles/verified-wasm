@@ -1,0 +1,140 @@
+-- Relaxed-SIMD i32x4.relaxed_dot_i8x16_i7x16_add_s, committed
+-- to the exact deterministic refinement: each i32 lane is the
+-- exact signed sum of four i8-by-i7 products plus the
+-- accumulator lane, saturating to the i32 range. (The pair
+-- form i16x8.relaxed_dot_i8x16_i7x16_s is defined by the
+-- carried s2-ext-relaxed-dot socket; this socket fixes only
+-- the four-product accumulate form.) Lanes are modelled as raw bit
+-- patterns (Nat): a byte pattern at or above 128 is negative
+-- with magnitude 256 - pattern, and likewise for the i32
+-- accumulator at 2^31. Positive and negative product magnitudes
+-- are accumulated separately so no subtraction underflows.
+-- The vector operations act on the frozen WasmVal.vv128 payload
+-- lane by lane; a non-v128 operand (which validation excludes)
+-- yields the frozen default v128 value.
+from X86.Init use Nat, addNat, mulNat, refl, subNat,
+    if◌then◌else◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+use X86.Base.Bits
+from VerifiedWasmSpec.Syntax use V128, ValType
+from VerifiedWasmSpec.Semantics use WasmVal, default_val
+
+-- Magnitude of a raw i8/i7 lane pattern.
+pub dot_mag8 : Nat → Nat
+dot_mag8 x = if 128 ≤ᵇ x then 256 - x else x
+
+-- Positive part of one signed product of raw byte patterns.
+pub dot_prod_pos : Nat → Nat → Nat
+dot_prod_pos a b =
+    if 128 ≤ᵇ a then (if 128 ≤ᵇ b then dot_mag8 a * dot_mag8 b else 0)
+    else if 128 ≤ᵇ b then 0 else dot_mag8 a * dot_mag8 b
+
+-- Negative part (as a magnitude) of one signed product.
+pub dot_prod_neg : Nat → Nat → Nat
+dot_prod_neg a b =
+    if 128 ≤ᵇ a then (if 128 ≤ᵇ b then 0 else dot_mag8 a * dot_mag8 b)
+    else if 128 ≤ᵇ b then dot_mag8 a * dot_mag8 b else 0
+
+-- One raw i32 lane of the add form: exact sum of four signed
+-- products plus the raw i32 accumulator pattern, saturating
+-- to [-(2^31), 2^31 - 1] and encoded as a 32-bit pattern.
+pub dot_add_lane : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+dot_add_lane acc a0 b0 a1 b1 a2 b2 a3 b3 =
+    let pos = dot_prod_pos a0 b0 + dot_prod_pos a1 b1
+              + dot_prod_pos a2 b2 + dot_prod_pos a3 b3
+              + (if 2147483648 ≤ᵇ acc then 0 else acc) in
+    let neg = dot_prod_neg a0 b0 + dot_prod_neg a1 b1
+              + dot_prod_neg a2 b2 + dot_prod_neg a3 b3
+              + (if 2147483648 ≤ᵇ acc then 4294967296 - acc else 0) in
+    if neg ≤ᵇ pos then (if 2147483647 <ᵇ (pos - neg) then 2147483647
+                        else pos - neg)
+    else 4294967296 - (if 2147483648 <ᵇ (neg - pos) then 2147483648
+                       else neg - pos)
+
+pub dot_add_val : WasmVal → WasmVal → WasmVal → WasmVal
+dot_add_val (WasmVal.vv128 a) (WasmVal.vv128 b) (WasmVal.vv128 c) =
+    WasmVal.vv128 (Bits.ofLanes 128 32 λ i.
+      Bits.ofNat 32 (dot_add_lane
+        (Bits.toNat (Bits.lane c 32 i))
+        (Bits.toNat (Bits.lane a 8 (4 * i)))
+        (Bits.toNat (Bits.lane b 8 (4 * i)))
+        (Bits.toNat (Bits.lane a 8 (4 * i + 1)))
+        (Bits.toNat (Bits.lane b 8 (4 * i + 1)))
+        (Bits.toNat (Bits.lane a 8 (4 * i + 2)))
+        (Bits.toNat (Bits.lane b 8 (4 * i + 2)))
+        (Bits.toNat (Bits.lane a 8 (4 * i + 3)))
+        (Bits.toNat (Bits.lane b 8 (4 * i + 3)))))
+dot_add_val _ _ _ = default_val ValType.v128
+
+pub record Stage2RelaxedDotAddExtSocket : Type 0 where
+  pub dot_product_add : WasmVal → WasmVal → WasmVal → WasmVal
+  pub exact_dot_product_add : (a b c : V128) →
+    dot_product_add (WasmVal.vv128 a) (WasmVal.vv128 b)
+        (WasmVal.vv128 c) ≡
+      WasmVal.vv128 (Bits.ofLanes 128 32 λ i.
+        Bits.ofNat 32 (dot_add_lane
+          (Bits.toNat (Bits.lane c 32 i))
+          (Bits.toNat (Bits.lane a 8 (4 * i)))
+          (Bits.toNat (Bits.lane b 8 (4 * i)))
+          (Bits.toNat (Bits.lane a 8 (4 * i + 1)))
+          (Bits.toNat (Bits.lane b 8 (4 * i + 1)))
+          (Bits.toNat (Bits.lane a 8 (4 * i + 2)))
+          (Bits.toNat (Bits.lane b 8 (4 * i + 2)))
+          (Bits.toNat (Bits.lane a 8 (4 * i + 3)))
+          (Bits.toNat (Bits.lane b 8 (4 * i + 3)))))
+
+pub socket_witness : Stage2RelaxedDotAddExtSocket
+unfolding dot_add_val
+socket_witness = record {
+  dot_product_add = dot_add_val;
+  exact_dot_product_add = λ a b c. refl
+}
+
+-- Face theorems on raw lane patterns. Negative values appear in
+-- two's-complement pattern form: -1 is 255 as a byte, -128 is
+-- 128, -64 is 192, -10 is 246, and the i32 accumulator -1000
+-- is 4294966296.
+
+pub dot_add_positive :
+    dot_add_lane 1000 10 1 20 2 30 3 40 4 ≡ 1300
+unfolding dot_add_lane dot_prod_pos dot_prod_neg dot_mag8
+dot_add_positive = refl
+
+-- Accumulator -1000 (pattern 4294966296) plus products
+-- -200 + 200 - 300 + 0 gives -1300 (pattern 4294965996).
+pub dot_add_negative :
+    dot_add_lane 4294966296 246 20 20 10 30 246 40 0 ≡ 4294965996
+unfolding dot_add_lane dot_prod_pos dot_prod_neg dot_mag8
+dot_add_negative = refl
+
+-- Saturation at the i32 maximum: the exact sum exceeds it.
+pub dot_add_saturates_high :
+    dot_add_lane 2147483647 127 63 127 63 127 63 127 63 ≡ 2147483647
+unfolding dot_add_lane dot_prod_pos dot_prod_neg dot_mag8
+dot_add_saturates_high = refl
+
+-- Saturation at the i32 minimum (pattern 2147483648).
+pub dot_add_saturates_low :
+    dot_add_lane 2147483648 128 63 128 63 128 63 128 63 ≡ 2147483648
+unfolding dot_add_lane dot_prod_pos dot_prod_neg dot_mag8
+dot_add_saturates_low = refl
+
+-- A zero accumulator reduces the add form to the plain
+-- four-product sum: 1*63 + 2*63 + 3*63 + 4*63 = 630.
+pub dot_add_zero_accumulator :
+    dot_add_lane 0 1 63 2 63 3 63 4 63 ≡ 630
+unfolding dot_add_lane dot_prod_pos dot_prod_neg dot_mag8
+dot_add_zero_accumulator = refl
+
+-- Zero products leave the accumulator lane unchanged, for a
+-- positive and for a negative accumulator alike.
+pub dot_add_zero_products_pos :
+    dot_add_lane 123456 0 63 0 63 0 63 0 63 ≡ 123456
+unfolding dot_add_lane dot_prod_pos dot_prod_neg dot_mag8
+dot_add_zero_products_pos = refl
+
+pub dot_add_zero_products_neg :
+    dot_add_lane 4294843840 0 63 0 63 0 63 0 63 ≡ 4294843840
+unfolding dot_add_lane dot_prod_pos dot_prod_neg dot_mag8
+dot_add_zero_products_neg = refl

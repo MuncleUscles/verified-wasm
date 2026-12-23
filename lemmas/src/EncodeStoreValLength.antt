@@ -1,0 +1,79 @@
+-- EncodeStoreValLength: exact byte length of the frozen
+-- `encode_store_val` payload at every width/value pair. Store
+-- bricks feed this length into the mem_store_bytes guard
+-- (ea + length <= mem length), so the payload length must be
+-- known exactly -- sub-word stores truncate, float/vector stores
+-- always write their natural width.
+from VerifiedWasmSpec.Semantics use WasmVal, encode_store_val
+from VerifiedWasmSpec.Syntax use MemWidth, U32, U64, V128
+use X86.Base.Bits
+from X86.Init use refl, ◌≤◌, ◌≡◌
+use X86.Std.List
+
+-- i32 stores: 1 byte at w8, 2 at w16, 4 at every wider tag.
+pub encode_store_i32_lengths :
+    (v : U32)
+    → (List.length (encode_store_val MemWidth.w8_u (WasmVal.v32 v)) ≡ 1)
+      × (List.length (encode_store_val MemWidth.w8_s (WasmVal.v32 v)) ≡ 1)
+      × (List.length (encode_store_val MemWidth.w16_u (WasmVal.v32 v)) ≡ 2)
+      × (List.length (encode_store_val MemWidth.w16_s (WasmVal.v32 v)) ≡ 2)
+      × (List.length (encode_store_val MemWidth.w32 (WasmVal.v32 v)) ≡ 4)
+      × (List.length (encode_store_val MemWidth.w64 (WasmVal.v32 v)) ≡ 4)
+unfolding encode_store_val Bits.toBytes
+encode_store_i32_lengths v = (refl, refl, refl, refl, refl, refl)
+
+-- i64 stores: 1/2/4 bytes sub-word, 8 at the full width.
+pub encode_store_i64_lengths :
+    (v : U64)
+    → (List.length (encode_store_val MemWidth.w8_u (WasmVal.v64 v)) ≡ 1)
+      × (List.length (encode_store_val MemWidth.w16_s (WasmVal.v64 v)) ≡ 2)
+      × (List.length (encode_store_val MemWidth.w32_u (WasmVal.v64 v)) ≡ 4)
+      × (List.length (encode_store_val MemWidth.w32_s (WasmVal.v64 v)) ≡ 4)
+      × (List.length (encode_store_val MemWidth.w64 (WasmVal.v64 v)) ≡ 8)
+unfolding encode_store_val Bits.toBytes
+encode_store_i64_lengths v = (refl, refl, refl, refl, refl)
+
+-- Float/vector stores ignore the width tag: 4, 8 and 16 bytes.
+pub encode_store_float_vector_lengths :
+    (w : MemWidth) (a : U32) (b : U64) (c : V128)
+    → (List.length (encode_store_val w (WasmVal.vf32 a)) ≡ 4)
+      × (List.length (encode_store_val w (WasmVal.vf64 b)) ≡ 8)
+      × (List.length (encode_store_val w (WasmVal.vv128 c)) ≡ 16)
+unfolding encode_store_val Bits.toBytes
+encode_store_float_vector_lengths w a b c = (refl, refl, refl)
+
+-- No store payload is empty and none exceeds the 16-byte vector
+-- width, so the store guard window is always a real byte window.
+pub encode_store_val_length_bounds :
+    (w : MemWidth) (v : WasmVal)
+    → (1 ≤ List.length (encode_store_val w v))
+      × (List.length (encode_store_val w v) ≤ 16)
+unfolding encode_store_val Bits.toBytes
+encode_store_val_length_bounds MemWidth.w8_u (WasmVal.v32 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w8_s (WasmVal.v32 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w16_u (WasmVal.v32 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w16_s (WasmVal.v32 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w32_u (WasmVal.v32 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w32_s (WasmVal.v32 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w32 (WasmVal.v32 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w64 (WasmVal.v32 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w8_u (WasmVal.v64 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w8_s (WasmVal.v64 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w16_u (WasmVal.v64 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w16_s (WasmVal.v64 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w32_u (WasmVal.v64 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w32_s (WasmVal.v64 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w32 (WasmVal.v64 _) = (omega, omega)
+encode_store_val_length_bounds MemWidth.w64 (WasmVal.v64 _) = (omega, omega)
+encode_store_val_length_bounds w (WasmVal.vf32 _) = (omega, omega)
+encode_store_val_length_bounds w (WasmVal.vf64 _) = (omega, omega)
+encode_store_val_length_bounds w (WasmVal.vv128 _) = (omega, omega)
+
+-- Every store payload is nonempty: the guard window always covers
+-- at least one byte, so an in-bounds store writes something.
+pub encode_store_val_length_pos :
+    (w : MemWidth) (v : WasmVal)
+    → 1 ≤ List.length (encode_store_val w v)
+encode_store_val_length_pos w v =
+    let bounds = encode_store_val_length_bounds w v in
+    grind bounds

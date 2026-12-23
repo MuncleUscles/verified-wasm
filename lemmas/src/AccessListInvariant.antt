@@ -1,0 +1,265 @@
+-- AccessListInvariant: exact shape of the frozen loc_to_accesses /
+-- bytes_to_accesses projections that turn x86-model load, store and
+-- RMW effects into the MemoryAccess list a ProgStep emits.
+-- Consumer: Stage-3 containment bricks proving
+-- AllAccessesContained for emitted accesses must first know the
+-- emitted list has exactly one width-1 access per touched byte,
+-- in order, with the right read/write flag; these laws give that
+-- without re-unfolding the maps inside ProgWp postconditions.
+-- Distinction from nearest credited modules: SandboxPerm and
+-- SfiBounds reason about permissions and effective addresses,
+-- MemByteCompose/MemLoadStoreAlgebra about Wasm-level byte
+-- windows; none characterizes the x86-model access-list
+-- projections or composes AllAccessesContained over appends.
+from VerifiedWasmSpec.X86JitSpec use
+    AccessContained, AllAccessesContained, MemoryAccess, SandboxRegions,
+    bytes_to_accesses, loc_to_accesses
+from X86.Base.Address use Bytes, Loc
+from X86.Base.Bits use Byte
+from X86.Init use
+    Bool, List, Nat, [], eqBool, eqNat, false, true, ◌++◌, ◌==◌,
+    ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- An empty location emits no accesses, for either direction.
+pub loc_accesses_empty :
+    (is_w : Bool) → loc_to_accesses is_w [] ≡ []
+unfolding loc_to_accesses
+loc_accesses_empty is_w =
+    let step : loc_to_accesses is_w [] ≡ [] = grind in
+    step
+
+-- Head byte first: a cons location emits its head access (width
+-- exactly one byte, flag as given) before the tail accesses.
+pub loc_accesses_cons :
+    (is_w : Bool) (a : Nat) (loc : Loc)
+    → loc_to_accesses is_w (a ∷ loc)
+      ≡ record { addr = a; width = 1; is_write = is_w }
+        ∷ loc_to_accesses is_w loc
+unfolding loc_to_accesses
+loc_accesses_cons is_w a loc =
+    let step : loc_to_accesses is_w (a ∷ loc)
+        ≡ record { addr = a; width = 1; is_write = is_w }
+          ∷ loc_to_accesses is_w loc = grind in
+    step
+
+-- Exactly one emitted access per touched byte: no byte is
+-- dropped, duplicated or coalesced into a wider access.
+pub loc_accesses_length :
+    (is_w : Bool) (loc : Loc)
+    → List.length (loc_to_accesses is_w loc) ≡ List.length loc
+unfolding loc_to_accesses
+loc_accesses_length is_w [] =
+    let step : List.length (loc_to_accesses is_w []) ≡ 0 =
+        grind in
+    step
+loc_accesses_length is_w (a ∷ loc) =
+    let ih : List.length (loc_to_accesses is_w loc) ≡ List.length loc =
+        loc_accesses_length is_w loc in
+    let step : List.length (loc_to_accesses is_w (a ∷ loc))
+        ≡ List.length (a ∷ loc) = grind ih in
+    step
+
+-- The emitted addresses are exactly the location bytes, in order.
+pub loc_accesses_addrs :
+    (is_w : Bool) (loc : Loc)
+    → List.map (λ acc. acc.addr) (loc_to_accesses is_w loc) ≡ loc
+unfolding loc_to_accesses
+loc_accesses_addrs is_w [] =
+    let step : List.map (λ acc. acc.addr) (loc_to_accesses is_w []) ≡ [] =
+        grind in
+    step
+loc_accesses_addrs is_w (a ∷ loc) =
+    let ih : List.map (λ acc. acc.addr) (loc_to_accesses is_w loc) ≡ loc =
+        loc_accesses_addrs is_w loc in
+    let step : List.map (λ acc. acc.addr) (loc_to_accesses is_w (a ∷ loc))
+        ≡ a ∷ loc = grind ih in
+    step
+
+-- Every emitted location access is exactly one byte wide, so
+-- containment of each access is containment of its single byte.
+pub loc_accesses_width_one :
+    (is_w : Bool) (loc : Loc)
+    → List.all (loc_to_accesses is_w loc) (λ acc. acc.width == 1) ≡ true
+unfolding loc_to_accesses
+loc_accesses_width_one is_w [] =
+    let step : List.all (loc_to_accesses is_w []) (λ acc. acc.width == 1)
+        ≡ true = grind in
+    step
+loc_accesses_width_one is_w (a ∷ loc) =
+    let ih : List.all (loc_to_accesses is_w loc) (λ acc. acc.width == 1)
+        ≡ true = loc_accesses_width_one is_w loc in
+    let step : List.all (loc_to_accesses is_w (a ∷ loc))
+        (λ acc. acc.width == 1) ≡ true = grind ih in
+    step
+
+-- Every emitted location access carries the direction flag of the
+-- effect: loads emit only reads, stores/RMW-write-halves writes.
+pub loc_accesses_flag :
+    (is_w : Bool) (loc : Loc)
+    → List.all (loc_to_accesses is_w loc) (λ acc. acc.is_write == is_w)
+      ≡ true
+unfolding loc_to_accesses
+loc_accesses_flag is_w [] =
+    let step : List.all (loc_to_accesses is_w []) (λ acc. acc.is_write == is_w)
+        ≡ true = grind in
+    step
+loc_accesses_flag true (a ∷ loc) =
+    let ih : List.all (loc_to_accesses true loc) (λ acc. acc.is_write == true)
+        ≡ true = loc_accesses_flag true loc in
+    let step : List.all (loc_to_accesses true (a ∷ loc))
+        (λ acc. acc.is_write == true) ≡ true = grind ih in
+    step
+loc_accesses_flag false (a ∷ loc) =
+    let ih : List.all (loc_to_accesses false loc)
+        (λ acc. acc.is_write == false) ≡ true =
+        loc_accesses_flag false loc in
+    let step : List.all (loc_to_accesses false (a ∷ loc))
+        (λ acc. acc.is_write == false) ≡ true = grind ih in
+    step
+
+-- Access emission distributes over location append, matching how
+-- ProgStep concatenates per-effect access lists with ++.
+pub loc_accesses_append :
+    (is_w : Bool) (loc1 loc2 : Loc)
+    → loc_to_accesses is_w (loc1 ++ loc2)
+      ≡ loc_to_accesses is_w loc1 ++ loc_to_accesses is_w loc2
+unfolding loc_to_accesses
+loc_accesses_append is_w [] loc2 =
+    let step : loc_to_accesses is_w ([] ++ loc2)
+        ≡ loc_to_accesses is_w [] ++ loc_to_accesses is_w loc2 = grind in
+    step
+loc_accesses_append is_w (a ∷ loc1) loc2 =
+    let ih : loc_to_accesses is_w (loc1 ++ loc2)
+        ≡ loc_to_accesses is_w loc1 ++ loc_to_accesses is_w loc2 =
+        loc_accesses_append is_w loc1 loc2 in
+    let step : loc_to_accesses is_w ((a ∷ loc1) ++ loc2)
+        ≡ loc_to_accesses is_w (a ∷ loc1) ++ loc_to_accesses is_w loc2 =
+        grind ih in
+    step
+
+-- Read and write projections of the same location touch exactly
+-- the same addresses: the RMW pair in ProgStep.ask_rmw differs
+-- only in flags, never in footprint.
+pub loc_accesses_read_write_same_addrs :
+    (loc : Loc)
+    → List.map (λ acc. acc.addr) (loc_to_accesses false loc)
+      ≡ List.map (λ acc. acc.addr) (loc_to_accesses true loc)
+loc_accesses_read_write_same_addrs loc =
+    let rd : List.map (λ acc. acc.addr) (loc_to_accesses false loc) ≡ loc =
+        loc_accesses_addrs false loc in
+    let wr : List.map (λ acc. acc.addr) (loc_to_accesses true loc) ≡ loc =
+        loc_accesses_addrs true loc in
+    let step : List.map (λ acc. acc.addr) (loc_to_accesses false loc)
+        ≡ List.map (λ acc. acc.addr) (loc_to_accesses true loc) =
+        grind (rd, wr) in
+    step
+
+-- A store of no bytes emits no accesses.
+bytes_accesses_empty :
+    bytes_to_accesses [] ≡ []
+unfolding bytes_to_accesses
+bytes_accesses_empty =
+    let step : bytes_to_accesses [] ≡ [] = grind in
+    step
+
+-- A store emits one write access per stored byte, head first,
+-- at exactly the stored addresses (values are irrelevant here).
+pub bytes_accesses_cons :
+    (a : Nat) (b : Byte) (bs : Bytes)
+    → bytes_to_accesses ((a, b) ∷ bs)
+      ≡ record { addr = a; width = 1; is_write = true }
+        ∷ bytes_to_accesses bs
+unfolding bytes_to_accesses
+bytes_accesses_cons a b bs =
+    let step : bytes_to_accesses ((a, b) ∷ bs)
+        ≡ record { addr = a; width = 1; is_write = true }
+          ∷ bytes_to_accesses bs = grind in
+    step
+
+-- Store emission is one access per byte, with addresses exactly
+-- the stored-byte addresses in order.
+pub bytes_accesses_length_addrs :
+    (bs : Bytes)
+    → (List.length (bytes_to_accesses bs) ≡ List.length bs)
+      × (List.map (λ acc. acc.addr) (bytes_to_accesses bs)
+          ≡ List.map (λ x. x.0) bs)
+unfolding bytes_to_accesses
+bytes_accesses_length_addrs [] =
+    let len_step : List.length (bytes_to_accesses []) ≡ 0 =
+        grind in
+    let addr_step : List.map (λ acc. acc.addr) (bytes_to_accesses [])
+        ≡ [] = grind in
+    (len_step, addr_step)
+bytes_accesses_length_addrs ((a, b) ∷ bs) =
+    let ih : (List.length (bytes_to_accesses bs) ≡ List.length bs)
+        × (List.map (λ acc. acc.addr) (bytes_to_accesses bs)
+            ≡ List.map (λ x. x.0) bs) = bytes_accesses_length_addrs bs in
+    let len_step : List.length (bytes_to_accesses ((a, b) ∷ bs))
+        ≡ List.length ((a, b) ∷ bs) = grind ih.0 in
+    let addr_step : List.map (λ acc. acc.addr)
+        (bytes_to_accesses ((a, b) ∷ bs))
+        ≡ List.map (λ x. x.0) ((a, b) ∷ bs) = grind ih.1 in
+    (len_step, addr_step)
+
+-- Every store access is a one-byte write; there are no read
+-- accesses hiding in a store effect's emission.
+pub bytes_accesses_write_width_one :
+    (bs : Bytes)
+    → (List.all (bytes_to_accesses bs) (λ acc. acc.is_write == true) ≡ true)
+      × (List.all (bytes_to_accesses bs) (λ acc. acc.width == 1) ≡ true)
+unfolding bytes_to_accesses
+bytes_accesses_write_width_one [] =
+    let flag_step : List.all (bytes_to_accesses [])
+        (λ acc. acc.is_write == true) ≡ true = grind in
+    let width_step : List.all (bytes_to_accesses [])
+        (λ acc. acc.width == 1) ≡ true = grind in
+    (flag_step, width_step)
+bytes_accesses_write_width_one ((_a, _b) ∷ bs) =
+    let ih : (List.all (bytes_to_accesses bs)
+            (λ acc. acc.is_write == true) ≡ true)
+        × (List.all (bytes_to_accesses bs) (λ acc. acc.width == 1) ≡ true) =
+        bytes_accesses_write_width_one bs in
+    let flag_step : List.all (bytes_to_accesses ((_a, _b) ∷ bs))
+        (λ acc. acc.is_write == true) ≡ true = grind ih.0 in
+    let width_step : List.all (bytes_to_accesses ((_a, _b) ∷ bs))
+        (λ acc. acc.width == 1) ≡ true = grind ih.1 in
+    (flag_step, width_step)
+
+-- Containment composes over access-list append exactly as
+-- ProgStep/ExecutesOnModel concatenate effect accesses: both
+-- halves contained iff the concatenation is contained (forward
+-- direction, the one containment proofs consume).
+all_contained_append :
+    (sb : SandboxRegions) (accs1 accs2 : List MemoryAccess)
+    → AllAccessesContained sb accs1
+    → AllAccessesContained sb accs2
+    → AllAccessesContained sb (accs1 ++ accs2)
+all_contained_append sb [] accs2 _ h2 =
+    let step : AllAccessesContained sb ([] ++ accs2) = h2 in
+    step
+all_contained_append sb (a ∷ accs1) accs2 h1 h2 =
+    let ih : AllAccessesContained sb (accs1 ++ accs2) =
+        all_contained_append sb accs1 accs2 h1.1 h2 in
+    let head : AccessContained sb a = h1.0 in
+    let step : AllAccessesContained sb ((a ∷ accs1) ++ accs2) =
+        (head, ih) in
+    step
+
+-- Containment of a concatenation restricts to each half, so a
+-- contained multi-step run contains every single effect's list.
+all_contained_append_split :
+    (sb : SandboxRegions) (accs1 accs2 : List MemoryAccess)
+    → AllAccessesContained sb (accs1 ++ accs2)
+    → AllAccessesContained sb accs1 × AllAccessesContained sb accs2
+all_contained_append_split sb [] accs2 h =
+    let unit_step : AllAccessesContained sb [] = tt in
+    let tail : AllAccessesContained sb accs2 = h in
+    (unit_step, tail)
+all_contained_append_split sb (a ∷ accs1) accs2 h =
+    let ih : AllAccessesContained sb accs1
+        × AllAccessesContained sb accs2 =
+        all_contained_append_split sb accs1 accs2 h.1 in
+    let head : AccessContained sb a = h.0 in
+    let left : AllAccessesContained sb (a ∷ accs1) = (head, ih.0) in
+    (left, ih.1)

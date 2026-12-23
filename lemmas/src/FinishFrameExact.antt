@@ -1,0 +1,79 @@
+-- FinishFrameExact: exact characterization of `finish_frame` in
+-- the frozen validation spec, the frame-exit test every block, loop,
+-- if and function-body check ends with. Credited StackPolyAlgebra
+-- proves pop/push algebra and SeqCheckCompose composes check_seq,
+-- but neither pins when finish_frame itself accepts: exactly when
+-- the declared results can be popped in reverse order leaving an
+-- empty concrete stack. Every law is stated in pop_list-hypothesis
+-- form, so each proof is a direct unfolding closed by grind on the
+-- hypothesis, with no abbrev, reverse-identity, or isEmpty
+-- reduction left to the kernel. Downstream structured-control
+-- bricks can cite these laws instead of re-unfolding the
+-- definition at each frame exit.
+from VerifiedWasmLemmas.StackPolyAlgebra use pop_list_on_poly_empty
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, finish_frame, poly_stack, pop_list
+from X86.Init use List, false, none, some, true, ◌≡◌
+use X86.Std.List
+
+-- Results cannot be popped (missing or mistyped): frame rejected.
+pub finish_frame_pop_none :
+    (results : List ValType) (st : StackState)
+    → pop_list (List.reverse results) st ≡ none
+    → finish_frame results st ≡ false
+unfolding finish_frame
+finish_frame_pop_none results st h =
+    let step : finish_frame results st ≡ false = grind h in
+    step
+
+-- Results popped leaving nothing concrete behind: frame accepted.
+pub finish_frame_some_empty :
+    (results : List ValType) (st rem : StackState)
+    → pop_list (List.reverse results) st ≡ some rem
+    → List.isEmpty rem.stack ≡ true
+    → finish_frame results st ≡ true
+unfolding finish_frame
+finish_frame_some_empty results st rem hpop hempty =
+    let step : finish_frame results st ≡ true = grind (hpop, hempty) in
+    step
+
+-- Results popped but concrete values remain below them: the frame
+-- is rejected, so surplus stack values cannot leak past a block.
+pub finish_frame_some_nonempty :
+    (results : List ValType) (st rem : StackState)
+    → pop_list (List.reverse results) st ≡ some rem
+    → List.isEmpty rem.stack ≡ false
+    → finish_frame results st ≡ false
+unfolding finish_frame
+finish_frame_some_nonempty results st rem hpop hnonempty =
+    let step : finish_frame results st ≡ false = grind (hpop, hnonempty) in
+    step
+
+-- Exact dichotomy: finish_frame is precisely the pop_list outcome
+-- read through isEmpty on the remainder, nothing more.
+pub finish_frame_elim_exact :
+    (results : List ValType) (st : StackState)
+    → finish_frame results st
+      ≡ (elim (pop_list (List.reverse results) st)
+          [ none ↦ false | some rem ↦ List.isEmpty rem.stack ])
+unfolding finish_frame
+finish_frame_elim_exact results st =
+    let step : finish_frame results st
+        ≡ (elim (pop_list (List.reverse results) st)
+            [ none ↦ false | some rem ↦ List.isEmpty rem.stack ]) = grind in
+    step
+
+-- The polymorphic stack pops every result list (credited
+-- pop_list_on_poly_empty), so its frame verdict is exactly the
+-- isEmpty test on the polymorphic remainder.
+pub finish_frame_poly_exact :
+    (results : List ValType)
+    → finish_frame results poly_stack ≡ List.isEmpty poly_stack.stack
+unfolding finish_frame
+finish_frame_poly_exact results =
+    let hpop : pop_list (List.reverse results) poly_stack ≡ some poly_stack =
+        pop_list_on_poly_empty (List.reverse results) in
+    let step : finish_frame results poly_stack
+        ≡ List.isEmpty poly_stack.stack = grind hpop in
+    step

@@ -1,0 +1,331 @@
+-- Label storage is oldest first. Show exactly which suffix the frozen
+-- unwind_branch skips, for arbitrary values, continuations and locals.
+from RattleGenerated.Prelude use ThisTarget
+mod BranchRoute {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.verified_wasm_core.crate.proofs.StateModel use From, arguments, extended_from, take_is
+from Rattle.verified_wasm_core.specs.BranchRoute use MatchesSpecUnwindBranch
+from Rattle.verified_wasm_core.types use callframe-RuntimeCtrl as Ctrl
+from RattleGenerated.Prelude use Option, Some, None
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, StepResult, Store, Trap, WasmVal, apply_fuel, exec_instr, step, unwind_branch
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, WasmModule
+use X86.Std.List
+from X86.Init use Bool, List, [], eqBits, false, none, some, true, ◌#◌, ◌++◌, ◌==◌, ◌∷◌
+from X86.Proofs.Basics use by_cases
+from native.Bool use leb
+from native.List use drop, get_elem?, length, length-drop, take, take-append-drop
+from std.List use append-nil, append_assoc, foldr, map, map-append, reverse, reverse-append, reverse-cons
+from std.Bool use cond
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The physical label contains no duplicated operand or local values.
+-- The label being exited is interpreted separately from labels skipped.
+pub record Meaning : Type 0 where
+    pub saved : Ctrl → List WasmVal
+    pub rest : Ctrl → InstrSeq
+    pub body : ℕ → InstrSeq
+    pub results : ℕ → ℕ
+    pub caller : ℕ → List WasmVal
+
+abbrev pub project : Meaning → Ctrl → CtrlFrame
+project env row = record {
+    kind = elim row [
+      | Ctrl.Block n _ _ ↦ CtrlKind.block_k n
+      | Ctrl.Loop _ p ↦ CtrlKind.loop_k 0 (env.results p) (env.body p)
+      | Ctrl.Function n _ p ↦ CtrlKind.func_k n (env.caller p) ];
+    saved_stack = env.saved row; rest_code = env.rest row }
+
+abbrev pub frames : Meaning → List Ctrl → List CtrlFrame
+frames env rows = reverse (map (project env) rows)
+
+abbrev pub erased : Meaning
+erased = record {
+    saved = λ _. []; rest = λ _. InstrSeq.snil; body = λ _. InstrSeq.snil;
+    results = λ _. 0; caller = λ _. [] }
+
+abbrev pub within : List Ctrl → Bool
+within rows = foldr (λ row ok. elim row [ Ctrl.Function _ _ _ ↦ false | _ ↦ ok ]) true rows
+
+pub within_append : (xs ys : List Ctrl) → within (xs ++ ys) ≡ cond (within xs) (within ys) false
+within_append [] ys = refl
+within_append (Ctrl.Block _ _ _ ∷ xs) ys = within_append xs ys
+within_append (Ctrl.Loop _ _ ∷ xs) ys = within_append xs ys
+within_append (Ctrl.Function _ _ _ ∷ xs) ys = refl
+
+pub split : (rows : List Ctrl) (cut : ℕ)
+    → within rows ≡ cond (within (take cut rows)) (within (drop cut rows)) false
+split rows cut = ap within (sym (take-append-drop cut rows)) ∙ within_append (take cut rows) (drop cut rows)
+
+-- A nonzero branch cannot pass an activation boundary, even when a
+-- surrounding caller has enough labels numerically to satisfy its depth.
+skip_one : (env : Meaning) (row : Ctrl) (xs : List Ctrl) (d : ℕ)
+    (stack locals : List WasmVal) (tail : List CtrlFrame)
+    → cond (within xs) (unwind_branch (suc d) stack (project env row ∷ tail) locals) none
+      ≡ cond (within (row ∷ xs)) (unwind_branch d stack tail locals) none
+unfolding unwind_branch
+skip_one env (Ctrl.Block _ _ _) xs d stack locals tail = refl
+skip_one env (Ctrl.Loop _ _) xs d stack locals tail = refl
+skip_one env (Ctrl.Function _ _ _) xs d stack locals tail =
+    by_cases (within xs) (λ h. rw h refl) (λ h. rw h refl)
+
+pub skip : (env : Meaning) (rows : List Ctrl) (d : ℕ) (stack locals : List WasmVal) (tail : List CtrlFrame)
+    → unwind_branch (length rows + d) stack (frames env rows ++ tail) locals
+      ≡ cond (within rows) (unwind_branch d stack tail locals) none
+skip env [] d stack locals tail =
+    ap (λ k. unwind_branch k stack tail locals) (omega only)
+skip env (row ∷ xs) d stack locals tail =
+    let size : length (row ∷ xs) + d ≡ length xs + suc d = omega only in
+    let shift : frames env (row ∷ xs) ++ tail ≡ frames env xs ++ (project env row ∷ tail) =
+      ap (λ ls. ls ++ tail) (reverse-cons (project env row) (map (project env) xs))
+      ∙ append_assoc (frames env xs) [ project env row ] tail in
+    rw (size, shift) (skip env xs (suc d) stack locals (project env row ∷ tail) ∙ skip_one env row xs d stack locals tail)
+
+pub too_deep : (env : Meaning) (labels : List Ctrl) (d : ℕ) (stack locals : List WasmVal)
+    → length labels ≤ d → unwind_branch d stack (frames env labels) locals ≡ none
+unfolding unwind_branch
+too_deep env labels d stack locals past =
+    let size : d ≡ length labels + (d - length labels) = omega only past in
+    let away : cond (within labels) (unwind_branch (d - length labels) stack [] locals) none ≡ none =
+      by_cases (within labels) (λ h. rw h refl) (λ h. rw h refl) in
+    ap (λ n. unwind_branch n stack (frames env labels) locals) size
+      ∙ ap (λ cs. unwind_branch (length labels + (d - length labels)) stack cs locals) (sym (append-nil (frames env labels)))
+      ∙ skip env labels (d - length labels) stack locals [] ∙ away
+
+pub partition : (env : Meaning) (labels : List Ctrl) (d cut : ℕ) (stack locals : List WasmVal)
+    → cut + d ≡ length labels
+    → unwind_branch d stack (frames env labels) locals
+      ≡ cond (within (drop cut labels)) (unwind_branch 0 stack (frames env (take cut labels)) locals) none
+partition env labels d cut stack locals size =
+    let xs = take cut labels in
+    let ys = drop cut labels in
+    let split_frames : frames env labels ≡ frames env ys ++ frames env xs =
+      ap (frames env) (sym (take-append-drop cut labels))
+        ∙ ap reverse (map-append (project env) xs ys)
+        ∙ reverse-append (map (project env) xs) (map (project env) ys) in
+    let count : d ≡ length ys + 0 = omega only (size, length-drop cut labels) in
+    rw (split_frames, count) (skip env ys 0 stack locals (frames env xs))
+
+up_to : (labels : List Ctrl) (i : ℕ) (row : Ctrl) → get_elem? labels i ≡ some row
+    → take (suc i) labels ≡ take i labels ++ [ row ]
+up_to [] i row found = absurd (cc only found)
+up_to (x ∷ xs) zero row found = ap (λ r. [ r ]) (cc only found)
+up_to (x ∷ xs) (suc i) row found = ap (λ ls. x ∷ ls) (up_to xs i row found)
+
+pub frame_prefix : (env : Meaning) (labels : List Ctrl) (cut slot : ℕ) (row : Ctrl)
+    → cut ≡ suc slot → get_elem? labels slot ≡ some row
+    → frames env (take cut labels) ≡ project env row ∷ frames env (take slot labels)
+frame_prefix env labels cut slot row next found =
+    let xs = take slot labels in
+    ap (λ n. frames env (take n labels)) next ∙ ap (frames env) (up_to labels slot row found)
+      ∙ ap reverse (map-append (project env) xs [ row ])
+      ∙ reverse-append (map (project env) xs) [ project env row ]
+
+-- In the reachable case this theorem retains the entire tail below
+-- the chosen label. The next step therefore sees all older labels.
+pub picked : (env : Meaning) (labels : List Ctrl) (d cut slot : ℕ) (row : Ctrl) (stack locals : List WasmVal)
+    → cut + d ≡ length labels → cut ≡ suc slot
+    → within (drop cut labels) ≡ true → get_elem? labels slot ≡ some row
+    → unwind_branch d stack (frames env labels) locals
+      ≡ unwind_branch 0 stack (project env row ∷ frames env (take slot labels)) locals
+picked env labels d cut slot row stack locals size next clear found =
+    let prefix = frame_prefix env labels cut slot row next found in
+    partition env labels d cut stack locals size ∙ rw (clear, prefix) refl
+
+abbrev pub State : Type 0
+State = Option ℕ × List ℕ × List Ctrl
+
+abbrev pub send : List ℕ → List Ctrl → ℕ → ℕ → ℕ → ℕ → State
+send xs labels k n b p =
+    cond (leb n 1)
+      (cond (leb (b + n) (length xs))
+        (Some p, take b xs ++ drop (length xs - n) xs, take k labels)
+        (None, xs, labels))
+      (None, xs, labels)
+
+abbrev pub route : List ℕ → List Ctrl → ℕ → ℕ → Ctrl → State
+route xs labels cut slot (Ctrl.Block n b p) = send xs labels slot n b p
+route xs labels cut slot (Ctrl.Loop b p) = send xs labels cut 0 b p
+route xs labels cut slot (Ctrl.Function n b p) = send xs labels slot n b p
+
+pub past_end : (d : ℕ) (xs : List ℕ) (labels : List Ctrl) → length labels ≤ d
+    → MatchesSpecUnwindBranch d xs labels xs labels None
+past_end d xs labels past = rw (too_deep erased labels d [] [] past) refl
+
+pub stopped : (d cut : ℕ) (xs : List ℕ) (labels : List Ctrl)
+    → cut + d ≡ length labels → within (drop cut labels) ≡ false
+    → MatchesSpecUnwindBranch d xs labels xs labels None
+stopped d cut xs labels size crossed =
+    rw (partition erased labels d cut [] [] size, crossed) refl
+
+pub dispatch : (d cut slot : ℕ) (row : Ctrl) (xs : List ℕ) (labels : List Ctrl)
+    (ys : List ℕ) (kept : List Ctrl) (result : Option ℕ)
+    → cut + d ≡ length labels → cut ≡ suc slot
+    → within (drop cut labels) ≡ true → get_elem? labels slot ≡ some row
+    → (result, ys, kept) ≡ route xs labels cut slot row
+    → MatchesSpecUnwindBranch d xs labels ys kept result
+unfolding unwind_branch
+dispatch d cut slot (Ctrl.Block n b p) xs labels ys kept result size next clear found moved =
+    let selected = picked erased labels d cut slot (Ctrl.Block n b p) [] [] size next clear found in
+    let index : length labels - d ≡ cut = omega only size in
+    let position : cut - 1 ≡ slot = omega only next in
+    rw (selected, index, position, found) moved
+dispatch d cut slot (Ctrl.Loop b p) xs labels ys kept result size next clear found moved =
+    let selected = picked erased labels d cut slot (Ctrl.Loop b p) [] [] size next clear found in
+    let index : length labels - d ≡ cut = omega only size in
+    let position : cut - 1 ≡ slot = omega only next in
+    rw (selected, index, position, found) moved
+dispatch d cut slot (Ctrl.Function n b p) xs labels ys kept result size next clear found moved =
+    let selected = picked erased labels d cut slot (Ctrl.Function n b p) [] [] size next clear found in
+    let index : length labels - d ≡ cut = omega only size in
+    let position : cut - 1 ≡ slot = omega only next in
+    rw (selected, index, position, found) moved
+
+-- Lift the generated handler's exact postcondition to populated frozen
+-- frames. No assumption of empty operands or locals is needed here.
+abbrev pub Reach : List Ctrl → ℕ → ℕ → ℕ → Ctrl → Type 0
+Reach labels d cut slot row =
+    (cut + d ≡ length labels) × (cut ≡ suc slot) × (within (drop cut labels) ≡ true) × (get_elem? labels slot ≡ some row)
+
+-- The concrete observation follows from the generated postcondition, not
+-- from an extra hypothesis about the returned PC or either output vector.
+arrived : (d cut slot k n base pc : ℕ) (row : Ctrl) (xs ys : List ℕ) (labels kept : List Ctrl) (answer : Option ℕ)
+    → Reach labels d cut slot row
+    → route xs labels cut slot row ≡ send xs labels k n base pc
+    → n ≤ 1 → base + n ≤ length xs
+    → MatchesSpecUnwindBranch d xs labels ys kept answer
+    → (let observed : State = (answer, ys, kept) in observed) ≡ (Some pc, take base xs ++ drop (length xs - n) xs, take k labels)
+arrived d cut slot k n base pc row xs ys labels kept answer (size, next, clear, found) plan scalar room exact =
+    let narrow : leb n 1 ≡ true = grind_qf only scalar in
+    let enough : leb (base + n) (length xs) ≡ true = grind_qf only room in
+    let target = take base xs ++ drop (length xs - n) xs in
+    let ok : (Some pc, target, take k labels) ≡ send xs labels k n base pc =
+      rw (narrow, enough) refl in
+    exact ∙ sym (dispatch d cut slot row xs labels target (take k labels) (Some pc)
+      size next clear found (ok ∙ sym plan))
+
+-- Both sides of an edge. A selected function restores the saved caller;
+-- the loop case retains its instruction sequence and does not pop a call.
+abbrev pub Edge : Meaning → ℕ → List Ctrl → List ℕ → List Ctrl → List ℕ → Option ℕ
+    → ℕ → ℕ → ℕ → ℕ → List WasmVal → List WasmVal → List WasmVal → List WasmVal → InstrSeq → ℕ → Type 0
+Edge env d labels xs kept ys answer k base n pc stack locals low resumed code pop =
+    ((let observed : State = (answer, ys, kept) in observed) ≡ (Some pc, take base xs ++ drop (length xs - n) xs, take k labels))
+    × (unwind_branch d stack (frames env labels) locals
+        ≡ some (resumed, List.take n stack ++ low, frames env (take k labels), code, pop))
+
+pub forward : (env : Meaning) (d cut slot n b p : ℕ) (labels kept : List Ctrl) (xs ys : List ℕ)
+    (answer : Option ℕ) (stack locals : List WasmVal)
+    → Reach labels d cut slot (Ctrl.Block n b p) → n ≤ 1 → b + n ≤ length xs
+    → MatchesSpecUnwindBranch d xs labels ys kept answer
+    → Edge env d labels xs kept ys answer slot b n p stack locals
+        (env.saved (Ctrl.Block n b p)) locals (env.rest (Ctrl.Block n b p)) 0
+unfolding unwind_branch
+forward env d cut slot n b p labels kept xs ys answer stack locals reach scalar room exact =
+    let row = Ctrl.Block n b p in
+    let (size, next, clear, found) = reach in
+    (arrived d cut slot slot n b p row xs ys labels kept answer reach refl scalar room exact,
+     picked env labels d cut slot row stack locals size next clear found)
+
+pub back_edge : (env : Meaning) (d cut slot b p : ℕ) (labels kept : List Ctrl) (xs ys : List ℕ)
+    (answer : Option ℕ) (stack locals : List WasmVal)
+    → Reach labels d cut slot (Ctrl.Loop b p) → b ≤ length xs
+    → MatchesSpecUnwindBranch d xs labels ys kept answer
+    → Edge env d labels xs kept ys answer cut b 0 p stack locals
+        (env.saved (Ctrl.Loop b p)) locals (env.body p) 0
+unfolding unwind_branch
+back_edge env d cut slot b p labels kept xs ys answer stack locals reach room exact =
+    let row = Ctrl.Loop b p in
+    let (size, next, clear, found) = reach in
+    (arrived d cut slot cut 0 b p row xs ys labels kept answer reach refl (omega only) (omega only room) exact,
+     rw (frame_prefix env labels cut slot row next found)
+       (picked env labels d cut slot row stack locals size next clear found))
+
+pub function_exit : (env : Meaning) (d cut slot n b p : ℕ) (labels kept : List Ctrl) (xs ys : List ℕ)
+    (answer : Option ℕ) (stack locals : List WasmVal)
+    → Reach labels d cut slot (Ctrl.Function n b p) → n ≤ 1 → b + n ≤ length xs
+    → MatchesSpecUnwindBranch d xs labels ys kept answer
+    → Edge env d labels xs kept ys answer slot b n p stack locals
+        (env.saved (Ctrl.Function n b p)) (env.caller p) (env.rest (Ctrl.Function n b p)) 1
+unfolding unwind_branch
+function_exit env d cut slot n b p labels kept xs ys answer stack locals reach scalar room exact =
+    let row = Ctrl.Function n b p in
+    let (size, next, clear, found) = reach in
+    (arrived d cut slot slot n b p row xs ys labels kept answer reach refl scalar room exact,
+     picked env labels d cut slot row stack locals size next clear found)
+
+-- Intervening labels may hold additional operands. The representation
+-- relation for the prefix excludes these, while the initial relation for
+-- the whole arena includes them. None survive above the selected base.
+pub restored_slots : (floor base n : ℕ) (xs ys : List ℕ) (stack discarded saved low : List WasmVal)
+    → n ≤ length stack → From floor xs (reverse (stack ++ (discarded ++ (saved ++ low))))
+    → From floor (take base xs) (reverse (saved ++ low))
+    → ys ≡ take base xs ++ drop (length xs - n) xs
+    → From floor ys (reverse ((List.take n stack ++ saved) ++ low))
+restored_slots floor base n xs ys stack discarded saved low enough held prefix kept =
+    let (_, top) = arguments floor xs stack (discarded ++ (saved ++ low)) n enough held in
+    rw (kept, take_is n stack, append_assoc (take n stack) saved low, reverse-append (take n stack) (saved ++ low))
+      (extended_from floor (take base xs) (drop (length xs - n) xs)
+        (reverse (saved ++ low)) (reverse (take n stack)) prefix top)
+
+-- Translate a paid unconditional branch or a paid and taken conditional
+-- branch. The code at a function target is the caller's continuation
+-- after completing the return, which takes no further fuel.
+pub paid : (m : WasmModule) (s : Store) (f : Frame) (fuel d : ℕ) (rest code : InstrSeq)
+    (locals stack : List WasmVal) (ctrls : List CtrlFrame) (pop : ℕ)
+    → unwind_branch d f.stack f.ctrls f.locals ≡ some (locals, stack, ctrls, code, pop)
+    → let next = StepResult.Running fuel s
+        (record f { locals = locals; stack = stack; ctrls = ctrls; call_depth = f.call_depth - pop }) code in
+      (step m (suc fuel) s f (InstrSeq.scons (Instr.br d) rest) ≡ next)
+      × ((c : U32) → (c == 0 # 32) ≡ false →
+          step m (suc fuel) s (record f { stack = WasmVal.v32 c ∷ f.stack })
+            (InstrSeq.scons (Instr.br_if d) rest) ≡ next)
+unfolding step apply_fuel exec_instr
+paid m s f fuel d rest code locals stack ctrls pop edge =
+    (rw edge refl, λ c nonzero. rw (nonzero, edge) refl)
+
+-- A non-taken br_if consumes only the condition and its own tick. Even
+-- an unknown depth cannot affect this result.
+pub not_taken : (m : WasmModule) (s : Store) (f : Frame) (fuel d : ℕ) (rest : InstrSeq) (c : U32)
+    → (c == 0 # 32) ≡ true
+    → step m (suc fuel) s (record f { stack = WasmVal.v32 c ∷ f.stack })
+        (InstrSeq.scons (Instr.br_if d) rest) ≡ StepResult.Running fuel s f rest
+unfolding step apply_fuel exec_instr
+not_taken m s f fuel d rest c zero_bit = rw zero_bit refl
+
+pub rejected : (m : WasmModule) (s : Store) (f : Frame) (fuel d : ℕ) (rest : InstrSeq)
+    → unwind_branch d f.stack f.ctrls f.locals ≡ none
+    → (step m (suc fuel) s f (InstrSeq.scons (Instr.br d) rest) ≡ StepResult.Trapped fuel s Trap.InvalidModule)
+      × (step m 0 s f (InstrSeq.scons (Instr.br d) rest) ≡ StepResult.Trapped 0 s Trap.OutOfFuel)
+      × (step m 0 s f (InstrSeq.scons (Instr.br_if d) rest) ≡ StepResult.Trapped 0 s Trap.OutOfFuel)
+unfolding step apply_fuel exec_instr
+rejected m s f fuel d rest refused = (rw refused refl, refl, refl)
+
+-- Nested invocations of the very same function can have identical
+-- numeric labels yet different suspended locals and continuations. Only
+-- labels above this occurrence use the local interpretation. All older
+-- frames pass through unchanged, without any restriction on their data.
+pub at_occurrence : (env : Meaning) (d cut slot : ℕ) (labels : List Ctrl) (row : Ctrl)
+    (stack locals : List WasmVal) (outer : List CtrlFrame)
+    → Reach labels d cut slot row
+    → unwind_branch d stack (frames env (drop cut labels) ++ (project env row ∷ outer)) locals
+      ≡ unwind_branch 0 stack (project env row ∷ outer) locals
+at_occurrence env d cut slot labels row stack locals outer (size, next, clear, found) =
+    let inner = drop cut labels in
+    let count : d ≡ length inner + 0 = omega only (size, length-drop cut labels) in
+    ap (λ k. unwind_branch k stack (frames env inner ++ (project env row ∷ outer)) locals) count
+      ∙ skip env inner 0 stack locals (project env row ∷ outer) ∙ rw clear refl
+
+pub resume_activation : (env : Meaning) (d cut slot n b p : ℕ) (labels kept : List Ctrl) (xs ys : List ℕ)
+    (answer : Option ℕ) (stack locals : List WasmVal) (outer : List CtrlFrame)
+    → Reach labels d cut slot (Ctrl.Function n b p) → n ≤ 1 → b + n ≤ length xs
+    → MatchesSpecUnwindBranch d xs labels ys kept answer
+    → let cf = project env (Ctrl.Function n b p) in
+      ((let observed : State = (answer, ys, kept) in observed) ≡ (Some p, take b xs ++ drop (length xs - n) xs, take slot labels))
+      × (unwind_branch d stack (frames env (drop cut labels) ++ (cf ∷ outer)) locals
+          ≡ some (env.caller p, List.take n stack ++ cf.saved_stack, outer, cf.rest_code, 1))
+unfolding unwind_branch
+resume_activation env d cut slot n b p labels kept xs ys answer stack locals outer reach scalar room exact =
+    let row = Ctrl.Function n b p in
+    (arrived d cut slot slot n b p row xs ys labels kept answer reach refl scalar room exact,
+     at_occurrence env d cut slot labels row stack locals outer reach)

@@ -1,0 +1,41 @@
+-- Shared pop-list algebra over the frozen validation rules: exact
+-- outcomes of the typed multi-consumer `pop_list` on empty and
+-- cons type lists, and its behaviour above the polymorphic base.
+-- Stage-1 validator bricks (block/loop/if/br/return sockets)
+-- import these instead of unfolding the consumer per socket
+-- (20% royalty attribution).
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use StackState, pop_list, pop_one
+from X86.Init use
+    List, false, none, refl, some, true, [], ◌∷◌, ◌≡◌
+
+
+-- If the head type cannot be popped, the whole list pop rejects
+-- regardless of the remaining types.
+pub pop_list_cons_rejected :
+    (t : ValType) (ts : List ValType) (st : StackState)
+    → pop_one t st ≡ none
+    → pop_list (t ∷ ts) st ≡ none
+unfolding pop_list
+pop_list_cons_rejected t ts st h = rw h refl
+
+-- If the head type pops to a known state, the list pop continues
+-- from exactly that state with the remaining types.
+pub pop_list_cons_step :
+    (t : ValType) (ts : List ValType) (st st1 : StackState)
+    → pop_one t st ≡ some st1
+    → pop_list (t ∷ ts) st ≡ pop_list ts st1
+unfolding pop_list
+pop_list_cons_step t ts st st1 h = rw h refl
+
+-- Above the polymorphic base with an empty concrete stack, any
+-- type list pops successfully and the state is unchanged: stack
+-- polymorphism absorbs every typed consumer.
+pub pop_list_poly_empty :
+    (ts : List ValType)
+    → pop_list ts (record { poly = true; stack = [] })
+      ≡ some (record { poly = true; stack = [] })
+unfolding pop_list pop_one
+pop_list_poly_empty [] = refl
+pop_list_poly_empty (t ∷ ts) = pop_list_poly_empty ts
+

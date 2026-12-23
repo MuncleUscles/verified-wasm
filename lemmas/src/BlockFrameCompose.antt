@@ -1,0 +1,251 @@
+-- BlockFrameCompose: structured-control entry, exit, and their
+-- composition in the frozen operational semantics.
+--
+-- BlockLoopTyping proves which block/loop/if bodies the validator
+-- accepts and TrapUnwindAlgebra proves trap terminality, but
+-- nothing upstream characterizes the runtime frame discipline:
+-- that entering a block, loop, or if moves exactly the parameter
+-- window into the body, saves the residual stack in a control
+-- frame, that falling off the end splices exactly the result
+-- window back onto the residual stack, that a branch to a loop
+-- re-enters with its frame kept while a branch to a block pops
+-- it, and that nested exits compose in LIFO order.  These are
+-- the facts Stage-2 block/loop/if/br socket proofs consume.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, Trap,
+    WasmVal, exec_instr, step, unwind_branch
+from VerifiedWasmSpec.Syntax use
+    BlockType, FuncType, Instr, InstrSeq, WasmModule
+from VerifiedWasmSpec.Validation use resolve_block_type
+from X86.Base.Bits use Bits
+from X86.Init use
+    List, Nat, addNat, eqBits, if◌then◌else◌, none, refl, some, suc, zero, [], ◌++◌,
+    ◌!=◌, ◌#◌, ◌≤◌, ◌≡◌, ◌∷◌
+use X86.Std.List
+
+-- Taking a window of a taken window is the smaller window: the
+-- arithmetic behind nested result splicing.
+take_take :
+    (a b : Nat) (xs : List WasmVal)
+    → a ≤ b
+    → List.take a (List.take b xs) ≡ List.take a xs
+take_take zero b xs h = refl
+take_take (suc a) zero xs h = absurd omega
+take_take (suc a) (suc b) [] h = refl
+take_take (suc a) (suc b) (x ∷ xs) h =
+    grind (take_take a b xs (omega only h))
+
+length_take_vals :
+    (n : Nat) (xs : List WasmVal)
+    → n ≤ List.length xs
+    → List.length (List.take n xs) ≡ n
+length_take_vals zero xs h = refl
+length_take_vals (suc n) [] h = absurd omega
+length_take_vals (suc n) (x ∷ xs) h =
+    grind (length_take_vals n xs (omega only h))
+
+take_append_left :
+    (a : Nat) (xs ys : List WasmVal)
+    → a ≤ List.length xs
+    → List.take a (xs ++ ys) ≡ List.take a xs
+take_append_left zero xs ys h = refl
+take_append_left (suc a) [] ys h = absurd omega
+take_append_left (suc a) (x ∷ xs) ys h =
+    grind (take_append_left a xs ys (omega only h))
+
+take_drop_append :
+    (n : Nat) (xs : List WasmVal)
+    → List.take n xs ++ List.drop n xs ≡ xs
+take_drop_append zero xs = refl
+take_drop_append (suc n) [] = refl
+take_drop_append (suc n) (x ∷ xs) = grind (take_drop_append n xs)
+
+-- Block entry, exact: the parameter window stays on the stack for
+-- the body, the residual stack is saved in a `block_k` frame with
+-- the result arity, and execution continues in the body with
+-- locals, depth, and store untouched.
+pub block_entry :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest body : InstrSeq)
+    (bt : BlockType) (ft : FuncType)
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.block bt body) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr
+            { stack = List.take (List.length ft.params) fr.stack
+            ; ctrls = record
+                { kind = CtrlKind.block_k (List.length ft.results)
+                ; saved_stack = List.drop (List.length ft.params) fr.stack
+                ; rest_code = rest } ∷ fr.ctrls })
+          body
+unfolding exec_instr
+block_entry m s fr rest body bt ft hresolve =
+    grind (hresolve, take_drop_append (List.length ft.params) fr.stack)
+
+-- Loop entry differs from block entry in exactly the frame kind:
+-- `loop_k` records both arities and the body itself, which is what
+-- makes a branch to the loop re-enter instead of exit.
+pub loop_entry :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest body : InstrSeq)
+    (bt : BlockType) (ft : FuncType)
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.loop bt body) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr
+            { stack = List.take (List.length ft.params) fr.stack
+            ; ctrls = record
+                { kind = CtrlKind.loop_k (List.length ft.params)
+                    (List.length ft.results) body
+                ; saved_stack = List.drop (List.length ft.params) fr.stack
+                ; rest_code = rest } ∷ fr.ctrls })
+          body
+unfolding exec_instr
+loop_entry m s fr rest body bt ft hresolve =
+    grind (hresolve, take_drop_append (List.length ft.params) fr.stack)
+
+-- If entry: the condition is consumed, the chosen branch runs
+-- with the parameter window, and both branches share the identical
+-- `block_k` exit frame -- only the body differs.
+pub if_entry_selects :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest then_b else_b : InstrSeq)
+    (bt : BlockType) (ft : FuncType) (c : Bits 32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ tl
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.if_else bt then_b else_b) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr
+            { stack = List.take (List.length ft.params) tl
+            ; ctrls = record
+                { kind = CtrlKind.block_k (List.length ft.results)
+                ; saved_stack = List.drop (List.length ft.params) tl
+                ; rest_code = rest } ∷ fr.ctrls })
+          (if c != 0 # 32 then then_b else else_b)
+unfolding exec_instr
+if_entry_selects m s fr rest then_b else_b bt ft c tl hstack hresolve =
+    grind (hstack, hresolve)
+
+-- An unresolvable block type traps `InvalidModule` exactly for
+-- block, loop, and if alike; no control frame is pushed.
+pub block_invalid_type_traps :
+    (m : WasmModule) (s : Store) (fr : Frame) (rest body : InstrSeq)
+    (bt : BlockType)
+    → resolve_block_type m.types bt ≡ none
+    → exec_instr m (Instr.block bt body) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule
+    × exec_instr m (Instr.loop bt body) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+block_invalid_type_traps m s fr rest body bt hresolve =
+    (grind (hresolve, take_drop_append (List.length fr.stack) fr.stack),
+     grind (hresolve, take_drop_append (List.length fr.stack) fr.stack))
+
+-- Block fallthrough exit: exhausting the body splices exactly the
+-- result window onto the saved residual stack, pops the frame,
+-- and resumes after the block with fuel, locals, and depth intact.
+pub block_exit :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (arity : Nat) (saved_stack : List WasmVal) (rest_code : InstrSeq)
+    (rest_ctrls : List CtrlFrame)
+    → fr.ctrls ≡ record
+        { kind = CtrlKind.block_k arity
+        ; saved_stack = saved_stack
+        ; rest_code = rest_code } ∷ rest_ctrls
+    → step m fuel s fr InstrSeq.snil
+      ≡ StepResult.Running fuel s
+          (record fr
+            { stack = List.take arity fr.stack ++ saved_stack
+            ; ctrls = rest_ctrls })
+          rest_code
+unfolding step
+block_exit m fuel s fr arity saved_stack rest_code rest_ctrls hctrls =
+    grind (hctrls, take_drop_append arity fr.stack)
+
+-- Loop fallthrough exit is the same splice with the result arity:
+-- falling off a loop body exits it, unlike branching to it.
+pub loop_exit :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (param_arity res_arity : Nat) (body : InstrSeq)
+    (saved_stack : List WasmVal) (rest_code : InstrSeq)
+    (rest_ctrls : List CtrlFrame)
+    → fr.ctrls ≡ record
+        { kind = CtrlKind.loop_k param_arity res_arity body
+        ; saved_stack = saved_stack
+        ; rest_code = rest_code } ∷ rest_ctrls
+    → step m fuel s fr InstrSeq.snil
+      ≡ StepResult.Running fuel s
+          (record fr
+            { stack = List.take res_arity fr.stack ++ saved_stack
+            ; ctrls = rest_ctrls })
+          rest_code
+unfolding step
+loop_exit m fuel s fr param_arity res_arity body saved_stack rest_code rest_ctrls hctrls =
+    grind (hctrls, take_drop_append res_arity fr.stack)
+
+-- Block entry/exit composition: entering a block and falling off
+-- its end with result values `vals` consumes exactly the parameter
+-- window of the original stack, splices the result window onto
+-- the residual stack, and restores the control stack, locals, and
+-- depth.  The block is stack-transparent outside its windows.
+pub block_entry_exit_compose :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (rest : InstrSeq) (ft : FuncType) (vals : List WasmVal)
+    → step m fuel s
+        (record fr
+          { stack = vals
+          ; ctrls = record
+              { kind = CtrlKind.block_k (List.length ft.results)
+              ; saved_stack = List.drop (List.length ft.params) fr.stack
+              ; rest_code = rest } ∷ fr.ctrls })
+        InstrSeq.snil
+      ≡ StepResult.Running fuel s
+          (record fr
+            { stack = List.take (List.length ft.results) vals
+                ++ List.drop (List.length ft.params) fr.stack })
+          rest
+unfolding step
+block_entry_exit_compose m fuel s fr rest ft vals =
+    grind (take_drop_append (List.length ft.params) fr.stack,
+           take_drop_append (List.length ft.results) vals)
+
+-- Branch target contrast, the core of structured control flow:
+-- branching to the innermost block pops its frame and resumes
+-- after it with the result window, while branching to the
+-- innermost loop keeps its frame and re-enters the body with the
+-- parameter window.  Same stack splice, opposite frame fate.
+pub branch_block_pops_loop_keeps :
+    (stack locals saved_stack : List WasmVal) (rest_code body : InstrSeq)
+    (rest_ctrls : List CtrlFrame) (arity : Nat)
+    → unwind_branch zero stack
+        (record { kind = CtrlKind.block_k arity
+                ; saved_stack = saved_stack
+                ; rest_code = rest_code } ∷ rest_ctrls) locals
+      ≡ some (locals, List.take arity stack ++ saved_stack,
+              rest_ctrls, rest_code, zero)
+    × unwind_branch zero stack
+        (record { kind = CtrlKind.loop_k arity arity body
+                ; saved_stack = saved_stack
+                ; rest_code = rest_code } ∷ rest_ctrls) locals
+      ≡ some (locals, List.take arity stack ++ saved_stack,
+              record { kind = CtrlKind.loop_k arity arity body
+                     ; saved_stack = saved_stack
+                     ; rest_code = rest_code } ∷ rest_ctrls,
+              body, zero)
+unfolding unwind_branch
+branch_block_pops_loop_keeps stack locals saved_stack rest_code body rest_ctrls arity =
+    (grind (take_drop_append arity stack),
+     grind (take_drop_append arity stack))
+
+-- Nested exit composition: two nested block frames exit in LIFO
+-- order, and the composed splice is the outer result window of
+-- the inner splice -- when the outer arity fits the inner result
+-- window plus its saved stack, the final stack is determined by
+-- the innermost values and the two saved residuals alone.
+pub nested_block_exit_compose :
+    (a b : Nat) (vals inner_saved outer_saved : List WasmVal)
+    → a ≤ b
+    → b ≤ List.length vals
+    → List.take a (List.take b vals ++ inner_saved) ++ outer_saved
+      ≡ List.take a vals ++ outer_saved
+nested_block_exit_compose a b vals inner_saved outer_saved hle hfit =
+    grind (take_append_left a (List.take b vals) inner_saved
+             (omega (hle, length_take_vals b vals hfit)),
+           take_take a b vals hle)

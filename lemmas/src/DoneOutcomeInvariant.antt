@@ -1,0 +1,225 @@
+-- Done-outcome invariant for the frozen small-step semantics.
+--
+-- Consumer: Stage-2 interpreter dispatch and Stage-3 JIT return-landing
+-- proofs. When an instruction outcome is
+-- `VerifiedWasmSpec.Semantics.InstrOutcome.Done`, the landing code must
+-- know exactly which instruction produced it, that the store is the
+-- pre-instruction store, that the returned values are the operand stack
+-- reversed into result order, and under what control-frame condition
+-- finishing is possible at all. This module is that certificate: the
+-- `Done` frontier of `VerifiedWasmSpec.Semantics.exec_instr` is exactly
+-- `return_instr` with no control frames, or with a fruitless
+-- `VerifiedWasmSpec.Semantics.unwind_return` search (no function frame
+-- to return into), and no other instruction ever finishes.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `TrapStoreInvariant` proves the store equality for `Fail`
+--     outcomes; it never classifies `Done` outcomes or their values.
+--   * `CallDepthInvariant` relates `call_depth` to the func-frame
+--     count across `Next` outcomes; it does not say which instruction
+--     can produce `Done`, nor what values it carries.
+--   * `StepClassificationInvariant` classifies `StepResult.Returned`
+--     sources at the `step` boundary but leaves the instruction-level
+--     `Done` source as an unopened `exec_instr` equation.
+--   * `CtrlUnwindAlgebra` / `TrapUnwindAlgebra` give unwind algebra
+--     and `Done`-to-`Returned` pass-through (`step_done_exact`); they
+--     transport a known `Done` and never run it backwards to its only
+--     possible instruction and control-frame condition.
+-- Here the backwards direction is the theorem, proved by exhaustive
+-- instruction case analysis over the frozen `exec_instr`, plus the
+-- exact forward frontier and its lift through one funded `step`.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, Frame, InstrOutcome, StepResult, Store, WasmVal,
+    apply_fuel, exec_instr, step, unwind_return
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+use X86.Std.List
+from X86.Init use
+    List, Nat, [], none, refl, suc, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+from std.Logic use ◌↔◌
+
+-- Backwards `Done` classification: a finishing outcome comes only from
+-- `return_instr`, carries the input store verbatim and the reversed
+-- operand stack as values, and is possible only when there is no
+-- control frame at all or the return search finds no function frame.
+-- Every other opcode is excluded by exhaustive case analysis.
+pub done_outcome_source_exact :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (vals : List WasmVal)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals
+    → (ins ≡ Instr.return_instr) × (s' ≡ s)
+      × (vals ≡ List.reverse fr.stack)
+      × ((fr.ctrls ≡ [])
+         ⊎ (unwind_return fr.stack fr.ctrls ≡ none))
+unfolding exec_instr unwind_return
+done_outcome_source_exact m Instr.nop rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.unreachable rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.drop rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.select rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.i32_eqz rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.i64_eqz rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.i32_wrap_i64 rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.i64_extend_i32_s rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.i64_extend_i32_u rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.memory_size rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.memory_grow rest s s' fr vals h =
+    grind
+done_outcome_source_exact m Instr.return_instr rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.i32_const _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.i64_const _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.f32_const _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.f64_const _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.v128_const _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.i32_unop _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.i32_binop _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.i32_relop _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.i64_unop _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.i64_binop _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.i64_relop _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.f32_binop _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.f64_binop _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.simd_binop _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.local_get _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.local_set _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.local_tee _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.global_get _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.global_set _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.br _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.br_if _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.call _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.call_indirect _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.mem_load _ _ _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.mem_store _ _ _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.block _ _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.loop _ _) rest s s' fr vals h =
+    grind
+done_outcome_source_exact m (Instr.if_else _ _ _) rest s s' fr vals h =
+    grind
+
+-- Two-way `Done` frontier: the conditions above are also sufficient, so
+-- a consumer can both recognise a finishing outcome and predict one.
+pub done_outcome_iff_return_frontier :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (vals : List WasmVal)
+    → (exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals)
+      ↔ ((ins ≡ Instr.return_instr) × (s' ≡ s)
+         × (vals ≡ List.reverse fr.stack)
+         × ((fr.ctrls ≡ [])
+            ⊎ (unwind_return fr.stack fr.ctrls ≡ none)))
+unfolding exec_instr unwind_return
+done_outcome_iff_return_frontier m ins rest s s' fr vals =
+    let key_fact :
+        (exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals)
+        ↔ ((ins ≡ Instr.return_instr) × (s' ≡ s)
+           × (vals ≡ List.reverse fr.stack)
+           × ((fr.ctrls ≡ [])
+              ⊎ (unwind_return fr.stack fr.ctrls ≡ none))) =
+        grind (done_outcome_source_exact m ins rest s s' fr vals) in
+    key_fact
+
+-- Store-and-values form for return landing pads that do not need the
+-- instruction identity: finishing never mutates the store and the
+-- values are exactly the reversed operand stack.
+pub done_outcome_store_and_values :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (vals : List WasmVal)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals
+    → (s' ≡ s) × (vals ≡ List.reverse fr.stack)
+done_outcome_store_and_values m ins rest s s' fr vals h =
+    let src = done_outcome_source_exact m ins rest s s' fr vals h in
+    (src.1, src.2)
+
+-- Forward frontier, empty control stack: `return_instr` with no
+-- control frames finishes with the reversed stack and input store.
+pub done_outcome_return_empty_ctrls_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → fr.ctrls ≡ []
+    → exec_instr m Instr.return_instr rest s fr
+      ≡ InstrOutcome.Done s (List.reverse fr.stack)
+unfolding exec_instr
+done_outcome_return_empty_ctrls_exact m rest s fr h =
+    let key_fact : fr.ctrls ≡ [] = h in
+    rw key_fact refl
+
+-- Forward frontier, fruitless search: with control frames present but
+-- no function frame among them, `return_instr` still finishes with
+-- the reversed stack instead of unwinding.
+pub done_outcome_return_no_func_frame_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (cf : CtrlFrame) (rest_cfs : List CtrlFrame)
+    → fr.ctrls ≡ cf ∷ rest_cfs
+    → unwind_return fr.stack fr.ctrls ≡ none
+    → exec_instr m Instr.return_instr rest s fr
+      ≡ InstrOutcome.Done s (List.reverse fr.stack)
+unfolding exec_instr unwind_return
+done_outcome_return_no_func_frame_exact m rest s fr cf rest_cfs hc hu =
+    let key_fact : exec_instr m Instr.return_instr rest s fr
+        ≡ InstrOutcome.Done s (List.reverse fr.stack) = grind (hc, hu) in
+    key_fact
+
+-- No other instruction finishes: any non-`return_instr` opcode outcome
+-- is `Next` or `Fail`, never `Done`, whatever the frame and store.
+pub done_outcome_nonreturn_never_done :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (vals : List WasmVal)
+    → ins ≢ Instr.return_instr
+    → exec_instr m ins rest s fr ≢ InstrOutcome.Done s' vals
+done_outcome_nonreturn_never_done m ins rest s s' fr vals hineq h =
+    let src = done_outcome_source_exact m ins rest s s' fr vals h in
+    hineq src.0
+
+-- Lift through one funded step: a `Returned` result from executing one
+-- instruction identifies that instruction as `return_instr` on the
+-- `Done` frontier, charges exactly one fuel unit, and carries the
+-- input store and reversed stack.
+pub done_outcome_step_returned_source :
+    (m : WasmModule) (f rem : Nat) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (vals : List WasmVal)
+    → step m (suc f) s fr (InstrSeq.scons ins rest)
+      ≡ StepResult.Returned rem s' vals
+    → (ins ≡ Instr.return_instr) × (rem ≡ f) × (s' ≡ s)
+      × (vals ≡ List.reverse fr.stack)
+      × ((fr.ctrls ≡ [])
+         ⊎ (unwind_return fr.stack fr.ctrls ≡ none))
+unfolding step apply_fuel
+done_outcome_step_returned_source m f rem ins rest s s' fr vals h =
+    let hexec : exec_instr m ins rest s fr
+        ≡ InstrOutcome.Done s' vals = grind in
+    let src = done_outcome_source_exact m ins rest s s' fr vals hexec in
+    (src.0, grind, src.1, src.2, src.3)

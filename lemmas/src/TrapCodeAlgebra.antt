@@ -1,0 +1,32 @@
+-- Exact JIT exit trap-code decoding: codes 1-7 name their traps,
+-- every larger code is `InvalidModule`, and decoding is injective on
+-- the named range, so exit-status sockets can recover the trap
+-- unambiguously from the code word.
+from VerifiedWasmSpec.Semantics use Trap
+from VerifiedWasmSpec.X86JitSpec use decode_trap_code
+from X86.Init use Nat, eqNat, none, some, ◌≤◌, ◌≢◌, ◌≡◌
+
+-- A named code always decodes to a specific trap, never to the
+-- catch-all invalid-module exit and never to "no trap".
+pub decode_trap_code_named :
+    (n : Nat) → 1 ≤ n → n ≤ 7
+    → (decode_trap_code n ≢ none)
+      × (decode_trap_code n ≢ some Trap.InvalidModule)
+unfolding decode_trap_code
+decode_trap_code_named n h1 h7 = (grind only (h1, h7), grind only (h1, h7))
+
+-- Every code past the named range is an invalid-module exit.
+pub decode_trap_code_big :
+    (n : Nat) → 8 ≤ n → decode_trap_code n ≡ some Trap.InvalidModule
+unfolding decode_trap_code
+decode_trap_code_big n h = grind only (h, n)
+
+-- Distinct named codes decode to distinct traps.
+pub decode_trap_code_injective_named :
+    (a b : Nat) (t : Trap)
+    → 1 ≤ a → a ≤ 7 → 1 ≤ b → b ≤ 7
+    → decode_trap_code a ≡ some t → decode_trap_code b ≡ some t
+    → a ≡ b
+unfolding decode_trap_code
+decode_trap_code_injective_named a b t ha1 ha7 hb1 hb7 h1 h2 =
+    grind only (ha1, ha7, hb1, hb7, h1, h2)

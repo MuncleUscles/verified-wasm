@@ -1,0 +1,109 @@
+-- Memory64 memory.size: the i64 page-count size judgment for a
+-- 64-bit memory. The result is the current page count itself,
+-- read as an i64, exactly when the frozen limits are valid at
+-- the memory64 bound 2^48 pages and the current count does not
+-- pass the declared maximum (or 2^48 with none declared); an
+-- inconsistent state has no size result. The byte size is the
+-- page count times the 65536-byte page, so a full 2^48-page
+-- memory spans exactly 2^64 bytes with no i64 wraparound in
+-- the page-count result. Carried memory64 sockets state module
+-- validation, copy/fill, init and grow; none states the size
+-- result or its byte-size consequence.
+from X86.Init use Bool, Nat, Option, addNat, mulNat, none, refl,
+    some, if◌then◌else◌, ◌&&◌, ◌*◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+
+pub cap64_size_of : MemType → Nat
+cap64_size_of mt = elim mt.limits.max [ none ↦ 281474976710656 | some hi ↦ hi ]
+
+pub size64_cond : MemType → Nat → Bool
+size64_cond mt cur =
+    limits_valid 281474976710656 mt.limits
+    && (cur ≤ᵇ cap64_size_of mt)
+
+pub size64_result_of : MemType → Nat → Option Nat
+size64_result_of mt cur =
+    if size64_cond mt cur then some cur else none
+
+pub size64_bytes_of : MemType → Nat → Option Nat
+size64_bytes_of mt cur =
+    if size64_cond mt cur then some (cur * 65536) else none
+
+pub record Stage2Memory64SizeExtSocket : Type 0 where
+  pub size_result : MemType → Nat → Option Nat
+  pub size_bytes : MemType → Nat → Option Nat
+  pub exact_result : (mt : MemType) → (cur : Nat) →
+    size_result mt cur ≡
+      (if (limits_valid 281474976710656 mt.limits
+           && (cur ≤ᵇ cap64_size_of mt))
+       then some cur else none)
+  pub exact_bytes : (mt : MemType) → (cur : Nat) →
+    size_bytes mt cur ≡
+      (if (limits_valid 281474976710656 mt.limits
+           && (cur ≤ᵇ cap64_size_of mt))
+       then some (cur * 65536) else none)
+
+pub socket_witness : Stage2Memory64SizeExtSocket
+unfolding size64_result_of size64_bytes_of size64_cond
+socket_witness = record {
+  size_result = size64_result_of;
+  size_bytes = size64_bytes_of;
+  exact_result = λ mt cur. refl;
+  exact_bytes = λ mt cur. refl
+}
+
+pub size64_initial : size64_result_of
+      (record { limits = record { min = 1; max = some 4 } }) 1 ≡ some 1
+unfolding size64_result_of size64_cond cap64_size_of limits_valid
+size64_initial = refl
+
+pub size64_at_declared_max : size64_result_of
+      (record { limits = record { min = 1; max = some 4 } }) 4 ≡ some 4
+unfolding size64_result_of size64_cond cap64_size_of limits_valid
+size64_at_declared_max = refl
+
+pub size64_past_declared_max : size64_result_of
+      (record { limits = record { min = 1; max = some 4 } }) 5 ≡ none
+unfolding size64_result_of size64_cond cap64_size_of limits_valid
+size64_past_declared_max = refl
+
+pub size64_bytes_one_page : size64_bytes_of
+      (record { limits = record { min = 1; max = some 4 } }) 1 ≡ some 65536
+unfolding size64_bytes_of size64_cond cap64_size_of limits_valid
+size64_bytes_one_page = refl
+
+pub size64_full_address_space : size64_result_of
+      (record { limits = record { min = 0; max = none } })
+      281474976710656 ≡ some 281474976710656
+unfolding size64_result_of size64_cond cap64_size_of limits_valid
+size64_full_address_space = refl
+
+pub size64_bytes_full_address_space : size64_bytes_of
+      (record { limits = record { min = 0; max = none } })
+      281474976710656 ≡ some 18446744073709551616
+unfolding size64_bytes_of size64_cond cap64_size_of limits_valid
+size64_bytes_full_address_space = refl
+
+pub size64_past_address_space : size64_result_of
+      (record { limits = record { min = 0; max = none } })
+      281474976710657 ≡ none
+unfolding size64_result_of size64_cond cap64_size_of limits_valid
+size64_past_address_space = refl
+
+pub size64_past_memory32_ceiling : size64_result_of
+      (record { limits = record { min = 65536; max = none } })
+      131072 ≡ some 131072
+unfolding size64_result_of size64_cond cap64_size_of limits_valid
+size64_past_memory32_ceiling = refl
+
+pub size64_invalid_limits : size64_result_of
+      (record { limits = record { min = 5; max = some 4 } }) 5 ≡ none
+unfolding size64_result_of size64_cond cap64_size_of limits_valid
+size64_invalid_limits = refl
+
+pub size64_zero_pages : size64_bytes_of
+      (record { limits = record { min = 0; max = some 4 } }) 0 ≡ some 0
+unfolding size64_bytes_of size64_cond cap64_size_of limits_valid
+size64_zero_pages = refl

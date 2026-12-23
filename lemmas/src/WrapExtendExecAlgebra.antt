@@ -1,0 +1,193 @@
+-- Wrap/extend execution algebra for the spec's conversion
+-- instructions `i32.wrap_i64`, `i64.extend_i32_s` and
+-- `i64.extend_i32_u` in `exec_instr`.  These are the only width
+-- conversions in the instruction set, and their interaction is what
+-- mixed-width code relies on: extending then wrapping is the identity
+-- at 32 bits (for both signed and unsigned extension, since both
+-- preserve the low 32 bits), while a wrongly-typed or missing operand
+-- traps as `InvalidModule` rather than producing a value.
+--
+-- Consumer: the Stage-2 conversion-instruction sockets and any
+-- Stage-3 lowering that routes a 32-bit value through a 64-bit
+-- register (or truncates a 64-bit result back).  Such a proof needs
+-- three things at once, and each theorem below packages them: the
+-- exact `exec_instr` outcome (store, locals, control frames and the
+-- rest of the stack untouched, encoded by the record update), the
+-- numeric meaning of the converted value (modular reduction for
+-- wrap, value preservation for zero extension, low-bits roundtrip
+-- for both extensions), and, on the trap faces, a classification
+-- that the outcome is never a `Next`, so the step layer can dispatch
+-- on `Fail` without re-inspecting the stack.
+--
+-- Distinction from the nearest predecessors: the general-width
+-- Bits extension algebra (SextZextAlgebra) proves width-polymorphic
+-- `zext`/`sext` composition laws but never mentions `exec_instr`,
+-- operand typing, or traps; the credited WrapArithAlgebra covers
+-- wrapping add/sub/mul in `eval_i32_binop`/`eval_i64_binop`, not the
+-- conversion instructions.  This module is the exact 32<->64
+-- instance of the extension laws fused with the execution faces of
+-- the three conversion opcodes, which is the form a conversion
+-- socket cites.
+from VerifiedWasmSpec.Semantics use Frame, InstrOutcome, Store, Trap, WasmVal, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, U64, WasmModule
+use X86.Base.Bits
+from X86.Init use List, modNat, refl, [], ◌%◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≢◌
+use X86.Std.BitVec
+from native.Nat use mod-eq_of_lt
+from std.Path use ap
+
+-- Truncating a zero-extended 32-bit word back to 32 bits is the
+-- identity: zero extension preserves the numeric value, which is
+-- already below 2^32.
+pub zext32_zext64 : (x : U32) → Bits.zext 32 (Bits.zext 64 x) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+zext32_zext64 x = BitVec.ext _ _ (grind (BitVec.toNat_lt x, mod-eq_of_lt (BitVec.toNat_lt x)))
+
+-- Sign extension also preserves the low 32 bits, so wrapping a
+-- sign-extended word recovers the original 32-bit value exactly --
+-- the sign fill only touches bits at positions 32 and above.
+pub zext32_sext64 : (x : U32) → Bits.zext 32 (Bits.sext 64 x) ≡ x
+unfolding Bits.sext Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat BitVec.signExtend BitVec.ofInt BitVec.toInt
+zext32_sext64 x = BitVec.ext _ _ (grind (BitVec.toNat_lt x))
+
+-- Numeric meaning of wrapping: the wrapped value is the original
+-- 64-bit value reduced modulo 2^32.  Helper for the wrap execution
+-- face below.
+toNat_zext32 :
+    (a : U64) → Bits.toNat (Bits.zext 32 a) ≡ Bits.toNat a % 2 ^ 32
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+toNat_zext32 a = refl
+
+-- Zero extension preserves the numeric value, the extended value
+-- stays in the 32-bit range, and wrapping it back is the identity:
+-- the three facts a mixed-width detour through 64 bits consumes.
+pub zext64_toNat :
+    (x : U32)
+    → (Bits.toNat (Bits.zext 64 x) ≡ Bits.toNat x)
+      × (Bits.toNat (Bits.zext 64 x) < 2 ^ 32)
+      × (Bits.zext 32 (Bits.zext 64 x) ≡ x)
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+zext64_toNat x =
+    let e : Bits.toNat (Bits.zext 64 x) ≡ Bits.toNat x =
+        grind (BitVec.toNat_lt x, mod-eq_of_lt (BitVec.toNat_lt x)) in
+    (e, rw e (BitVec.toNat_lt x), zext32_zext64 x)
+
+-- `i32.wrap_i64` pops a 64-bit value and pushes its low 32 bits,
+-- leaving store, locals, control frames and the rest of the stack
+-- untouched; numerically the pushed value is the operand modulo
+-- 2^32.
+pub exec_i32_wrap_i64 :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (a : U64) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v64 a ∷ tl
+    → (exec_instr m Instr.i32_wrap_i64 rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.zext 32 a) ∷ tl }) rest)
+      × (Bits.toNat (Bits.zext 32 a) ≡ Bits.toNat a % 2 ^ 32)
+unfolding exec_instr
+exec_i32_wrap_i64 m rest s fr a tl h =
+    let e : exec_instr m Instr.i32_wrap_i64 rest s fr
+            ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.zext 32 a) ∷ tl }) rest =
+        grind h in
+    (e, toNat_zext32 a)
+
+-- `i64.extend_i32_u` pops a 32-bit value and pushes its zero
+-- extension; the pushed value has the same numeric value as the
+-- operand, and wrapping it back recovers the operand exactly.
+pub exec_i64_extend_i32_u :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (a : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 a ∷ tl
+    → (exec_instr m Instr.i64_extend_i32_u rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (Bits.zext 64 a) ∷ tl }) rest)
+      × (Bits.toNat (Bits.zext 64 a) ≡ Bits.toNat a)
+      × (Bits.zext 32 (Bits.zext 64 a) ≡ a)
+unfolding exec_instr
+exec_i64_extend_i32_u m rest s fr a tl h =
+    let e : exec_instr m Instr.i64_extend_i32_u rest s fr
+            ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (Bits.zext 64 a) ∷ tl }) rest =
+        grind h in
+    (e, (zext64_toNat a).0, zext32_zext64 a)
+
+-- `i64.extend_i32_s` pops a 32-bit value and pushes its sign
+-- extension; wrapping the pushed value back recovers the operand,
+-- because the sign fill sits entirely above bit 31.
+pub exec_i64_extend_i32_s :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (a : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 a ∷ tl
+    → (exec_instr m Instr.i64_extend_i32_s rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (Bits.sext 64 a) ∷ tl }) rest)
+      × (Bits.zext 32 (Bits.sext 64 a) ≡ a)
+unfolding exec_instr
+exec_i64_extend_i32_s m rest s fr a tl h =
+    let e : exec_instr m Instr.i64_extend_i32_s rest s fr
+            ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (Bits.sext 64 a) ∷ tl }) rest =
+        grind h in
+    (e, zext32_sext64 a)
+
+-- Extend-then-wrap at the value level, both extensions: the
+-- composition a compiler emits around a 64-bit detour is a no-op on
+-- the 32-bit value.
+pub wrap_extend_u_roundtrip :
+    (a : U32) → WasmVal.v32 (Bits.zext 32 (Bits.zext 64 a)) ≡ WasmVal.v32 a
+wrap_extend_u_roundtrip a = ap WasmVal.v32 (zext32_zext64 a)
+
+pub wrap_extend_s_roundtrip :
+    (a : U32) → WasmVal.v32 (Bits.zext 32 (Bits.sext 64 a)) ≡ WasmVal.v32 a
+wrap_extend_s_roundtrip a = ap WasmVal.v32 (zext32_sext64 a)
+
+-- A missing operand traps: wrap on an empty stack is `InvalidModule`,
+-- with the store returned unchanged in the failure outcome, and the
+-- outcome is never a `Next` -- there is no execution path that
+-- fabricates the missing operand.
+pub exec_i32_wrap_i64_empty :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → fr.stack ≡ []
+    → (exec_instr m Instr.i32_wrap_i64 rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × ((s2 : Store) (fr2 : Frame) (rest2 : InstrSeq)
+          → exec_instr m Instr.i32_wrap_i64 rest s fr
+            ≢ InstrOutcome.Next s2 fr2 rest2)
+unfolding exec_instr
+exec_i32_wrap_i64_empty m rest s fr h =
+    let e : exec_instr m Instr.i32_wrap_i64 rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        grind h in
+    (e, λ s2 fr2 rest2 contra. grind (e, contra))
+
+-- A wrongly-typed operand traps the same way: wrap expects a 64-bit
+-- value, so a 32-bit value on top of the stack is `InvalidModule`
+-- and never a `Next`.
+pub exec_i32_wrap_i64_wrong_type :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (a : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 a ∷ tl
+    → (exec_instr m Instr.i32_wrap_i64 rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × ((s2 : Store) (fr2 : Frame) (rest2 : InstrSeq)
+          → exec_instr m Instr.i32_wrap_i64 rest s fr
+            ≢ InstrOutcome.Next s2 fr2 rest2)
+unfolding exec_instr
+exec_i32_wrap_i64_wrong_type m rest s fr a tl h =
+    let e : exec_instr m Instr.i32_wrap_i64 rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        grind h in
+    (e, λ s2 fr2 rest2 contra. grind (e, contra))
+
+-- Likewise extend expects a 32-bit value: a 64-bit operand traps,
+-- and the outcome is never a `Next`.
+pub exec_i64_extend_i32_u_wrong_type :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (a : U64) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v64 a ∷ tl
+    → (exec_instr m Instr.i64_extend_i32_u rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × ((s2 : Store) (fr2 : Frame) (rest2 : InstrSeq)
+          → exec_instr m Instr.i64_extend_i32_u rest s fr
+            ≢ InstrOutcome.Next s2 fr2 rest2)
+unfolding exec_instr
+exec_i64_extend_i32_u_wrong_type m rest s fr a tl h =
+    let e : exec_instr m Instr.i64_extend_i32_u rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        grind h in
+    (e, λ s2 fr2 rest2 contra. grind (e, contra))

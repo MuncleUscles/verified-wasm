@@ -1,0 +1,141 @@
+-- Encoding-sequence algebra for the JIT spec's `EncodesX86Seq` and
+-- `DecodesX86`: a byte string encodes an instruction sequence when it
+-- splits into a first chunk that the x86 model decoder reads as the
+-- first instruction (consuming the chunk exactly, at either APX
+-- setting) followed by an encoding of the rest.
+--
+-- Consumer: code-emission bricks, which emit an instruction sequence
+-- chunk by chunk and must assemble the per-instruction encodings
+-- into an encoding of the whole sequence, and conversely split an
+-- assumed encoding of a concatenated sequence back into encodings of
+-- the halves when a simulation proof cases on the first chunk.
+-- Decoding determinism and APX-setting agreement are what let those
+-- bricks treat a chunk's instruction as well-defined regardless of
+-- which dialect setting the fetch path used.
+--
+-- Distinction from the nearest neighbours: `ModelStepAlgebra`
+-- characterises fetch/decode at a state's instruction pointer inside
+-- a loaded code region (bounds, uniqueness of the fetched step),
+-- not the sequence-encoding relation over emitted bytes.  The
+-- credited `SysVCallStack` consumes `EncodesX86Seq` for native-call
+-- frame reasoning but proves no encoding composition laws.  Here
+-- `EncodesX86Seq` itself is the subject: it is a homomorphism for
+-- sequence concatenation, with the empty sequence encoded by exactly
+-- the empty byte string.
+from VerifiedWasmSpec.X86JitSpec use DecodesX86, EncodesX86Seq, x86_64_user_dialect
+from X86.Decode.Decoder use decode
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, List, [], refl, some, true, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Syntax.Instr use Instr as X86Instr
+use X86.Std.List
+from std.List use append-nil, append_assoc
+from std.Logic use ◌↔◌
+from std.Path use sym, ◌∙◌
+
+-- Decoding is deterministic: one chunk cannot decode to two different
+-- instructions on the same CPU model, because both decodings are the
+-- same `Parser-feed` application returning an exact-consumption pair.
+pub decodes_x86_unique :
+    (cpu : CpuModel) (bytes : List Byte) (ins1 ins2 : X86Instr)
+    → DecodesX86 cpu bytes ins1
+    → DecodesX86 cpu bytes ins2
+    → ins1 ≡ ins2
+decodes_x86_unique _ _ _ _ h1 h2 = grind (h1.out true, h2.out true)
+
+-- The APX flag does not change what a chunk decodes to: at either
+-- dialect setting the decoder consumes the chunk exactly and returns
+-- the same instruction with the same empty tail, so the two parse
+-- results are equal -- an encoding proved at one setting is an
+-- encoding at the other.
+pub decodes_x86_apx_agree :
+    (cpu : CpuModel) (bytes : List Byte) (ins : X86Instr)
+    → DecodesX86 cpu bytes ins
+    → (b1 b2 : Bool)
+    → Parser-feed (decode (x86_64_user_dialect cpu b1)) bytes
+      ≡ Parser-feed (decode (x86_64_user_dialect cpu b2)) bytes
+decodes_x86_apx_agree cpu bytes ins h b1 b2 =
+    let at_b1 : Parser-feed (decode (x86_64_user_dialect cpu b1)) bytes
+        ≡ some (ins, []) = h.out b1 in
+    let at_b2 : Parser-feed (decode (x86_64_user_dialect cpu b2)) bytes
+        ≡ some (ins, []) = h.out b2 in
+    at_b1 ∙ sym at_b2
+
+-- The empty instruction sequence is encoded by exactly the empty
+-- byte string, in both directions: no nonempty byte string encodes
+-- no instructions, and the empty byte string does.
+pub encodes_x86_seq_nil :
+    (bytes : List Byte)
+    → EncodesX86Seq bytes [] ↔ bytes ≡ []
+encodes_x86_seq_nil bytes =
+    (λ h. let empty : bytes ≡ [] = h in empty,
+     λ h. let enc : EncodesX86Seq bytes [] = h in enc)
+
+-- Inversion in budget form: an encoding of the empty sequence has
+-- no bytes at all, so its length is zero -- the base case every
+-- emitted-size accounting starts from.
+pub encodes_x86_seq_nil_inv :
+    (bytes : List Byte) → EncodesX86Seq bytes []
+    → (bytes ≡ []) × (List.length bytes ≡ 0)
+encodes_x86_seq_nil_inv bytes h =
+    let empty : bytes ≡ [] = h in
+    (empty, grind (empty, List.length bytes))
+
+-- A single instruction is encoded by any chunk that decodes to it on
+-- every CPU model, with nothing left over.
+pub encodes_x86_seq_singleton :
+    (chunk : List Byte) (ins : X86Instr)
+    → ((cpu : CpuModel) → DecodesX86 cpu chunk ins)
+    → EncodesX86Seq chunk [ ins ]
+encodes_x86_seq_singleton chunk _ hdec = (chunk, [], sym (append-nil chunk), hdec, refl)
+
+-- Cons inversion, first chunk: an encoding of `ins ∷ rest` starts
+-- with a chunk decoding to `ins` on every CPU model.
+pub encodes_x86_seq_cons_head :
+    (bytes : List Byte) (ins : X86Instr) (rest : List X86Instr)
+    → EncodesX86Seq bytes (ins ∷ rest)
+    → (chunk : List Byte) × ((cpu : CpuModel) → DecodesX86 cpu chunk ins)
+encodes_x86_seq_cons_head _ _ _ h = (h.0, h.3)
+
+-- Cons inversion, tail: after the first chunk, the remaining bytes
+-- encode the remaining instructions.
+pub encodes_x86_seq_cons_tail :
+    (bytes : List Byte) (ins : X86Instr) (rest : List X86Instr)
+    → EncodesX86Seq bytes (ins ∷ rest)
+    → (tail : List Byte) × EncodesX86Seq tail rest
+encodes_x86_seq_cons_tail _ _ _ h = (h.1, h.4)
+
+-- Concatenation: encodings of two instruction sequences concatenate
+-- to an encoding of the concatenated sequence.  Induction on the
+-- first sequence; the first chunk is untouched and the tail encoding
+-- absorbs the second byte string by the induction hypothesis.
+pub encodes_x86_seq_append :
+    (b1 b2 : List Byte) (xs ys : List X86Instr)
+    → EncodesX86Seq b1 xs
+    → EncodesX86Seq b2 ys
+    → EncodesX86Seq (b1 ++ b2) (xs ++ ys)
+encodes_x86_seq_append _ _ [] _ h1 h2 = grind (h1, h2)
+encodes_x86_seq_append b1 b2 (ins ∷ xs) ys h1 h2 =
+    (h1.0, h1.1 ++ b2,
+     grind (h1.2, append_assoc h1.0 h1.1 b2),
+     h1.3,
+     encodes_x86_seq_append h1.1 b2 xs ys h1.4 h2)
+
+-- Splitting: an encoding of a concatenated sequence splits into a
+-- byte prefix encoding the first half and a byte suffix encoding the
+-- second half, with the whole byte string the concatenation of the
+-- two.  Together with `encodes_x86_seq_append` this makes
+-- `EncodesX86Seq` a homomorphism for sequence concatenation.
+pub encodes_x86_seq_split :
+    (bytes : List Byte) (xs ys : List X86Instr)
+    → EncodesX86Seq bytes (xs ++ ys)
+    → (b1 : List Byte) × (b2 : List Byte) × (bytes ≡ b1 ++ b2)
+      × EncodesX86Seq b1 xs × EncodesX86Seq b2 ys
+encodes_x86_seq_split bytes [] ys h = ([], bytes, grind, refl, h)
+encodes_x86_seq_split bytes (ins ∷ xs) ys h =
+    let ih = encodes_x86_seq_split h.1 xs ys h.4 in
+    (h.0 ++ ih.0, ih.1,
+     grind (h.2, ih.2, append_assoc h.0 ih.0 ih.1),
+     (h.0, ih.0, refl, h.3, ih.3),
+     ih.4)

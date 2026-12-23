@@ -1,0 +1,262 @@
+-- Exact range algebra for instruction fetch and code-byte reads.
+--
+-- Stage-3 lowering proofs fetch the next instruction through the frozen
+-- `fetch_decode_at_rip` and read code bytes through `read_code_loc`.
+-- Branch-lowering and chunk-simulation sockets must know that a successful
+-- fetch happens only with rip inside the loaded code region, that the
+-- decoded instruction length never overruns the remaining code bytes, that
+-- a fetch outside the region fails outright, and that code reads return
+-- exactly one byte per requested location and compose over appended
+-- location lists.  The frozen spec defines both functions but proves none
+-- of these bounds; they are proved here from the definitions.
+from VerifiedWasmSpec.X86JitSpec use
+    SandboxRegions, fetch_decode_at_rip, read_code_loc, x86_64_user_dialect
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use Compare, compareNat, ◌<ᵇ◌, ◌≤ᵇ◌, leb_iff, ltb_iff
+from X86.Config.Config use CpuModel
+from X86.Init use
+    Bool, List, Nat, Option, [], addNat, inl, inr, false, none, some, subNat, suc, true,
+    zero, ◌&&◌, ◌⊎◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.List
+from X86.State.Regs use Regs
+from X86.Syntax.Instr use Instr as X86Instr
+from X86.Decode.Decoder use decode
+from X86.Proofs.Encode.Feed use Parser-feed
+from std.Path use ap, refl, ◌∙◌
+
+bool_and_true_left : (x y : Bool) → (x && y) ≡ true → x ≡ true
+bool_and_true_left true _ _ = refl
+bool_and_true_left false _ h = absurd (cc only h)
+
+bool_and_true_right : (x y : Bool) → (x && y) ≡ true → y ≡ true
+bool_and_true_right true true _ = refl
+bool_and_true_right true false h = absurd (cc only h)
+bool_and_true_right false _ h = absurd (cc only h)
+
+bool_and_false_of_left : (x y : Bool) → x ≡ false → (x && y) ≡ false
+bool_and_false_of_left false _ _ = refl
+bool_and_false_of_left true _ h = absurd (cc only h)
+
+bool_and_false_of_right : (x y : Bool) → y ≡ false → (x && y) ≡ false
+bool_and_false_of_right true false _ = refl
+bool_and_false_of_right false false _ = refl
+bool_and_false_of_right _ true h = absurd (cc only h)
+
+-- Dropping a prefix never lengthens a byte list.
+length_drop_le : (n : Nat) (bytes : List Byte)
+    → List.length (List.drop n bytes) ≤ List.length bytes
+unfolding List.drop
+length_drop_le zero bytes = omega
+length_drop_le (suc n) [] = omega
+length_drop_le (suc n) (_ ∷ bytes) =
+    omega only (length_drop_le n bytes)
+
+-- Dropping a prefix removes exactly that many bytes (truncated at zero):
+-- the remaining length is the total length minus the drop count.
+length_drop_eq : (n : Nat) (bytes : List Byte)
+    → List.length (List.drop n bytes) ≡ List.length bytes - n
+length_drop_eq zero bytes =
+    let e : List.length bytes - zero ≡ List.length bytes = omega in
+    rw e refl
+length_drop_eq (suc n) [] =
+    let e : zero - suc n ≡ zero = omega in
+    rw e refl
+length_drop_eq (suc n) (_ ∷ bytes) =
+    let e : suc (List.length bytes) - suc n ≡ List.length bytes - n = omega in
+    rw (length_drop_eq n bytes, e) refl
+
+-- A fetch with rip outside the loaded code region fails outright: below
+-- the code base or at/past the end of the loaded bytes, no instruction is
+-- decoded, whatever the decoder would have said.
+pub fetch_decode_none_outside :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (r : Regs)
+    → ((Bits.toNat r.rip < sb.code_base)
+       ⊎ (sb.code_base + List.length bytes ≤ Bits.toNat r.rip))
+    → fetch_decode_at_rip cpu sb bytes r ≡ none
+unfolding fetch_decode_at_rip
+fetch_decode_none_outside cpu sb bytes r outside =
+    elim outside [
+      inl below ↦
+        let gate : ((sb.code_base ≤ᵇ Bits.toNat r.rip)
+                    && (Bits.toNat r.rip <ᵇ sb.code_base + List.length bytes))
+                   ≡ false =
+            bool_and_false_of_left _ _
+              (by_cases (sb.code_base ≤ᵇ Bits.toNat r.rip)
+                (λ yes. absurd (omega only ((leb_iff sb.code_base (Bits.toNat r.rip)).0 yes, below)))
+                (λ no. no)) in
+        rw gate refl
+    | inr past ↦
+        let gate : ((sb.code_base ≤ᵇ Bits.toNat r.rip)
+                    && (Bits.toNat r.rip <ᵇ sb.code_base + List.length bytes))
+                   ≡ false =
+            bool_and_false_of_right _ _
+              (by_cases (Bits.toNat r.rip <ᵇ sb.code_base + List.length bytes)
+                (λ yes. absurd (omega only
+                  ((ltb_iff (Bits.toNat r.rip) (sb.code_base + List.length bytes)).0 yes, past)))
+                (λ no. no)) in
+        rw gate refl
+    ]
+
+-- A successful fetch certifies rip lies inside the loaded code region:
+-- at or above the code base and strictly below the end of the bytes.
+pub fetch_decode_some_in_range :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (r : Regs)
+    (ins : X86Instr) (step_len : Nat)
+    → fetch_decode_at_rip cpu sb bytes r ≡ some (ins, step_len)
+    → (sb.code_base ≤ Bits.toNat r.rip)
+      × (Bits.toNat r.rip < sb.code_base + List.length bytes)
+unfolding fetch_decode_at_rip
+fetch_decode_some_in_range cpu sb bytes r ins step_len h =
+    by_cases ((sb.code_base ≤ᵇ Bits.toNat r.rip)
+              && (Bits.toNat r.rip <ᵇ sb.code_base + List.length bytes))
+      (λ gate.
+        ((leb_iff sb.code_base (Bits.toNat r.rip)).0
+           (bool_and_true_left _ _ gate),
+         (ltb_iff (Bits.toNat r.rip) (sb.code_base + List.length bytes)).0
+           (bool_and_true_right _ _ gate)))
+      (λ gate. absurd (cc only (rw gate at h)))
+
+-- A successful fetch never overruns the code region: the decoded
+-- instruction length is at most the number of loaded bytes from rip to
+-- the end of the region, so `rip + step_len` stays inside the region.
+pub fetch_decode_step_len_le :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (r : Regs)
+    (ins : X86Instr) (step_len : Nat)
+    → fetch_decode_at_rip cpu sb bytes r ≡ some (ins, step_len)
+    → step_len ≤ List.length bytes - (Bits.toNat r.rip - sb.code_base)
+unfolding fetch_decode_at_rip
+fetch_decode_step_len_le cpu sb bytes r ins step_len h =
+    by_cases ((sb.code_base ≤ᵇ Bits.toNat r.rip)
+              && (Bits.toNat r.rip <ᵇ sb.code_base + List.length bytes))
+      (λ gate.
+        go (Parser-feed
+              (decode (x86_64_user_dialect cpu (r.cr4.osxsave && r.xcr0.apx)))
+              (List.drop (Bits.toNat r.rip - sb.code_base) bytes))
+          (some (ins, step_len)) (rw gate at h) refl)
+      (λ gate. absurd (cc only (rw gate at h)))
+  where
+    go : (opt : Option (X86Instr × List Byte))
+        → (res : Option (X86Instr × Nat))
+        → elim opt [
+            | none ↦ none
+            | some (ins, tail) ↦
+                some (ins,
+                  List.length (List.drop (Bits.toNat r.rip - sb.code_base) bytes)
+                  - List.length tail)
+          ] ≡ res
+        → res ≡ some (ins, step_len)
+        → step_len ≤ List.length bytes - (Bits.toNat r.rip - sb.code_base)
+    go none _ h hres = absurd (cc only (h, hres))
+    go (some (ins2, tail)) _ h hres =
+        let hlen : step_len
+            ≡ List.length (List.drop (Bits.toNat r.rip - sb.code_base) bytes)
+              - List.length tail = cc only (h, hres) in
+        omega only (hlen, length_drop_eq (Bits.toNat r.rip - sb.code_base) bytes)
+
+-- A successful code read returns exactly one byte per requested
+-- location: the fetched list and the location list have equal length.
+pub read_code_loc_length :
+    (sb : SandboxRegions) (bytes : List Byte) (loc : List Nat)
+    (fetched : List Byte)
+    → read_code_loc sb bytes loc ≡ some fetched
+    → List.length fetched ≡ List.length loc
+unfolding read_code_loc
+read_code_loc_length sb bytes [] fetched h =
+    let hf : fetched ≡ [] = cc only h in
+    ap List.length hf
+read_code_loc_length sb bytes (a ∷ loc) fetched h =
+    by_cases ((sb.code_base ≤ᵇ a) && (a <ᵇ sb.code_base + List.length bytes))
+      (λ gate. go (λ tail ht. read_code_loc_length sb bytes loc tail ht)
+        (List.get? bytes (a - sb.code_base)) refl (rw gate at h))
+      (λ gate. absurd (cc only (rw gate at h)))
+  where
+    go : ((tail : List Byte) → read_code_loc sb bytes loc ≡ some tail
+            → List.length tail ≡ List.length loc)
+        → (opt : Option Byte)
+        → opt ≡ opt
+        → elim opt [
+            | none ↦ none
+            | some b ↦ elim (read_code_loc sb bytes loc) [
+                | none ↦ none
+                | some tail ↦ some (b ∷ tail)
+              ]
+          ] ≡ some fetched
+        → List.length fetched ≡ suc (List.length loc)
+    go _ none _ h = absurd (cc only h)
+    go rec (some b) _ h = go2 (read_code_loc sb bytes loc) refl h
+      where
+        go2 : (opt : Option (List Byte))
+            → read_code_loc sb bytes loc ≡ opt
+            → elim opt [
+                | none ↦ none
+                | some tail ↦ some (b ∷ tail)
+              ] ≡ some fetched
+            → List.length fetched ≡ suc (List.length loc)
+        go2 none _ h = absurd (cc only h)
+        go2 (some tail) h_opt h =
+            let hf : fetched ≡ b ∷ tail = cc only h in
+            ap List.length hf
+              ∙ ap suc (rec tail h_opt)
+
+-- Code reads compose over appended location lists: reading `xs` then
+-- `ys` succeeds with the concatenated bytes whenever each part succeeds.
+-- This is the fetch-side companion of access-trace concatenation.
+pub read_code_loc_append :
+    (sb : SandboxRegions) (bytes : List Byte) (xs ys : List Nat)
+    (fx fy : List Byte)
+    → read_code_loc sb bytes xs ≡ some fx
+    → read_code_loc sb bytes ys ≡ some fy
+    → read_code_loc sb bytes (xs ++ ys) ≡ some (fx ++ fy)
+unfolding read_code_loc
+read_code_loc_append sb bytes [] ys fx fy hx hy =
+    let hf : fx ≡ [] = cc only hx in
+    rw hf hy
+read_code_loc_append sb bytes (a ∷ xs) ys fx fy hx hy =
+    by_cases ((sb.code_base ≤ᵇ a) && (a <ᵇ sb.code_base + List.length bytes))
+      (λ gate. rw gate
+        (go (λ tail ht. read_code_loc_append sb bytes xs ys tail fy ht hy)
+          (List.get? bytes (a - sb.code_base)) refl (rw gate at hx)))
+      (λ gate. absurd (cc only (rw gate at hx)))
+  where
+    go : ((tail : List Byte) → read_code_loc sb bytes xs ≡ some tail
+            → read_code_loc sb bytes (xs ++ ys) ≡ some (tail ++ fy))
+        → (opt : Option Byte)
+        → List.get? bytes (a - sb.code_base) ≡ opt
+        → elim opt [
+            | none ↦ none
+            | some b ↦ elim (read_code_loc sb bytes xs) [
+                | none ↦ none
+                | some tail ↦ some (b ∷ tail)
+              ]
+          ] ≡ some fx
+        → elim (List.get? bytes (a - sb.code_base)) [
+            | none ↦ none
+            | some b ↦ elim (read_code_loc sb bytes (xs ++ ys)) [
+                | none ↦ none
+                | some tail ↦ some (b ∷ tail)
+              ]
+          ] ≡ some (fx ++ fy)
+    go _ none _ h = absurd (cc only h)
+    go rec (some b) h_opt h = go2 (read_code_loc sb bytes xs) refl h
+      where
+        go2 : (opt : Option (List Byte))
+            → read_code_loc sb bytes xs ≡ opt
+            → elim opt [
+                | none ↦ none
+                | some tail ↦ some (b ∷ tail)
+              ] ≡ some fx
+            → elim (List.get? bytes (a - sb.code_base)) [
+                | none ↦ none
+                | some b2 ↦ elim (read_code_loc sb bytes (xs ++ ys)) [
+                    | none ↦ none
+                    | some tail ↦ some (b2 ∷ tail)
+                  ]
+              ] ≡ some (fx ++ fy)
+        go2 none _ h = absurd (cc only h)
+        go2 (some tail) h_xs h =
+            let hf : fx ≡ b ∷ tail = cc only h in
+            let ih : read_code_loc sb bytes (xs ++ ys) ≡ some (tail ++ fy) =
+                rec tail h_xs in
+            rw hf (rw (h_opt, ih) refl)

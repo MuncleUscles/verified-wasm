@@ -1,0 +1,100 @@
+from std.Path use ap, ◌∙◌
+from VerifiedWasmSpec.Validation use decode_uleb_bounded, decode_uleb32, decode_uleb64
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ltb_iff, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Init use
+    Bool, List, Nat, Option, [], addNat, false, modNat, mulNat, none, refl, some, subNat,
+    suc, true, zero, !◌, if◌then◌else◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+use X86.Std.List
+from native.Nat use mod-lt, pow-add
+
+-- Keep failure unconstrained. A successful result carries all three bounds
+-- through the same induction, including the exact suffix returned by recursion.
+abbrev Bounds : Nat → Nat → Nat → Option (Nat × List Byte) → Type 0
+Bounds _ _ _ none = Unit {0}
+Bounds fuel bits size (some (v, rest)) =
+    (v < 2 ^ bits) × (List.length rest < size) × (size ≤ List.length rest + fuel)
+
+wide : (bits : Nat) → (bits ≤ᵇ 7) ≡ false → 7 < bits
+wide bits h = grind_qf
+
+-- Split the exponent only after excluding truncated subtraction.
+combine : (raw hi bits : Nat) → 7 < bits → hi < 2 ^ (bits - 7)
+    → raw % 128 + 128 * hi < 2 ^ bits
+combine raw hi bits room upper =
+    let split : bits ≡ 7 + (bits - 7) = omega only room in
+    let scale : 2 ^ bits ≡ 128 * 2 ^ (bits - 7) =
+          (ap (λ n. 2 ^ n) split) ∙ pow-add 2 7 (bits - 7) in
+    let low : raw % 128 < 128 = mod-lt raw {m = 128} omega in
+    omega only (low, upper, scale)
+
+step : (fuel bits size raw : Nat) (stop fits narrow : Bool)
+    (next : Option (Nat × List Byte)) (more : List Byte)
+    → size ≡ List.length more
+    → (raw % 128 <ᵇ 2 ^ bits) ≡ fits → (bits ≤ᵇ 7) ≡ narrow
+    → Bounds fuel (bits - 7) size next
+    → Bounds (suc fuel) bits (suc size)
+        (if stop then
+           if fits then some (raw % 128, more) else none
+         else if narrow then none
+         else elim next [
+           | none ↦ none
+           | some (hi, tail) ↦ some (raw % 128 + 128 * hi, tail)
+         ])
+step fuel bits size raw true true _ _ more len fits _ _ =
+    ((ltb_iff (raw % 128) (2 ^ bits)).0 fits, omega only len, omega only len)
+step _ _ _ _ true false _ _ _ _ _ _ _ = tt
+step _ _ _ _ false _ true _ _ _ _ _ _ = tt
+step _ _ _ _ false _ false none _ _ _ _ _ = tt
+step fuel bits size raw false _ false (some (hi, tail)) _ _ _ h (upper, strict, used) =
+    (combine raw hi bits (wide bits h) upper, omega only strict, omega only used)
+
+bounded : (fuel bits : Nat) (bs : List Byte)
+    → Bounds fuel bits (List.length bs) (decode_uleb_bounded fuel bits bs)
+unfolding decode_uleb_bounded
+bounded zero _ _ = tt
+bounded (suc _) _ [] = tt
+bounded (suc fuel) bits (b ∷ more) =
+    let raw = Bits.toNat b in
+    step fuel bits (List.length more) raw (! (128 ≤ᵇ raw))
+        (raw % 128 <ᵇ 2 ^ bits) (bits ≤ᵇ 7)
+        (decode_uleb_bounded fuel (bits - 7) more) more refl refl refl
+        (bounded fuel (bits - 7) more)
+
+pub decode_uleb_bounded_value_lt :
+    (fuel bits : Nat) (bs : List Byte) (v : Nat) (rest : List Byte)
+    → decode_uleb_bounded fuel bits bs ≡ some (v, rest)
+    → v < 2 ^ bits
+decode_uleb_bounded_value_lt fuel bits bs v rest eq =
+    let proof = bounded fuel bits bs in
+    let bounds : Bounds fuel bits (List.length bs) (some (v, rest)) = rw eq at proof in
+    bounds.0
+
+pub decode_uleb_bounded_tail_strict_shorter :
+    (fuel bits : Nat) (bs : List Byte) (v : Nat) (rest : List Byte)
+    → decode_uleb_bounded fuel bits bs ≡ some (v, rest)
+    → List.length rest < List.length bs
+decode_uleb_bounded_tail_strict_shorter fuel bits bs v rest eq =
+    let proof = bounded fuel bits bs in
+    let bounds : Bounds fuel bits (List.length bs) (some (v, rest)) = rw eq at proof in
+    bounds.1
+
+pub decode_uleb_bounded_bytes_consumed_le :
+    (fuel bits : Nat) (bs : List Byte) (v : Nat) (rest : List Byte)
+    → decode_uleb_bounded fuel bits bs ≡ some (v, rest)
+    → List.length bs ≤ List.length rest + fuel
+decode_uleb_bounded_bytes_consumed_le fuel bits bs v rest eq =
+    let proof = bounded fuel bits bs in
+    let bounds : Bounds fuel bits (List.length bs) (some (v, rest)) = rw eq at proof in
+    bounds.2
+
+pub decode_uleb32_value_lt_u32 :
+    (bs : List Byte) (v : Nat) (rest : List Byte)
+    → decode_uleb32 bs ≡ some (v, rest) → v < 2 ^ 32
+decode_uleb32_value_lt_u32 = decode_uleb_bounded_value_lt 5 32
+
+pub decode_uleb64_value_lt_u64 :
+    (bs : List Byte) (v : Nat) (rest : List Byte)
+    → decode_uleb64 bs ≡ some (v, rest) → v < 2 ^ 64
+decode_uleb64_value_lt_u64 = decode_uleb_bounded_value_lt 10 64

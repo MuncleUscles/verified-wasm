@@ -1,0 +1,204 @@
+-- Shared access-list algebra for the JIT trace builder: the
+-- spec's `loc_to_accesses` and `bytes_to_accesses` turn a load
+-- location / a store byte list into the per-byte
+-- `MemoryAccess` trace entries joined by `ProgStep` and
+-- `ExecutesOnModel.step`.  This module pins their list
+-- structure -- length preservation, append homomorphism,
+-- address projection, and the uniform width-1 / is_write
+-- shape of every entry -- as opposed to containment of the
+-- entries in a sandbox region.  Downstream trace-composition
+-- and containment socket proofs can cite these laws to move
+-- between a location, its byte list and its access list
+-- instead of re-inducting over `List.map` at each use site.
+from VerifiedWasmSpec.X86JitSpec use
+    MemoryAccess, bytes_to_accesses, loc_to_accesses
+from X86.Base.Address use Bytes, Loc
+from X86.Base.Bits use Byte
+from X86.Init use
+    Bool, List, Nat, [], addNat, false, refl, suc, true,
+    ◌++◌, ◌+◌,
+    ◌∷◌, ◌≡◌, ◌∈◌
+use X86.Std.List
+from std.Path use ap, sym, ◌∙◌
+
+-- Mapping preserves length, for any element type and function.
+map_length :
+    {A B : Type 0} (f : A → B) (xs : List A)
+    → List.length (List.map f xs) ≡ List.length xs
+map_length f [] = refl
+map_length f (_ ∷ xs) = ap suc (map_length f xs)
+
+-- Mapping distributes over append.
+map_append :
+    {A B : Type 0} (f : A → B) (xs ys : List A)
+    → List.map f (xs ++ ys)
+      ≡ List.map f xs ++ List.map f ys
+map_append f [] ys = refl
+map_append f (x ∷ xs) ys =
+    ap (λ zs. f x ∷ zs) (map_append f xs ys)
+
+-- Length of an append, for the access-list length faces.
+length_append :
+    {A : Type 0} (xs ys : List A)
+    → List.length (xs ++ ys)
+      ≡ List.length xs + List.length ys
+length_append [] ys = sym omega
+length_append (_ ∷ xs) ys =
+    ap suc (length_append xs ys) ∙ omega
+
+-- A location becomes exactly one access per byte address:
+-- length is preserved, the empty location gives the empty
+-- trace, and a cons location gives a head access at that
+-- address with the given write flag over the tail's trace.
+pub loc_to_accesses_length_faces :
+    (is_w : Bool) (loc : Loc) (a : Nat) (rest : Loc)
+    → (List.length (loc_to_accesses is_w loc)
+       ≡ List.length loc)
+      × (loc_to_accesses is_w [] ≡ [])
+      × (loc_to_accesses is_w (a ∷ rest)
+         ≡ record { addr = a; width = 1; is_write = is_w }
+           ∷ loc_to_accesses is_w rest)
+unfolding loc_to_accesses
+loc_to_accesses_length_faces is_w loc a rest =
+    (map_length _ loc, refl, refl)
+
+-- A store byte list becomes exactly one access per byte:
+-- length is preserved, empty gives empty, and a cons byte
+-- gives a head write access at its address over the tail.
+pub bytes_to_accesses_length_faces :
+    (bs : Bytes) (x : Nat × Byte)
+    (rest : Bytes)
+    → (List.length (bytes_to_accesses bs)
+       ≡ List.length bs)
+      × (bytes_to_accesses [] ≡ [])
+      × (bytes_to_accesses (x ∷ rest)
+         ≡ record { addr = x.0; width = 1; is_write = true }
+           ∷ bytes_to_accesses rest)
+unfolding bytes_to_accesses
+bytes_to_accesses_length_faces bs x rest =
+    (map_length _ bs, refl, refl)
+
+-- Append homomorphism for locations: the trace of a joined
+-- location is the join of the traces, so its length is the
+-- sum of the two location lengths.  This is the shape
+-- `ProgStep.ask_rmw` needs for its read-then-write trace.
+pub loc_to_accesses_append :
+    (is_w : Bool) (xs ys : Loc)
+    → (loc_to_accesses is_w (xs ++ ys)
+       ≡ loc_to_accesses is_w xs
+         ++ loc_to_accesses is_w ys)
+      × (List.length (loc_to_accesses is_w (xs ++ ys))
+         ≡ List.length xs + List.length ys)
+unfolding loc_to_accesses
+loc_to_accesses_append is_w xs ys =
+    (map_append _ xs ys,
+     ap List.length (map_append _ xs ys)
+       ∙ length_append _ _
+       ∙ ap (λ n. n + List.length
+                    (loc_to_accesses is_w ys))
+            (map_length _ xs)
+       ∙ ap (λ n. List.length xs + n)
+            (map_length _ ys))
+
+-- Append homomorphism for store bytes: the trace of a joined
+-- byte list is the join of the traces, with additive length.
+pub bytes_to_accesses_append :
+    (xs ys : Bytes)
+    → (bytes_to_accesses (xs ++ ys)
+       ≡ bytes_to_accesses xs ++ bytes_to_accesses ys)
+      × (List.length (bytes_to_accesses (xs ++ ys))
+         ≡ List.length xs + List.length ys)
+unfolding bytes_to_accesses
+bytes_to_accesses_append xs ys =
+    (map_append _ xs ys,
+     ap List.length (map_append _ xs ys)
+       ∙ length_append _ _
+       ∙ ap (λ n. n + List.length (bytes_to_accesses ys))
+            (map_length _ xs)
+       ∙ ap (λ n. List.length xs + n) (map_length _ ys))
+
+-- Uniformity for location accesses: every entry of a location
+-- trace has width exactly 1 and the trace's write flag, so a
+-- containment check on entries never sees a wider access
+-- than the single byte it came from.
+pub loc_to_accesses_uniform :
+    (is_w : Bool) (loc : Loc) (acc : MemoryAccess)
+    → acc ∈ loc_to_accesses is_w loc
+    → (acc.width ≡ 1) × (acc.is_write ≡ is_w)
+unfolding loc_to_accesses
+loc_to_accesses_uniform is_w [] acc h = elim h [ ]
+loc_to_accesses_uniform is_w (_ ∷ loc) _ ◌∈◌.head =
+    (refl, refl)
+loc_to_accesses_uniform is_w (_ ∷ loc) acc
+    (◌∈◌.tail h) =
+    loc_to_accesses_uniform is_w loc acc h
+
+-- Uniformity for store accesses: every entry of a byte-list
+-- trace has width exactly 1 and is a write.
+pub bytes_to_accesses_uniform :
+    (bs : Bytes) (acc : MemoryAccess)
+    → acc ∈ bytes_to_accesses bs
+    → (acc.width ≡ 1) × (acc.is_write ≡ true)
+unfolding bytes_to_accesses
+bytes_to_accesses_uniform [] acc h = elim h [ ]
+bytes_to_accesses_uniform (_ ∷ bs) _ ◌∈◌.head =
+    (refl, refl)
+bytes_to_accesses_uniform (_ ∷ bs) acc (◌∈◌.tail h) =
+    bytes_to_accesses_uniform bs acc h
+
+-- Address projection for locations: projecting a location
+-- trace back to addresses recovers the location exactly, for
+-- either write flag, so read and write traces of one location
+-- (the rmw pair) visit the same addresses in the same order
+-- with the same length.
+pub loc_to_accesses_addr_projection :
+    (loc : Loc)
+    → (List.map (λ acc. acc.addr)
+         (loc_to_accesses false loc) ≡ loc)
+      × (List.map (λ acc. acc.addr)
+           (loc_to_accesses true loc) ≡ loc)
+      × (List.length (loc_to_accesses false loc)
+         ≡ List.length (loc_to_accesses true loc))
+unfolding loc_to_accesses
+loc_to_accesses_addr_projection [] = (refl, refl, refl)
+loc_to_accesses_addr_projection (a ∷ loc) =
+    let ih = loc_to_accesses_addr_projection loc in
+    (ap (λ xs. a ∷ xs) ih.0,
+     ap (λ xs. a ∷ xs) ih.1,
+     ap suc ih.2)
+
+-- Address projection for store bytes: projecting a byte-list
+-- trace to addresses gives exactly the byte addresses, in
+-- order, and the trace length matches that projection.
+pub bytes_to_accesses_addr_projection :
+    (bs : Bytes)
+    → (List.map (λ acc. acc.addr) (bytes_to_accesses bs)
+       ≡ List.map (λ x. x.0) bs)
+      × (List.length (bytes_to_accesses bs)
+         ≡ List.length (List.map (λ x. x.0) bs))
+unfolding bytes_to_accesses
+bytes_to_accesses_addr_projection [] = (refl, refl)
+bytes_to_accesses_addr_projection (x ∷ bs) =
+    let ih = bytes_to_accesses_addr_projection bs in
+    (ap (λ xs. x.0 ∷ xs) ih.0, ap suc ih.1)
+
+-- Emptiness is exact on both sides: a location trace is
+-- empty iff the location is, and a byte trace is empty iff
+-- the byte list is -- no access is invented or dropped.
+pub access_lists_empty_iff :
+    (is_w : Bool) (loc : Loc) (bs : Bytes)
+    → (loc_to_accesses is_w loc ≡ [] → loc ≡ [])
+      × (loc ≡ [] → loc_to_accesses is_w loc ≡ [])
+      × (bytes_to_accesses bs ≡ [] → bs ≡ [])
+      × (bs ≡ [] → bytes_to_accesses bs ≡ [])
+unfolding loc_to_accesses bytes_to_accesses
+access_lists_empty_iff is_w [] [] =
+    (λ _. refl, λ _. refl, λ _. refl, λ _. refl)
+access_lists_empty_iff is_w [] (_ ∷ bs) =
+    (λ _. refl, λ _. refl, λ h. grind h, λ h. grind h)
+access_lists_empty_iff is_w (_ ∷ loc) [] =
+    (λ h. grind h, λ h. grind h,
+     λ _. refl, λ _. refl)
+access_lists_empty_iff is_w (_ ∷ loc) (_ ∷ bs) =
+    (λ h. grind h, λ h. grind h,
+     λ h. grind h, λ h. grind h)

@@ -1,0 +1,242 @@
+//! Compile runs of locals, constants and integer arithmetic, which make up most of a function.
+//!
+//! The run owns the code buffer, so appending an instruction takes one store. RAX caches the top of
+//! the operand stack while `cached` holds, and RSI points past the slots below it. A run declines
+//! what can trap, branch or call, and leaves it to the general compiler.
+use crate::packed_enc::{
+    emit_imm32, emit_local, emit_local_then, emit_local_load, emit_local_store, emit_packed, emit_shift_imm, emit_snippet,
+    emit_spill,
+};
+use crate::types::{IntBinKind, IntRelKind, WasmOp};
+use crate::x86_enc::Reg;
+
+/// A fuel span takes a new instruction, with up to three fused into it, only below this. So a
+/// span never charges more than the 127 units that fit its immediate.
+pub const SPAN_LIMIT: u8 = 123;
+
+/// The opcode of `op [mem], reg` for each `IntBinKind`, or zero.
+static ALU: [u8; 15] = [0x01, 0x29, 0, 0, 0, 0, 0, 0x21, 0x09, 0x31, 0, 0, 0, 0, 0];
+
+/// The opcode of `op eax, imm32` or the ModRM byte of a `c1 /n ib` shift of EAX, or zero.
+static IMMEDIATE: [u8; 15] =
+    [0x05, 0x2d, 0, 0, 0, 0, 0, 0x25, 0x0d, 0x35, 0xe0, 0xf8, 0xe8, 0xc0, 0xc8];
+
+/// The low bits of the `setcc` opcode for each `IntRelKind`.
+static CONDITION: [u8; 10] = [0x4, 0x5, 0xC, 0x2, 0xF, 0x7, 0xE, 0x6, 0xD, 0x3];
+
+/// Pop the left operand and combine it with the right one in EAX. The first byte is the length.
+/// `sub rsi, 8; op eax, [rsi]` if the operation commutes, and else
+/// `mov ecx, eax; sub rsi, 8; mov eax, [rsi]; op eax, ecx`. Division isn't here since it can trap.
+static BINARY32: [[u8; 16]; 15] = [
+    [6, 0x48,0x83,0xee,8, 0x03,0x06, 0,0,0,0,0,0,0,0,0],
+    [10, 0x89,0xc1, 0x48,0x83,0xee,8, 0x8b,0x06, 0x29,0xc8, 0,0,0,0,0],
+    [7, 0x48,0x83,0xee,8, 0x0f,0xaf,0x06, 0,0,0,0,0,0,0,0],
+    [0; 16], [0; 16], [0; 16], [0; 16],
+    [6, 0x48,0x83,0xee,8, 0x23,0x06, 0,0,0,0,0,0,0,0,0],
+    [6, 0x48,0x83,0xee,8, 0x0b,0x06, 0,0,0,0,0,0,0,0,0],
+    [6, 0x48,0x83,0xee,8, 0x33,0x06, 0,0,0,0,0,0,0,0,0],
+    [10, 0x89,0xc1, 0x48,0x83,0xee,8, 0x8b,0x06, 0xd3,0xe0, 0,0,0,0,0],
+    [10, 0x89,0xc1, 0x48,0x83,0xee,8, 0x8b,0x06, 0xd3,0xf8, 0,0,0,0,0],
+    [10, 0x89,0xc1, 0x48,0x83,0xee,8, 0x8b,0x06, 0xd3,0xe8, 0,0,0,0,0],
+    [10, 0x89,0xc1, 0x48,0x83,0xee,8, 0x8b,0x06, 0xd3,0xc0, 0,0,0,0,0],
+    [10, 0x89,0xc1, 0x48,0x83,0xee,8, 0x8b,0x06, 0xd3,0xc8, 0,0,0,0,0],
+];
+
+/// The same with REX.W, on RAX and RCX.
+static BINARY64: [[u8; 16]; 15] = [
+    [7, 0x48,0x83,0xee,8, 0x48,0x03,0x06, 0,0,0,0,0,0,0,0],
+    [13, 0x48,0x89,0xc1, 0x48,0x83,0xee,8, 0x48,0x8b,0x06, 0x48,0x29,0xc8, 0,0],
+    [8, 0x48,0x83,0xee,8, 0x48,0x0f,0xaf,0x06, 0,0,0,0,0,0,0],
+    [0; 16], [0; 16], [0; 16], [0; 16],
+    [7, 0x48,0x83,0xee,8, 0x48,0x23,0x06, 0,0,0,0,0,0,0,0],
+    [7, 0x48,0x83,0xee,8, 0x48,0x0b,0x06, 0,0,0,0,0,0,0,0],
+    [7, 0x48,0x83,0xee,8, 0x48,0x33,0x06, 0,0,0,0,0,0,0,0],
+    [13, 0x48,0x89,0xc1, 0x48,0x83,0xee,8, 0x48,0x8b,0x06, 0x48,0xd3,0xe0, 0,0],
+    [13, 0x48,0x89,0xc1, 0x48,0x83,0xee,8, 0x48,0x8b,0x06, 0x48,0xd3,0xf8, 0,0],
+    [13, 0x48,0x89,0xc1, 0x48,0x83,0xee,8, 0x48,0x8b,0x06, 0x48,0xd3,0xe8, 0,0],
+    [13, 0x48,0x89,0xc1, 0x48,0x83,0xee,8, 0x48,0x8b,0x06, 0x48,0xd3,0xc0, 0,0],
+    [13, 0x48,0x89,0xc1, 0x48,0x83,0xee,8, 0x48,0x8b,0x06, 0x48,0xd3,0xc8, 0,0],
+];
+
+#[inline(always)]
+fn bin_index(kind: IntBinKind) -> usize { kind as usize }
+
+#[inline(always)]
+fn alu_opcode(kind: IntBinKind) -> u8 {
+    let i = bin_index(kind);
+    if i < 15 { ALU[i] } else { 0 }
+}
+
+/// How `op` combines EAX with an immediate, or zero if it can't.
+#[inline(always)]
+fn immediate_opcode(op: WasmOp) -> u8 {
+    if let WasmOp::I32Bin(kind) = op {
+        let i = bin_index(kind);
+        if i < 15 { return IMMEDIATE[i]; }
+    }
+    0
+}
+
+#[inline(always)]
+fn condition(kind: IntRelKind) -> u8 {
+    let i = kind as usize;
+    if i < 10 { CONDITION[i] } else { 0 }
+}
+
+#[inline(always)]
+fn op_at(ops: &[WasmOp], pc: usize) -> WasmOp {
+    if pc < ops.len() { ops[pc] } else { WasmOp::End }
+}
+
+/// Whether a run may take `op`. The general compiler handles it otherwise.
+#[inline(always)]
+pub fn starts_run(op: WasmOp) -> bool {
+    match op {
+        WasmOp::LocalGet(_) | WasmOp::LocalSet(_) | WasmOp::LocalTee(_) | WasmOp::I32Const(_) | WasmOp::I64Const(_)
+        | WasmOp::I32Bin(_) | WasmOp::I64Bin(_) | WasmOp::I32Rel(_) | WasmOp::I64Rel(_)
+        | WasmOp::I32WrapI64 | WasmOp::I64ExtendI32S | WasmOp::I64ExtendI32U => true,
+        _ => false,
+    }
+}
+
+#[derive(Drop)]
+pub struct StraightRun {
+    pub code: Vec<u8>,
+    /// The first instruction that the run declined.
+    pub pc: usize,
+    pub fuel: u8,
+    pub cached: bool,
+}
+
+#[inline(never)]
+pub fn compile_straight_run(mut code: Vec<u8>, ops: &[WasmOp], start: usize, spent: u8, tos: bool) -> StraightRun {
+    let mut pc = start;
+    let mut cached = tos;
+    // Each instruction costs one unit, so the fuel left in the span bounds how far the run goes.
+    let budget = if spent < SPAN_LIMIT { (SPAN_LIMIT - spent) as usize } else { 0 };
+    let limit = if start < ops.len() && budget < ops.len() - start { start + budget } else { ops.len() };
+    loop {
+        let mut taken = 1usize;
+        // `End` ends the run, so the loop has one exit.
+        let op = if pc < limit && pc < ops.len() { ops[pc] } else { WasmOp::End };
+        if let WasmOp::LocalGet(idx) = op {
+            let next = op_at(ops, pc.wrapping_add(1));
+            let mut done = false;
+            if !cached {
+            } else if let WasmOp::I32Const(v) = next {
+                let op = immediate_opcode(op_at(ops, pc.wrapping_add(2)));
+                let combine = if let WasmOp::I32Bin(kind) = op_at(ops, pc.wrapping_add(3)) { alu_opcode(kind) } else { 0 };
+                if op != 0 && combine != 0 {
+                    // Use ECX for the RHS so the cached LHS survives until the combine.
+                    let last = combine as u64 | 0xc800;
+                    if op >= 0xc0 {
+                        emit_local(&mut code, 0x8b, 1, Reg::Rcx, idx);
+                        emit_packed(&mut code, 0xc1 | ((op | 1) as u64).wrapping_shl(8)
+                            | ((v & 31) as u64).wrapping_shl(16) | last.wrapping_shl(24), 5);
+                    } else {
+                        emit_local(&mut code, 0x8b, 1, Reg::Rcx, idx);
+                        emit_packed(&mut code, 0xc181 | ((op & 0x38) as u64).wrapping_shl(8)
+                            | (v as u64).wrapping_shl(16) | last.wrapping_shl(48), 8);
+                    }
+                    taken = 4;
+                    done = true;
+                }
+            } else if let WasmOp::I32Bin(kind) = next {
+                let op = alu_opcode(kind);
+                if op != 0 {
+                    // Reverse the encoding direction to read the local directly.
+                    emit_local(&mut code, (op | 2) as u32, 1, Reg::Rax, idx);
+                    taken = 2;
+                    done = true;
+                }
+            } else if let WasmOp::I64Bin(kind) = next {
+                let op = alu_opcode(kind);
+                if op != 0 {
+                    emit_local(&mut code, 0x48 | ((op | 2) as u32).wrapping_shl(8), 2, Reg::Rax, idx);
+                    taken = 2;
+                    done = true;
+                }
+            } else if let WasmOp::I64ExtendI32U | WasmOp::I64ExtendI32S = next {
+                if let WasmOp::I64Bin(kind) = op_at(ops, pc.wrapping_add(2)) {
+                    let op = alu_opcode(kind);
+                    if op != 0 {
+                        let tail = 0xc80048 | (op as u64).wrapping_shl(8);
+                        if let WasmOp::I64ExtendI32S = next {
+                            emit_local_then(&mut code, 0x6348, 2, Reg::Rcx, idx, tail, 3);
+                        } else {
+                            emit_local_then(&mut code, 0x8b, 1, Reg::Rcx, idx, tail, 3);
+                        }
+                        taken = 3;
+                        done = true;
+                    }
+                }
+            }
+            if !done {
+                if cached { emit_spill(&mut code); }
+                emit_local_load(&mut code, idx);
+                cached = true;
+            }
+        } else if let WasmOp::I32Const(v) = op {
+            let op = if cached { immediate_opcode(op_at(ops, pc.wrapping_add(1))) } else { 0 };
+            if op == 0 {
+                if cached { emit_spill(&mut code); }
+                emit_imm32(&mut code, 0xb8, v);
+                cached = true;
+            } else {
+                if op >= 0xc0 { emit_shift_imm(&mut code, op, v); } else { emit_imm32(&mut code, op, v); }
+                taken = 2;
+            }
+        } else if let WasmOp::I32Bin(kind) = op {
+            let i = bin_index(kind);
+            if !cached || i >= 15 || BINARY32[i][0] == 0 { break; }
+            emit_snippet(&mut code, &BINARY32[i]);
+        } else if let WasmOp::LocalSet(idx) = op {
+            if !cached { break; }
+            emit_local_store(&mut code, idx);
+            cached = false;
+        } else if let WasmOp::LocalTee(idx) = op {
+            if !cached { break; }
+            emit_local_store(&mut code, idx);
+        } else if let WasmOp::I64Bin(kind) = op {
+            let i = bin_index(kind);
+            if !cached || i >= 15 || BINARY64[i][0] == 0 { break; }
+            emit_snippet(&mut code, &BINARY64[i]);
+        } else if let WasmOp::I64Const(v) = op {
+            let mut op = 0u8;
+            if let WasmOp::I64Bin(kind) = op_at(ops, pc.wrapping_add(1)) {
+                if cached { op = alu_opcode(kind); }
+            }
+            // movabs into RCX if an operation on RAX follows, and else into RAX
+            if op == 0 {
+                if cached { emit_spill(&mut code); }
+                emit_packed(&mut code, 0xb848 | v.wrapping_shl(16), 8);
+                emit_packed(&mut code, v.wrapping_shr(48), 2);
+                cached = true;
+            } else {
+                emit_packed(&mut code, 0xb948 | v.wrapping_shl(16), 8);
+                emit_packed(&mut code, v.wrapping_shr(48) | 0xc8_0048_0000 | (op as u64).wrapping_shl(24), 5);
+                taken = 2;
+            }
+        } else if let WasmOp::I32Rel(kind) = op {
+            if !cached { break; }
+            // sub rsi, 8; cmp [rsi], eax; setcc al; movzx eax, al
+            emit_packed(&mut code, 0x0639_08ee_8348, 6);
+            emit_packed(&mut code, 0xc0b6_0fc0_900f | (condition(kind) as u64).wrapping_shl(8), 6);
+        } else if let WasmOp::I64Rel(kind) = op {
+            if !cached { break; }
+            emit_packed(&mut code, 0x0639_4808_ee83_48, 7);
+            emit_packed(&mut code, 0xc0b6_0fc0_900f | (condition(kind) as u64).wrapping_shl(8), 6);
+        } else if let WasmOp::I32WrapI64 | WasmOp::I64ExtendI32U = op {
+            if !cached { break; }
+            emit_packed(&mut code, 0xc089, 2);
+        } else if let WasmOp::I64ExtendI32S = op {
+            if !cached { break; }
+            emit_packed(&mut code, 0xc06348, 3);
+        } else {
+            break;
+        }
+        pc = pc.wrapping_add(taken);
+    }
+    let fuel = spent.wrapping_add((pc.wrapping_sub(start) & 0xFF) as u8);
+    StraightRun { code, pc, fuel, cached }
+}

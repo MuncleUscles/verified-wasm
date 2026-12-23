@@ -1,0 +1,96 @@
+-- MemoryGrowInvariantAlgebra: growth invariant of the frozen
+-- memory.grow semantics. A successful grow appends exactly
+-- delta * 65536 zero bytes: the old memory is an exact prefix of the
+-- new memory and the length grows by exactly the page multiple. A
+-- grow past max_pages leaves the store untouched and returns -1.
+-- Zero-page appends compose additively. Proved by induction on the
+-- zero-byte count; downstream memory.grow socket proofs consume the
+-- prefix/length invariant instead of redoing append algebra.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Store, WasmVal, exec_instr, zero_bytes
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, WasmModule
+use X86.Base.Bits
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.List
+from X86.Init use
+    List, Nat, addNat, divNat, false, mulNat, refl, suc, true, zero, [],
+    ◌#◌, ◌++◌, ◌+◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌
+from native.Nat use suc-add, zero-add
+from std.Path use ap
+
+pub zero_bytes_append :
+    (a b : Nat) → zero_bytes (a + b) ≡ zero_bytes a ++ zero_bytes b
+unfolding zero_bytes
+zero_bytes_append zero b = simp zero-add refl
+zero_bytes_append (suc a) b =
+    simp suc-add (ap (λ xs. (0 # 8) ∷ xs) (zero_bytes_append a b))
+
+zero_bytes_length :
+    (n : Nat) → List.length (zero_bytes n) ≡ n
+unfolding zero_bytes
+zero_bytes_length zero = refl
+zero_bytes_length (suc n) = ap suc (zero_bytes_length n)
+
+length_append_bytes :
+    (xs ys : List (X86.Base.Bits.Byte))
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_bytes [] ys = simp zero-add refl
+length_append_bytes (x ∷ xs) ys =
+    simp suc-add (ap suc (length_append_bytes xs ys))
+
+take_append_self :
+    (xs ys : List (X86.Base.Bits.Byte))
+    → List.take (List.length xs) (xs ++ ys) ≡ xs
+take_append_self [] ys = refl
+take_append_self (x ∷ xs) ys = ap (λ zs. x ∷ zs) (take_append_self xs ys)
+
+pub memory_grow_success_invariant :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (delta_u32 : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 delta_u32 ∷ tl
+    → (List.length s.mem / 65536 + Bits.toNat delta_u32 ≤ s.max_pages)
+    → exec_instr m Instr.memory_grow rest s fr
+      ≡ InstrOutcome.Next
+          (record s {
+            mem = s.mem ++ zero_bytes (Bits.toNat delta_u32 * 65536)
+          })
+          (record fr {
+            stack =
+              WasmVal.v32 (Bits.ofNat 32 (List.length s.mem / 65536))
+              ∷ tl
+          })
+          rest
+      × (List.length
+            (s.mem ++ zero_bytes (Bits.toNat delta_u32 * 65536))
+          ≡ List.length s.mem + Bits.toNat delta_u32 * 65536)
+      × (List.take (List.length s.mem)
+            (s.mem ++ zero_bytes (Bits.toNat delta_u32 * 65536))
+          ≡ s.mem)
+unfolding exec_instr
+memory_grow_success_invariant m rest s fr delta_u32 tl h hle =
+    let gate : ((List.length s.mem / 65536 + Bits.toNat delta_u32)
+        ≤ᵇ s.max_pages) ≡ true = grind_qf in
+    (rw (h, gate) refl,
+      let len1 : List.length
+          (s.mem ++ zero_bytes (Bits.toNat delta_u32 * 65536))
+          ≡ List.length s.mem
+            + List.length (zero_bytes (Bits.toNat delta_u32 * 65536)) =
+        length_append_bytes s.mem
+          (zero_bytes (Bits.toNat delta_u32 * 65536)) in
+      rw (len1, zero_bytes_length (Bits.toNat delta_u32 * 65536)) refl,
+      take_append_self s.mem (zero_bytes (Bits.toNat delta_u32 * 65536)))
+
+pub memory_grow_failure_invariant :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (delta_u32 : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 delta_u32 ∷ tl
+    → (s.max_pages < List.length s.mem / 65536 + Bits.toNat delta_u32)
+    → exec_instr m Instr.memory_grow rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { stack = WasmVal.v32 (0xFFFFFFFF # 32) ∷ tl })
+          rest
+unfolding exec_instr
+memory_grow_failure_invariant m rest s fr delta_u32 tl h hgt =
+    let gate : ((List.length s.mem / 65536 + Bits.toNat delta_u32)
+        ≤ᵇ s.max_pages) ≡ false = grind_qf in
+    rw (h, gate) refl

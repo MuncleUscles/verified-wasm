@@ -1,0 +1,56 @@
+-- Call-depth and fuel accounting bounds anchored to the frozen
+-- semantics spec (MAX_CALL_DEPTH = 64, apply_fuel/step_rem_fuel):
+-- exact depth frontier and fuel-split laws for call, call_indirect,
+-- and metered-execution bricks.
+from Prim.Native.Nat use suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from VerifiedWasmSpec.Semantics use
+    InstrOutcome, MAX_CALL_DEPTH, apply_fuel, apply_fuel_rem, step_rem_fuel
+from X86.Init use Nat, ◌≡◌
+from std.Logic use ◌⊎◌
+
+-- Exact depth frontier: a call may proceed exactly below the cap.
+pub call_depth_dichotomy :
+    (depth : Nat) → (depth < MAX_CALL_DEPTH) ⊎ (MAX_CALL_DEPTH ≤ depth)
+call_depth_dichotomy depth =
+    let step : (depth < 64) ⊎ (64 ≤ depth) = grind in
+    step
+
+pub call_depth_suc_lt :
+    (depth : Nat) → suc depth < MAX_CALL_DEPTH → depth < MAX_CALL_DEPTH
+call_depth_suc_lt depth h =
+    let key_fact = h in
+    omega only key_fact
+
+pub call_depth_remaining :
+    (depth : Nat) → depth < MAX_CALL_DEPTH
+    → depth + (MAX_CALL_DEPTH - depth) ≡ MAX_CALL_DEPTH
+call_depth_remaining depth h =
+    let key_fact = h in
+    omega only key_fact
+
+-- Fuel accounting: apply_fuel records exactly the remaining fuel,
+-- and splitting a fuel budget is additive.
+pub apply_fuel_rem_exact :
+    (fuel : Nat) (o : InstrOutcome)
+    → step_rem_fuel (apply_fuel fuel o) ≡ fuel
+apply_fuel_rem_exact fuel o = apply_fuel_rem fuel o
+
+pub fuel_split_add :
+    (a b spent : Nat) → spent ≤ a
+    → (a - spent) + b ≡ (a + b) - spent
+fuel_split_add a b spent h =
+    let key_fact = h in
+    omega only key_fact
+
+pub fuel_spend_mono :
+    (fuel spent extra : Nat) → spent ≤ fuel
+    → spent ≤ fuel + extra
+fuel_spend_mono fuel spent extra h =
+    let key_fact = h in
+    omega only key_fact
+
+pub fuel_two_step :
+    (fuel : Nat) → 2 ≤ fuel → (fuel - 1) - 1 ≡ fuel - 2
+fuel_two_step fuel h =
+    let key_fact = h in
+    omega only key_fact

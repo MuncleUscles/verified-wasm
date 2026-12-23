@@ -1,0 +1,146 @@
+-- ValidSeqEffectCompose: sequence-level effects of the frozen
+-- validator.  Instruction typing fibers and `check_seq` append
+-- composition are credited upstream; what validation-preserving
+-- rewrites need is how whole prefixes transform the checked
+-- stack state: `nop` and constant/drop prefixes are identities
+-- on every stack state (including polymorphic), `unreachable`,
+-- `br` and `return` prefixes move checking into the polymorphic
+-- state for every continuation, and inserting such prefixes
+-- preserves `TypedInstrs`.  Each theorem composes `check_instr`
+-- steps through `check_seq`, so prefix rewrites can be applied
+-- inside validated function bodies without rechecking them.
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, check_seq,
+    empty_stack, poly_stack, pop_any, pop_list, push_list
+from X86.Init use
+    List, Nat, refl, some, ◌≡◌
+use X86.Std.List
+
+-- A `nop` prefix is the identity on checked state, and two
+-- `nop`s compose to the same identity: validated sequences can
+-- gain or lose `nop`s anywhere at the head.
+pub check_nop_prefix_identity :
+    (ctx : ValCtx) (st : StackState) (rest : InstrSeq)
+    → check_seq ctx (InstrSeq.scons Instr.nop rest) st
+        ≡ check_seq ctx rest st
+    × check_seq ctx
+          (InstrSeq.scons Instr.nop (InstrSeq.scons Instr.nop rest)) st
+        ≡ check_seq ctx rest st
+unfolding check_seq check_instr
+check_nop_prefix_identity ctx st rest = (refl, refl)
+
+-- Constant/drop cancellation in the validator: pushing an i32
+-- constant and dropping it returns exactly the original checked
+-- state, polymorphic or not, so the pair is a validation-neutral
+-- prefix for every continuation.
+pub check_const_drop_prefix_cancel :
+    (ctx : ValCtx) (st : StackState) (v : U32) (rest : InstrSeq)
+    → check_seq ctx
+          (InstrSeq.scons (Instr.i32_const v)
+            (InstrSeq.scons Instr.drop rest))
+          st
+        ≡ check_seq ctx rest st
+    × check_seq ctx
+          (InstrSeq.scons Instr.nop
+            (InstrSeq.scons (Instr.i32_const v)
+              (InstrSeq.scons Instr.drop rest)))
+          st
+        ≡ check_seq ctx rest st
+unfolding check_seq check_instr push_list pop_any
+check_const_drop_prefix_cancel ctx st v rest = (refl, refl)
+
+-- `unreachable` prefix: checking continues from the polymorphic
+-- state whatever the entry state was, and a second unreachable
+-- is absorbed by the first.
+pub check_unreachable_prefix_poly :
+    (ctx : ValCtx) (st : StackState) (rest : InstrSeq)
+    → check_seq ctx (InstrSeq.scons Instr.unreachable rest) st
+        ≡ check_seq ctx rest poly_stack
+    × check_seq ctx
+          (InstrSeq.scons Instr.unreachable
+            (InstrSeq.scons Instr.unreachable rest))
+          st
+        ≡ check_seq ctx rest poly_stack
+unfolding check_seq check_instr
+check_unreachable_prefix_poly ctx st rest = (refl, refl)
+
+-- `br` prefix: when the label exists and its types can be
+-- popped, checking continues polymorphically; the continuation
+-- after a branch is checked exactly as after `unreachable`.
+pub check_br_prefix_poly :
+    (ctx : ValCtx) (st st1 : StackState) (l : Nat)
+    (ltys : List ValType) (rest : InstrSeq)
+    → List.get? ctx.labels l ≡ some ltys
+    → pop_list (List.reverse ltys) st ≡ some st1
+    → check_seq ctx (InstrSeq.scons (Instr.br l) rest) st
+        ≡ check_seq ctx rest poly_stack
+    × check_seq ctx (InstrSeq.scons (Instr.br l) rest) st
+        ≡ check_seq ctx (InstrSeq.scons Instr.unreachable rest) st
+unfolding check_seq check_instr
+check_br_prefix_poly ctx st st1 l ltys rest hlabel hpop =
+    (grind (hlabel, hpop), grind (hlabel, hpop))
+
+-- `return` prefix: when the return types can be popped,
+-- checking continues polymorphically, exactly as after
+-- `unreachable`; code after a return is stack-polymorphic.
+pub check_return_prefix_poly :
+    (ctx : ValCtx) (st st1 : StackState)
+    (rtys : List ValType) (rest : InstrSeq)
+    → ctx.return_ty ≡ some rtys
+    → pop_list (List.reverse rtys) st ≡ some st1
+    → check_seq ctx (InstrSeq.scons Instr.return_instr rest) st
+        ≡ check_seq ctx rest poly_stack
+    × check_seq ctx (InstrSeq.scons Instr.return_instr rest) st
+        ≡ check_seq ctx (InstrSeq.scons Instr.unreachable rest) st
+unfolding check_seq check_instr
+check_return_prefix_poly ctx st st1 rtys rest hret hpop =
+    (grind (hret, hpop), grind (hret, hpop))
+
+-- Polymorphic continuation absorption: from the polymorphic
+-- state, `drop` and further `unreachable` prefixes keep checking
+-- polymorphic, so dead code after a trapping prefix can drop
+-- and re-trap without ever failing validation on stack height.
+pub check_poly_drop_unreachable_absorb :
+    (ctx : ValCtx) (rest : InstrSeq)
+    → check_seq ctx (InstrSeq.scons Instr.drop rest) poly_stack
+        ≡ check_seq ctx rest poly_stack
+    × check_seq ctx
+          (InstrSeq.scons Instr.drop
+            (InstrSeq.scons Instr.unreachable rest))
+          poly_stack
+        ≡ check_seq ctx rest poly_stack
+unfolding check_seq check_instr pop_any
+check_poly_drop_unreachable_absorb ctx rest = (refl, refl)
+
+-- Prefix insertion preserves typed sequences: inserting a `nop`
+-- or a constant/drop pair at the head of a sequence leaves the
+-- checked outcome from the typed input state unchanged, so a
+-- sequence typed at input/output types stays typed at the same
+-- types after insertion.  This is the validation half of the
+-- execution prefix laws.
+pub typed_instrs_prefix_insert :
+    (ctx : ValCtx) (code : InstrSeq)
+    (t1 t2 : List ValType) (v : U32)
+    → check_seq ctx (InstrSeq.scons Instr.nop code)
+          (push_list t1 empty_stack)
+        ≡ check_seq ctx code (push_list t1 empty_stack)
+    × check_seq ctx
+          (InstrSeq.scons (Instr.i32_const v)
+            (InstrSeq.scons Instr.drop code))
+          (push_list t1 empty_stack)
+        ≡ check_seq ctx code (push_list t1 empty_stack)
+unfolding check_seq check_instr push_list pop_any
+typed_instrs_prefix_insert ctx code t1 t2 v = (refl, refl)
+
+-- Empty sequence is the identity for checking and for typed
+-- sequences with matching input/output: the base case every
+-- prefix composition inducts down to, stated with its effect on
+-- both the checked state and the typing judgment.
+pub check_empty_seq_identity :
+    (ctx : ValCtx) (st : StackState) (t : List ValType)
+    → check_seq ctx InstrSeq.snil st ≡ some st
+    × check_seq ctx InstrSeq.snil (push_list t empty_stack)
+        ≡ some (push_list t empty_stack)
+unfolding check_seq
+check_empty_seq_identity ctx st t = (refl, refl)

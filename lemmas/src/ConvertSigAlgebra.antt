@@ -1,0 +1,50 @@
+-- Shared conversion-signature algebra over the frozen validation
+-- rules: exact `check_instr` stack signatures for the width-
+-- changing and zero-test instructions, which are the only core
+-- instructions that change the value width on the operand stack.
+-- Stage-1 validator bricks import these instead of unfolding the
+-- mutual typechecker per conversion socket (20% royalty
+-- attribution).
+from VerifiedWasmSpec.Syntax use Instr, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, step_sig
+from X86.Init use Bool, false, refl, true, [], ◌∷◌, ◌≡◌
+
+-- Zero tests consume their width and produce i32.
+pub check_eqz_sig :
+    (ctx : ValCtx) (st : StackState)
+    → (check_instr ctx Instr.i32_eqz st
+        ≡ step_sig [ ValType.i32 ] [ ValType.i32 ] st)
+      × (check_instr ctx Instr.i64_eqz st
+        ≡ step_sig [ ValType.i64 ] [ ValType.i32 ] st)
+unfolding check_instr
+check_eqz_sig ctx st = (refl, refl)
+
+-- Wrap narrows i64 to i32; both extensions widen i32 to i64 and
+-- share one signature, differing only in sign handling at run
+-- time.
+pub check_wrap_extend_sig :
+    (ctx : ValCtx) (st : StackState)
+    → (check_instr ctx Instr.i32_wrap_i64 st
+        ≡ step_sig [ ValType.i64 ] [ ValType.i32 ] st)
+      × (check_instr ctx Instr.i64_extend_i32_s st
+        ≡ step_sig [ ValType.i32 ] [ ValType.i64 ] st)
+      × (check_instr ctx Instr.i64_extend_i32_u st
+        ≡ step_sig [ ValType.i32 ] [ ValType.i64 ] st)
+unfolding check_instr
+check_wrap_extend_sig ctx st = (refl, refl, refl)
+
+-- The extend pair is signature-indistinguishable: selecting the
+-- signed or unsigned extension by a boolean flag always yields
+-- the i32-to-i64 signature step, by case split on the flag.
+abbrev extend_instr : Bool → Instr
+extend_instr true = Instr.i64_extend_i32_s
+extend_instr false = Instr.i64_extend_i32_u
+
+pub check_extend_sig_equal :
+    (ctx : ValCtx) (st : StackState) (signed : Bool)
+    → check_instr ctx (extend_instr signed) st
+      ≡ step_sig [ ValType.i32 ] [ ValType.i64 ] st
+unfolding check_instr extend_instr
+check_extend_sig_equal ctx st true = refl
+check_extend_sig_equal ctx st false = refl

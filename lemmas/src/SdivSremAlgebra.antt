@@ -1,0 +1,353 @@
+-- Exact algebra of the signed division and remainder helpers
+-- wasm_sdiv, wasm_srem, and abs_twos_comp at an arbitrary width:
+-- a zero divisor traps DivByZero, the int_min / neg_one pair traps
+-- IntegerOverflow, every other input succeeds with the exact
+-- sign-adjusted quotient or remainder of the two's-complement
+-- absolute values, and conversely an ok result certifies both
+-- guards failed while a trap certifies which guard fired.
+-- Guards are stated as the boolean equations the helpers branch
+-- on, parameterized by width, operands, int_min, and neg_one.
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, abs_twos_comp, wasm_sdiv, wasm_srem
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Arith.Scalar use negateIf
+from X86.Init use
+    Bool, Nat, divNat, eqBits, eqBool, false, inl, inr, modNat, refl,
+    subNat, true, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌-◌, ◌/◌,
+    ◌==◌, ◌^◌, ◌≡◌, ◌⊎◌
+from X86.Proofs.Basics use by_cases
+from std.Path use ap, sym, ◌∙◌
+
+-- Boolean conjunction plumbing for the overflow guard, which is
+-- the conjunction of the two operand comparisons.
+and_true_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_true_left true _ _ = refl
+and_true_left false _ h = cc
+
+and_true_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_true_right true true _ = refl
+and_true_right true false h = cc
+and_true_right false _ h = cc
+
+and_false_of_left : (a b : Bool) → a ≡ false → (a && b) ≡ false
+and_false_of_left true _ h = cc
+and_false_of_left false _ _ = refl
+
+and_false_of_right : (a b : Bool) → b ≡ false → (a && b) ≡ false
+and_false_of_right true false _ = refl
+and_false_of_right true true h = cc
+and_false_of_right false _ _ = refl
+
+-- Result projections, for reading the payload or the trap reason
+-- back out of an equation between results.
+result_payload : {n : Nat} → Result (Bits n) → Bits n
+result_payload (Result.ok v) = v
+result_payload (Result.trap _) = 0 # _
+
+result_trap : {n : Nat} → Result (Bits n) → Trap
+result_trap (Result.ok _) = Trap.OutOfFuel
+result_trap (Result.trap t) = t
+
+-- The defining equations, exposed once for every later proof:
+-- sdiv branches on the zero divisor first, then on the overflow
+-- pair, and otherwise returns the sign-adjusted quotient of the
+-- absolute values; srem branches only on the zero divisor.
+wasm_sdiv_eq : {n : Nat} (int_min neg_one a b : Bits n) →
+    wasm_sdiv int_min neg_one a b ≡
+      (if b == 0 # n then Result.trap Trap.DivByZero
+       else if (a == int_min) && (b == neg_one)
+            then Result.trap Trap.IntegerOverflow
+            else Result.ok
+                   (negateIf (Bits.msb a != Bits.msb b)
+                      (Bits.ofNat n
+                         (abs_twos_comp a / abs_twos_comp b))))
+unfolding wasm_sdiv
+wasm_sdiv_eq int_min neg_one a b = refl
+
+wasm_srem_eq : {n : Nat} (a b : Bits n) →
+    wasm_srem a b ≡
+      (if b == 0 # n then Result.trap Trap.DivByZero
+       else Result.ok
+              (negateIf (Bits.msb a)
+                 (Bits.ofNat n (abs_twos_comp a % abs_twos_comp b))))
+unfolding wasm_srem
+wasm_srem_eq a b = refl
+
+abs_twos_comp_eq : {n : Nat} (x : Bits n) →
+    abs_twos_comp x ≡
+      (if Bits.msb x then 2 ^ n - Bits.toNat x else Bits.toNat x)
+unfolding abs_twos_comp
+abs_twos_comp_eq x = refl
+
+-- Trap shapes: each guard, on its own, forces its trap.
+
+-- A zero divisor traps DivByZero whatever the dividend and
+-- whatever overflow sentinels the caller supplied.
+pub wasm_sdiv_div_by_zero : {n : Nat} (int_min neg_one a b : Bits n) →
+    (b == 0 # n) ≡ true →
+    wasm_sdiv int_min neg_one a b ≡ Result.trap Trap.DivByZero
+wasm_sdiv_div_by_zero int_min neg_one a b h =
+    rw (wasm_sdiv_eq int_min neg_one a b) (rw h)
+
+-- The int_min / neg_one pair traps IntegerOverflow, provided the
+-- divisor is not also zero (the zero guard is checked first).
+pub wasm_sdiv_integer_overflow :
+    {n : Nat} (int_min neg_one a b : Bits n) →
+    (b == 0 # n) ≡ false → (a == int_min) ≡ true →
+    (b == neg_one) ≡ true →
+    wasm_sdiv int_min neg_one a b ≡ Result.trap Trap.IntegerOverflow
+wasm_sdiv_integer_overflow int_min neg_one a b nonzero is_min is_neg =
+    rw (wasm_sdiv_eq int_min neg_one a b) (rw (nonzero, is_min, is_neg))
+
+-- A zero divisor traps srem DivByZero for every dividend; there
+-- is no overflow pair for remainder.
+pub wasm_srem_div_by_zero : {n : Nat} (a b : Bits n) →
+    (b == 0 # n) ≡ true →
+    wasm_srem a b ≡ Result.trap Trap.DivByZero
+wasm_srem_div_by_zero a b h = rw (wasm_srem_eq a b) (rw h)
+
+-- Success shapes: with both guards down, the exact ok value.
+
+-- Nonzero divisor and no overflow pair: sdiv succeeds with the
+-- quotient of the absolute values, negated exactly when the sign
+-- bits of the operands differ.
+pub wasm_sdiv_ok_of_guards :
+    {n : Nat} (int_min neg_one a b : Bits n) →
+    (b == 0 # n) ≡ false →
+    ((a == int_min) && (b == neg_one)) ≡ false →
+    wasm_sdiv int_min neg_one a b ≡
+      Result.ok (negateIf (Bits.msb a != Bits.msb b)
+                   (Bits.ofNat n (abs_twos_comp a / abs_twos_comp b)))
+wasm_sdiv_ok_of_guards int_min neg_one a b nonzero no_overflow =
+    rw (wasm_sdiv_eq int_min neg_one a b) (rw (nonzero, no_overflow))
+
+-- Either side of the overflow pair failing alone already clears
+-- the conjunction, so a dividend other than int_min succeeds.
+pub wasm_sdiv_ok_of_not_int_min :
+    {n : Nat} (int_min neg_one a b : Bits n) →
+    (b == 0 # n) ≡ false → (a == int_min) ≡ false →
+    wasm_sdiv int_min neg_one a b ≡
+      Result.ok (negateIf (Bits.msb a != Bits.msb b)
+                   (Bits.ofNat n (abs_twos_comp a / abs_twos_comp b)))
+wasm_sdiv_ok_of_not_int_min int_min neg_one a b nonzero not_min =
+    wasm_sdiv_ok_of_guards int_min neg_one a b nonzero
+      (and_false_of_left (a == int_min) (b == neg_one) not_min)
+
+-- Likewise a divisor other than neg_one succeeds for every
+-- dividend, int_min included.
+pub wasm_sdiv_ok_of_not_neg_one :
+    {n : Nat} (int_min neg_one a b : Bits n) →
+    (b == 0 # n) ≡ false → (b == neg_one) ≡ false →
+    wasm_sdiv int_min neg_one a b ≡
+      Result.ok (negateIf (Bits.msb a != Bits.msb b)
+                   (Bits.ofNat n (abs_twos_comp a / abs_twos_comp b)))
+wasm_sdiv_ok_of_not_neg_one int_min neg_one a b nonzero not_neg =
+    wasm_sdiv_ok_of_guards int_min neg_one a b nonzero
+      (and_false_of_right (a == int_min) (b == neg_one) not_neg)
+
+-- Nonzero divisor: srem succeeds with the remainder of the
+-- absolute values, negated exactly when the dividend is negative.
+pub wasm_srem_ok_of_nonzero : {n : Nat} (a b : Bits n) →
+    (b == 0 # n) ≡ false →
+    wasm_srem a b ≡
+      Result.ok (negateIf (Bits.msb a)
+                   (Bits.ofNat n (abs_twos_comp a % abs_twos_comp b)))
+wasm_srem_ok_of_nonzero a b nonzero =
+    rw (wasm_srem_eq a b) (rw nonzero)
+
+-- The sign of the dividend alone selects the srem negation: a
+-- non-negative dividend returns the plain absolute remainder
+-- shape, a negative one the negated shape.
+pub wasm_srem_ok_of_msb_false : {n : Nat} (a b : Bits n) →
+    (b == 0 # n) ≡ false → Bits.msb a ≡ false →
+    wasm_srem a b ≡
+      Result.ok (negateIf false
+                   (Bits.ofNat n (abs_twos_comp a % abs_twos_comp b)))
+wasm_srem_ok_of_msb_false a b nonzero msb =
+    rw (wasm_srem_ok_of_nonzero a b nonzero) (rw msb)
+
+pub wasm_srem_ok_of_msb_true : {n : Nat} (a b : Bits n) →
+    (b == 0 # n) ≡ false → Bits.msb a ≡ true →
+    wasm_srem a b ≡
+      Result.ok (negateIf true
+                   (Bits.ofNat n (abs_twos_comp a % abs_twos_comp b)))
+wasm_srem_ok_of_msb_true a b nonzero msb =
+    rw (wasm_srem_ok_of_nonzero a b nonzero) (rw msb)
+
+-- Absolute value: the sign bit selects between the two exact
+-- forms, and one of the two always holds.
+pub abs_twos_comp_msb_true : {n : Nat} (x : Bits n) →
+    Bits.msb x ≡ true → abs_twos_comp x ≡ 2 ^ n - Bits.toNat x
+abs_twos_comp_msb_true x h = rw (abs_twos_comp_eq x) (rw h)
+
+pub abs_twos_comp_msb_false : {n : Nat} (x : Bits n) →
+    Bits.msb x ≡ false → abs_twos_comp x ≡ Bits.toNat x
+abs_twos_comp_msb_false x h = rw (abs_twos_comp_eq x) (rw h)
+
+pub abs_twos_comp_cases : {n : Nat} (x : Bits n) →
+    ((Bits.msb x ≡ true) × (abs_twos_comp x ≡ 2 ^ n - Bits.toNat x))
+      ⊎ ((Bits.msb x ≡ false) × (abs_twos_comp x ≡ Bits.toNat x))
+abs_twos_comp_cases x =
+    by_cases (Bits.msb x)
+      (λ h. inl (h, abs_twos_comp_msb_true x h))
+      (λ h. inr (h, abs_twos_comp_msb_false x h))
+
+-- Converses: an ok result certifies the guards, a trap certifies
+-- the guard that fired.  Contradictory shapes close by cc.
+
+-- An ok sdiv had a nonzero divisor: zero would have trapped.
+pub wasm_sdiv_ok_nonzero :
+    {n : Nat} (int_min neg_one a b v : Bits n) →
+    wasm_sdiv int_min neg_one a b ≡ Result.ok v →
+    (b == 0 # n) ≡ false
+wasm_sdiv_ok_nonzero {n = n} int_min neg_one a b v h =
+    by_cases (b == 0 # n)
+      (λ ht. let trapped = wasm_sdiv_div_by_zero int_min neg_one a b ht
+             in cc)
+      (λ hf. hf)
+
+-- An ok sdiv was not the overflow pair either.
+pub wasm_sdiv_ok_not_overflow :
+    {n : Nat} (int_min neg_one a b v : Bits n) →
+    wasm_sdiv int_min neg_one a b ≡ Result.ok v →
+    ((a == int_min) && (b == neg_one)) ≡ false
+wasm_sdiv_ok_not_overflow {n = n} int_min neg_one a b v h =
+    by_cases ((a == int_min) && (b == neg_one))
+      (λ ht.
+        let nonzero = wasm_sdiv_ok_nonzero int_min neg_one a b v h in
+        let trapped = wasm_sdiv_integer_overflow int_min neg_one a b
+                        nonzero
+                        (and_true_left (a == int_min) (b == neg_one) ht)
+                        (and_true_right (a == int_min) (b == neg_one) ht)
+        in cc)
+      (λ hf. hf)
+
+-- An ok sdiv value is exactly the sign-adjusted absolute
+-- quotient, with no other value possible.
+pub wasm_sdiv_ok_value :
+    {n : Nat} (int_min neg_one a b v : Bits n) →
+    wasm_sdiv int_min neg_one a b ≡ Result.ok v →
+    v ≡ negateIf (Bits.msb a != Bits.msb b)
+          (Bits.ofNat n (abs_twos_comp a / abs_twos_comp b))
+unfolding result_payload
+wasm_sdiv_ok_value int_min neg_one a b v h =
+    let shape = wasm_sdiv_ok_of_guards int_min neg_one a b
+                  (wasm_sdiv_ok_nonzero int_min neg_one a b v h)
+                  (wasm_sdiv_ok_not_overflow int_min neg_one a b v h) in
+    sym (ap result_payload h) ∙ ap result_payload shape
+
+-- All three ok facts packaged: nonzero divisor, no overflow
+-- pair, and the exact value.
+pub wasm_sdiv_ok_components :
+    {n : Nat} (int_min neg_one a b v : Bits n) →
+    wasm_sdiv int_min neg_one a b ≡ Result.ok v →
+    ((b == 0 # n) ≡ false)
+      × (((a == int_min) && (b == neg_one)) ≡ false)
+      × (v ≡ negateIf (Bits.msb a != Bits.msb b)
+               (Bits.ofNat n (abs_twos_comp a / abs_twos_comp b)))
+wasm_sdiv_ok_components int_min neg_one a b v h =
+    (wasm_sdiv_ok_nonzero int_min neg_one a b v h,
+     wasm_sdiv_ok_not_overflow int_min neg_one a b v h,
+     wasm_sdiv_ok_value int_min neg_one a b v h)
+
+-- An ok srem had a nonzero divisor.
+pub wasm_srem_ok_nonzero : {n : Nat} (a b v : Bits n) →
+    wasm_srem a b ≡ Result.ok v → (b == 0 # n) ≡ false
+wasm_srem_ok_nonzero {n = n} a b v h =
+    by_cases (b == 0 # n)
+      (λ ht. let trapped = wasm_srem_div_by_zero a b ht in cc)
+      (λ hf. hf)
+
+-- An ok srem value is exactly the sign-adjusted absolute
+-- remainder.
+pub wasm_srem_ok_value : {n : Nat} (a b v : Bits n) →
+    wasm_srem a b ≡ Result.ok v →
+    v ≡ negateIf (Bits.msb a)
+          (Bits.ofNat n (abs_twos_comp a % abs_twos_comp b))
+unfolding result_payload
+wasm_srem_ok_value a b v h =
+    let shape = wasm_srem_ok_of_nonzero a b
+                  (wasm_srem_ok_nonzero a b v h) in
+    sym (ap result_payload h) ∙ ap result_payload shape
+
+-- A trapping sdiv names its guard: DivByZero only from a zero
+-- divisor, IntegerOverflow only from the overflow pair with a
+-- nonzero divisor, and no other trap reason occurs.
+pub wasm_sdiv_trap_cases :
+    {n : Nat} (int_min neg_one a b : Bits n) (t : Trap) →
+    wasm_sdiv int_min neg_one a b ≡ Result.trap t →
+    ((t ≡ Trap.DivByZero) × ((b == 0 # n) ≡ true))
+      ⊎ ((t ≡ Trap.IntegerOverflow)
+           × ((b == 0 # n) ≡ false)
+           × ((a == int_min) ≡ true)
+           × ((b == neg_one) ≡ true))
+unfolding result_trap
+wasm_sdiv_trap_cases {n = n} int_min neg_one a b t h =
+    by_cases (b == 0 # n)
+      (λ ht.
+        let trapped = wasm_sdiv_div_by_zero int_min neg_one a b ht in
+        inl (sym (ap result_trap h) ∙ ap result_trap trapped, ht))
+      (λ hf.
+        by_cases ((a == int_min) && (b == neg_one))
+          (λ ht.
+            let is_min = and_true_left (a == int_min) (b == neg_one) ht in
+            let is_neg = and_true_right (a == int_min) (b == neg_one) ht in
+            let trapped = wasm_sdiv_integer_overflow int_min neg_one a b
+                            hf is_min is_neg in
+            inr (sym (ap result_trap h) ∙ ap result_trap trapped,
+                 hf, is_min, is_neg))
+          (λ hno.
+            let succeeded = wasm_sdiv_ok_of_guards int_min neg_one a b
+                              hf hno in
+            cc))
+
+-- A trapping srem is always DivByZero from a zero divisor.
+pub wasm_srem_trap_reason : {n : Nat} (a b : Bits n) (t : Trap) →
+    wasm_srem a b ≡ Result.trap t →
+    (t ≡ Trap.DivByZero) × ((b == 0 # n) ≡ true)
+unfolding result_trap
+wasm_srem_trap_reason {n = n} a b t h =
+    by_cases (b == 0 # n)
+      (λ ht.
+        let trapped = wasm_srem_div_by_zero a b ht in
+        (sym (ap result_trap h) ∙ ap result_trap trapped, ht))
+      (λ hf.
+        let succeeded = wasm_srem_ok_of_nonzero a b hf in
+        cc)
+
+-- Dichotomies: every input lands in exactly one of the shapes
+-- above, so callers can case on the result without re-deriving
+-- the guards.
+pub wasm_sdiv_dichotomy : {n : Nat} (int_min neg_one a b : Bits n) →
+    (wasm_sdiv int_min neg_one a b ≡ Result.trap Trap.DivByZero)
+      ⊎ (wasm_sdiv int_min neg_one a b
+           ≡ Result.trap Trap.IntegerOverflow)
+      ⊎ (wasm_sdiv int_min neg_one a b ≡
+           Result.ok (negateIf (Bits.msb a != Bits.msb b)
+                        (Bits.ofNat n
+                           (abs_twos_comp a / abs_twos_comp b))))
+wasm_sdiv_dichotomy {n = n} int_min neg_one a b =
+    by_cases (b == 0 # n)
+      (λ ht. inl (wasm_sdiv_div_by_zero int_min neg_one a b ht))
+      (λ hf.
+        by_cases ((a == int_min) && (b == neg_one))
+          (λ ht. inr (inl (wasm_sdiv_integer_overflow int_min neg_one
+                             a b hf
+                             (and_true_left (a == int_min)
+                                (b == neg_one) ht)
+                             (and_true_right (a == int_min)
+                                (b == neg_one) ht))))
+          (λ hno. inr (inr (wasm_sdiv_ok_of_guards int_min neg_one
+                              a b hf hno))))
+
+pub wasm_srem_dichotomy : {n : Nat} (a b : Bits n) →
+    (wasm_srem a b ≡ Result.trap Trap.DivByZero)
+      ⊎ (wasm_srem a b ≡
+           Result.ok (negateIf (Bits.msb a)
+                        (Bits.ofNat n
+                           (abs_twos_comp a % abs_twos_comp b))))
+wasm_srem_dichotomy {n = n} a b =
+    by_cases (b == 0 # n)
+      (λ ht. inl (wasm_srem_div_by_zero a b ht))
+      (λ hf. inr (wasm_srem_ok_of_nonzero a b hf))

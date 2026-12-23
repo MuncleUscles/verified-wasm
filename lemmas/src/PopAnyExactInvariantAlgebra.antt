@@ -1,0 +1,28 @@
+-- PopAnyExactInvariantAlgebra: exact pop_any behaviour. On a concrete
+-- stack it returns the top type and the exact tail; on an empty
+-- polymorphic stack it absorbs with no type; on an empty concrete
+-- stack it fails. Drop/select typing consumes the exact cases.
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use StackState, pop_any
+use X86.Std.List
+from X86.Init use
+    Bool, List, Nat, Option, false, if◌then◌else◌, none, refl, some, true, [], ◌∷◌, ◌≡◌
+from std.Path use ap
+
+pub pop_any_cons_exact :
+    (t : ValType) (rest : List ValType) (p : Bool)
+    → pop_any (record { poly = p; stack = t ∷ rest })
+      ≡ some (some t, record { poly = p; stack = rest })
+unfolding pop_any
+pop_any_cons_exact t rest p =
+    let shaped : StackState = record { poly = p; stack = t ∷ rest } in
+    grind_qf
+
+pub pop_any_empty_exact :
+    (st : StackState)
+    → st.stack ≡ []
+    → pop_any st ≡ (if st.poly then some (none, st) else none)
+unfolding pop_any
+pop_any_empty_exact st h =
+    let empty : st.stack ≡ [] = h in
+    grind_qf

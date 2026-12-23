@@ -1,0 +1,177 @@
+-- MemLoadLengthInvariantAlgebra: the load-window invariant of the
+-- frozen semantics. A successful mem_load_bytes returns a payload
+-- of exactly the requested width (never a short read), the width
+-- fits inside memory at the effective address, and appending extra
+-- memory beyond the load window does not change the payload: loads
+-- are stable under memory growth. Proved by induction over the
+-- take/drop window operations; load/store socket proofs consume
+-- the exact-width and growth-stability laws directly.
+from VerifiedWasmSpec.Syntax use MemArg, U32
+from VerifiedWasmSpec.Semantics use Result, Trap, effective_addr, mem_load_bytes
+use X86.Base.Bits
+use X86.Std.List
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use Compare, compareNat, ◌≤ᵇ◌
+from X86.Init use
+    Add, Bool, List, Nat, addNat, false, if◌then◌else◌, refl, suc, true, zero, [],
+    ◌++◌, ◌+◌, ◌≤◌, ◌∷◌, ◌≡◌
+from native.Nat use suc-add, zero-add
+from std.Path use ap
+
+length_drop_le :
+    (n : Nat) (xs : List Byte)
+    → List.length (List.drop n xs) ≤ List.length xs
+length_drop_le zero xs = omega
+length_drop_le (suc n) [] = omega
+length_drop_le (suc n) (x ∷ xs) =
+    let ih : List.length (List.drop n xs) ≤ List.length xs =
+      length_drop_le n xs in
+    omega only ih
+
+length_take_exact :
+    (n : Nat) (xs : List Byte)
+    → n ≤ List.length xs
+    → List.length (List.take n xs) ≡ n
+length_take_exact zero xs h = refl
+length_take_exact (suc n) [] h = omega only h
+length_take_exact (suc n) (x ∷ xs) h =
+    let ih : List.length (List.take n xs) ≡ n =
+      length_take_exact n xs (omega only h) in
+    grind_qf
+
+length_drop_exact :
+    (n : Nat) (xs : List Byte)
+    → n ≤ List.length xs
+    → List.length (List.drop n xs) + n ≡ List.length xs
+length_drop_exact zero xs h = omega
+length_drop_exact (suc n) [] h = omega only h
+length_drop_exact (suc n) (x ∷ xs) h =
+    let ih : List.length (List.drop n xs) + n ≡ List.length xs =
+      length_drop_exact n xs (omega only h) in
+    omega only ih
+
+take_append_window :
+    (n : Nat) (xs ys : List Byte)
+    → n ≤ List.length xs
+    → List.take n (xs ++ ys) ≡ List.take n xs
+take_append_window zero xs ys h = refl
+take_append_window (suc n) [] ys h = absurd (omega only h)
+take_append_window (suc n) (x ∷ xs) ys h =
+    let ih : List.take n (xs ++ ys) ≡ List.take n xs =
+      take_append_window n xs ys (omega only h) in
+    grind_qf
+
+drop_append_window :
+    (n : Nat) (xs ys : List Byte)
+    → n ≤ List.length xs
+    → List.drop n (xs ++ ys) ≡ List.drop n xs ++ ys
+drop_append_window zero xs ys h = refl
+drop_append_window (suc n) [] ys h = absurd (omega only h)
+drop_append_window (suc n) (x ∷ xs) ys h =
+    let ih : List.drop n (xs ++ ys) ≡ List.drop n xs ++ ys =
+      drop_append_window n xs ys (omega only h) in
+    grind_qf
+
+length_append_bytes_local :
+    (xs ys : List Byte)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_bytes_local [] ys = simp zero-add refl
+length_append_bytes_local (x ∷ xs) ys =
+    simp suc-add (ap suc (length_append_bytes_local xs ys))
+
+pub mem_load_ok_exact_width :
+    (mem : List Byte) (base : U32) (arg : MemArg)
+    (width : Nat) (payload : List Byte)
+    → mem_load_bytes mem base arg width ≡ Result.ok payload
+    → List.length payload ≡ width
+unfolding mem_load_bytes effective_addr
+mem_load_ok_exact_width mem base arg width payload h =
+    split ((Bits.toNat base + arg.offset + width)
+        ≤ᵇ List.length mem) refl h
+  where
+    split : (b : Bool)
+        → ((Bits.toNat base + arg.offset + width)
+            ≤ᵇ List.length mem) ≡ b
+        → (if b
+            then Result.ok
+              (List.take width
+                (List.drop (Bits.toNat base + arg.offset) mem))
+            else Result.trap Trap.OutOfBoundsMemory) ≡ Result.ok payload
+        → List.length payload ≡ width
+    split false e bad = grind_qf
+    split true e ok =
+        let bound : Bits.toNat base + arg.offset + width
+            ≤ List.length mem = grind_qf in
+        let dropped : List.length
+              (List.drop (Bits.toNat base + arg.offset) mem)
+              + (Bits.toNat base + arg.offset)
+            ≡ List.length mem =
+          length_drop_exact (Bits.toNat base + arg.offset) mem
+            (omega only bound) in
+        let taken : List.length
+              (List.take width
+                (List.drop (Bits.toNat base + arg.offset) mem))
+            ≡ width =
+          length_take_exact width
+            (List.drop (Bits.toNat base + arg.offset) mem)
+            (omega only (bound, dropped)) in
+        grind_qf
+
+pub mem_load_append_stable :
+    (mem extra : List Byte) (base : U32) (arg : MemArg)
+    (width : Nat) (payload : List Byte)
+    → mem_load_bytes mem base arg width ≡ Result.ok payload
+    → mem_load_bytes (mem ++ extra) base arg width
+      ≡ Result.ok payload
+unfolding mem_load_bytes effective_addr
+mem_load_append_stable mem extra base arg width payload h =
+    split ((Bits.toNat base + arg.offset + width)
+        ≤ᵇ List.length mem) refl h
+  where
+    split : (b : Bool)
+        → ((Bits.toNat base + arg.offset + width)
+            ≤ᵇ List.length mem) ≡ b
+        → (if b
+            then Result.ok
+              (List.take width
+                (List.drop (Bits.toNat base + arg.offset) mem))
+            else Result.trap Trap.OutOfBoundsMemory) ≡ Result.ok payload
+        → (if (Bits.toNat base + arg.offset + width)
+                ≤ᵇ List.length (mem ++ extra)
+            then Result.ok
+              (List.take width
+                (List.drop (Bits.toNat base + arg.offset)
+                  (mem ++ extra)))
+            else Result.trap Trap.OutOfBoundsMemory) ≡ Result.ok payload
+    split false e bad = grind_qf
+    split true e ok =
+        let bound : Bits.toNat base + arg.offset + width
+            ≤ List.length mem = grind_qf in
+        let len_app : List.length (mem ++ extra)
+            ≡ List.length mem + List.length extra =
+          length_append_bytes_local mem extra in
+        let drop_app : List.drop (Bits.toNat base + arg.offset)
+              (mem ++ extra)
+            ≡ List.drop (Bits.toNat base + arg.offset) mem ++ extra =
+          drop_append_window (Bits.toNat base + arg.offset)
+            mem extra (omega only bound) in
+        let dropped : List.length
+              (List.drop (Bits.toNat base + arg.offset) mem)
+              + (Bits.toNat base + arg.offset)
+            ≡ List.length mem =
+          length_drop_exact (Bits.toNat base + arg.offset) mem
+            (omega only bound) in
+        let take_app : List.take width
+              (List.drop (Bits.toNat base + arg.offset) mem ++ extra)
+            ≡ List.take width
+              (List.drop (Bits.toNat base + arg.offset) mem) =
+          take_append_window width
+            (List.drop (Bits.toNat base + arg.offset) mem) extra
+            (omega only (bound, dropped)) in
+        grind_qf
+    length_append_bytes_local :
+        (xs ys : List Byte)
+        → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+    length_append_bytes_local [] ys = simp zero-add refl
+    length_append_bytes_local (x ∷ xs) ys =
+        simp suc-add (ap suc (length_append_bytes_local xs ys))

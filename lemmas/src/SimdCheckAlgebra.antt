@@ -1,0 +1,67 @@
+-- Exact typing rules for SIMD binary operators: every `simd_binop`
+-- consumes two v128s and produces one v128, independent of the lane
+-- shape or operator; scalar operands never satisfy it. Validator
+-- sockets cite these per simd binop use.
+from VerifiedWasmSpec.Syntax use Instr, SimdOp, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, poly_stack, pop_list, pop_one,
+    push_list, step_sig
+from X86.Init use [], List, false, none, refl, some, ◌∷◌, ◌≡◌
+
+pub check_simd_binop_step :
+    (ctx : ValCtx) (op : SimdOp) (st out : StackState)
+    → step_sig [ ValType.v128, ValType.v128 ] [ ValType.v128 ] st ≡ some out
+    → check_instr ctx (Instr.simd_binop op) st ≡ some out
+unfolding check_instr
+check_simd_binop_step ctx op st out h = rw h refl
+
+pub check_simd_binop_reject :
+    (ctx : ValCtx) (op : SimdOp) (st : StackState)
+    → step_sig [ ValType.v128, ValType.v128 ] [ ValType.v128 ] st ≡ none
+    → check_instr ctx (Instr.simd_binop op) st ≡ none
+unfolding check_instr
+check_simd_binop_reject ctx op st h = rw h refl
+
+-- Operator independence: bitwise and lane-arithmetic forms share
+-- the one v128 signature.
+pub check_simd_binop_op_indep :
+    (ctx : ValCtx) (op1 op2 op3 : SimdOp) (st out : StackState)
+    → step_sig [ ValType.v128, ValType.v128 ] [ ValType.v128 ] st ≡ some out
+    → (check_instr ctx (Instr.simd_binop op1) st ≡ some out)
+      × (check_instr ctx (Instr.simd_binop op2) st ≡ some out)
+      × (check_instr ctx (Instr.simd_binop op3) st ≡ some out)
+unfolding check_instr
+check_simd_binop_op_indep ctx op1 op2 op3 st out h = rw h (refl, refl, refl)
+
+pub check_simd_binop_op_indep_reject :
+    (ctx : ValCtx) (op1 op2 : SimdOp) (st : StackState)
+    → step_sig [ ValType.v128, ValType.v128 ] [ ValType.v128 ] st ≡ none
+    → (check_instr ctx (Instr.simd_binop op1) st ≡ none)
+      × (check_instr ctx (Instr.simd_binop op2) st ≡ none)
+unfolding check_instr
+check_simd_binop_op_indep_reject ctx op1 op2 st h = rw h (refl, refl)
+
+-- Concrete stack: two v128s collapse to one, remainder untouched.
+pub check_simd_binop_concrete :
+    (ctx : ValCtx) (op : SimdOp) (rest : List ValType) (st : StackState)
+    → st ≡ record { poly = false; stack = ValType.v128 ∷ ValType.v128 ∷ rest }
+    → check_instr ctx (Instr.simd_binop op) st
+      ≡ some (record { poly = false; stack = ValType.v128 ∷ rest })
+unfolding check_instr step_sig pop_list pop_one push_list
+check_simd_binop_concrete ctx op rest st h = rw h refl
+
+-- A scalar top slot rejects even above a v128.
+pub check_simd_binop_scalar_top :
+    (ctx : ValCtx) (op : SimdOp) (rest : List ValType) (st : StackState)
+    → st ≡ record { poly = false; stack = ValType.i64 ∷ ValType.v128 ∷ rest }
+    → check_instr ctx (Instr.simd_binop op) st ≡ none
+unfolding check_instr step_sig pop_list pop_one push_list
+check_simd_binop_scalar_top ctx op rest st h = rw h refl
+
+pub check_simd_binop_on_poly :
+    (ctx : ValCtx) (op : SimdOp) (st : StackState)
+    → st ≡ poly_stack
+    → check_instr ctx (Instr.simd_binop op) st
+      ≡ some (push_list [ ValType.v128 ] poly_stack)
+unfolding check_instr step_sig pop_list pop_one push_list
+check_simd_binop_on_poly ctx op st h = rw h refl

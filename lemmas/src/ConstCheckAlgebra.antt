@@ -1,0 +1,61 @@
+-- Exact typing rules for constant instructions: every `*.const`
+-- pushes exactly its value type onto any stack, independent of the
+-- context and of the literal payload. Validator sockets cite these
+-- instead of unfolding the mutual typechecker per constant.
+from VerifiedWasmSpec.Syntax use Instr, U32, U64, V128, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, poly_stack, push_list
+from X86.Init use [], refl, some, ◌∷◌, ◌≡◌
+
+pub check_i32_const_push :
+    (ctx : ValCtx) (v : U32) (st out : StackState)
+    → push_list [ ValType.i32 ] st ≡ out
+    → check_instr ctx (Instr.i32_const v) st ≡ some out
+unfolding check_instr
+check_i32_const_push ctx v st out h = rw h refl
+
+pub check_i64_const_push :
+    (ctx : ValCtx) (v : U64) (st out : StackState)
+    → push_list [ ValType.i64 ] st ≡ out
+    → check_instr ctx (Instr.i64_const v) st ≡ some out
+unfolding check_instr
+check_i64_const_push ctx v st out h = rw h refl
+
+pub check_f32_const_push :
+    (ctx : ValCtx) (v : U32) (st out : StackState)
+    → push_list [ ValType.f32 ] st ≡ out
+    → check_instr ctx (Instr.f32_const v) st ≡ some out
+unfolding check_instr
+check_f32_const_push ctx v st out h = rw h refl
+
+pub check_f64_const_push :
+    (ctx : ValCtx) (v : U64) (st out : StackState)
+    → push_list [ ValType.f64 ] st ≡ out
+    → check_instr ctx (Instr.f64_const v) st ≡ some out
+unfolding check_instr
+check_f64_const_push ctx v st out h = rw h refl
+
+pub check_v128_const_push :
+    (ctx : ValCtx) (v : V128) (st out : StackState)
+    → push_list [ ValType.v128 ] st ≡ out
+    → check_instr ctx (Instr.v128_const v) st ≡ some out
+unfolding check_instr
+check_v128_const_push ctx v st out h = rw h refl
+
+-- All five constants agree on the polymorphic stack: each pushes its
+-- own type and none of them rejects, whatever the payload.
+pub check_consts_on_poly :
+    (ctx : ValCtx) (a : U32) (b : U64) (c : V128) (st : StackState)
+    → st ≡ poly_stack
+    → (check_instr ctx (Instr.i32_const a) st
+        ≡ some (push_list [ ValType.i32 ] poly_stack))
+      × (check_instr ctx (Instr.i64_const b) st
+        ≡ some (push_list [ ValType.i64 ] poly_stack))
+      × (check_instr ctx (Instr.f32_const a) st
+        ≡ some (push_list [ ValType.f32 ] poly_stack))
+      × (check_instr ctx (Instr.f64_const b) st
+        ≡ some (push_list [ ValType.f64 ] poly_stack))
+      × (check_instr ctx (Instr.v128_const c) st
+        ≡ some (push_list [ ValType.v128 ] poly_stack))
+unfolding check_instr
+check_consts_on_poly ctx a b c st h = rw h (refl, refl, refl, refl, refl)

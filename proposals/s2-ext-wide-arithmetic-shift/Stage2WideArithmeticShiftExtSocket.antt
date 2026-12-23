@@ -1,0 +1,91 @@
+from X86.Init use Bool, Nat, addNat, divNat, false, modNat, mulNat, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+
+-- Stage-2 wide-arithmetic shift: shifting a 128-bit limb pair
+-- left by one bit moves the top bit of the low limb into the
+-- bottom of the high limb; shifting by 64 swaps the limbs with
+-- zero fill; a shift of 128 or more yields zero. Nat inputs are
+-- the unsigned magnitudes of the limbs.
+
+pub shl1_lo_of : Nat → Nat
+shl1_lo_of alo =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then (alo * 2) % 18446744073709551616
+    else 0
+
+pub shl1_hi_of : Nat → Nat → Nat
+shl1_hi_of alo ahi =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then (ahi * 2 + alo / 9223372036854775808)
+         % 18446744073709551616
+    else 0
+
+pub shl64_lo_of : Nat → Nat
+shl64_lo_of alo =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then 0
+    else alo
+
+pub shl64_hi_of : Nat → Nat → Nat
+shl64_hi_of alo ahi =
+    if width_valid_for ValType.i64 MemWidth.w64
+    then alo
+    else ahi
+
+pub record Stage2WideArithmeticShiftExtSocket : Type 0 where
+  pub shl1_lo : Nat → Nat
+  pub shl1_hi : Nat → Nat → Nat
+  pub shl64_lo : Nat → Nat
+  pub shl64_hi : Nat → Nat → Nat
+  pub exact_shl1_lo : (alo : Nat) →
+    shl1_lo alo ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then (alo * 2) % 18446744073709551616
+       else 0)
+  pub exact_shl1_hi : (alo : Nat) → (ahi : Nat) →
+    shl1_hi alo ahi ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then (ahi * 2 + alo / 9223372036854775808)
+            % 18446744073709551616
+       else 0)
+  pub exact_shl64_lo : (alo : Nat) →
+    shl64_lo alo ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then 0
+       else alo)
+  pub exact_shl64 : (alo : Nat) → (ahi : Nat) →
+    shl64_hi alo ahi ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+       then alo
+       else ahi)
+
+pub socket_witness : Stage2WideArithmeticShiftExtSocket
+unfolding shl1_lo_of shl1_hi_of shl64_lo_of shl64_hi_of
+socket_witness = record {
+  shl1_lo = shl1_lo_of;
+  shl1_hi = shl1_hi_of;
+  shl64_lo = shl64_lo_of;
+  shl64_hi = shl64_hi_of;
+  exact_shl1_lo = λ alo. refl;
+  exact_shl1_hi = λ alo ahi. refl;
+  exact_shl64_lo = λ alo. refl;
+  exact_shl64 = λ alo ahi. refl
+}
+
+pub shl1_carry_into_high :
+    shl1_hi_of 9223372036854775808 0 ≡ 1
+unfolding shl1_hi_of width_valid_for
+shl1_carry_into_high = refl
+
+pub shl1_low_wraps :
+    shl1_lo_of 9223372036854775808 ≡ 0
+unfolding shl1_lo_of width_valid_for
+shl1_low_wraps = refl
+
+pub shl64_moves_low_to_high :
+    shl64_hi_of 42 7 ≡ 42
+unfolding shl64_hi_of width_valid_for
+shl64_moves_low_to_high = refl

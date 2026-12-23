@@ -1,0 +1,27 @@
+;; Bulk memory on a one-byte-page memory: memory.copy,
+;; memory.fill and memory.init take i32 addresses and counts,
+;; and ranges are checked against the sixteen-byte capacity.
+(module
+  (memory 16 (pagesize 1))
+  (data $seg "wxyz")
+  (func (export "fill") (param i32 i32 i32)
+    (memory.fill (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "copy") (param i32 i32 i32)
+    (memory.copy (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "init") (param i32 i32 i32)
+    (memory.init $seg (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "get8") (param i32) (result i32)
+    (i32.load8_u (local.get 0))))
+(assert_return (invoke "fill" (i32.const 0) (i32.const 0xab) (i32.const 4)))
+(assert_return (invoke "get8" (i32.const 3)) (i32.const 0xab))
+(assert_return (invoke "copy" (i32.const 4) (i32.const 0) (i32.const 4)))
+(assert_return (invoke "get8" (i32.const 7)) (i32.const 0xab))
+(assert_return (invoke "init" (i32.const 12) (i32.const 0) (i32.const 4)))
+(assert_return (invoke "get8" (i32.const 12)) (i32.const 119))
+(assert_return (invoke "get8" (i32.const 15)) (i32.const 122))
+(assert_trap (invoke "fill" (i32.const 13) (i32.const 1) (i32.const 4))
+  "out of bounds memory access")
+(assert_trap (invoke "copy" (i32.const 13) (i32.const 0) (i32.const 4))
+  "out of bounds memory access")
+(assert_trap (invoke "init" (i32.const 13) (i32.const 0) (i32.const 4))
+  "out of bounds memory access")

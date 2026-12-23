@@ -1,0 +1,300 @@
+-- Shared SIMD lane algebra for the frozen fuel-metered semantics:
+-- lane projection of `eval_simd_binop` (i32x4 add/sub/mul, i64x2
+-- add/sub), v128 and/or/xor lane laws at any lane width, and
+-- `Bits.ofLanes` / `Bits.lane` roundtrips with lane extensionality.
+-- Downstream s4-simd socket proofs can cite these laws instead of
+-- re-expanding the lane encoding (`ofLanes` = `ofList` over `range`,
+-- `lane` = `slice`) at every use site.
+from VerifiedWasmSpec.Syntax use SimdOp, U32, U64, V128
+from VerifiedWasmSpec.Semantics use eval_simd_binop
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use
+    Nat, addBits, addNat, divNat, modNat, mulBits, mulNat, refl, subBits,
+    subNat, suc,
+    zero, ◌#◌, ◌%◌, ◌&&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌≡◌, ◌^◌,
+    ◌^^^◌, ◌|||◌
+use X86.Std.BitVec
+from Prim.Native.Nat use bit_and, bit_or, bit_xor
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-le_left,
+    bit_and_self, bit_or-div-two-pow, bit_or-lt-two-pow,
+    bit_or-mod-two-pow, bit_or_self, bit_xor-div-two-pow,
+    bit_xor-lt-two-pow, bit_xor-mod-two-pow, bit_xor_self, two-pow-pos
+from native.Nat use div-le_self, min-eq_left, mod-eq_of_lt, mod-lt
+from std.Path use ap
+
+-- The numeric value of a lane is the corresponding digit block of the
+-- whole vector: shift the lane down to bit 0, then mask to its width.
+pub toNat_lane_v128 :
+    (a : V128) (w i : Nat) → w * i ≤ 128
+    → Bits.toNat (Bits.lane a w i) ≡ Bits.toNat a / 2 ^ (w * i) % 2 ^ w
+unfolding Bits.lane Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+toNat_lane_v128 a w i h =
+    let small : Bits.toNat a / 2 ^ (w * i) < 2 ^ 128 =
+      omega (div-le_self (Bits.toNat a) (2 ^ (w * i)),
+        BitVec.toNat_lt a) in
+    rw (BitVec.toNat_ofNat w, BitVec.toNat_ofNat 128, min-eq_left h,
+      mod-eq_of_lt small)
+
+-- Assembling four 32-bit lanes and projecting lane `i` returns exactly
+-- the assembled lane, for every in-range index.
+pub ofLanes_i32x4_lane :
+    (f : Nat → U32) (i : Nat) → i < 4
+    → Bits.lane (Bits.ofLanes 128 32 f) 32 i ≡ f i
+unfolding Bits.lane Bits.slice Bits.zext Bits.ofLanes Bits.ofList
+    BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+ofLanes_i32x4_lane f zero _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes_i32x4_lane f (suc zero) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes_i32x4_lane f (suc (suc zero)) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes_i32x4_lane f (suc (suc (suc zero))) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes_i32x4_lane f (suc (suc (suc (suc i)))) h = absurd omega
+
+-- Assembling two 64-bit lanes and projecting lane `i` returns exactly
+-- the assembled lane, for every in-range index.
+pub ofLanes_i64x2_lane :
+    (f : Nat → U64) (i : Nat) → i < 2
+    → Bits.lane (Bits.ofLanes 128 64 f) 64 i ≡ f i
+unfolding Bits.lane Bits.slice Bits.zext Bits.ofLanes Bits.ofList
+    BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+ofLanes_i64x2_lane f zero _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1)))
+ofLanes_i64x2_lane f (suc zero) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1)))
+ofLanes_i64x2_lane f (suc (suc i)) h = absurd omega
+
+-- Lane projection of i32x4 addition: no carry crosses a lane boundary.
+pub lane_i32x4_add :
+    (a b : V128) (i : Nat) → i < 4
+    → Bits.lane (eval_simd_binop SimdOp.i32x4_add a b) 32 i
+      ≡ Bits.lane a 32 i + Bits.lane b 32 i
+unfolding eval_simd_binop
+lane_i32x4_add a b i h = ofLanes_i32x4_lane _ i h
+
+-- Lane projection of i32x4 subtraction: no borrow crosses a lane.
+pub lane_i32x4_sub :
+    (a b : V128) (i : Nat) → i < 4
+    → Bits.lane (eval_simd_binop SimdOp.i32x4_sub a b) 32 i
+      ≡ Bits.lane a 32 i - Bits.lane b 32 i
+unfolding eval_simd_binop
+lane_i32x4_sub a b i h = ofLanes_i32x4_lane _ i h
+
+-- Lane projection of i32x4 multiplication: the low 32 bits of each
+-- product stay inside their own lane.
+pub lane_i32x4_mul :
+    (a b : V128) (i : Nat) → i < 4
+    → Bits.lane (eval_simd_binop SimdOp.i32x4_mul a b) 32 i
+      ≡ Bits.lane a 32 i * Bits.lane b 32 i
+unfolding eval_simd_binop
+lane_i32x4_mul a b i h = ofLanes_i32x4_lane _ i h
+
+-- Lane projection of i64x2 addition.
+pub lane_i64x2_add :
+    (a b : V128) (i : Nat) → i < 2
+    → Bits.lane (eval_simd_binop SimdOp.i64x2_add a b) 64 i
+      ≡ Bits.lane a 64 i + Bits.lane b 64 i
+unfolding eval_simd_binop
+lane_i64x2_add a b i h = ofLanes_i64x2_lane _ i h
+
+-- Lane projection of i64x2 subtraction.
+pub lane_i64x2_sub :
+    (a b : V128) (i : Nat) → i < 2
+    → Bits.lane (eval_simd_binop SimdOp.i64x2_sub a b) 64 i
+      ≡ Bits.lane a 64 i - Bits.lane b 64 i
+unfolding eval_simd_binop
+lane_i64x2_sub a b i h = ofLanes_i64x2_lane _ i h
+
+toNat_and_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x &&& y) ≡ bit_and (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+toNat_and_bits x y = refl
+
+toNat_or_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x ||| y) ≡ bit_or (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌|||◌ BitVec.toNat BitVec.ofNat
+toNat_or_bits x y = refl
+
+toNat_xor_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x ^^^ y) ≡ bit_xor (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌^^^◌ BitVec.toNat BitVec.ofNat
+toNat_xor_bits x y = refl
+
+-- v128 AND acts lane-wise at every lane width whose lane lies inside
+-- the vector: projecting after AND is AND of the projections.
+pub lane_v128_and :
+    (a b : V128) (w i : Nat) → w * i ≤ 128
+    → Bits.lane (eval_simd_binop SimdOp.v128_and a b) w i
+      ≡ Bits.lane a w i &&& Bits.lane b w i
+unfolding eval_simd_binop
+lane_v128_and a b w i h =
+    let bound128 : bit_and (Bits.toNat a) (Bits.toNat b) < 2 ^ 128 =
+      omega (bit_and-le_left (Bits.toNat a) (Bits.toNat b),
+        BitVec.toNat_lt a) in
+    let boundw : bit_and (Bits.toNat a / 2 ^ (w * i) % 2 ^ w)
+          (Bits.toNat b / 2 ^ (w * i) % 2 ^ w) < 2 ^ w =
+      omega (bit_and-le_left (Bits.toNat a / 2 ^ (w * i) % 2 ^ w)
+          (Bits.toNat b / 2 ^ (w * i) % 2 ^ w),
+        mod-lt (Bits.toNat a / 2 ^ (w * i)) (two-pow-pos w)) in
+    BitVec.ext _ _
+      (rw (toNat_lane_v128 (a &&& b) w i h, toNat_and_bits a b,
+          toNat_and_bits (Bits.lane a w i) (Bits.lane b w i),
+          toNat_lane_v128 a w i h, toNat_lane_v128 b w i h,
+          mod-eq_of_lt bound128,
+          bit_and-div-two-pow (w * i) (Bits.toNat a) (Bits.toNat b),
+          bit_and-mod-two-pow w (Bits.toNat a / 2 ^ (w * i))
+            (Bits.toNat b / 2 ^ (w * i)),
+          mod-eq_of_lt boundw)
+        refl)
+
+-- v128 OR acts lane-wise at every in-range lane width.
+pub lane_v128_or :
+    (a b : V128) (w i : Nat) → w * i ≤ 128
+    → Bits.lane (eval_simd_binop SimdOp.v128_or a b) w i
+      ≡ Bits.lane a w i ||| Bits.lane b w i
+unfolding eval_simd_binop
+lane_v128_or a b w i h =
+    let bound128 : bit_or (Bits.toNat a) (Bits.toNat b) < 2 ^ 128 =
+      bit_or-lt-two-pow 128 _ _ (BitVec.toNat_lt a) (BitVec.toNat_lt b) in
+    let boundw : bit_or (Bits.toNat a / 2 ^ (w * i) % 2 ^ w)
+          (Bits.toNat b / 2 ^ (w * i) % 2 ^ w) < 2 ^ w =
+      bit_or-lt-two-pow w _ _ (mod-lt _ (two-pow-pos w))
+        (mod-lt _ (two-pow-pos w)) in
+    BitVec.ext _ _
+      (rw (toNat_lane_v128 (a ||| b) w i h, toNat_or_bits a b,
+          toNat_or_bits (Bits.lane a w i) (Bits.lane b w i),
+          toNat_lane_v128 a w i h, toNat_lane_v128 b w i h,
+          mod-eq_of_lt bound128,
+          bit_or-div-two-pow (w * i) (Bits.toNat a) (Bits.toNat b),
+          bit_or-mod-two-pow w (Bits.toNat a / 2 ^ (w * i))
+            (Bits.toNat b / 2 ^ (w * i)),
+          mod-eq_of_lt boundw)
+        refl)
+
+-- v128 XOR acts lane-wise at every in-range lane width.
+pub lane_v128_xor :
+    (a b : V128) (w i : Nat) → w * i ≤ 128
+    → Bits.lane (eval_simd_binop SimdOp.v128_xor a b) w i
+      ≡ Bits.lane a w i ^^^ Bits.lane b w i
+unfolding eval_simd_binop
+lane_v128_xor a b w i h =
+    let bound128 : bit_xor (Bits.toNat a) (Bits.toNat b) < 2 ^ 128 =
+      bit_xor-lt-two-pow 128 _ _ (BitVec.toNat_lt a) (BitVec.toNat_lt b) in
+    let boundw : bit_xor (Bits.toNat a / 2 ^ (w * i) % 2 ^ w)
+          (Bits.toNat b / 2 ^ (w * i) % 2 ^ w) < 2 ^ w =
+      bit_xor-lt-two-pow w _ _ (mod-lt _ (two-pow-pos w))
+        (mod-lt _ (two-pow-pos w)) in
+    BitVec.ext _ _
+      (rw (toNat_lane_v128 (a ^^^ b) w i h, toNat_xor_bits a b,
+          toNat_xor_bits (Bits.lane a w i) (Bits.lane b w i),
+          toNat_lane_v128 a w i h, toNat_lane_v128 b w i h,
+          mod-eq_of_lt bound128,
+          bit_xor-div-two-pow (w * i) (Bits.toNat a) (Bits.toNat b),
+          bit_xor-mod-two-pow w (Bits.toNat a / 2 ^ (w * i))
+            (Bits.toNat b / 2 ^ (w * i)),
+          mod-eq_of_lt boundw)
+        refl)
+
+-- Reassembling a vector from its four 32-bit lanes is the identity:
+-- the lane decomposition of a v128 is lossless.
+pub ofLanes_i32x4_of_lane :
+    (a : V128) → Bits.ofLanes 128 32 (λ i. Bits.lane a 32 i) ≡ a
+unfolding Bits.ofLanes Bits.ofList BitVec.toNat BitVec.ofNat
+ofLanes_i32x4_of_lane a =
+    BitVec.ext _ _ (omega (toNat_lane_v128 a 32 0 omega,
+      toNat_lane_v128 a 32 1 omega, toNat_lane_v128 a 32 2 omega,
+      toNat_lane_v128 a 32 3 omega, BitVec.toNat_lt a))
+
+-- Reassembling a vector from its two 64-bit lanes is the identity.
+pub ofLanes_i64x2_of_lane :
+    (a : V128) → Bits.ofLanes 128 64 (λ i. Bits.lane a 64 i) ≡ a
+unfolding Bits.ofLanes Bits.ofList BitVec.toNat BitVec.ofNat
+ofLanes_i64x2_of_lane a =
+    BitVec.ext _ _ (omega (toNat_lane_v128 a 64 0 omega,
+      toNat_lane_v128 a 64 1 omega, BitVec.toNat_lt a))
+
+-- Two vectors with the same four 32-bit lanes are equal.
+pub i32x4_lane_ext :
+    (a b : V128)
+    → ((i : Nat) → i < 4 → Bits.lane a 32 i ≡ Bits.lane b 32 i)
+    → a ≡ b
+i32x4_lane_ext a b h =
+    BitVec.ext _ _ (omega (toNat_lane_v128 a 32 0 omega,
+      toNat_lane_v128 a 32 1 omega, toNat_lane_v128 a 32 2 omega,
+      toNat_lane_v128 a 32 3 omega, toNat_lane_v128 b 32 0 omega,
+      toNat_lane_v128 b 32 1 omega, toNat_lane_v128 b 32 2 omega,
+      toNat_lane_v128 b 32 3 omega, ap Bits.toNat (h 0 omega),
+      ap Bits.toNat (h 1 omega), ap Bits.toNat (h 2 omega),
+      ap Bits.toNat (h 3 omega), BitVec.toNat_lt a, BitVec.toNat_lt b))
+
+-- Two vectors with the same two 64-bit lanes are equal.
+pub i64x2_lane_ext :
+    (a b : V128)
+    → ((i : Nat) → i < 2 → Bits.lane a 64 i ≡ Bits.lane b 64 i)
+    → a ≡ b
+i64x2_lane_ext a b h =
+    BitVec.ext _ _ (omega (toNat_lane_v128 a 64 0 omega,
+      toNat_lane_v128 a 64 1 omega, toNat_lane_v128 b 64 0 omega,
+      toNat_lane_v128 b 64 1 omega, ap Bits.toNat (h 0 omega),
+      ap Bits.toNat (h 1 omega), BitVec.toNat_lt a, BitVec.toNat_lt b))
+
+add32_comm : (x y : U32) → x + y ≡ y + x
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+add32_comm x y = BitVec.ext _ _ omega
+
+add64_comm : (x y : U64) → x + y ≡ y + x
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+add64_comm x y = BitVec.ext _ _ omega
+
+-- i32x4 addition commutes, lane by lane.
+pub i32x4_add_comm :
+    (a b : V128)
+    → eval_simd_binop SimdOp.i32x4_add a b
+      ≡ eval_simd_binop SimdOp.i32x4_add b a
+i32x4_add_comm a b =
+    i32x4_lane_ext _ _ λ i h.
+      rw (lane_i32x4_add a b i h, lane_i32x4_add b a i h)
+        (add32_comm _ _)
+
+-- i64x2 addition commutes, lane by lane.
+pub i64x2_add_comm :
+    (a b : V128)
+    → eval_simd_binop SimdOp.i64x2_add a b
+      ≡ eval_simd_binop SimdOp.i64x2_add b a
+i64x2_add_comm a b =
+    i64x2_lane_ext _ _ λ i h.
+      rw (lane_i64x2_add a b i h, lane_i64x2_add b a i h)
+        (add64_comm _ _)
+
+-- v128 AND with itself is the identity on every vector.
+pub v128_and_self :
+    (a : V128) → eval_simd_binop SimdOp.v128_and a a ≡ a
+unfolding eval_simd_binop BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+v128_and_self a =
+    BitVec.ext _ _ (rw (bit_and_self (Bits.toNat a))
+      (mod-eq_of_lt (BitVec.toNat_lt a)))
+
+-- v128 OR with itself is the identity on every vector.
+pub v128_or_self :
+    (a : V128) → eval_simd_binop SimdOp.v128_or a a ≡ a
+unfolding eval_simd_binop BitVec.◌|||◌ BitVec.toNat BitVec.ofNat
+v128_or_self a =
+    BitVec.ext _ _ (rw (bit_or_self (Bits.toNat a))
+      (mod-eq_of_lt (BitVec.toNat_lt a)))
+
+-- v128 XOR with itself annihilates every vector.
+pub v128_xor_self :
+    (a : V128) → eval_simd_binop SimdOp.v128_xor a a ≡ 0 # 128
+unfolding eval_simd_binop BitVec.◌^^^◌ BitVec.toNat BitVec.ofNat
+v128_xor_self a =
+    BitVec.ext _ _ (rw (bit_xor_self (Bits.toNat a)) refl)

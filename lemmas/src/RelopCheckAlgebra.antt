@@ -1,0 +1,77 @@
+-- Exact typing rules for integer comparison operators: i32 relops
+-- consume two i32s and i64 relops consume two i64s, and both
+-- produce exactly one i32 boolean, independent of the comparison.
+-- Validator sockets cite these per relop use.
+from VerifiedWasmSpec.Syntax use I32RelOp, I64RelOp, Instr, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, poly_stack, pop_list, pop_one, push_list, step_sig
+from X86.Init use [], List, false, none, refl, some, ◌∷◌, ◌≡◌
+
+pub check_i32_relop_step :
+    (ctx : ValCtx) (op : I32RelOp) (st out : StackState)
+    → step_sig [ ValType.i32, ValType.i32 ] [ ValType.i32 ] st ≡ some out
+    → check_instr ctx (Instr.i32_relop op) st ≡ some out
+unfolding check_instr
+check_i32_relop_step ctx op st out h = rw h refl
+
+pub check_i32_relop_reject :
+    (ctx : ValCtx) (op : I32RelOp) (st : StackState)
+    → step_sig [ ValType.i32, ValType.i32 ] [ ValType.i32 ] st ≡ none
+    → check_instr ctx (Instr.i32_relop op) st ≡ none
+unfolding check_instr
+check_i32_relop_reject ctx op st h = rw h refl
+
+pub check_i64_relop_step :
+    (ctx : ValCtx) (op : I64RelOp) (st out : StackState)
+    → step_sig [ ValType.i64, ValType.i64 ] [ ValType.i32 ] st ≡ some out
+    → check_instr ctx (Instr.i64_relop op) st ≡ some out
+unfolding check_instr
+check_i64_relop_step ctx op st out h = rw h refl
+
+pub check_i64_relop_reject :
+    (ctx : ValCtx) (op : I64RelOp) (st : StackState)
+    → step_sig [ ValType.i64, ValType.i64 ] [ ValType.i32 ] st ≡ none
+    → check_instr ctx (Instr.i64_relop op) st ≡ none
+unfolding check_instr
+check_i64_relop_reject ctx op st h = rw h refl
+
+-- Comparison independence at both widths: signed, unsigned and
+-- equality forms share one signature per width, and both widths
+-- land on the same i32 result slot on the polymorphic stack.
+pub check_relop_op_indep :
+    (ctx : ValCtx) (op1 op2 : I32RelOp) (op3 op4 : I64RelOp)
+    (st32 st64 out32 out64 : StackState)
+    → step_sig [ ValType.i32, ValType.i32 ] [ ValType.i32 ] st32 ≡ some out32
+    → step_sig [ ValType.i64, ValType.i64 ] [ ValType.i32 ] st64 ≡ some out64
+    → (check_instr ctx (Instr.i32_relop op1) st32 ≡ some out32)
+      × (check_instr ctx (Instr.i32_relop op2) st32 ≡ some out32)
+      × (check_instr ctx (Instr.i64_relop op3) st64 ≡ some out64)
+      × (check_instr ctx (Instr.i64_relop op4) st64 ≡ some out64)
+unfolding check_instr
+check_relop_op_indep ctx op1 op2 op3 op4 st32 st64 out32 out64 h32 h64 =
+    rw (h32, h64) (refl, refl, refl, refl)
+
+-- Concrete stacks: the operand pair collapses to a single i32 and
+-- the remainder below is untouched, at both widths.
+pub check_relop_concrete :
+    (ctx : ValCtx) (op32 : I32RelOp) (op64 : I64RelOp)
+    (rest : List ValType) (st32 st64 : StackState)
+    → st32 ≡ record { poly = false; stack = ValType.i32 ∷ ValType.i32 ∷ rest }
+    → st64 ≡ record { poly = false; stack = ValType.i64 ∷ ValType.i64 ∷ rest }
+    → (check_instr ctx (Instr.i32_relop op32) st32
+        ≡ some (record { poly = false; stack = ValType.i32 ∷ rest }))
+      × (check_instr ctx (Instr.i64_relop op64) st64
+        ≡ some (record { poly = false; stack = ValType.i32 ∷ rest }))
+unfolding check_instr step_sig pop_list pop_one push_list
+check_relop_concrete ctx op32 op64 rest st32 st64 h32 h64 =
+    rw (h32, h64) (refl, refl)
+
+pub check_relop_on_poly :
+    (ctx : ValCtx) (op32 : I32RelOp) (op64 : I64RelOp) (st : StackState)
+    → st ≡ poly_stack
+    → (check_instr ctx (Instr.i32_relop op32) st
+        ≡ some (push_list [ ValType.i32 ] poly_stack))
+      × (check_instr ctx (Instr.i64_relop op64) st
+        ≡ some (push_list [ ValType.i32 ] poly_stack))
+unfolding check_instr step_sig pop_list pop_one push_list
+check_relop_on_poly ctx op32 op64 st h = rw h (refl, refl)

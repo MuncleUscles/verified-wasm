@@ -1,0 +1,277 @@
+-- Relaxed SIMD fused multiply-add leaves the intermediate rounding
+-- open: an implementation may fuse a*b+c into one rounding or round
+-- the product first. This socket commits to the unfused choice on
+-- every lane: the product is rounded and canonicalized by the
+-- frozen scalar evaluator, then the addition (or, for nmadd, the
+-- subtraction c - a*b, which is the same IEEE operation as
+-- -(a*b) + c) is rounded and canonicalized again. The argument
+-- after the 0xfd prefix is the decoded unsigned subopcode.
+from VerifiedWasmSpec.Semantics use
+    canonicalize_f32, canonicalize_f64, eval_f32_binop, eval_f64_binop,
+    is_nan_f32, is_nan_f64
+from VerifiedWasmSpec.Syntax use FloatBinOp, U32, U64, V128
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Init use
+    List, Nat, refl, suc, zero, if◌then◌else◌,
+    ◌#◌, ◌<◌, ◌≤◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+use X86.Proofs.Unfold
+from native.Bool use leb
+from std.List use map
+from std.Path use ap, sym, ◌∙◌
+
+pub record Stage2RelaxedMaddExtSocket : Type 0 where
+  pub select : Nat → V128 → V128 → V128 → V128
+  pub f32_madd : (a b c : V128) → select 261 a b c ≡
+      Bits.ofLanes 128 32 λ i. eval_f32_binop FloatBinOp.add
+        (eval_f32_binop FloatBinOp.mul (Bits.lane a 32 i) (Bits.lane b 32 i))
+        (Bits.lane c 32 i)
+  pub f32_nmadd : (a b c : V128) → select 262 a b c ≡
+      Bits.ofLanes 128 32 λ i. eval_f32_binop FloatBinOp.sub
+        (Bits.lane c 32 i)
+        (eval_f32_binop FloatBinOp.mul (Bits.lane a 32 i) (Bits.lane b 32 i))
+  pub f64_madd : (a b c : V128) → select 263 a b c ≡
+      Bits.ofLanes 128 64 λ i. eval_f64_binop FloatBinOp.add
+        (eval_f64_binop FloatBinOp.mul (Bits.lane a 64 i) (Bits.lane b 64 i))
+        (Bits.lane c 64 i)
+  pub f64_nmadd : (a b c : V128) → select 264 a b c ≡
+      Bits.ofLanes 128 64 λ i. eval_f64_binop FloatBinOp.sub
+        (Bits.lane c 64 i)
+        (eval_f64_binop FloatBinOp.mul (Bits.lane a 64 i) (Bits.lane b 64 i))
+
+abbrev dispatch : Nat → V128 → V128 → V128 → V128
+dispatch op a b c =
+    if leb op 261 then
+      (Bits.ofLanes 128 32 λ i. eval_f32_binop FloatBinOp.add
+        (eval_f32_binop FloatBinOp.mul (Bits.lane a 32 i) (Bits.lane b 32 i))
+        (Bits.lane c 32 i))
+    else if leb op 262 then
+      (Bits.ofLanes 128 32 λ i. eval_f32_binop FloatBinOp.sub
+        (Bits.lane c 32 i)
+        (eval_f32_binop FloatBinOp.mul (Bits.lane a 32 i) (Bits.lane b 32 i)))
+    else if leb op 263 then
+      (Bits.ofLanes 128 64 λ i. eval_f64_binop FloatBinOp.add
+        (eval_f64_binop FloatBinOp.mul (Bits.lane a 64 i) (Bits.lane b 64 i))
+        (Bits.lane c 64 i))
+    else
+      (Bits.ofLanes 128 64 λ i. eval_f64_binop FloatBinOp.sub
+        (Bits.lane c 64 i)
+        (eval_f64_binop FloatBinOp.mul (Bits.lane a 64 i) (Bits.lane b 64 i)))
+
+pub socket_witness : Stage2RelaxedMaddExtSocket
+socket_witness = record {
+    select = dispatch;
+    f32_madd = λ a b c. refl;
+    f32_nmadd = λ a b c. refl;
+    f64_madd = λ a b c. refl;
+    f64_nmadd = λ a b c. refl
+}
+
+-- Assembling lanes and projecting an in-range lane returns exactly
+-- the assembled lane; no lane leaks into its neighbour.
+ofLanes32_lane : (f : Nat → U32) (i : Nat) → i < 4
+    → Bits.lane (Bits.ofLanes 128 32 f) 32 i ≡ f i
+unfolding Bits.lane Bits.slice Bits.zext Bits.ofLanes Bits.ofList
+    BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+ofLanes32_lane f zero _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes32_lane f (suc zero) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes32_lane f (suc (suc zero)) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes32_lane f (suc (suc (suc zero))) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1),
+      BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3)))
+ofLanes32_lane f (suc (suc (suc (suc i)))) h = absurd omega
+
+ofLanes64_lane : (f : Nat → U64) (i : Nat) → i < 2
+    → Bits.lane (Bits.ofLanes 128 64 f) 64 i ≡ f i
+unfolding Bits.lane Bits.slice Bits.zext Bits.ofLanes Bits.ofList
+    BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+ofLanes64_lane f zero _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1)))
+ofLanes64_lane f (suc zero) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1)))
+ofLanes64_lane f (suc (suc i)) h = absurd omega
+
+-- Lane projections for every inhabitant of the socket, including
+-- any later implementation. The intermediate product lane is the
+-- rounded, canonicalized scalar product: that is the committed
+-- unfused rounding point.
+pub lane_f32_madd : (s : Stage2RelaxedMaddExtSocket) (a b c : V128) (i : Nat)
+    → i < 4
+    → Bits.lane (s.select 261 a b c) 32 i ≡
+        eval_f32_binop FloatBinOp.add
+          (eval_f32_binop FloatBinOp.mul (Bits.lane a 32 i) (Bits.lane b 32 i))
+          (Bits.lane c 32 i)
+lane_f32_madd s a b c i h =
+    ap (λ x. Bits.lane x 32 i) (s.f32_madd a b c) ∙ ofLanes32_lane _ i h
+
+pub lane_f32_nmadd : (s : Stage2RelaxedMaddExtSocket) (a b c : V128) (i : Nat)
+    → i < 4
+    → Bits.lane (s.select 262 a b c) 32 i ≡
+        eval_f32_binop FloatBinOp.sub (Bits.lane c 32 i)
+          (eval_f32_binop FloatBinOp.mul (Bits.lane a 32 i) (Bits.lane b 32 i))
+lane_f32_nmadd s a b c i h =
+    ap (λ x. Bits.lane x 32 i) (s.f32_nmadd a b c) ∙ ofLanes32_lane _ i h
+
+pub lane_f64_madd : (s : Stage2RelaxedMaddExtSocket) (a b c : V128) (i : Nat)
+    → i < 2
+    → Bits.lane (s.select 263 a b c) 64 i ≡
+        eval_f64_binop FloatBinOp.add
+          (eval_f64_binop FloatBinOp.mul (Bits.lane a 64 i) (Bits.lane b 64 i))
+          (Bits.lane c 64 i)
+lane_f64_madd s a b c i h =
+    ap (λ x. Bits.lane x 64 i) (s.f64_madd a b c) ∙ ofLanes64_lane _ i h
+
+pub lane_f64_nmadd : (s : Stage2RelaxedMaddExtSocket) (a b c : V128) (i : Nat)
+    → i < 2
+    → Bits.lane (s.select 264 a b c) 64 i ≡
+        eval_f64_binop FloatBinOp.sub (Bits.lane c 64 i)
+          (eval_f64_binop FloatBinOp.mul (Bits.lane a 64 i) (Bits.lane b 64 i))
+lane_f64_nmadd s a b c i h =
+    ap (λ x. Bits.lane x 64 i) (s.f64_nmadd a b c) ∙ ofLanes64_lane _ i h
+
+eval_f32_madd_exact :
+    eval_f32_binop FloatBinOp.add
+      (eval_f32_binop FloatBinOp.mul (0x40000000 # 32) (0x40400000 # 32))
+      (0x40800000 # 32) ≡ (0x41200000 # 32)
+unfolding Unfold.all eval_f32_binop canonicalize_f32 is_nan_f32
+eval_f32_madd_exact = refl
+
+eval_f32_nmadd_exact :
+    eval_f32_binop FloatBinOp.sub (0x40800000 # 32)
+      (eval_f32_binop FloatBinOp.mul (0x40000000 # 32) (0x40400000 # 32))
+      ≡ (0xC0000000 # 32)
+unfolding Unfold.all eval_f32_binop canonicalize_f32 is_nan_f32
+eval_f32_nmadd_exact = refl
+
+eval_f32_madd_neg_exact :
+    eval_f32_binop FloatBinOp.add
+      (eval_f32_binop FloatBinOp.mul (0x3F000000 # 32) (0xC0800000 # 32))
+      (0x3F800000 # 32) ≡ (0xBF800000 # 32)
+unfolding Unfold.all eval_f32_binop canonicalize_f32 is_nan_f32
+eval_f32_madd_neg_exact = refl
+
+eval_f32_nmadd_neg_exact :
+    eval_f32_binop FloatBinOp.sub (0x3F800000 # 32)
+      (eval_f32_binop FloatBinOp.mul (0x3F000000 # 32) (0xC0800000 # 32))
+      ≡ (0x40400000 # 32)
+unfolding Unfold.all eval_f32_binop canonicalize_f32 is_nan_f32
+eval_f32_nmadd_neg_exact = refl
+
+eval_f64_madd_exact :
+    eval_f64_binop FloatBinOp.add
+      (eval_f64_binop FloatBinOp.mul
+        (0x4000000000000000 # 64) (0x4008000000000000 # 64))
+      (0x4010000000000000 # 64) ≡ (0x4024000000000000 # 64)
+unfolding Unfold.all eval_f64_binop canonicalize_f64 is_nan_f64
+eval_f64_madd_exact = refl
+
+eval_f64_nmadd_exact :
+    eval_f64_binop FloatBinOp.sub (0x4010000000000000 # 64)
+      (eval_f64_binop FloatBinOp.mul
+        (0x4000000000000000 # 64) (0x4008000000000000 # 64))
+      ≡ (0xC000000000000000 # 64)
+unfolding Unfold.all eval_f64_binop canonicalize_f64 is_nan_f64
+eval_f64_nmadd_exact = refl
+
+-- Exact-arithmetic lanes: where the product and the sum are both
+-- representable, the committed unfused rounding and a fused
+-- rounding agree, and the lane value is pinned exactly. These are
+-- the values the .wast oracle probes.
+pub exact_lane_f32_madd :
+    (s : Stage2RelaxedMaddExtSocket) (a b c : V128) (i : Nat)
+    → i < 4 → Bits.lane a 32 i ≡ (0x40000000 # 32)
+    → Bits.lane b 32 i ≡ (0x40400000 # 32)
+    → Bits.lane c 32 i ≡ (0x40800000 # 32)
+    → Bits.lane (s.select 261 a b c) 32 i ≡ (0x41200000 # 32)
+exact_lane_f32_madd s a b c i h ha hb hc =
+    lane_f32_madd s a b c i h ∙ rw (ha, hb, hc, eval_f32_madd_exact)
+
+pub exact_lane_f32_nmadd :
+    (s : Stage2RelaxedMaddExtSocket) (a b c : V128) (i : Nat)
+    → i < 4 → Bits.lane a 32 i ≡ (0x40000000 # 32)
+    → Bits.lane b 32 i ≡ (0x40400000 # 32)
+    → Bits.lane c 32 i ≡ (0x40800000 # 32)
+    → Bits.lane (s.select 262 a b c) 32 i ≡ (0xC0000000 # 32)
+exact_lane_f32_nmadd s a b c i h ha hb hc =
+    lane_f32_nmadd s a b c i h ∙ rw (ha, hb, hc, eval_f32_nmadd_exact)
+
+pub exact_lane_f32_madd_neg :
+    (s : Stage2RelaxedMaddExtSocket) (a b c : V128) (i : Nat)
+    → i < 4 → Bits.lane a 32 i ≡ (0x3F000000 # 32)
+    → Bits.lane b 32 i ≡ (0xC0800000 # 32)
+    → Bits.lane c 32 i ≡ (0x3F800000 # 32)
+    → Bits.lane (s.select 261 a b c) 32 i ≡ (0xBF800000 # 32)
+exact_lane_f32_madd_neg s a b c i h ha hb hc =
+    lane_f32_madd s a b c i h ∙ rw (ha, hb, hc, eval_f32_madd_neg_exact)
+
+pub exact_lane_f32_nmadd_neg :
+    (s : Stage2RelaxedMaddExtSocket) (a b c : V128) (i : Nat)
+    → i < 4 → Bits.lane a 32 i ≡ (0x3F000000 # 32)
+    → Bits.lane b 32 i ≡ (0xC0800000 # 32)
+    → Bits.lane c 32 i ≡ (0x3F800000 # 32)
+    → Bits.lane (s.select 262 a b c) 32 i ≡ (0x40400000 # 32)
+exact_lane_f32_nmadd_neg s a b c i h ha hb hc =
+    lane_f32_nmadd s a b c i h ∙ rw (ha, hb, hc, eval_f32_nmadd_neg_exact)
+
+pub exact_lane_f64_madd :
+    (s : Stage2RelaxedMaddExtSocket) (a b c : V128) (i : Nat)
+    → i < 2 → Bits.lane a 64 i ≡ (0x4000000000000000 # 64)
+    → Bits.lane b 64 i ≡ (0x4008000000000000 # 64)
+    → Bits.lane c 64 i ≡ (0x4010000000000000 # 64)
+    → Bits.lane (s.select 263 a b c) 64 i ≡ (0x4024000000000000 # 64)
+exact_lane_f64_madd s a b c i h ha hb hc =
+    lane_f64_madd s a b c i h ∙ rw (ha, hb, hc, eval_f64_madd_exact)
+
+pub exact_lane_f64_nmadd :
+    (s : Stage2RelaxedMaddExtSocket) (a b c : V128) (i : Nat)
+    → i < 2 → Bits.lane a 64 i ≡ (0x4000000000000000 # 64)
+    → Bits.lane b 64 i ≡ (0x4008000000000000 # 64)
+    → Bits.lane c 64 i ≡ (0x4010000000000000 # 64)
+    → Bits.lane (s.select 264 a b c) 64 i ≡ (0xC000000000000000 # 64)
+exact_lane_f64_nmadd s a b c i h ha hb hc =
+    lane_f64_nmadd s a b c i h ∙ rw (ha, hb, hc, eval_f64_nmadd_exact)
+
+-- Every inhabitant agrees with the dispatch reference on the whole
+-- decoded subopcode interval.
+dispatch_agrees : (s : Stage2RelaxedMaddExtSocket) (op : Nat) (a b c : V128)
+    → 261 ≤ op → op ≤ 264 → s.select op a b c ≡ dispatch op a b c
+dispatch_agrees s op a b c lo hi =
+    by_cases (leb op 261)
+      (λ first. let at261 : op ≡ 261 = grind_qf only (lo, first) in
+        rw at261 (s.f32_madd a b c))
+      (λ later. by_cases (leb op 262)
+        (λ second. let at262 : op ≡ 262 = grind_qf only (later, second) in
+          rw at262 (s.f32_nmadd a b c))
+        (λ tail. by_cases (leb op 263)
+          (λ third. let at263 : op ≡ 263 = grind_qf only (tail, third) in
+            rw at263 (s.f64_madd a b c))
+          (λ last. let at264 : op ≡ 264 = grind_qf only (tail, last, hi) in
+            rw at264 (s.f64_nmadd a b c))))
+
+-- Byte-array interface of the proposed Rattle helper, in Wasm byte
+-- order. The fixed array type supplies lengths and u8 bounds.
+abbrev pack : List Nat → V128
+pack bytes = Bits.ofBytes 128 (map (λ x. x # 8) bytes)
+
+abbrev unpack : V128 → List Nat
+unpack x = map (λ byte. Bits.toNat byte) (Bits.toBytes x)
+
+abbrev pub MatchesRelaxedMadd :
+    Nat → List Nat → List Nat → List Nat → List Nat → Type 0
+MatchesRelaxedMadd op a b c result =
+    (s : Stage2RelaxedMaddExtSocket) →
+      result ≡ unpack (s.select op (pack a) (pack b) (pack c))
+
+pub matches_of_dispatch : (op : Nat) (a b c result : List Nat)
+    → 261 ≤ op → op ≤ 264
+    → result ≡ unpack (dispatch op (pack a) (pack b) (pack c))
+    → MatchesRelaxedMadd op a b c result
+matches_of_dispatch op a b c result lo hi exact s =
+    exact ∙ ap unpack (sym (dispatch_agrees s op (pack a) (pack b) (pack c) lo hi))

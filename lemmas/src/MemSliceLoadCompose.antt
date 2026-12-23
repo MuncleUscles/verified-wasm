@@ -1,0 +1,221 @@
+-- MemSliceLoadCompose: composition of checked memory loads as
+-- slices.  Store/load forwarding and byte-write composition are
+-- credited upstream; the load side still needs its slice algebra:
+-- a wide load splits into two adjacent narrow loads whose bytes
+-- concatenate, a load's prefix is the narrower load at the same
+-- address, loads frame over appended (grown) memory, and the
+-- checked load succeeds exactly on the in-bounds slice with exact
+-- length.  Proved by induction on the byte list (take/drop/append
+-- algebra) composed through the frozen `mem_load_bytes` guard, so
+-- sub-word and wide load socket proofs can split and recombine
+-- loads without re-unfolding the bounds check.
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, effective_addr, mem_load_bytes, zero_bytes
+from VerifiedWasmSpec.Syntax use MemArg, U32
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.List
+from X86.Init use
+    List, Nat, addNat, false, mulNat, refl, subNat, suc, true,
+    zero, [], ◌++◌, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌≡◌, ◌∷◌
+
+-- Taking a split width from a list is the concatenation of the
+-- two adjacent takes, by induction on the first width and list.
+take_split :
+    (xs : List Byte) (a b : Nat)
+    → List.take (a + b) xs
+        ≡ List.take a xs ++ List.take b (List.drop a xs)
+take_split [] a b = grind
+take_split (x ∷ xs) zero b = grind
+take_split (x ∷ xs) (suc a) b = grind (take_split xs a b)
+
+-- Dropping then taking frames over an appended suffix inside the
+-- prefix: a slice wholly inside the original memory is unchanged
+-- by growth.
+take_drop_append_within :
+    (xs ys : List Byte) (i w : Nat)
+    → i + w ≤ List.length xs
+    → List.take w (List.drop i (xs ++ ys))
+        ≡ List.take w (List.drop i xs)
+take_drop_append_within [] ys i w h = grind
+take_drop_append_within (x ∷ xs) ys zero zero h = refl
+take_drop_append_within (x ∷ xs) ys zero (suc w) h =
+    grind (take_drop_append_within xs ys zero w (omega only h))
+take_drop_append_within (x ∷ xs) ys (suc i) w h =
+    grind (take_drop_append_within xs ys i w (omega only h))
+
+-- Length of a take is exact inside the list and bounded by the
+-- width always: a successful checked load returns exactly the
+-- requested number of bytes.
+length_take_le :
+    (xs : List Byte) (w : Nat)
+    → List.length (List.take w xs) ≤ w
+    × List.length (List.take w xs) ≤ List.length xs
+length_take_le [] w = grind
+length_take_le (x ∷ xs) zero = grind
+length_take_le (x ∷ xs) (suc w) = grind (length_take_le xs w)
+
+length_take_eq :
+    (xs : List Byte) (w : Nat)
+    → w ≤ List.length xs
+    → List.length (List.take w xs) ≡ w
+length_take_eq [] zero h = refl
+length_take_eq [] (suc w) h = absurd omega
+length_take_eq (x ∷ xs) zero h = refl
+length_take_eq (x ∷ xs) (suc w) h =
+    grind (length_take_eq xs w (omega only h))
+
+length_drop :
+    (xs : List Byte) (i : Nat)
+    → i ≤ List.length xs
+    → List.length (List.drop i xs) ≡ List.length xs - i
+length_drop [] zero h = refl
+length_drop [] (suc i) h = absurd omega
+length_drop (x ∷ xs) zero h = grind
+length_drop (x ∷ xs) (suc i) h = grind (length_drop xs i (omega only h))
+
+-- Wide-load split: an in-bounds load of width `a + b` returns
+-- exactly the concatenation of the load of width `a` at the same
+-- address and the load of width `b` at the shifted address
+-- (expressed as the adjacent slice).  Wide loads can therefore
+-- be proved from narrow loads and conversely.
+pub load_split_concat :
+    (mem : List Byte) (base : U32) (arg : MemArg) (a b : Nat)
+    → (effective_addr base arg + (a + b) ≤ᵇ List.length mem) ≡ true
+    → mem_load_bytes mem base arg (a + b)
+        ≡ Result.ok
+            (List.take a (List.drop (effective_addr base arg) mem)
+              ++ List.take b
+                   (List.drop (effective_addr base arg + a) mem))
+    × mem_load_bytes mem base arg a
+        ≡ Result.ok
+            (List.take a (List.drop (effective_addr base arg) mem))
+unfolding mem_load_bytes
+load_split_concat mem base arg a b h =
+    (grind (h, take_split (List.drop (effective_addr base arg) mem) a b,
+            drop_add mem (effective_addr base arg) a),
+     grind (h))
+  where
+    drop_add :
+        (xs : List Byte) (i a : Nat)
+        → List.drop a (List.drop i xs) ≡ List.drop (i + a) xs
+    drop_add xs zero a = grind
+    drop_add [] (suc i) a = grind
+    drop_add (x ∷ xs) (suc i) a = grind (drop_add xs i a)
+
+-- Load prefix law: the prefix of a wide in-bounds load is the
+-- narrow load at the same address, and the narrow load succeeds
+-- whenever the wide one does.  Narrowing a load never traps
+-- where the wide load succeeded.
+pub load_prefix_narrow :
+    (mem : List Byte) (base : U32) (arg : MemArg) (a b : Nat)
+    → (effective_addr base arg + (a + b) ≤ᵇ List.length mem) ≡ true
+    → List.take a (List.drop (effective_addr base arg) mem)
+        ≡ List.take a
+            (List.take (a + b) (List.drop (effective_addr base arg) mem))
+    × mem_load_bytes mem base arg a
+        ≡ Result.ok
+            (List.take a (List.drop (effective_addr base arg) mem))
+unfolding mem_load_bytes
+load_prefix_narrow mem base arg a b h =
+    (take_take (List.drop (effective_addr base arg) mem) a b,
+     grind (h))
+  where
+    take_take :
+        (xs : List Byte) (a b : Nat)
+        → List.take a xs ≡ List.take a (List.take (a + b) xs)
+    take_take [] a b = grind
+    take_take (x ∷ xs) zero b = refl
+    take_take (x ∷ xs) (suc a) b = grind (take_take xs a b)
+
+-- Checked-load exactness: an in-bounds load returns a slice of
+-- exactly the requested width taken at the effective address,
+-- and a zero-width load at any in-bounds address returns the
+-- empty slice without trapping.
+pub load_exact_slice_length :
+    (mem : List Byte) (base : U32) (arg : MemArg) (w : Nat)
+    → (effective_addr base arg + w ≤ᵇ List.length mem) ≡ true
+    → mem_load_bytes mem base arg w
+        ≡ Result.ok (List.take w (List.drop (effective_addr base arg) mem))
+    × List.length (List.take w (List.drop (effective_addr base arg) mem))
+        ≡ w
+unfolding mem_load_bytes
+load_exact_slice_length mem base arg w h =
+    (grind (h),
+     grind (h, length_take_eq (List.drop (effective_addr base arg) mem) w
+              (grind (h, length_drop mem (effective_addr base arg)
+                        (grind (h))))))
+
+-- Load frame over growth: a load wholly inside the original
+-- memory returns the identical slice after appending grown
+-- pages, and still succeeds; growth never changes bytes a load
+-- could already observe.
+pub load_frame_over_growth :
+    (mem : List Byte) (base : U32) (arg : MemArg) (w delta : Nat)
+    → (effective_addr base arg + w ≤ᵇ List.length mem) ≡ true
+    → mem_load_bytes (mem ++ zero_bytes (delta * 65536)) base arg w
+        ≡ mem_load_bytes mem base arg w
+    × mem_load_bytes (mem ++ zero_bytes (delta * 65536)) base arg w
+        ≡ Result.ok (List.take w (List.drop (effective_addr base arg) mem))
+unfolding mem_load_bytes
+load_frame_over_growth mem base arg w delta h =
+    (grind (h, take_drop_append_within mem
+              (zero_bytes (delta * 65536)) (effective_addr base arg) w
+              (grind (h)),
+            length_append mem (zero_bytes (delta * 65536))),
+     grind (h, take_drop_append_within mem
+              (zero_bytes (delta * 65536)) (effective_addr base arg) w
+              (grind (h)),
+            length_append mem (zero_bytes (delta * 65536))))
+  where
+    length_append :
+        (xs ys : List Byte)
+        → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+    length_append [] ys = grind
+    length_append (x ∷ xs) ys = grind (length_append xs ys)
+
+-- Out-of-bounds monotonicity: if a load traps out of bounds,
+-- every wider load at the same address traps too, and the trap
+-- is exactly `OutOfBoundsMemory` with no partial slice.  Width
+-- can only make a load stricter, never rescue it.
+pub load_oob_wider_traps :
+    (mem : List Byte) (base : U32) (arg : MemArg) (w extra : Nat)
+    → (effective_addr base arg + w ≤ᵇ List.length mem) ≡ false
+    → mem_load_bytes mem base arg w
+        ≡ Result.trap Trap.OutOfBoundsMemory
+    × mem_load_bytes mem base arg (w + extra)
+        ≡ Result.trap Trap.OutOfBoundsMemory
+    × mem_load_bytes mem base arg (w + extra + extra)
+        ≡ Result.trap Trap.OutOfBoundsMemory
+unfolding mem_load_bytes
+load_oob_wider_traps mem base arg w extra h =
+    let wider : (effective_addr base arg + (w + extra)
+          ≤ᵇ List.length mem) ≡ false =
+        grind (h) in
+    let widest : (effective_addr base arg + (w + extra + extra)
+          ≤ᵇ List.length mem) ≡ false =
+        grind (h) in
+    (grind (h), grind (wider), grind (widest))
+
+-- Adjacent-load recombination at the slice level: two adjacent
+-- in-bounds slices concatenate to the single wider slice, with
+-- exact total length; this is the recombination half of the
+-- split law used to assemble wide values from narrow loads.
+pub slice_concat_recombine :
+    (mem : List Byte) (i a b : Nat)
+    → i + (a + b) ≤ List.length mem
+    → List.take a (List.drop i mem)
+        ++ List.take b (List.drop (i + a) mem)
+        ≡ List.take (a + b) (List.drop i mem)
+    × List.length (List.take (a + b) (List.drop i mem)) ≡ a + b
+slice_concat_recombine mem i a b h =
+    (grind (take_split (List.drop i mem) a b, drop_add mem i a),
+     grind (length_take_eq (List.drop i mem) (a + b)
+              (omega (h, length_drop mem i (omega only h)))))
+  where
+    drop_add :
+        (xs : List Byte) (i a : Nat)
+        → List.drop a (List.drop i xs) ≡ List.drop (i + a) xs
+    drop_add xs zero a = grind
+    drop_add [] (suc i) a = grind
+    drop_add (x ∷ xs) (suc i) a = grind (drop_add xs i a)

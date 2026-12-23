@@ -1,0 +1,61 @@
+-- CallDepthAlgebra: call-depth invariant of the frozen interpreter.
+-- At or beyond MAX_CALL_DEPTH a call traps CallStackExhausted without
+-- touching the store; returning with no control frames returns the
+-- reversed operand stack; exiting a function frame at sequence end
+-- decrements the depth by exactly one and restores saved locals.
+-- Downstream call/return lowering proofs consume the depth invariant
+-- instead of unfolding exec_instr/step per control arm.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, StepResult,
+    Store, Trap, WasmVal, exec_instr, step
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    List, Nat, false, inl, inr, refl, subNat, true, zero, [], ◌++◌, ◌-◌, ◌≤◌, ◌∷◌,
+    ◌<◌, ◌≡◌, ◌⊎◌
+
+pub exec_call_exhausted_exact :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → MAX_CALL_DEPTH ≤ fr.call_depth
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.CallStackExhausted
+unfolding exec_instr
+exec_call_exhausted_exact m fidx rest s fr h =
+    let gate : (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ true = grind_qf in
+    rw gate refl
+
+pub exec_return_no_ctrls_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → fr.ctrls ≡ []
+    → exec_instr m Instr.return_instr rest s fr
+      ≡ InstrOutcome.Done s (List.reverse fr.stack)
+unfolding exec_instr
+exec_return_no_ctrls_exact m rest s fr h = rw h refl
+
+pub step_snil_func_exit_depth :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (cf : CtrlFrame) (rest_cfs : List CtrlFrame) (arity : Nat)
+    (saved_locals : List WasmVal)
+    → fr.ctrls ≡ cf ∷ rest_cfs
+    → cf.kind ≡ CtrlKind.func_k arity saved_locals
+    → step m fuel s fr InstrSeq.snil
+      ≡ StepResult.Running fuel s
+          (record fr {
+            locals = saved_locals;
+            stack = List.take arity fr.stack ++ cf.saved_stack;
+            ctrls = rest_cfs;
+            call_depth = fr.call_depth - 1
+          })
+          cf.rest_code
+unfolding step
+step_snil_func_exit_depth m fuel s fr cf rest_cfs arity saved h hk =
+    rw (h, hk) refl
+
+pub exec_call_depth_bound :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → (MAX_CALL_DEPTH ≤ fr.call_depth)
+      ⊎ (fr.call_depth < MAX_CALL_DEPTH)
+exec_call_depth_bound m fidx rest s fr = grind_qf

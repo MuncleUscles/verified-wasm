@@ -1,0 +1,55 @@
+-- TypedSeqIdentityAlgebra: identity invariant of the validator
+-- sequence checker. A sequence of nops is transparent by induction
+-- over its length, and appending an empty sequence on either side
+-- preserves checking exactly. Validator composition proofs anchor
+-- sequence induction on these identities.
+from VerifiedWasmLemmas.InstrSeqAppend use append_seq
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, check_seq
+from X86.Init use Nat, Option, none, refl, some, suc, zero, ◌≡◌
+from std.Path use sym, ◌∙◌
+
+pub nop_seq : (n : Nat) → InstrSeq
+nop_seq zero = InstrSeq.snil
+nop_seq (suc n) = InstrSeq.scons Instr.nop (nop_seq n)
+
+pub check_seq_nop_seq_transparent :
+    (n : Nat) (ctx : ValCtx) (rest : InstrSeq) (st : StackState)
+    → check_seq ctx (append_seq (nop_seq n) rest) st
+      ≡ check_seq ctx rest st
+unfolding append_seq check_seq check_instr nop_seq
+check_seq_nop_seq_transparent zero ctx rest st = refl
+check_seq_nop_seq_transparent (suc n) ctx rest st =
+    let ih : check_seq ctx (append_seq (nop_seq n) rest) st
+        ≡ check_seq ctx rest st =
+      check_seq_nop_seq_transparent n ctx rest st in
+    grind_qf
+
+pub check_seq_append_snil_right :
+    (ctx : ValCtx) (code : InstrSeq) (st : StackState)
+    → check_seq ctx (append_seq code InstrSeq.snil) st
+      ≡ check_seq ctx code st
+unfolding append_seq check_seq
+check_seq_append_snil_right ctx InstrSeq.snil st = refl
+check_seq_append_snil_right ctx (InstrSeq.scons ins rest) st =
+    let ih : (mid : StackState)
+        → check_seq ctx (append_seq rest InstrSeq.snil) mid
+          ≡ check_seq ctx rest mid =
+      λ mid. check_seq_append_snil_right ctx rest mid in
+    split (check_instr ctx ins st) refl ih
+  where
+    split : (r : Option StackState)
+        → check_instr ctx ins st ≡ r
+        → ((mid : StackState)
+            → check_seq ctx (append_seq rest InstrSeq.snil) mid
+              ≡ check_seq ctx rest mid)
+        → (elim r [
+              none ↦ none
+            | some mid ↦ check_seq ctx (append_seq rest InstrSeq.snil) mid
+            ]) ≡ (elim r [
+              none ↦ none
+            | some mid ↦ check_seq ctx rest mid
+            ])
+    split none _ _ = refl
+    split (some mid) _ ih = ih mid

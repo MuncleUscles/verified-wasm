@@ -1,0 +1,372 @@
+-- Sandbox growth invariant: permission, access-gate, validity and
+-- containment monotonicity of the frozen x86 JIT sandbox under
+-- region growth (memory capacity, scratch capacity, loaded/declared
+-- code length, and memory length within capacity).
+--
+-- Consumers. A `memory.grow` step and JIT code loading both enlarge
+-- one sandbox region while the others stay fixed, and the SFI /
+-- sandbox containment argument must transport its facts across that
+-- step without re-deriving the region classification: a writable
+-- address must stay writable when capacity grows, capacity growth
+-- must never mint a new executable address (W^X across growth), an
+-- unmapped address may become read-write but never read-exec,
+-- read/write admission and `AccessContained` traces must survive
+-- capacity growth, execute admission must be monotone in the loaded
+-- code length with an exact newly-allowed frontier, newly loaded
+-- code must become read-exec exactly on the new interval, and
+-- `ValidSandbox` must be preserved by `mem_len` growth inside
+-- capacity and by capacity/code growth that still meets the
+-- canonical and disjointness bounds (given here as hypotheses).
+--
+-- Distinction from the nearest predecessors, one by one.
+-- `SandboxPermissionInvariant` classifies `sandbox_permission` and
+-- `sandbox_allows_access` statically for one fixed `SandboxRegions`
+-- (three-region iffs, valid-sandbox corollaries); it has no second,
+-- grown region record and no monotonicity statement.
+-- `SandboxAccessGateInvariant` gives the static gate fiber of
+-- `sandbox_allows_access` / `flat_translate` at one fixed region and
+-- loaded length; its only length fact is that data admission ignores
+-- the loaded length, not that execute admission grows with it or
+-- that capacity growth preserves admission. `JitSfiCompose` composes
+-- `AllAccessesContained` traces and narrows access width inside one
+-- fixed sandbox; it never grows a region, so containment transport
+-- across `mem_cap` / `scratch_cap` growth is absent there.
+-- `SandboxPerm` proves the permission-level W^X fact, SysV register
+-- preservation and a decode trap code; it says nothing about region
+-- lookup, the access gate, validity, or growth. Here every result
+-- compares a sandbox with a grown copy of itself.
+from VerifiedWasmSpec.X86JitSpec use
+    AccessContained, AllAccessesContained, MemPerm, MemoryAccess,
+    SandboxRegions, ValidSandbox, can_exec_perm, can_write_perm,
+    sandbox_allows_access, sandbox_permission
+from X86.Base.Prelude use leb_iff, ltb_iff
+from X86.Init use
+    List, Nat, [], addNat, false, inl, inr, true, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌,
+    ◌∷◌, ◌^◌
+from X86.State.Translation use AccessKind
+from std.Logic use ◌↔◌
+
+-- The four single-field growth steps, as transparent abbreviations
+-- so projections of a grown sandbox compute to the original fields.
+abbrev pub mem_cap_grown : SandboxRegions → Nat → SandboxRegions
+mem_cap_grown sb cap' = record sb { mem_cap = cap' }
+
+abbrev pub scratch_cap_grown : SandboxRegions → Nat → SandboxRegions
+scratch_cap_grown sb cap' = record sb { scratch_cap = cap' }
+
+abbrev pub code_len_grown : SandboxRegions → Nat → SandboxRegions
+code_len_grown sb len' = record sb { code_len = len' }
+
+abbrev pub mem_len_grown : SandboxRegions → Nat → SandboxRegions
+mem_len_grown sb len' = record sb { mem_len = len' }
+
+-- Memory-capacity growth, permission face: read-write is preserved,
+-- unmapped becomes at most read-write (never read-exec), read-exec
+-- is exactly unchanged so no executable address is minted, and
+-- writability is monotone.
+pub sandbox_mem_cap_growth_permission : (sb : SandboxRegions) (cap' addr : Nat)
+    → sb.mem_cap ≤ cap'
+    → (sandbox_permission sb addr ≡ MemPerm.read_write
+        → sandbox_permission (mem_cap_grown sb cap') addr ≡ MemPerm.read_write)
+      × (sandbox_permission sb addr ≡ MemPerm.unmapped
+        → (sandbox_permission (mem_cap_grown sb cap') addr ≡ MemPerm.unmapped)
+          ⊎ (sandbox_permission (mem_cap_grown sb cap') addr
+            ≡ MemPerm.read_write))
+      × ((sandbox_permission (mem_cap_grown sb cap') addr
+          ≡ MemPerm.read_exec)
+        ↔ (sandbox_permission sb addr ≡ MemPerm.read_exec))
+      × (can_exec_perm (sandbox_permission (mem_cap_grown sb cap') addr)
+          ≡ true
+        → can_exec_perm (sandbox_permission sb addr) ≡ true)
+      × (can_write_perm (sandbox_permission sb addr) ≡ true
+        → can_write_perm (sandbox_permission (mem_cap_grown sb cap') addr)
+          ≡ true)
+unfolding sandbox_permission can_exec_perm can_write_perm
+sandbox_mem_cap_growth_permission sb cap' addr hgrow =
+    let code_le = leb_iff sb.code_base addr in
+    let code_lt = ltb_iff addr (sb.code_base + sb.code_len) in
+    grind (hgrow, code_le, code_lt, leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap),
+      ltb_iff addr (sb.mem_base + cap'),
+      leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- Memory-capacity growth, gate face: read and write admission are
+-- monotone, while execute admission is exactly unchanged because
+-- the gate's execute arm reads only the code base and loaded length.
+pub sandbox_mem_cap_growth_allows : (sb : SandboxRegions) (cap' loaded addr : Nat)
+    → sb.mem_cap ≤ cap'
+    → (sandbox_allows_access sb loaded AccessKind.read addr ≡ true
+        → sandbox_allows_access (mem_cap_grown sb cap') loaded
+          AccessKind.read addr ≡ true)
+      × (sandbox_allows_access sb loaded AccessKind.write addr ≡ true
+        → sandbox_allows_access (mem_cap_grown sb cap') loaded
+          AccessKind.write addr ≡ true)
+      × (sandbox_allows_access (mem_cap_grown sb cap') loaded
+          AccessKind.execute addr
+        ≡ sandbox_allows_access sb loaded AccessKind.execute addr)
+unfolding sandbox_allows_access
+sandbox_mem_cap_growth_allows sb cap' loaded addr hgrow =
+    let mem_le = leb_iff sb.mem_base addr in
+    let mem_lt = ltb_iff addr (sb.mem_base + sb.mem_cap) in
+    grind (hgrow, mem_le, mem_lt, ltb_iff addr (sb.mem_base + cap'),
+      leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap),
+      leb_iff sb.code_base addr, ltb_iff addr (sb.code_base + loaded))
+
+-- Scratch-capacity growth, permission face: the same frontier as
+-- memory growth, with the scratch window as the widening one.
+pub sandbox_scratch_cap_growth_permission : (sb : SandboxRegions) (cap' addr : Nat)
+    → sb.scratch_cap ≤ cap'
+    → (sandbox_permission sb addr ≡ MemPerm.read_write
+        → sandbox_permission (scratch_cap_grown sb cap') addr
+          ≡ MemPerm.read_write)
+      × (sandbox_permission sb addr ≡ MemPerm.unmapped
+        → (sandbox_permission (scratch_cap_grown sb cap') addr
+            ≡ MemPerm.unmapped)
+          ⊎ (sandbox_permission (scratch_cap_grown sb cap') addr
+            ≡ MemPerm.read_write))
+      × ((sandbox_permission (scratch_cap_grown sb cap') addr
+          ≡ MemPerm.read_exec)
+        ↔ (sandbox_permission sb addr ≡ MemPerm.read_exec))
+      × (can_exec_perm (sandbox_permission (scratch_cap_grown sb cap') addr)
+          ≡ true
+        → can_exec_perm (sandbox_permission sb addr) ≡ true)
+      × (can_write_perm (sandbox_permission sb addr) ≡ true
+        → can_write_perm (sandbox_permission (scratch_cap_grown sb cap') addr)
+          ≡ true)
+unfolding sandbox_permission can_exec_perm can_write_perm
+sandbox_scratch_cap_growth_permission sb cap' addr hgrow =
+    let code_le = leb_iff sb.code_base addr in
+    let code_lt = ltb_iff addr (sb.code_base + sb.code_len) in
+    grind (hgrow, code_le, code_lt, leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap),
+      leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap),
+      ltb_iff addr (sb.scratch_base + cap'))
+
+-- Scratch-capacity growth, gate face: read/write admission is
+-- monotone and execute admission is exactly unchanged.
+pub sandbox_scratch_cap_growth_allows : (sb : SandboxRegions) (cap' loaded addr : Nat)
+    → sb.scratch_cap ≤ cap'
+    → (sandbox_allows_access sb loaded AccessKind.read addr ≡ true
+        → sandbox_allows_access (scratch_cap_grown sb cap') loaded
+          AccessKind.read addr ≡ true)
+      × (sandbox_allows_access sb loaded AccessKind.write addr ≡ true
+        → sandbox_allows_access (scratch_cap_grown sb cap') loaded
+          AccessKind.write addr ≡ true)
+      × (sandbox_allows_access (scratch_cap_grown sb cap') loaded
+          AccessKind.execute addr
+        ≡ sandbox_allows_access sb loaded AccessKind.execute addr)
+unfolding sandbox_allows_access
+sandbox_scratch_cap_growth_allows sb cap' loaded addr hgrow =
+    let scratch_le = leb_iff sb.scratch_base addr in
+    let scratch_lt = ltb_iff addr (sb.scratch_base + sb.scratch_cap) in
+    grind (hgrow, scratch_le, scratch_lt,
+      ltb_iff addr (sb.scratch_base + cap'),
+      leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap),
+      leb_iff sb.code_base addr, ltb_iff addr (sb.code_base + loaded))
+
+-- Loaded-code growth at the gate: execute admission is monotone in
+-- the loaded length, and the newly admitted addresses are exactly
+-- the half-open interval between the old and new loaded ends.
+pub sandbox_loaded_code_growth_execute : (sb : SandboxRegions) (loaded loaded' addr : Nat)
+    → loaded ≤ loaded'
+    → (sandbox_allows_access sb loaded AccessKind.execute addr ≡ true
+        → sandbox_allows_access sb loaded' AccessKind.execute addr ≡ true)
+      × ((sandbox_allows_access sb loaded' AccessKind.execute addr ≡ true)
+        × (sandbox_allows_access sb loaded AccessKind.execute addr ≡ false)
+        → (sb.code_base + loaded ≤ addr)
+          × (addr < sb.code_base + loaded'))
+      × ((sb.code_base + loaded ≤ addr) × (addr < sb.code_base + loaded')
+        → (sandbox_allows_access sb loaded' AccessKind.execute addr ≡ true)
+          × (sandbox_allows_access sb loaded AccessKind.execute addr
+            ≡ false))
+unfolding sandbox_allows_access
+sandbox_loaded_code_growth_execute sb loaded loaded' addr hgrow =
+    let code_le = leb_iff sb.code_base addr in
+    let old_lt = ltb_iff addr (sb.code_base + loaded) in
+    grind (hgrow, code_le, old_lt, ltb_iff addr (sb.code_base + loaded'))
+
+-- Declared code-length growth, permission face: old code stays
+-- read-exec, the new interval becomes read-exec (it was outside the
+-- old code window by construction), read-exec after growth comes
+-- only from old code or the new interval, read-write outside the
+-- grown code window is preserved, and writability never appears.
+pub sandbox_code_len_growth_permission : (sb : SandboxRegions) (len' addr : Nat)
+    → sb.code_len ≤ len'
+    → (sandbox_permission sb addr ≡ MemPerm.read_exec
+        → sandbox_permission (code_len_grown sb len') addr
+          ≡ MemPerm.read_exec)
+      × ((sb.code_base + sb.code_len ≤ addr)
+        × (addr < sb.code_base + len')
+        → sandbox_permission (code_len_grown sb len') addr
+          ≡ MemPerm.read_exec)
+      × (sandbox_permission (code_len_grown sb len') addr
+          ≡ MemPerm.read_exec
+        → (sandbox_permission sb addr ≡ MemPerm.read_exec)
+          ⊎ ((sb.code_base + sb.code_len ≤ addr)
+            × (addr < sb.code_base + len')))
+      × (sandbox_permission sb addr ≡ MemPerm.read_write
+        → (addr < sb.code_base) ⊎ (sb.code_base + len' ≤ addr)
+        → sandbox_permission (code_len_grown sb len') addr
+          ≡ MemPerm.read_write)
+      × (can_write_perm (sandbox_permission (code_len_grown sb len') addr)
+          ≡ true
+        → can_write_perm (sandbox_permission sb addr) ≡ true)
+unfolding sandbox_permission can_write_perm
+sandbox_code_len_growth_permission sb len' addr hgrow =
+    let code_le = leb_iff sb.code_base addr in
+    let code_lt = ltb_iff addr (sb.code_base + sb.code_len) in
+    grind (hgrow, code_le, code_lt, ltb_iff addr (sb.code_base + len'),
+      leb_iff sb.mem_base addr,
+      ltb_iff addr (sb.mem_base + sb.mem_cap),
+      leb_iff sb.scratch_base addr,
+      ltb_iff addr (sb.scratch_base + sb.scratch_cap))
+
+-- `memory.grow` inside the reserved capacity preserves validity:
+-- only `mem_bounded` changes, every canonical and disjointness
+-- field is carried over verbatim.
+pub valid_sandbox_mem_len_growth : (sb : SandboxRegions) (len' : Nat)
+    → ValidSandbox sb
+    → sb.mem_len ≤ len'
+    → len' ≤ sb.mem_cap
+    → ValidSandbox (mem_len_grown sb len')
+valid_sandbox_mem_len_growth sb len' valid hgrow hcap =
+    let bounded : len' ≤ sb.mem_cap = hcap in
+    record {
+      mem_bounded = bounded;
+      code_canonical = valid.code_canonical;
+      mem_canonical = valid.mem_canonical;
+      scratch_canonical = valid.scratch_canonical;
+      code_mem_disjoint = valid.code_mem_disjoint;
+      code_scratch_disjoint = valid.code_scratch_disjoint;
+      mem_scratch_disjoint = valid.mem_scratch_disjoint
+    }
+
+-- Memory-capacity growth preserves validity provided the grown
+-- window still meets its canonical bound and stays disjoint from
+-- code and scratch; those three bounds are the exact hypotheses.
+pub valid_sandbox_mem_cap_growth : (sb : SandboxRegions) (cap' : Nat)
+    → ValidSandbox sb
+    → sb.mem_cap ≤ cap'
+    → sb.mem_base + cap' < 2 ^ 47
+    → (sb.code_base + sb.code_len ≤ sb.mem_base)
+      ⊎ (sb.mem_base + cap' ≤ sb.code_base)
+    → (sb.mem_base + cap' ≤ sb.scratch_base)
+      ⊎ (sb.scratch_base + sb.scratch_cap ≤ sb.mem_base)
+    → ValidSandbox (mem_cap_grown sb cap')
+valid_sandbox_mem_cap_growth sb cap' valid hgrow hcanon hcode hscratch =
+    let bounded : sb.mem_len ≤ cap' =
+      omega only (valid.mem_bounded, hgrow) in
+    record {
+      mem_bounded = bounded;
+      code_canonical = valid.code_canonical;
+      mem_canonical = hcanon;
+      scratch_canonical = valid.scratch_canonical;
+      code_mem_disjoint = hcode;
+      code_scratch_disjoint = valid.code_scratch_disjoint;
+      mem_scratch_disjoint = hscratch
+    }
+
+-- Scratch-capacity growth preserves validity under the analogous
+-- canonical and disjointness bounds for the grown scratch window.
+pub valid_sandbox_scratch_cap_growth : (sb : SandboxRegions) (cap' : Nat)
+    → ValidSandbox sb
+    → sb.scratch_cap ≤ cap'
+    → sb.scratch_base + cap' < 2 ^ 47
+    → (sb.code_base + sb.code_len ≤ sb.scratch_base)
+      ⊎ (sb.scratch_base + cap' ≤ sb.code_base)
+    → (sb.mem_base + sb.mem_cap ≤ sb.scratch_base)
+      ⊎ (sb.scratch_base + cap' ≤ sb.mem_base)
+    → ValidSandbox (scratch_cap_grown sb cap')
+valid_sandbox_scratch_cap_growth sb cap' valid hgrow hcanon hcode hmem =
+    let bounded : sb.mem_len ≤ sb.mem_cap = valid.mem_bounded in
+    record {
+      mem_bounded = bounded;
+      code_canonical = valid.code_canonical;
+      mem_canonical = valid.mem_canonical;
+      scratch_canonical = hcanon;
+      code_mem_disjoint = valid.code_mem_disjoint;
+      code_scratch_disjoint = hcode;
+      mem_scratch_disjoint = hmem
+    }
+
+-- Declared code-length growth preserves validity under the grown
+-- code window's canonical bound and its disjointness from memory
+-- and scratch, as needed when the JIT loads more code.
+pub valid_sandbox_code_len_growth : (sb : SandboxRegions) (len' : Nat)
+    → ValidSandbox sb
+    → sb.code_len ≤ len'
+    → sb.code_base + len' < 2 ^ 47
+    → (sb.code_base + len' ≤ sb.mem_base)
+      ⊎ (sb.mem_base + sb.mem_cap ≤ sb.code_base)
+    → (sb.code_base + len' ≤ sb.scratch_base)
+      ⊎ (sb.scratch_base + sb.scratch_cap ≤ sb.code_base)
+    → ValidSandbox (code_len_grown sb len')
+valid_sandbox_code_len_growth sb len' valid hgrow hcanon hmem hscratch =
+    let bounded : sb.mem_len ≤ sb.mem_cap = valid.mem_bounded in
+    record {
+      mem_bounded = bounded;
+      code_canonical = hcanon;
+      mem_canonical = valid.mem_canonical;
+      scratch_canonical = valid.scratch_canonical;
+      code_mem_disjoint = hmem;
+      code_scratch_disjoint = hscratch;
+      mem_scratch_disjoint = valid.mem_scratch_disjoint
+    }
+
+-- One contained access stays contained when memory capacity grows:
+-- a memory access gains headroom, a scratch access is untouched.
+pub access_contained_mem_cap_growth : (sb : SandboxRegions) (cap' : Nat)
+    → (acc : MemoryAccess)
+    → sb.mem_cap ≤ cap'
+    → AccessContained sb acc
+    → AccessContained (mem_cap_grown sb cap') acc
+access_contained_mem_cap_growth sb cap' acc hgrow h =
+    elim h [
+      inl g ↦ inl (g.0, omega only (g.1, hgrow))
+    | inr s ↦ inr s
+    ]
+
+-- One contained access stays contained when scratch capacity
+-- grows, by the symmetric case split.
+pub access_contained_scratch_cap_growth : (sb : SandboxRegions) (cap' : Nat)
+    → (acc : MemoryAccess)
+    → sb.scratch_cap ≤ cap'
+    → AccessContained sb acc
+    → AccessContained (scratch_cap_grown sb cap') acc
+access_contained_scratch_cap_growth sb cap' acc hgrow h =
+    elim h [
+      inl g ↦ inl g
+    | inr s ↦ inr (s.0, omega only (s.1, hgrow))
+    ]
+
+-- A whole contained trace survives memory-capacity growth, so a
+-- containment proof made before `memory.grow` needs no replay.
+pub all_accesses_contained_mem_cap_growth : (sb : SandboxRegions) (cap' : Nat)
+    → (accs : List MemoryAccess)
+    → sb.mem_cap ≤ cap'
+    → AllAccessesContained sb accs
+    → AllAccessesContained (mem_cap_grown sb cap') accs
+all_accesses_contained_mem_cap_growth _ _ [] _ h =
+    let kept = h in
+    kept
+all_accesses_contained_mem_cap_growth sb cap' (a ∷ rest) hgrow h =
+    (access_contained_mem_cap_growth sb cap' a hgrow h.0,
+      all_accesses_contained_mem_cap_growth sb cap' rest hgrow h.1)
+
+-- A whole contained trace likewise survives scratch-capacity
+-- growth, access by access.
+pub all_accesses_contained_scratch_cap_growth : (sb : SandboxRegions) (cap' : Nat)
+    → (accs : List MemoryAccess)
+    → sb.scratch_cap ≤ cap'
+    → AllAccessesContained sb accs
+    → AllAccessesContained (scratch_cap_grown sb cap') accs
+all_accesses_contained_scratch_cap_growth _ _ [] _ h =
+    let kept = h in
+    kept
+all_accesses_contained_scratch_cap_growth sb cap' (a ∷ rest) hgrow h =
+    (access_contained_scratch_cap_growth sb cap' a hgrow h.0,
+      all_accesses_contained_scratch_cap_growth sb cap' rest hgrow h.1)

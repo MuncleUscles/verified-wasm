@@ -1,0 +1,249 @@
+-- Exact algebra of the fuel-stamping layer: `apply_fuel` attaches a
+-- remaining-fuel count to an `InstrOutcome` without touching its store,
+-- frame, code, values, or trap reason; `step_rem_fuel` reads it back.
+from VerifiedWasmSpec.Syntax use InstrSeq
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, StepResult, Store, Trap, WasmVal,
+    apply_fuel, step_rem_fuel
+from X86.Init use
+    List, addNat, Nat, inl, inr, refl, suc,
+    ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.Path use ap
+
+-- Computation rules of `apply_fuel`, one per outcome constructor.
+apply_next_eq : (f : Nat) (s : Store) (fr : Frame) (c : InstrSeq) →
+    apply_fuel f (InstrOutcome.Next s fr c) ≡ StepResult.Running f s fr c
+unfolding apply_fuel
+apply_next_eq _ _ _ _ = refl
+
+apply_done_eq : (f : Nat) (s : Store) (vals : List WasmVal) →
+    apply_fuel f (InstrOutcome.Done s vals) ≡ StepResult.Returned f s vals
+unfolding apply_fuel
+apply_done_eq _ _ _ = refl
+
+apply_fail_eq : (f : Nat) (s : Store) (err : Trap) →
+    apply_fuel f (InstrOutcome.Fail s err) ≡ StepResult.Trapped f s err
+unfolding apply_fuel
+apply_fail_eq _ _ _ = refl
+
+-- Computation rules of `step_rem_fuel`, one per result constructor.
+rem_running_eq : (f : Nat) (s : Store) (fr : Frame) (c : InstrSeq) →
+    step_rem_fuel (StepResult.Running f s fr c) ≡ f
+unfolding step_rem_fuel
+rem_running_eq _ _ _ _ = refl
+
+rem_returned_eq : (f : Nat) (s : Store) (vals : List WasmVal) →
+    step_rem_fuel (StepResult.Returned f s vals) ≡ f
+unfolding step_rem_fuel
+rem_returned_eq _ _ _ = refl
+
+rem_trapped_eq : (f : Nat) (s : Store) (err : Trap) →
+    step_rem_fuel (StepResult.Trapped f s err) ≡ f
+unfolding step_rem_fuel
+rem_trapped_eq _ _ _ = refl
+
+-- Full classification: every stamped outcome is exactly one of a
+-- running, returned, or trapped result carrying the stamped count and
+-- the outcome's own payload, and the outcome itself is recovered.
+pub apply_fuel_classify :
+    (f : Nat) (o : InstrOutcome) →
+    ((s : Store) × (fr : Frame) × (c : InstrSeq)
+       × (o ≡ InstrOutcome.Next s fr c)
+       × (apply_fuel f o ≡ StepResult.Running f s fr c))
+    ⊎ (((s : Store) × (vals : List WasmVal)
+          × (o ≡ InstrOutcome.Done s vals)
+          × (apply_fuel f o ≡ StepResult.Returned f s vals))
+       ⊎ ((s : Store) × (err : Trap) × (o ≡ InstrOutcome.Fail s err)
+            × (apply_fuel f o ≡ StepResult.Trapped f s err)))
+apply_fuel_classify f (InstrOutcome.Next s fr c) =
+    inl (s, fr, c, refl, apply_next_eq f s fr c)
+apply_fuel_classify f (InstrOutcome.Done s vals) =
+    inr (inl (s, vals, refl, apply_done_eq f s vals))
+apply_fuel_classify f (InstrOutcome.Fail s err) =
+    inr (inr (s, err, refl, apply_fail_eq f s err))
+
+-- The stamped count reads back exactly, strictly below `suc f`.
+pub apply_fuel_rem_bounds :
+    (f : Nat) (o : InstrOutcome) →
+    (step_rem_fuel (apply_fuel f o) ≤ f)
+      × (f ≤ step_rem_fuel (apply_fuel f o))
+      × (step_rem_fuel (apply_fuel f o) < suc f)
+apply_fuel_rem_bounds f (InstrOutcome.Next s fr c) =
+    (rw (apply_next_eq f s fr c, rem_running_eq f s fr c) omega,
+     rw (apply_next_eq f s fr c, rem_running_eq f s fr c) omega,
+     rw (apply_next_eq f s fr c, rem_running_eq f s fr c) omega)
+apply_fuel_rem_bounds f (InstrOutcome.Done s vals) =
+    (rw (apply_done_eq f s vals, rem_returned_eq f s vals) omega,
+     rw (apply_done_eq f s vals, rem_returned_eq f s vals) omega,
+     rw (apply_done_eq f s vals, rem_returned_eq f s vals) omega)
+apply_fuel_rem_bounds f (InstrOutcome.Fail s err) =
+    (rw (apply_fail_eq f s err, rem_trapped_eq f s err) omega,
+     rw (apply_fail_eq f s err, rem_trapped_eq f s err) omega,
+     rw (apply_fail_eq f s err, rem_trapped_eq f s err) omega)
+
+-- Inversion for the running case: a stamped `Next` that equals a
+-- running result forces the count, store, frame, and code to match.
+pub apply_fuel_next_inversion :
+    (f g : Nat) (s s2 : Store) (fr fr2 : Frame) (c c2 : InstrSeq) →
+    apply_fuel f (InstrOutcome.Next s fr c)
+      ≡ StepResult.Running g s2 fr2 c2 →
+    (f ≡ g) × (s ≡ s2) × (fr ≡ fr2) × (c ≡ c2)
+unfolding step_rem_fuel
+apply_fuel_next_inversion f g s s2 fr fr2 c c2 h =
+    let h2 = rw (apply_next_eq f s fr c) at h in
+    (ap step_rem_fuel h2, cc, cc, cc)
+
+-- Inversion for the returned case: the returned values are exactly
+-- the `Done` payload, under exactly the stamped count and store.
+pub apply_fuel_done_inversion :
+    (f g : Nat) (s s2 : Store) (vals vals2 : List WasmVal) →
+    apply_fuel f (InstrOutcome.Done s vals)
+      ≡ StepResult.Returned g s2 vals2 →
+    (f ≡ g) × (s ≡ s2) × (vals ≡ vals2)
+unfolding step_rem_fuel
+apply_fuel_done_inversion f g s s2 vals vals2 h =
+    let h2 = rw (apply_done_eq f s vals) at h in
+    (ap step_rem_fuel h2, cc, cc)
+
+-- Trap propagation is exact: a stamped `Fail` that equals a trapped
+-- result preserves the count, the store, and the trap reason itself,
+-- so no trap is renamed, dropped, or replaced by `OutOfFuel` here.
+pub apply_fuel_fail_inversion :
+    (f g : Nat) (s s2 : Store) (err err2 : Trap) →
+    apply_fuel f (InstrOutcome.Fail s err)
+      ≡ StepResult.Trapped g s2 err2 →
+    (f ≡ g) × (s ≡ s2) × (err ≡ err2)
+unfolding step_rem_fuel
+apply_fuel_fail_inversion f g s s2 err err2 h =
+    let h2 = rw (apply_fail_eq f s err) at h in
+    (ap step_rem_fuel h2, cc, cc)
+
+-- Discrimination: stamping never turns a continuing or returning
+-- outcome into a trap, whatever count and store are claimed.
+pub apply_fuel_next_not_trapped :
+    (f g : Nat) (s s2 : Store) (fr : Frame) (c : InstrSeq) (err : Trap) →
+    apply_fuel f (InstrOutcome.Next s fr c)
+      ≡ StepResult.Trapped g s2 err →
+    f < f
+apply_fuel_next_not_trapped f g s s2 fr c err h =
+    let h2 = rw (apply_next_eq f s fr c) at h in cc
+
+pub apply_fuel_done_not_trapped :
+    (f g : Nat) (s s2 : Store) (vals : List WasmVal) (err : Trap) →
+    apply_fuel f (InstrOutcome.Done s vals)
+      ≡ StepResult.Trapped g s2 err →
+    f < f
+apply_fuel_done_not_trapped f g s s2 vals err h =
+    let h2 = rw (apply_done_eq f s vals) at h in cc
+
+-- A failing outcome never stamps into a running/returned result.
+pub apply_fuel_fail_not_returned :
+    (f g : Nat) (s s2 : Store) (err : Trap) (vals : List WasmVal) →
+    apply_fuel f (InstrOutcome.Fail s err)
+      ≡ StepResult.Returned g s2 vals →
+    f < f
+apply_fuel_fail_not_returned f g s s2 err vals h =
+    let h2 = rw (apply_fail_eq f s err) at h in cc
+
+pub apply_fuel_fail_not_running :
+    (f g : Nat) (s s2 : Store) (err : Trap) (fr : Frame) (c : InstrSeq) →
+    apply_fuel f (InstrOutcome.Fail s err)
+      ≡ StepResult.Running g s2 fr c →
+    f < f
+apply_fuel_fail_not_running f g s s2 err fr c h =
+    let h2 = rw (apply_fail_eq f s err) at h in cc
+
+-- Injectivity: equal stamped results come from equal counts
+-- applied to equal outcomes.
+pub apply_fuel_injective :
+    (f g : Nat) (o o2 : InstrOutcome) →
+    apply_fuel f o ≡ apply_fuel g o2 →
+    (f ≡ g) × (o ≡ o2)
+apply_fuel_injective f g (InstrOutcome.Next s fr c) (InstrOutcome.Next s2 fr2 c2) h =
+    let h2 = rw (apply_next_eq g s2 fr2 c2) at h in
+    let inv = apply_fuel_next_inversion f g s s2 fr fr2 c c2 h2 in
+    (inv.0, rw (inv.1, inv.2, inv.3) refl)
+apply_fuel_injective f g (InstrOutcome.Next s fr c) (InstrOutcome.Done s2 vals2) h =
+    let h2 = rw (apply_done_eq g s2 vals2) at h in
+    let bad = next_not_returned f g s s2 fr c vals2 h2 in
+    (omega only bad, absurd (omega only bad))
+  where
+    next_not_returned : (f g : Nat) (s s2 : Store) (fr : Frame)
+        (c : InstrSeq) (vals : List WasmVal) →
+        apply_fuel f (InstrOutcome.Next s fr c)
+          ≡ StepResult.Returned g s2 vals → f < f
+    next_not_returned f g s s2 fr c vals h =
+        let h2 = rw (apply_next_eq f s fr c) at h in cc
+apply_fuel_injective f g (InstrOutcome.Next s fr c) (InstrOutcome.Fail s2 err2) h =
+    let h2 = rw (apply_fail_eq g s2 err2) at h in
+    let bad = apply_fuel_next_not_trapped f g s s2 fr c err2 h2 in
+    (omega only bad, absurd (omega only bad))
+apply_fuel_injective f g (InstrOutcome.Done s vals) (InstrOutcome.Next s2 fr2 c2) h =
+    let h2 = rw (apply_next_eq g s2 fr2 c2) at h in
+    let h3 = rw (apply_done_eq f s vals) at h2 in cc
+apply_fuel_injective f g (InstrOutcome.Done s vals) (InstrOutcome.Done s2 vals2) h =
+    let h2 = rw (apply_done_eq g s2 vals2) at h in
+    let inv = apply_fuel_done_inversion f g s s2 vals vals2 h2 in
+    (inv.0, rw (inv.1, inv.2) refl)
+apply_fuel_injective f g (InstrOutcome.Done s vals) (InstrOutcome.Fail s2 err2) h =
+    let h2 = rw (apply_fail_eq g s2 err2) at h in
+    let bad = apply_fuel_done_not_trapped f g s s2 vals err2 h2 in
+    (omega only bad, absurd (omega only bad))
+apply_fuel_injective f g (InstrOutcome.Fail s err) (InstrOutcome.Next s2 fr2 c2) h =
+    let h2 = rw (apply_next_eq g s2 fr2 c2) at h in
+    let bad = apply_fuel_fail_not_running f g s s2 err fr2 c2 h2 in
+    (omega only bad, absurd (omega only bad))
+apply_fuel_injective f g (InstrOutcome.Fail s err) (InstrOutcome.Done s2 vals2) h =
+    let h2 = rw (apply_done_eq g s2 vals2) at h in
+    let bad = apply_fuel_fail_not_returned f g s s2 err vals2 h2 in
+    (omega only bad, absurd (omega only bad))
+apply_fuel_injective f g (InstrOutcome.Fail s err) (InstrOutcome.Fail s2 err2) h =
+    let h2 = rw (apply_fail_eq g s2 err2) at h in
+    let inv = apply_fuel_fail_inversion f g s s2 err err2 h2 in
+    (inv.0, rw (inv.1, inv.2) refl)
+
+-- Refuelling is monotone in the stamped count, for every shape.
+pub apply_fuel_rem_monotone :
+    (f g : Nat) (o : InstrOutcome) → f ≤ g →
+    step_rem_fuel (apply_fuel f o) ≤ step_rem_fuel (apply_fuel g o)
+apply_fuel_rem_monotone f g (InstrOutcome.Next s fr c) h =
+    rw (apply_next_eq f s fr c, apply_next_eq g s fr c,
+        rem_running_eq f s fr c, rem_running_eq g s fr c)
+      (omega only h)
+apply_fuel_rem_monotone f g (InstrOutcome.Done s vals) h =
+    rw (apply_done_eq f s vals, apply_done_eq g s vals,
+        rem_returned_eq f s vals, rem_returned_eq g s vals)
+      (omega only h)
+apply_fuel_rem_monotone f g (InstrOutcome.Fail s err) h =
+    rw (apply_fail_eq f s err, apply_fail_eq g s err,
+        rem_trapped_eq f s err, rem_trapped_eq g s err)
+      (omega only h)
+
+-- Adding fuel on top of a stamp: the read-back count is the sum,
+-- and it dominates the original stamp, for every outcome shape.
+pub apply_fuel_rem_add :
+    (f k : Nat) (o : InstrOutcome) →
+    (step_rem_fuel (apply_fuel (f + k) o) ≡ f + k)
+      × (step_rem_fuel (apply_fuel f o)
+           ≤ step_rem_fuel (apply_fuel (f + k) o))
+apply_fuel_rem_add f k o =
+    (let bounds = apply_fuel_rem_bounds (f + k) o in
+     omega only (bounds.0, bounds.1),
+     apply_fuel_rem_monotone f (f + k) o omega)
+
+-- Reconstruction: any result is its constructor rebuilt from
+-- `step_rem_fuel` and its payload; the projection loses no shape.
+pub step_rem_fuel_reconstruct :
+    (r : StepResult) →
+    ((s : Store) × (fr : Frame) × (c : InstrSeq)
+       × (r ≡ StepResult.Running (step_rem_fuel r) s fr c))
+    ⊎ (((s : Store) × (vals : List WasmVal)
+          × (r ≡ StepResult.Returned (step_rem_fuel r) s vals))
+       ⊎ ((s : Store) × (err : Trap)
+            × (r ≡ StepResult.Trapped (step_rem_fuel r) s err)))
+step_rem_fuel_reconstruct (StepResult.Running f s fr c) =
+    inl (s, fr, c, rw (rem_running_eq f s fr c) refl)
+step_rem_fuel_reconstruct (StepResult.Returned f s vals) =
+    inr (inl (s, vals, rw (rem_returned_eq f s vals) refl))
+step_rem_fuel_reconstruct (StepResult.Trapped f s err) =
+    inr (inr (s, err, rw (rem_trapped_eq f s err) refl))

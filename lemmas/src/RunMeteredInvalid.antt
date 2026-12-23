@@ -1,0 +1,67 @@
+-- RunMeteredInvalid: exact invalid-entry faces of the frozen
+-- run_metered / run_steps. An unresolved function or type index
+-- traps InvalidModule before any step, with store and fuel
+-- returned untouched; a zero step budget traps OutOfFuel. Entry
+-- bricks need these to distinguish invalid modules from traps
+-- raised by execution itself.
+from VerifiedWasmSpec.Semantics use
+    Frame, Result, Store, Trap, WasmVal, run_metered,
+    run_steps
+from VerifiedWasmSpec.Syntax use FuncBody, InstrSeq, WasmModule
+from X86.Init use List, Nat, none, refl, some, zero, ◌≡◌
+use X86.Std.List
+
+-- Unresolved function index: InvalidModule, store/fuel untouched.
+pub run_metered_invalid_func :
+    (fuel : Nat) (m : WasmModule) (idx : Nat)
+    (args : List WasmVal) (s : Store)
+    → List.get? m.funcs idx ≡ none
+    → run_metered fuel m idx args s
+      ≡ record { result = Result.trap Trap.InvalidModule;
+                 store = s; rem_fuel = fuel }
+unfolding run_metered
+run_metered_invalid_func fuel m idx args s h = rw h refl
+
+-- Resolved function, unresolved type: same exact invalid outcome.
+pub run_metered_invalid_type :
+    (fuel : Nat) (m : WasmModule) (idx : Nat)
+    (args : List WasmVal) (s : Store) (fb : FuncBody)
+    → List.get? m.funcs idx ≡ some fb
+    → List.get? m.types fb.type_idx ≡ none
+    → run_metered fuel m idx args s
+      ≡ record { result = Result.trap Trap.InvalidModule;
+                 store = s; rem_fuel = fuel }
+unfolding run_metered
+run_metered_invalid_type fuel m idx args s fb hfunc htype =
+    rw (hfunc, htype) refl
+
+-- A zero step budget traps OutOfFuel immediately, store kept and
+-- remaining fuel reported as zero, whatever the code was.
+pub run_steps_zero_budget :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq)
+    → run_steps zero m fuel s fr code
+      ≡ record { result = Result.trap Trap.OutOfFuel;
+                 store = s; rem_fuel = zero }
+unfolding run_steps
+run_steps_zero_budget m fuel s fr code =
+    let step = refl in
+    step
+
+-- The invalid-entry outcome preserves the store exactly: no
+-- memory or globals are touched before validation of the entry.
+pub run_metered_invalid_store_preserved :
+    (fuel : Nat) (m : WasmModule) (idx : Nat)
+    (args : List WasmVal) (s : Store)
+    → List.get? m.funcs idx ≡ none
+    → (run_metered fuel m idx args s).store ≡ s
+run_metered_invalid_store_preserved fuel m idx args s h =
+    rw (run_metered_invalid_func fuel m idx args s h) refl
+
+-- The invalid-entry outcome charges no fuel.
+pub run_metered_invalid_fuel_preserved :
+    (fuel : Nat) (m : WasmModule) (idx : Nat)
+    (args : List WasmVal) (s : Store)
+    → List.get? m.funcs idx ≡ none
+    → (run_metered fuel m idx args s).rem_fuel ≡ fuel
+run_metered_invalid_fuel_preserved fuel m idx args s h =
+    rw (run_metered_invalid_func fuel m idx args s h) refl

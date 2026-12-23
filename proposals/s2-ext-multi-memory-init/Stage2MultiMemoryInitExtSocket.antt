@@ -1,0 +1,71 @@
+from X86.Init use Bool, List, Nat, Option, addNat, [], ◌∷◌, false, mulNat, none, refl,
+    some, true, if◌then◌else◌, ◌&&◌, ◌*◌, ◌+◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use MemType, MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Stage-2 multi-memory memory.init semantics: initializing a
+-- range of an explicitly indexed memory from a passive data
+-- segment. The memory index resolves in the declared memory list
+-- (an unknown index traps before any range check), the segment
+-- range must fit the segment length, and the destination range
+-- must fit the indexed memory's own page count times 65536, not
+-- any other memory's. Exclusive ends are mathematical, so a
+-- zero-length range may start flush at either end.
+
+pub mm_init_ok_of : List MemType → Nat → Nat → Nat → Nat → Nat → Bool
+mm_init_ok_of mems memidx seg_len dst src n =
+    elim (List.get? mems memidx) [
+      | none ↦ false
+      | some mt ↦ width_valid_for ValType.i32 MemWidth.w32
+          && (src + n ≤ᵇ seg_len)
+          && (dst + n ≤ᵇ mt.limits.min * 65536)
+    ]
+
+pub record Stage2MultiMemoryInitExtSocket : Type 0 where
+  pub init_ok : List MemType → Nat → Nat → Nat → Nat → Nat → Bool
+  pub exact_init_ok : (mems : List MemType) → (memidx : Nat) →
+    (seg_len : Nat) → (dst : Nat) → (src : Nat) → (n : Nat) →
+    init_ok mems memidx seg_len dst src n ≡
+      (elim (List.get? mems memidx) [
+        | none ↦ false
+        | some mt ↦ width_valid_for ValType.i32 MemWidth.w32
+            && (src + n ≤ᵇ seg_len)
+            && (dst + n
+                ≤ᵇ mt.limits.min
+                   * (8192 * mem_byte_width MemWidth.w64))
+      ])
+
+pub socket_witness : Stage2MultiMemoryInitExtSocket
+unfolding mm_init_ok_of mem_byte_width
+socket_witness = record {
+  init_ok = mm_init_ok_of;
+  exact_init_ok = λ mems memidx seg_len dst src n. refl
+}
+
+pub mm_init_mems : List MemType
+mm_init_mems =
+  [ record { limits = record { min = 1; max = none } },
+    record { limits = record { min = 2; max = some 4 } } ]
+
+pub mm_init_second_memory :
+    mm_init_ok_of mm_init_mems 1 16 131066 0 6 ≡ true
+unfolding mm_init_ok_of mm_init_mems width_valid_for
+mm_init_second_memory = refl
+
+pub mm_init_first_memory_too_small :
+    mm_init_ok_of mm_init_mems 0 16 131066 0 6 ≡ false
+unfolding mm_init_ok_of mm_init_mems width_valid_for
+mm_init_first_memory_too_small = refl
+
+pub mm_init_unknown_memory_rejected :
+    mm_init_ok_of mm_init_mems 2 16 0 0 0 ≡ false
+unfolding mm_init_ok_of mm_init_mems
+mm_init_unknown_memory_rejected = refl
+
+pub mm_init_past_segment_rejected :
+    mm_init_ok_of mm_init_mems 1 16 0 11 6 ≡ false
+unfolding mm_init_ok_of mm_init_mems width_valid_for
+mm_init_past_segment_rejected = refl

@@ -1,0 +1,49 @@
+-- Exact trap characterization of integer division/remainder: a zero
+-- divisor always traps `DivByZero` (signed and unsigned, both widths),
+-- a nonzero divisor computes the exact quotient/remainder, and the
+-- total operations never trap. Interpreter sockets cite these.
+from VerifiedWasmSpec.Semantics use Result, Trap, eval_i32_binop, eval_i64_binop, wasm_sdiv, wasm_srem
+use X86.Std.BitVec
+from VerifiedWasmSpec.Syntax use I32BinOp, I64BinOp, U32, U64
+from X86.Init use divBits, eqBits, false, modBits, refl, ◌#◌, ◌/◌, ◌==◌, ◌%◌, ◌≡◌
+
+pub i32_div_rem_u_zero_trap :
+    (a : U32)
+    → (eval_i32_binop I32BinOp.div_u a (0 # 32) ≡ Result.trap Trap.DivByZero)
+      × (eval_i32_binop I32BinOp.rem_u a (0 # 32) ≡ Result.trap Trap.DivByZero)
+unfolding eval_i32_binop BitVec.toNat BitVec.ofNat
+i32_div_rem_u_zero_trap a = (refl, refl)
+
+pub i64_div_rem_u_zero_trap :
+    (a : U64)
+    → (eval_i64_binop I64BinOp.div_u a (0 # 64) ≡ Result.trap Trap.DivByZero)
+      × (eval_i64_binop I64BinOp.rem_u a (0 # 64) ≡ Result.trap Trap.DivByZero)
+unfolding eval_i64_binop BitVec.toNat BitVec.ofNat
+i64_div_rem_u_zero_trap a = (refl, refl)
+
+pub i32_div_rem_s_zero_trap :
+    (a : U32)
+    → (eval_i32_binop I32BinOp.div_s a (0 # 32) ≡ Result.trap Trap.DivByZero)
+      × (eval_i32_binop I32BinOp.rem_s a (0 # 32) ≡ Result.trap Trap.DivByZero)
+unfolding eval_i32_binop wasm_sdiv wasm_srem BitVec.toNat BitVec.ofNat
+i32_div_rem_s_zero_trap a = (refl, refl)
+
+pub i64_div_rem_s_zero_trap :
+    (a : U64)
+    → (eval_i64_binop I64BinOp.div_s a (0 # 64) ≡ Result.trap Trap.DivByZero)
+      × (eval_i64_binop I64BinOp.rem_s a (0 # 64) ≡ Result.trap Trap.DivByZero)
+unfolding eval_i64_binop wasm_sdiv wasm_srem BitVec.toNat BitVec.ofNat
+i64_div_rem_s_zero_trap a = (refl, refl)
+
+-- A nonzero unsigned divisor computes the exact quotient.
+pub i32_div_u_nonzero :
+    (a b : U32) → (b == 0 # 32) ≡ false
+    → eval_i32_binop I32BinOp.div_u a b ≡ Result.ok (a / b)
+unfolding eval_i32_binop
+i32_div_u_nonzero a b h = rw h refl
+
+pub i64_rem_u_nonzero :
+    (a b : U64) → (b == 0 # 64) ≡ false
+    → eval_i64_binop I64BinOp.rem_u a b ≡ Result.ok (a % b)
+unfolding eval_i64_binop
+i64_rem_u_nonzero a b h = rw h refl

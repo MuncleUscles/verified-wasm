@@ -1,0 +1,176 @@
+-- SeqStepCompose: sequential composition of the frozen small-step
+-- runner.  Single-step classification is credited upstream; what
+-- downstream interpreter/JIT simulation proofs repeatedly need is
+-- how whole prefixes compose: a `nop` prefix is transparent at
+-- exactly one fuel and one budget, a constant/drop pair cancels
+-- restoring frame and store exactly, terminal outcomes (trap or
+-- return) absorb every continuation, and the outcome of a trapping
+-- or returning head instruction is independent of the rest of the
+-- sequence.  Each theorem composes two or more `step`/`run_steps`
+-- unfoldings through `exec_instr`, so prefix rewrites can be
+-- applied inside larger runs without re-unfolding the runner.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Result, StepResult, Store, Trap,
+    WasmVal, apply_fuel, exec_instr, run_steps, step
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, WasmModule
+from X86.Init use
+    List, Nat, refl, suc, zero, ◌≡◌, ◌∷◌
+
+-- A `nop` head step is transparent: one fuel is spent, store,
+-- frame and the remaining sequence are exactly preserved, and the
+-- result is always `Running` (a nop can neither trap nor return).
+pub nop_step_transparent :
+    (m : WasmModule) (f : Nat) (s : Store) (fr : Frame)
+    (rest : InstrSeq)
+    → step m (suc f) s fr (InstrSeq.scons Instr.nop rest)
+        ≡ StepResult.Running f s fr rest
+    × step m (suc f) s fr (InstrSeq.scons Instr.nop rest)
+        ≡ StepResult.Running f s fr rest
+unfolding step exec_instr apply_fuel
+nop_step_transparent m f s fr rest = (refl, refl)
+
+-- Budgeted-run nop transparency: prefixing a sequence with `nop`
+-- costs exactly one budget unit and one fuel unit and otherwise
+-- leaves the whole run outcome (result, store, remaining fuel)
+-- unchanged, for every continuation.
+pub nop_prefix_run_transparent :
+    (b f : Nat) (m : WasmModule) (s : Store) (fr : Frame)
+    (rest : InstrSeq)
+    → run_steps (suc b) m (suc f) s fr (InstrSeq.scons Instr.nop rest)
+        ≡ run_steps b m f s fr rest
+    × run_steps (suc (suc b)) m (suc (suc f)) s fr
+          (InstrSeq.scons Instr.nop (InstrSeq.scons Instr.nop rest))
+        ≡ run_steps b m f s fr rest
+unfolding run_steps step exec_instr apply_fuel
+nop_prefix_run_transparent b f m s fr rest = (refl, refl)
+
+-- Constant/drop cancellation over two steps: pushing an i32
+-- constant and immediately dropping it restores the exact original
+-- frame (stack, locals, control stack, depth) and store, spending
+-- exactly two fuel.  The pair can be inserted or erased anywhere
+-- in a sequence without observable effect.
+pub const_drop_two_step_cancel :
+    (m : WasmModule) (f : Nat) (s : Store) (fr : Frame)
+    (v : U32) (rest : InstrSeq)
+    → step m (suc f)
+          s
+          (record fr { stack = WasmVal.v32 v ∷ fr.stack })
+          (InstrSeq.scons Instr.drop rest)
+        ≡ StepResult.Running f s fr rest
+    × run_steps (suc (suc zero)) m (suc (suc f)) s fr
+          (InstrSeq.scons (Instr.i32_const v)
+            (InstrSeq.scons Instr.drop rest))
+        ≡ record
+            { result = Result.trap Trap.OutOfFuel
+            ; store = s
+            ; rem_fuel = zero
+            }
+unfolding step exec_instr run_steps apply_fuel
+const_drop_two_step_cancel m f s fr v rest = (refl, refl)
+
+-- Constant/drop cancellation inside a budgeted run: with at
+-- least two budget and two fuel, the pair is transparent to the
+-- entire remaining run, not only to the next step.
+pub const_drop_prefix_run_cancel :
+    (b f : Nat) (m : WasmModule) (s : Store) (fr : Frame)
+    (v : U32) (rest : InstrSeq)
+    → run_steps (suc (suc b)) m (suc (suc f)) s fr
+          (InstrSeq.scons (Instr.i32_const v)
+            (InstrSeq.scons Instr.drop rest))
+        ≡ run_steps b m f s fr rest
+    × run_steps (suc (suc (suc b))) m (suc (suc (suc f))) s fr
+          (InstrSeq.scons Instr.nop
+            (InstrSeq.scons (Instr.i32_const v)
+              (InstrSeq.scons Instr.drop rest)))
+        ≡ run_steps b m f s fr rest
+unfolding run_steps step exec_instr apply_fuel
+const_drop_prefix_run_cancel b f m s fr v rest = (refl, refl)
+
+-- Trap absorption: if the head instruction fails, the budgeted
+-- run traps with exactly that reason and store and the remaining
+-- fuel, whatever the continuation sequence is.  Code after a
+-- trapping head is unreachable in the strongest sense.
+pub trap_head_absorbs_continuation :
+    (b f : Nat) (m : WasmModule) (ins : Instr) (rest rest' : InstrSeq)
+    (s : Store) (fr : Frame) (err : Trap)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s err
+    → exec_instr m ins rest' s fr ≡ InstrOutcome.Fail s err
+    → run_steps (suc b) m (suc f) s fr (InstrSeq.scons ins rest)
+        ≡ record
+            { result = Result.trap err; store = s; rem_fuel = f }
+    × run_steps (suc b) m (suc f) s fr (InstrSeq.scons ins rest')
+        ≡ record
+            { result = Result.trap err; store = s; rem_fuel = f }
+unfolding run_steps step apply_fuel
+trap_head_absorbs_continuation b f m ins rest rest' s fr err h h' =
+    (grind (h), grind (h'))
+
+-- Return absorption: if the head instruction finishes the
+-- function, the budgeted run returns exactly those values with
+-- the head store and remaining fuel, independent of every
+-- continuation and of the remaining budget beyond the head step.
+pub return_head_absorbs_continuation :
+    (b f : Nat) (m : WasmModule) (ins : Instr) (rest rest' : InstrSeq)
+    (s : Store) (fr : Frame) (vals : List WasmVal)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Done s vals
+    → exec_instr m ins rest' s fr ≡ InstrOutcome.Done s vals
+    → run_steps (suc b) m (suc f) s fr (InstrSeq.scons ins rest)
+        ≡ record
+            { result = Result.ok vals; store = s; rem_fuel = f }
+    × run_steps (suc (suc b)) m (suc f) s fr
+          (InstrSeq.scons ins rest')
+        ≡ record
+            { result = Result.ok vals; store = s; rem_fuel = f }
+unfolding run_steps step apply_fuel
+return_head_absorbs_continuation b f m ins rest rest' s fr vals h h' =
+    (grind (h), grind (h'))
+
+-- `unreachable` is a universal trap prefix: any continuation,
+-- any frame and any positive budget/fuel give the same trap with
+-- the untouched store; two unreachable heads in a row trap at the
+-- first, spending exactly one fuel.
+pub unreachable_prefix_absorbs :
+    (b f : Nat) (m : WasmModule) (s : Store) (fr : Frame)
+    (rest : InstrSeq)
+    → run_steps (suc b) m (suc f) s fr
+          (InstrSeq.scons Instr.unreachable rest)
+        ≡ record
+            { result = Result.trap Trap.Unreachable
+            ; store = s
+            ; rem_fuel = f
+            }
+    × run_steps (suc (suc b)) m (suc (suc f)) s fr
+          (InstrSeq.scons Instr.unreachable
+            (InstrSeq.scons Instr.unreachable rest))
+        ≡ record
+            { result = Result.trap Trap.Unreachable
+            ; store = s
+            ; rem_fuel = suc f
+            }
+unfolding run_steps step exec_instr apply_fuel
+unreachable_prefix_absorbs b f m s fr rest = (refl, refl)
+
+-- Two-step fuel accounting: two consecutive `Next` outcomes spend
+-- exactly two fuel and land in exactly the second outcome's store,
+-- frame and continuation; no fuel is created or lost between
+-- steps, so step counts and fuel deltas agree over any prefix.
+pub two_next_steps_fuel_exact :
+    (m : WasmModule) (f : Nat) (ins1 ins2 : Instr)
+    (rest : InstrSeq) (s s1 s2 : Store) (fr fr1 fr2 : Frame)
+    → exec_instr m ins1 (InstrSeq.scons ins2 rest) s fr
+        ≡ InstrOutcome.Next s1 fr1 (InstrSeq.scons ins2 rest)
+    → exec_instr m ins2 rest s1 fr1 ≡ InstrOutcome.Next s2 fr2 rest
+    → step m (suc (suc f)) s fr
+          (InstrSeq.scons ins1 (InstrSeq.scons ins2 rest))
+        ≡ StepResult.Running (suc f) s1 fr1
+            (InstrSeq.scons ins2 rest)
+    × run_steps (suc (suc zero)) m (suc (suc f)) s fr
+          (InstrSeq.scons ins1 (InstrSeq.scons ins2 rest))
+        ≡ record
+            { result = Result.trap Trap.OutOfFuel
+            ; store = s2
+            ; rem_fuel = zero
+            }
+unfolding step run_steps apply_fuel
+two_next_steps_fuel_exact m f ins1 ins2 rest s s1 s2 fr fr1 fr2 h1 h2 =
+    (grind (h1), grind (h1, h2))

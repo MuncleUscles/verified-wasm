@@ -1,0 +1,45 @@
+-- Exact evaluation of the i32 unary operators: clz/ctz/popcnt return
+-- the zero-extended Nat count the frozen semantics computes, and a
+-- known count determines the result word exactly.
+from VerifiedWasmSpec.Semantics use eval_i32_unop, popcount_bits
+from VerifiedWasmSpec.Syntax use I32UnOp, U32
+from X86.Arith.Lanes use leadingZeros, trailingZeros
+use X86.Base.Bits
+from X86.Init use Nat, refl, ◌≡◌
+
+pub i32_unop_clz_ctz_exact :
+    (x y : U32)
+    → (eval_i32_unop I32UnOp.clz x ≡ Bits.ofNat 32 (leadingZeros x))
+      × (eval_i32_unop I32UnOp.ctz y ≡ Bits.ofNat 32 (trailingZeros y))
+unfolding eval_i32_unop
+i32_unop_clz_ctz_exact x y =
+    let cx : U32 = eval_i32_unop I32UnOp.clz x in
+    (refl, refl)
+
+pub i32_unop_all_three_exact :
+    (x y z : U32)
+    → (eval_i32_unop I32UnOp.clz x ≡ Bits.ofNat 32 (leadingZeros x))
+      × (eval_i32_unop I32UnOp.ctz y ≡ Bits.ofNat 32 (trailingZeros y))
+      × (eval_i32_unop I32UnOp.popcnt z ≡ Bits.ofNat 32 (popcount_bits z))
+unfolding eval_i32_unop
+i32_unop_all_three_exact x y z =
+    let pz : U32 = eval_i32_unop I32UnOp.popcnt z in
+    (refl, refl, refl)
+
+pub i32_clz_of_count :
+    (x : U32) (n : Nat) → leadingZeros x ≡ n
+    → eval_i32_unop I32UnOp.clz x ≡ Bits.ofNat 32 n
+unfolding eval_i32_unop
+i32_clz_of_count x n h = rw h refl
+
+pub i32_ctz_of_count :
+    (x : U32) (n : Nat) → trailingZeros x ≡ n
+    → eval_i32_unop I32UnOp.ctz x ≡ Bits.ofNat 32 n
+unfolding eval_i32_unop
+i32_ctz_of_count x n h = rw h refl
+
+pub i32_popcnt_of_count :
+    (x : U32) (n : Nat) → popcount_bits x ≡ n
+    → eval_i32_unop I32UnOp.popcnt x ≡ Bits.ofNat 32 n
+unfolding eval_i32_unop
+i32_popcnt_of_count x n h = rw h refl

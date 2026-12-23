@@ -1,0 +1,394 @@
+-- Returned-arity invariant for the frozen small-step semantics.
+--
+-- Consumer: engine `invoke` / Stage-2 `return` socket result sizing.
+-- No step pads a short stack, so a rooted invocation (started by
+-- `run_metered`, root frame carrying the declared result arity)
+-- returns at most the declared number of values, exactly that many
+-- iff the stack held at least the arity when the root was crossed.
+-- Rootedness (control stack ends in the root, or root crossed into
+-- the terminal truncated state) is preserved by every continuing
+-- instruction/step and lifts through `run_steps` to `run_metered`.
+-- StepClassification/TrapUnwind state no returned length;
+-- LabelArity counts values retained into a caller, not this list.
+from VerifiedWasmSpec.Semantics use CtrlFrame, CtrlKind, Frame, InstrOutcome, Result, StepResult, Store,
+    WasmVal, apply_fuel, default_val, exec_instr, run_metered, run_steps, step, unwind_branch, unwind_return
+from VerifiedWasmSpec.Syntax use FuncBody, FuncType, Instr, InstrSeq, WasmModule
+from X86.Init use List, Nat, Option, [], addNat, inl, inr, mulNat, none, refl, some, subNat, suc, zero,
+    ◌++◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌∷◌
+from std.Logic use ◌↔◌
+use X86.Std.List
+use X86.Std.Nat
+from std.List use reverse_aux
+
+-- Root frame installed by `run_metered`: declared arity, empty
+-- saved stack/continuation/locals.
+abbrev pub root_ctrl : Nat → CtrlFrame
+root_ctrl arity =
+    record { kind = CtrlKind.func_k arity []; saved_stack = []; rest_code = InstrSeq.snil }
+
+-- Rootedness: live (control stack ends in the root frame) or
+-- terminal (root crossed, stack truncated to the arity).
+abbrev pub rooted_at : Nat → Frame → InstrSeq → Type 0
+rooted_at arity fr code =
+    ((pre : List CtrlFrame) × fr.ctrls ≡ pre ++ [ root_ctrl arity ])
+      ⊎ ((fr.ctrls ≡ []) × (code ≡ InstrSeq.snil) × (List.length fr.stack ≤ arity))
+
+-- Continuing-instruction control effect: unchanged, pushed frame,
+-- branch unwind, or return unwind.
+abbrev pub next_ctrls_cases : Frame → Frame → InstrSeq → Type 0
+next_ctrls_cases fr fr' code' =
+    (fr'.ctrls ≡ fr.ctrls) ⊎ ((cf : CtrlFrame) × fr'.ctrls ≡ cf ∷ fr.ctrls)
+      ⊎ ((l : Nat) × (stk0 locs stk : List WasmVal) × (cfs : List CtrlFrame)
+          × (nxt : InstrSeq) × (charge : Nat)
+          × (unwind_branch l stk0 fr.ctrls fr.locals ≡ some (locs, stk, cfs, nxt, charge))
+          × (fr'.ctrls ≡ cfs) × (fr'.stack ≡ stk) × (code' ≡ nxt))
+      ⊎ ((locs stk : List WasmVal) × (cfs : List CtrlFrame) × (nxt : InstrSeq)
+          × (unwind_return fr.stack fr.ctrls ≡ some (locs, stk, cfs, nxt))
+          × (fr'.ctrls ≡ cfs) × (fr'.stack ≡ stk) × (code' ≡ nxt))
+
+-- Reversing a value list preserves its length.
+length_reverse_aux_vals : (xs acc : List WasmVal)
+    → List.length (reverse_aux xs acc) ≡ List.length xs + List.length acc
+length_reverse_aux_vals [] acc =
+    grind
+length_reverse_aux_vals (x ∷ xs) acc =
+    grind (length_reverse_aux_vals xs (x ∷ acc))
+
+length_reverse_vals : (xs : List WasmVal) → List.length (List.reverse xs) ≡ List.length xs
+length_reverse_vals xs =
+    grind (length_reverse_aux_vals xs [])
+
+-- Taking `a` values retains `min a (length xs)`, never padded.
+take_length_min_vals : (a : Nat) (xs : List WasmVal)
+    → List.length (List.take a xs) ≡ Nat.min a (List.length xs)
+take_length_min_vals zero xs =
+    grind
+take_length_min_vals (suc a) [] =
+    grind
+take_length_min_vals (suc a) (_ ∷ xs) =
+    grind (take_length_min_vals a xs)
+
+-- Appending nothing preserves length.
+length_append_nil_vals : (xs : List WasmVal) → List.length (xs ++ []) ≡ List.length xs
+length_append_nil_vals [] =
+    grind
+length_append_nil_vals (_ ∷ xs) =
+    grind (length_append_nil_vals xs)
+
+-- Root truncation retains exactly the minimum, at most the arity.
+take_root_saved_length : (arity : Nat) (stack : List WasmVal) → (List.length (List.take arity stack ++ [])
+        ≡ Nat.min arity (List.length stack)) × (List.length (List.take arity stack ++ []) ≤ arity)
+take_root_saved_length arity stack =
+    grind (take_length_min_vals arity stack, length_append_nil_vals (List.take arity stack))
+
+append_nil_vals : (xs : List WasmVal) → (xs ++ []) ≡ xs
+append_nil_vals [] =
+    grind
+append_nil_vals (_ ∷ xs) =
+    grind (append_nil_vals xs)
+
+-- Pushing a frame above a rooted stack keeps it rooted.
+rooted_cons_ctrls : (arity : Nat) (cf : CtrlFrame) (pre ctrls : List CtrlFrame)
+    → ctrls ≡ pre ++ [ root_ctrl arity ]
+    → (pre' : List CtrlFrame) × (cf ∷ ctrls) ≡ pre' ++ [ root_ctrl arity ]
+rooted_cons_ctrls arity cf pre ctrls h =
+    (cf ∷ pre, grind h)
+
+rooted_cons_root_suffix : (arity : Nat) (cf : CtrlFrame) (pre : List CtrlFrame)
+    → (pre' : List CtrlFrame) × (cf ∷ (pre ++ [ root_ctrl arity ])) ≡ pre' ++ [ root_ctrl arity ]
+rooted_cons_root_suffix arity cf pre =
+    (cf ∷ pre, grind)
+
+-- Return search over a rooted stack always succeeds (root is a
+-- function frame), so rooted `return` never finishes directly.
+unwind_return_ne_none_root : (arity : Nat) (stack : List WasmVal) (pre : List CtrlFrame)
+    → unwind_return stack (pre ++ [ root_ctrl arity ]) ≢ none
+unfolding unwind_return
+unwind_return_ne_none_root arity stack [] =
+    grind
+unwind_return_ne_none_root arity stack (cf ∷ pre) =
+    grind (unwind_return_ne_none_root arity stack pre)
+
+-- Return unwind: lands above the root, or crosses it into the
+-- terminal truncated state.
+pub unwind_return_root_suffix_cases : (arity : Nat) (stack : List WasmVal) (pre : List CtrlFrame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame) (code : InstrSeq)
+    → unwind_return stack (pre ++ [ root_ctrl arity ]) ≡ some (locs, stk, cfs, code)
+    → ((pre' : List CtrlFrame) × cfs ≡ pre' ++ [ root_ctrl arity ])
+      ⊎ ((cfs ≡ []) × (code ≡ InstrSeq.snil) × (List.length stk ≤ arity))
+unfolding unwind_return
+unwind_return_root_suffix_cases arity stack [] locs stk cfs code h =
+    grind (h, take_root_saved_length arity stack)
+unwind_return_root_suffix_cases arity stack (cf ∷ pre) locs stk cfs code h =
+    grind (h, unwind_return_root_suffix_cases arity stack pre)
+
+-- Branch unwind: targets above the root (loops retained), or
+-- targets/crosses the root into the terminal truncated state.
+pub unwind_branch_root_suffix_cases : (arity l : Nat) (stack locals : List WasmVal) (pre : List CtrlFrame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame) (code : InstrSeq) (charge : Nat)
+    → unwind_branch l stack (pre ++ [ root_ctrl arity ]) locals ≡ some (locs, stk, cfs, code, charge)
+    → ((pre' : List CtrlFrame) × cfs ≡ pre' ++ [ root_ctrl arity ])
+      ⊎ ((cfs ≡ []) × (code ≡ InstrSeq.snil) × (List.length stk ≤ arity))
+unfolding unwind_branch
+unwind_branch_root_suffix_cases arity zero stack locals [] locs stk cfs code charge h =
+    grind (h, take_root_saved_length arity stack)
+unwind_branch_root_suffix_cases arity zero stack locals (cf ∷ pre) locs stk cfs code charge h =
+    grind (h, rooted_cons_root_suffix arity cf pre)
+unwind_branch_root_suffix_cases arity (suc l) stack locals [] locs stk cfs code charge h =
+    grind h
+unwind_branch_root_suffix_cases arity (suc l) stack locals (cf ∷ pre) locs stk cfs code charge h =
+    grind (h, unwind_branch_root_suffix_cases arity l stack locals pre)
+
+-- `return` finishes iff no function frame remains; payload is
+-- the whole reversed stack, untruncated.
+pub exec_return_done_iff_no_func :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame) (vals : List WasmVal)
+    → (exec_instr m Instr.return_instr rest s fr ≡ InstrOutcome.Done s vals)
+      ↔ ((vals ≡ List.reverse fr.stack) × (unwind_return fr.stack fr.ctrls ≡ none))
+unfolding exec_instr unwind_return
+exec_return_done_iff_no_func m rest s fr vals =
+    let hrev : List.length (List.reverse fr.stack) ≡ List.length fr.stack =
+        length_reverse_vals fr.stack in
+    (grind hrev,
+     grind hrev)
+
+-- `Done` unique source: only `return`, store untouched, payload
+-- reversed stack (length = stack length), no function frame left.
+pub exec_done_only_return_arity :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store) (fr : Frame) (vals : List WasmVal)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals
+    → (ins ≡ Instr.return_instr) × (s' ≡ s) × (vals ≡ List.reverse fr.stack)
+      × (List.length vals ≡ List.length fr.stack) × (unwind_return fr.stack fr.ctrls ≡ none)
+unfolding exec_instr unwind_return
+exec_done_only_return_arity m ins rest s s' fr vals h =
+    grind (h, length_reverse_vals fr.stack)
+
+-- Unrooted frontier: empty code/no frames returns whole reversed
+-- stack at any fuel; length comparisons reduce to the stack's.
+pub step_snil_no_ctrls_returned_exact : (m : WasmModule) (fuel arity : Nat) (s : Store) (fr : Frame)
+    → fr.ctrls ≡ [] → (step m fuel s fr InstrSeq.snil ≡ StepResult.Returned fuel s (List.reverse fr.stack))
+      × (List.length (List.reverse fr.stack) ≡ List.length fr.stack)
+      × ((List.length (List.reverse fr.stack) ≤ arity) ↔ (List.length fr.stack ≤ arity))
+      × ((List.length (List.reverse fr.stack) ≡ arity) ↔ (List.length fr.stack ≡ arity))
+unfolding step
+step_snil_no_ctrls_returned_exact m fuel arity s fr h =
+    grind (h, length_reverse_vals fr.stack)
+
+-- Root fall-through exit: retains `min arity (length stack)`,
+-- full arity iff the stack held at least the arity.
+pub step_snil_root_exit_exact : (m : WasmModule) (fuel arity : Nat) (s : Store) (fr : Frame)
+    → fr.ctrls ≡ [ root_ctrl arity ] → (fr' : Frame)
+      × (step m fuel s fr InstrSeq.snil ≡ StepResult.Running fuel s fr' InstrSeq.snil) × (fr'.ctrls ≡ [])
+      × (fr'.stack ≡ List.take arity fr.stack)
+      × (List.length fr'.stack ≡ Nat.min arity (List.length fr.stack))
+      × ((arity ≤ List.length fr.stack) → List.length fr'.stack ≡ arity)
+      × ((List.length fr.stack < arity) → List.length fr'.stack ≡ List.length fr.stack)
+      × (List.length fr'.stack ≤ arity)
+unfolding step
+step_snil_root_exit_exact m fuel arity s fr h =
+    (record fr { locals = []; stack = List.take arity fr.stack ++ []; ctrls = [];
+                 call_depth = fr.call_depth - 1 }, grind h, grind,
+     grind (append_nil_vals (List.take arity fr.stack)), grind (take_root_saved_length arity fr.stack),
+     grind (take_root_saved_length arity fr.stack), grind (take_root_saved_length arity fr.stack),
+     grind (take_root_saved_length arity fr.stack))
+
+-- Any `Returned` step returns exactly stack-many values; `step`
+-- alone imposes no arity bound.
+pub step_returned_length_eq_stack :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr : Frame) (code : InstrSeq) (vals : List WasmVal)
+    → step m fuel s fr code ≡ StepResult.Returned rem s' vals → (List.length vals ≡ List.length fr.stack)
+      × (((code ≡ InstrSeq.snil) × (fr.ctrls ≡ []) × (rem ≡ fuel) × (s' ≡ s)
+            × (vals ≡ List.reverse fr.stack)) ⊎ ((f : Nat) × (rest : InstrSeq) × (fuel ≡ suc f)
+              × (code ≡ InstrSeq.scons Instr.return_instr rest) × (rem ≡ f) × (s' ≡ s)
+              × (vals ≡ List.reverse fr.stack) × (unwind_return fr.stack fr.ctrls ≡ none)))
+unfolding step apply_fuel
+step_returned_length_eq_stack m fuel rem s s' fr InstrSeq.snil vals h =
+    grind (h, length_reverse_vals fr.stack)
+step_returned_length_eq_stack m zero rem s s' fr (InstrSeq.scons ins rest) vals h =
+    grind h
+step_returned_length_eq_stack m (suc f) rem s s' fr (InstrSeq.scons ins rest) vals h =
+    grind (h, exec_done_only_return_arity m ins rest s s' fr vals)
+
+-- Rootedness transfers along unchanged/pushed control stacks.
+rooted_of_ctrls_eq : (arity : Nat) (fr fr' : Frame) (code' : InstrSeq)
+    → ((pre : List CtrlFrame) × fr.ctrls ≡ pre ++ [ root_ctrl arity ]) → fr'.ctrls ≡ fr.ctrls
+    → ((pre' : List CtrlFrame) × fr'.ctrls ≡ pre' ++ [ root_ctrl arity ])
+      ⊎ ((fr'.ctrls ≡ []) × (code' ≡ InstrSeq.snil) × (List.length fr'.stack ≤ arity))
+rooted_of_ctrls_eq arity fr fr' code' hinv h =
+    grind (hinv, h)
+
+rooted_of_ctrls_cons : (arity : Nat) (cf : CtrlFrame) (fr fr' : Frame) (code' : InstrSeq)
+    → ((pre : List CtrlFrame) × fr.ctrls ≡ pre ++ [ root_ctrl arity ]) → fr'.ctrls ≡ cf ∷ fr.ctrls
+    → ((pre' : List CtrlFrame) × fr'.ctrls ≡ pre' ++ [ root_ctrl arity ])
+      ⊎ ((fr'.ctrls ≡ []) × (code' ≡ InstrSeq.snil) × (List.length fr'.stack ≤ arity))
+rooted_of_ctrls_cons arity cf fr fr' code' hinv h =
+    let (pre, hpre) = hinv in inl (cf ∷ pre, grind (h, hpre))
+
+-- `br_if` cases by stack shape: fall-through or branch unwind
+-- below the condition.
+exec_br_if_ctrls_cases : (m : WasmModule) (l : Nat) (rest : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq) (stk : List WasmVal) → fr.stack ≡ stk
+    → exec_instr m (Instr.br_if l) rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → next_ctrls_cases fr fr' code'
+unfolding exec_instr
+exec_br_if_ctrls_cases m l rest s s' fr fr' code' [] hstk h =
+    grind (hstk, h)
+exec_br_if_ctrls_cases m l rest s s' fr fr' code' (WasmVal.v32 c ∷ tl) hstk h =
+    go (unwind_branch l tl fr.ctrls fr.locals) refl h
+  where
+    go : (r : Option (List WasmVal × List WasmVal × List CtrlFrame × InstrSeq × Nat))
+        → unwind_branch l tl fr.ctrls fr.locals ≡ r
+        → exec_instr m (Instr.br_if l) rest s fr ≡ InstrOutcome.Next s' fr' code'
+        → next_ctrls_cases fr fr' code'
+    go none hr h =
+        grind (hstk, hr, h)
+    go (some (locs, stk', cfs, nxt, charge)) hr h =
+        grind (hstk, hr, h)
+exec_br_if_ctrls_cases m l rest s s' fr fr' code' (_ ∷ tl) hstk h =
+    grind (hstk, h)
+
+-- Continuing-instruction control-stack classification.
+exec_next_ctrls_cases : (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq) → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → next_ctrls_cases fr fr' code'
+unfolding exec_instr
+exec_next_ctrls_cases m (Instr.br l) rest s s' fr fr' code' h =
+    go (unwind_branch l fr.stack fr.ctrls fr.locals) refl h
+  where
+    go : (r : Option (List WasmVal × List WasmVal × List CtrlFrame × InstrSeq × Nat))
+        → unwind_branch l fr.stack fr.ctrls fr.locals ≡ r
+        → exec_instr m (Instr.br l) rest s fr ≡ InstrOutcome.Next s' fr' code'
+        → next_ctrls_cases fr fr' code'
+    go none hr h =
+        grind (hr, h)
+    go (some (locs, stk, cfs, nxt, charge)) hr h =
+        inr (inr (inl (l, fr.stack, locs, stk, cfs, nxt, charge, hr,
+          grind (hr, h), grind (hr, h), grind (hr, h))))
+exec_next_ctrls_cases m (Instr.br_if l) rest s s' fr fr' code' h =
+    exec_br_if_ctrls_cases m l rest s s' fr fr' code' fr.stack refl h
+exec_next_ctrls_cases m Instr.return_instr rest s s' fr fr' code' h =
+    go (unwind_return fr.stack fr.ctrls) refl h
+  where
+    go : (r : Option (List WasmVal × List WasmVal × List CtrlFrame × InstrSeq))
+        → unwind_return fr.stack fr.ctrls ≡ r
+        → exec_instr m Instr.return_instr rest s fr ≡ InstrOutcome.Next s' fr' code'
+        → next_ctrls_cases fr fr' code'
+    go none hr h =
+        grind (hr, h)
+    go (some (locs, stk, cfs, nxt)) hr h =
+        inr (inr (inr (locs, stk, cfs, nxt, hr, grind (hr, h), grind (hr, h), grind (hr, h))))
+exec_next_ctrls_cases m ins rest s s' fr fr' code' h =
+    grind h
+
+-- Every continuing instruction preserves rootedness.
+pub exec_next_rooted_preserved :
+    (m : WasmModule) (arity : Nat) (ins : Instr) (rest : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq) → ((pre : List CtrlFrame) × fr.ctrls ≡ pre ++ [ root_ctrl arity ])
+      ⊎ ((fr.ctrls ≡ []) × (InstrSeq.scons ins rest ≡ InstrSeq.snil) × (List.length fr.stack ≤ arity))
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → ((pre' : List CtrlFrame) × fr'.ctrls ≡ pre' ++ [ root_ctrl arity ])
+      ⊎ ((fr'.ctrls ≡ []) × (code' ≡ InstrSeq.snil) × (List.length fr'.stack ≤ arity))
+exec_next_rooted_preserved m arity ins rest s s' fr fr' code' hinv h =
+    elim hinv [
+      inl hroot ↦ elim (exec_next_ctrls_cases m ins rest s s' fr fr' code' h) [
+          inl heq ↦ rooted_of_ctrls_eq arity fr fr' code' hroot heq | inr cases1 ↦ elim cases1 [
+            inl hcons ↦ let (cf, heq) = hcons in rooted_of_ctrls_cons arity cf fr fr' code' hroot heq
+          | inr cases2 ↦ elim cases2 [
+              inl hbr ↦ let (l, stk0, locs, stk, cfs, nxt, charge, hunw, hctrls, hstack, hcode) = hbr in
+                let (pre, hpre) = hroot in grind (hpre, hunw, hctrls, hstack, hcode,
+                  unwind_branch_root_suffix_cases arity l stk0 fr.locals pre locs stk cfs nxt charge)
+            | inr hret ↦ let (locs, stk, cfs, nxt, hunw, hctrls, hstack, hcode) = hret in
+                let (pre, hpre) = hroot in grind (hpre, hunw, hctrls, hstack, hcode,
+                  unwind_return_root_suffix_cases arity fr.stack pre locs stk cfs nxt) ] ] ]
+    | inr hterm ↦ grind hterm ]
+
+-- Empty-code exit: pop above root, or pop root into terminal.
+step_snil_running_rooted : (arity : Nat) (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq) (pre : List CtrlFrame) → fr.ctrls ≡ pre ++ [ root_ctrl arity ]
+    → step m fuel s fr InstrSeq.snil ≡ StepResult.Running rem s' fr' code'
+    → ((pre' : List CtrlFrame) × fr'.ctrls ≡ pre' ++ [ root_ctrl arity ])
+      ⊎ ((fr'.ctrls ≡ []) × (code' ≡ InstrSeq.snil) × (List.length fr'.stack ≤ arity))
+unfolding step
+step_snil_running_rooted arity m fuel rem s s' fr fr' code' [] hctrls h =
+    grind (hctrls, h, take_root_saved_length arity fr.stack)
+step_snil_running_rooted arity m fuel rem s s' fr fr' code' (cf ∷ pre) hctrls h =
+    grind (hctrls, h)
+
+-- Every continuing step preserves rootedness.
+pub step_running_rooted_preserved : (m : WasmModule) (arity fuel rem : Nat) (s s' : Store) (fr fr' : Frame)
+    (code code' : InstrSeq) → ((pre : List CtrlFrame) × fr.ctrls ≡ pre ++ [ root_ctrl arity ])
+      ⊎ ((fr.ctrls ≡ []) × (code ≡ InstrSeq.snil) × (List.length fr.stack ≤ arity))
+    → step m fuel s fr code ≡ StepResult.Running rem s' fr' code'
+    → ((pre' : List CtrlFrame) × fr'.ctrls ≡ pre' ++ [ root_ctrl arity ])
+      ⊎ ((fr'.ctrls ≡ []) × (code' ≡ InstrSeq.snil) × (List.length fr'.stack ≤ arity))
+unfolding step apply_fuel
+step_running_rooted_preserved m arity fuel rem s s' fr fr' InstrSeq.snil code' hinv h =
+    grind (hinv, h, step_snil_running_rooted arity m fuel rem s s' fr fr' code')
+step_running_rooted_preserved m arity zero rem s s' fr fr' (InstrSeq.scons ins rest) code' hinv h =
+    grind h
+step_running_rooted_preserved m arity (suc f) rem s s' fr fr' (InstrSeq.scons ins rest) code' hinv h =
+    grind (exec_next_rooted_preserved m arity ins rest s s' fr fr' code' hinv)
+
+-- Rooted `Returned` is forced terminal: length at most arity,
+-- fuel and store untouched.
+pub step_returned_rooted_exact :
+    (m : WasmModule) (arity fuel rem : Nat) (s s' : Store) (fr : Frame) (code : InstrSeq)
+    (vals : List WasmVal) → ((pre : List CtrlFrame) × fr.ctrls ≡ pre ++ [ root_ctrl arity ])
+      ⊎ ((fr.ctrls ≡ []) × (code ≡ InstrSeq.snil) × (List.length fr.stack ≤ arity))
+    → step m fuel s fr code ≡ StepResult.Returned rem s' vals
+    → (List.length vals ≤ arity) × (code ≡ InstrSeq.snil) × (fr.ctrls ≡ [])
+      × (vals ≡ List.reverse fr.stack) × (rem ≡ fuel) × (s' ≡ s)
+unfolding step apply_fuel
+step_returned_rooted_exact m arity fuel rem s s' fr InstrSeq.snil vals hinv h =
+    grind (hinv, h, length_reverse_vals fr.stack)
+step_returned_rooted_exact m arity zero rem s s' fr (InstrSeq.scons ins rest) vals hinv h =
+    grind h
+step_returned_rooted_exact m arity (suc f) rem s s' fr (InstrSeq.scons ins rest) vals hinv h =
+    grind (hinv, h, exec_done_only_return_arity m ins rest s s' fr vals,
+      unwind_return_ne_none_root arity fr.stack)
+
+-- Any-budget rooted run finishing with values: at most arity.
+pub run_steps_ok_rooted_arity_le :
+    (budget arity : Nat) (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (code : InstrSeq) (vals : List WasmVal)
+    → ((pre : List CtrlFrame) × fr.ctrls ≡ pre ++ [ root_ctrl arity ])
+      ⊎ ((fr.ctrls ≡ []) × (code ≡ InstrSeq.snil) × (List.length fr.stack ≤ arity))
+    → (run_steps budget m fuel s fr code).result ≡ Result.ok vals → List.length vals ≤ arity
+unfolding run_steps step
+run_steps_ok_rooted_arity_le zero arity m fuel s fr code vals hinv h =
+    grind h
+run_steps_ok_rooted_arity_le (suc budget) arity m fuel s fr code vals hinv h =
+    grind (h, step_running_rooted_preserved m arity fuel, step_returned_rooted_exact m arity fuel,
+      run_steps_ok_rooted_arity_le budget arity m)
+
+-- Headline: finished `run_metered` returns at most the invoked
+-- function's declared result count.
+pub run_metered_ok_arity_le :
+    (fuel : Nat) (m : WasmModule) (func_idx : Nat) (args : List WasmVal) (s : Store) (vals : List WasmVal)
+    → (run_metered fuel m func_idx args s).result ≡ Result.ok vals → (fb : FuncBody) × (ft : FuncType)
+      × (List.get? m.funcs func_idx ≡ some fb) × (List.get? m.types fb.type_idx ≡ some ft)
+      × (List.length vals ≤ List.length ft.results)
+unfolding run_metered
+run_metered_ok_arity_le fuel m func_idx args s vals h =
+    go (List.get? m.funcs func_idx) refl h
+  where
+    go : (r : Option FuncBody) → List.get? m.funcs func_idx ≡ r
+        → (run_metered fuel m func_idx args s).result ≡ Result.ok vals → (fb : FuncBody) × (ft : FuncType)
+          × (List.get? m.funcs func_idx ≡ some fb) × (List.get? m.types fb.type_idx ≡ some ft)
+          × (List.length vals ≤ List.length ft.results)
+    go none hr h =
+        grind (hr, h)
+    go (some fb) hr h =
+        go2 (List.get? m.types fb.type_idx) refl h where
+        go2 : (r : Option FuncType) → List.get? m.types fb.type_idx ≡ r
+            → (run_metered fuel m func_idx args s).result ≡ Result.ok vals
+            → (fb' : FuncBody) × (ft : FuncType) × (List.get? m.funcs func_idx ≡ some fb')
+              × (List.get? m.types fb'.type_idx ≡ some ft) × (List.length vals ≤ List.length ft.results)
+        go2 none hr2 h =
+            grind (hr, hr2, h)
+        go2 (some ft) hr2 h =
+            (fb, ft, hr, hr2, grind (hr, hr2, h,
+               run_steps_ok_rooted_arity_le (2 * fuel + 256) (List.length ft.results) m fuel s
+                 (record { locals = args ++ List.map default_val fb.locals; stack = [];
+                           ctrls = [ root_ctrl (List.length ft.results) ]; call_depth = zero })
+                 fb.body vals (inl ([], grind))))

@@ -1,0 +1,267 @@
+-- Shared execution algebra for the structured-control entry
+-- arms of `exec_instr`: `block`, `loop` and `if_else` in the
+-- frozen fuel-metered semantics.  Entering a block or loop
+-- resolves its block type against the module type section,
+-- keeps exactly the parameter prefix of the operand stack,
+-- saves the remainder in a fresh control frame (a `block_k`
+-- frame for blocks and conditionals, a `loop_k` frame
+-- carrying the loop body for loops) and continues with the
+-- body; an unresolvable block type fails with
+-- `Trap.InvalidModule`.  The conditional additionally pops
+-- its i32 condition and selects the then or else body by
+-- whether the condition is zero.  This module characterises
+-- block entry only: unwinding, label arity and typing of
+-- these instructions belong to the control and validation
+-- algebras.  Downstream structured-control socket proofs
+-- can cite these faces instead of re-expanding `exec_instr`
+-- at each use site.
+from VerifiedWasmSpec.Syntax use
+    BlockType, FuncType, Instr, InstrSeq, U32, ValType,
+    WasmModule
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, InstrOutcome, Store, Trap, WasmVal,
+    exec_instr
+from VerifiedWasmSpec.Validation use resolve_block_type
+from X86.Init use
+    List, Nat, [], eqBits, none, refl, some,
+    zero, ◌#◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌==◌
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Proofs.Basics use by_cases, eq_of_beq
+
+-- Entering a `block` whose block type resolves to `ft`
+-- keeps exactly the parameter prefix of the stack, pushes a
+-- `block_k` frame recording the result arity, the saved
+-- remainder of the stack and the continuation, and runs the
+-- block body.  The store, locals and call depth are
+-- preserved.
+pub block_exec :
+    (m : WasmModule) (bt : BlockType) (body rest : InstrSeq)
+    (s : Store) (loc stk : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat) (ft : FuncType)
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.block bt body) rest s
+        (record { locals = loc; stack = stk;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Next s
+          (record { locals = loc;
+                    stack = List.take
+                      (List.length ft.params) stk;
+                    ctrls = record
+                      { kind = CtrlKind.block_k
+                          (List.length ft.results);
+                        saved_stack = List.drop
+                          (List.length ft.params) stk;
+                        rest_code = rest } ∷ ctrls;
+                    call_depth = depth })
+          body
+unfolding exec_instr
+block_exec m bt body rest s loc stk ctrls depth ft h = rw h
+
+-- Entering a `block` whose block type does not resolve
+-- fails with `Trap.InvalidModule`, for every stack, frame
+-- list and call depth, leaving the store untouched.
+pub block_invalid :
+    (m : WasmModule) (bt : BlockType) (body rest : InstrSeq)
+    (s : Store) (loc stk : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → resolve_block_type m.types bt ≡ none
+    → exec_instr m (Instr.block bt body) rest s
+        (record { locals = loc; stack = stk;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+block_invalid m bt body rest s loc stk ctrls depth h = rw h
+
+-- Entering a `loop` whose block type resolves to `ft`
+-- keeps exactly the parameter prefix of the stack and
+-- pushes a `loop_k` frame recording both arities and the
+-- loop body itself, so a branch to this frame re-enters the
+-- body; the saved remainder and continuation match the
+-- block face.  The store, locals and call depth are
+-- preserved.
+pub loop_exec :
+    (m : WasmModule) (bt : BlockType) (body rest : InstrSeq)
+    (s : Store) (loc stk : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat) (ft : FuncType)
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.loop bt body) rest s
+        (record { locals = loc; stack = stk;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Next s
+          (record { locals = loc;
+                    stack = List.take
+                      (List.length ft.params) stk;
+                    ctrls = record
+                      { kind = CtrlKind.loop_k
+                          (List.length ft.params)
+                          (List.length ft.results) body;
+                        saved_stack = List.drop
+                          (List.length ft.params) stk;
+                        rest_code = rest } ∷ ctrls;
+                    call_depth = depth })
+          body
+unfolding exec_instr
+loop_exec m bt body rest s loc stk ctrls depth ft h = rw h
+
+-- Entering a `loop` whose block type does not resolve fails
+-- with `Trap.InvalidModule`, leaving the store untouched.
+pub loop_invalid :
+    (m : WasmModule) (bt : BlockType) (body rest : InstrSeq)
+    (s : Store) (loc stk : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → resolve_block_type m.types bt ≡ none
+    → exec_instr m (Instr.loop bt body) rest s
+        (record { locals = loc; stack = stk;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+loop_invalid m bt body rest s loc stk ctrls depth h = rw h
+
+-- The empty block type always resolves, to the empty
+-- signature, in every module: entering such a block keeps
+-- none of the stack, saves all of it in a zero-arity
+-- `block_k` frame, and runs the body.
+pub block_empty_exec :
+    (m : WasmModule) (body rest : InstrSeq) (s : Store)
+    (loc stk : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat)
+    → (resolve_block_type m.types BlockType.empty
+       ≡ some (record { params = []; results = [] }))
+      × (exec_instr m (Instr.block BlockType.empty body) rest s
+           (record { locals = loc; stack = stk;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc; stack = [];
+                       ctrls = record
+                         { kind = CtrlKind.block_k zero;
+                           saved_stack = stk;
+                           rest_code = rest } ∷ ctrls;
+                       call_depth = depth })
+             body)
+unfolding resolve_block_type exec_instr
+block_empty_exec m body rest s loc stk ctrls depth =
+    (refl, refl)
+
+-- A single-result block type always resolves to the
+-- signature with no parameters and that one result, so
+-- entering such a loop saves the whole stack under a
+-- `loop_k` frame of parameter arity zero and result arity
+-- one.
+loop_val_exec :
+    (m : WasmModule) (t : ValType) (body rest : InstrSeq)
+    (s : Store) (loc stk : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → exec_instr m (Instr.loop (BlockType.val t) body) rest s
+        (record { locals = loc; stack = stk;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Next s
+          (record { locals = loc; stack = [];
+                    ctrls = record
+                      { kind = CtrlKind.loop_k zero
+                          (List.length [ t ]) body;
+                        saved_stack = stk;
+                        rest_code = rest } ∷ ctrls;
+                    call_depth = depth })
+          body
+unfolding resolve_block_type exec_instr
+loop_val_exec m t body rest s loc stk ctrls depth = refl
+
+-- Entering an `if_else` with a nonzero i32 condition whose
+-- block type resolves to `ft` pops the condition, keeps
+-- exactly the parameter prefix of the remaining stack,
+-- pushes the same `block_k` frame a plain block would, and
+-- runs the then body.
+if_else_exec_then :
+    (m : WasmModule) (bt : BlockType)
+    (then_b else_b rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (ft : FuncType) (c : U32)
+    → c ≢ 0 # 32
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.if_else bt then_b else_b) rest s
+        (record { locals = loc;
+                  stack = WasmVal.v32 c ∷ tl;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Next s
+          (record { locals = loc;
+                    stack = List.take
+                      (List.length ft.params) tl;
+                    ctrls = record
+                      { kind = CtrlKind.block_k
+                          (List.length ft.results);
+                        saved_stack = List.drop
+                          (List.length ft.params) tl;
+                        rest_code = rest } ∷ ctrls;
+                    call_depth = depth })
+          then_b
+unfolding exec_instr
+if_else_exec_then m bt then_b else_b rest s loc tl ctrls
+    depth ft c hc h =
+    by_cases (c == 0 # 32)
+      (λ he. absurd (hc (eq_of_beq c (0 # 32) he)))
+      (λ he. grind (h, he))
+
+-- Entering an `if_else` with a zero i32 condition whose
+-- block type resolves to `ft` pops the condition, pushes
+-- the same `block_k` frame, and runs the else body.
+if_else_exec_else :
+    (m : WasmModule) (bt : BlockType)
+    (then_b else_b rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (ft : FuncType) (c : U32)
+    → c ≡ 0 # 32
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.if_else bt then_b else_b) rest s
+        (record { locals = loc;
+                  stack = WasmVal.v32 c ∷ tl;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Next s
+          (record { locals = loc;
+                    stack = List.take
+                      (List.length ft.params) tl;
+                    ctrls = record
+                      { kind = CtrlKind.block_k
+                          (List.length ft.results);
+                        saved_stack = List.drop
+                          (List.length ft.params) tl;
+                        rest_code = rest } ∷ ctrls;
+                    call_depth = depth })
+          else_b
+unfolding exec_instr BitVec.toNat BitVec.ofNat
+if_else_exec_else m bt then_b else_b rest s loc tl ctrls
+    depth ft c hc h = rw (h, hc)
+
+-- Entering an `if_else` whose block type does not resolve
+-- fails with `Trap.InvalidModule` even with a well-typed
+-- condition on the stack, leaving the store untouched.
+if_else_invalid :
+    (m : WasmModule) (bt : BlockType)
+    (then_b else_b rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (c : U32)
+    → resolve_block_type m.types bt ≡ none
+    → exec_instr m (Instr.if_else bt then_b else_b) rest s
+        (record { locals = loc;
+                  stack = WasmVal.v32 c ∷ tl;
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+if_else_invalid m bt then_b else_b rest s loc tl ctrls
+    depth c h = rw h
+
+-- Entering an `if_else` on an empty operand stack fails
+-- with `Trap.InvalidModule`: there is no condition to pop,
+-- whatever the block type would resolve to.
+if_else_empty_stack :
+    (m : WasmModule) (bt : BlockType)
+    (then_b else_b rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat)
+    → exec_instr m (Instr.if_else bt then_b else_b) rest s
+        (record { locals = loc; stack = [];
+                  ctrls = ctrls; call_depth = depth })
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+if_else_empty_stack m bt then_b else_b rest s loc ctrls
+    depth = refl

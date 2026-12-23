@@ -1,0 +1,175 @@
+-- Stage-1 relaxed-simd validation: the typing judgment for the
+-- relaxed SIMD instruction families against the frozen
+-- operand-stack state. Binary relaxed ops (i8x16.relaxed_swizzle,
+-- the relaxed_min / relaxed_max lane families, and their kin)
+-- pop [v128, v128] and push [v128]; ternary relaxed ops
+-- (f32x4/f64x2 relaxed_madd and relaxed_nmadd, the relaxed
+-- laneselect family) pop [v128, v128, v128] and push [v128];
+-- the relaxed_trunc conversion family pops [v128] and pushes
+-- [v128]. Each judgment is exactly the frozen step_sig
+-- transition, so values below the operands are preserved
+-- untouched and any missing or mistyped operand rejects. The
+-- Stage-2 relaxed sockets fix evaluation of already-validated
+-- operands; this socket fixes the Stage-1 stack typing.
+from X86.Init use Option, [], none, refl, some, ◌∷◌, ◌≡◌
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, pop_list, pop_one, push_list, step_sig
+
+pub check_relaxed_binary_op : StackState → Option StackState
+check_relaxed_binary_op st =
+    step_sig
+      [ ValType.v128, ValType.v128 ]
+      [ ValType.v128 ] st
+
+pub check_relaxed_ternary_op : StackState → Option StackState
+check_relaxed_ternary_op st =
+    step_sig
+      [ ValType.v128, ValType.v128, ValType.v128 ]
+      [ ValType.v128 ] st
+
+pub check_relaxed_trunc_op : StackState → Option StackState
+check_relaxed_trunc_op st =
+    step_sig
+      [ ValType.v128 ]
+      [ ValType.v128 ] st
+
+pub record Stage1RelaxedSimdValidationExtSocket : Type 0 where
+  pub check_relaxed_binary : StackState → Option StackState
+  pub check_relaxed_ternary : StackState → Option StackState
+  pub check_relaxed_trunc : StackState → Option StackState
+  pub exact_relaxed_binary : (st : StackState) →
+    check_relaxed_binary st ≡
+      step_sig
+        [ ValType.v128, ValType.v128 ]
+        [ ValType.v128 ] st
+  pub exact_relaxed_ternary : (st : StackState) →
+    check_relaxed_ternary st ≡
+      step_sig
+        [ ValType.v128, ValType.v128, ValType.v128 ]
+        [ ValType.v128 ] st
+  pub exact_relaxed_trunc : (st : StackState) →
+    check_relaxed_trunc st ≡
+      step_sig
+        [ ValType.v128 ]
+        [ ValType.v128 ] st
+
+pub socket_witness : Stage1RelaxedSimdValidationExtSocket
+unfolding check_relaxed_binary_op check_relaxed_ternary_op
+  check_relaxed_trunc_op
+socket_witness = record {
+  check_relaxed_binary = check_relaxed_binary_op;
+  check_relaxed_ternary = check_relaxed_ternary_op;
+  check_relaxed_trunc = check_relaxed_trunc_op;
+  exact_relaxed_binary = λ st. refl;
+  exact_relaxed_ternary = λ st. refl;
+  exact_relaxed_trunc = λ st. refl
+}
+
+-- Exactly two v128 operands: accepted, one v128 remains.
+pub relaxed_binary_exact_stack_accepted :
+    check_relaxed_binary_op
+      (push_list [ ValType.v128, ValType.v128 ] empty_stack)
+      ≡ some (push_list [ ValType.v128 ] empty_stack)
+unfolding check_relaxed_binary_op step_sig pop_list pop_one push_list
+relaxed_binary_exact_stack_accepted = refl
+
+-- A value below the operands is preserved under the result.
+pub relaxed_binary_extra_stack_preserved :
+    check_relaxed_binary_op
+      (push_list
+        [ ValType.i32, ValType.v128, ValType.v128 ] empty_stack)
+      ≡ some
+          (push_list [ ValType.i32, ValType.v128 ] empty_stack)
+unfolding check_relaxed_binary_op step_sig pop_list pop_one push_list
+relaxed_binary_extra_stack_preserved = refl
+
+-- A single v128 is not enough for a binary relaxed op.
+pub relaxed_binary_missing_operand_rejected :
+    check_relaxed_binary_op
+      (push_list [ ValType.v128 ] empty_stack)
+      ≡ none
+unfolding check_relaxed_binary_op step_sig pop_list pop_one push_list
+relaxed_binary_missing_operand_rejected = refl
+
+-- An i64 in the top operand position rejects.
+pub relaxed_binary_i64_operand_rejected :
+    check_relaxed_binary_op
+      (push_list [ ValType.v128, ValType.i64 ] empty_stack)
+      ≡ none
+unfolding check_relaxed_binary_op step_sig pop_list pop_one push_list
+relaxed_binary_i64_operand_rejected = refl
+
+-- Empty operand stack rejects a binary relaxed op.
+pub relaxed_binary_empty_stack_rejected :
+    check_relaxed_binary_op empty_stack ≡ none
+unfolding check_relaxed_binary_op step_sig pop_list pop_one push_list
+relaxed_binary_empty_stack_rejected = refl
+
+-- Exactly three v128 operands: accepted, one v128 remains.
+pub relaxed_ternary_exact_stack_accepted :
+    check_relaxed_ternary_op
+      (push_list
+        [ ValType.v128, ValType.v128, ValType.v128 ] empty_stack)
+      ≡ some (push_list [ ValType.v128 ] empty_stack)
+unfolding check_relaxed_ternary_op step_sig pop_list pop_one push_list
+relaxed_ternary_exact_stack_accepted = refl
+
+-- A value below the operands is preserved under the result.
+pub relaxed_ternary_extra_stack_preserved :
+    check_relaxed_ternary_op
+      (push_list
+        [ ValType.f64, ValType.v128, ValType.v128, ValType.v128 ]
+        empty_stack)
+      ≡ some
+          (push_list [ ValType.f64, ValType.v128 ] empty_stack)
+unfolding check_relaxed_ternary_op step_sig pop_list pop_one push_list
+relaxed_ternary_extra_stack_preserved = refl
+
+-- Two v128 operands are not enough for a ternary relaxed op.
+pub relaxed_ternary_missing_operand_rejected :
+    check_relaxed_ternary_op
+      (push_list [ ValType.v128, ValType.v128 ] empty_stack)
+      ≡ none
+unfolding check_relaxed_ternary_op step_sig pop_list pop_one push_list
+relaxed_ternary_missing_operand_rejected = refl
+
+-- An f32 in the bottom operand position rejects once reached.
+pub relaxed_ternary_f32_operand_rejected :
+    check_relaxed_ternary_op
+      (push_list
+        [ ValType.f32, ValType.v128, ValType.v128 ] empty_stack)
+      ≡ none
+unfolding check_relaxed_ternary_op step_sig pop_list pop_one push_list
+relaxed_ternary_f32_operand_rejected = refl
+
+-- Exactly one v128 operand: accepted, one v128 remains.
+pub relaxed_trunc_exact_stack_accepted :
+    check_relaxed_trunc_op
+      (push_list [ ValType.v128 ] empty_stack)
+      ≡ some (push_list [ ValType.v128 ] empty_stack)
+unfolding check_relaxed_trunc_op step_sig pop_list pop_one push_list
+relaxed_trunc_exact_stack_accepted = refl
+
+-- A value below the operand is preserved under the result.
+pub relaxed_trunc_extra_stack_preserved :
+    check_relaxed_trunc_op
+      (push_list [ ValType.i64, ValType.v128 ] empty_stack)
+      ≡ some
+          (push_list [ ValType.i64, ValType.v128 ] empty_stack)
+unfolding check_relaxed_trunc_op step_sig pop_list pop_one push_list
+relaxed_trunc_extra_stack_preserved = refl
+
+-- An i32 is not a v128 operand for relaxed_trunc.
+pub relaxed_trunc_i32_operand_rejected :
+    check_relaxed_trunc_op
+      (push_list [ ValType.i32 ] empty_stack)
+      ≡ none
+unfolding check_relaxed_trunc_op step_sig pop_list pop_one push_list
+relaxed_trunc_i32_operand_rejected = refl
+
+-- Empty operand stack rejects relaxed_trunc.
+pub relaxed_trunc_empty_stack_rejected :
+    check_relaxed_trunc_op empty_stack ≡ none
+unfolding check_relaxed_trunc_op step_sig pop_list pop_one push_list
+relaxed_trunc_empty_stack_rejected = refl

@@ -1,0 +1,380 @@
+-- StoreLoadForwarding: read-after-write forwarding and disjoint-frame
+-- laws for the frozen linear-memory byte semantics.
+--
+-- MemByteCompose proves that sequential writes compose over payload
+-- append and never resize memory, but it says nothing about what a
+-- later load observes.  Downstream Stage-2 load/store socket proofs
+-- (and Stage-3 guarded lowering, which must forward a just-stored
+-- value or prove a load is unaffected by an earlier disjoint store)
+-- need exactly that: a load of the stored window returns the stored
+-- payload byte-for-byte, a load of a disjoint window is unchanged,
+-- overwriting a window erases the earlier payload, and disjoint
+-- stores commute.  All four are proved here from one pointwise
+-- characterization of `write_bytes_at` (inside / before / after the
+-- written window), by induction on the payload, anchored on the
+-- frozen `write_bytes_at`, `mem_store_bytes` and `mem_load_bytes`.
+from VerifiedWasmLemmas.MemByteCompose use write_bytes_at_length
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, effective_addr, mem_load_bytes, mem_store_bytes, write_bytes_at
+from VerifiedWasmSpec.Syntax use MemArg, U32
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, leb_iff, ◌≤ᵇ◌
+use X86.Std.List
+from X86.Init use
+    Bool, List, Nat, addNat, false, if◌then◌else◌, inl, inr, none, refl, some,
+    subNat, suc, true, zero, [], ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌, ◌⊎◌
+
+-- Pointwise extensionality for byte lists: equal `get?` at every index
+-- (including past-the-end `none`) means equal lists.  This is the
+-- bridge from the pointwise write characterization to whole-memory
+-- equations (overwrite, commutation, slice readback).
+get_ext :
+    (xs ys : List Byte)
+    → ((i : Nat) → List.get? xs i ≡ List.get? ys i)
+    → xs ≡ ys
+get_ext [] [] h = refl
+get_ext [] (y ∷ ys) h = grind (h zero)
+get_ext (x ∷ xs) [] h = grind (h zero)
+get_ext (x ∷ xs) (y ∷ ys) h =
+    grind (h zero, get_ext xs ys (λ i. h (suc i)))
+
+-- Reading the cell just set returns the stored byte.
+get_set_same :
+    (xs : List Byte) (i : Nat) (b : Byte)
+    → i < List.length xs
+    → List.get? (List.set xs i b) i ≡ some b
+get_set_same [] i b h = absurd omega
+get_set_same (x ∷ xs) zero b h = refl
+get_set_same (x ∷ xs) (suc i) b h = get_set_same xs i b (omega only h)
+
+-- Reading any other cell after a set is unchanged.  The two orders
+-- are separate lemmas so callers never need a disequality hypothesis.
+get_set_before :
+    (xs : List Byte) (i j : Nat) (b : Byte)
+    → j < i
+    → List.get? (List.set xs i b) j ≡ List.get? xs j
+get_set_before [] i j b h = refl
+get_set_before (x ∷ xs) zero j b h = absurd omega
+get_set_before (x ∷ xs) (suc i) zero b h = refl
+get_set_before (x ∷ xs) (suc i) (suc j) b h =
+    get_set_before xs i j b (omega only h)
+
+get_set_after :
+    (xs : List Byte) (i j : Nat) (b : Byte)
+    → i < j
+    → List.get? (List.set xs i b) j ≡ List.get? xs j
+get_set_after [] i j b h = refl
+get_set_after (x ∷ xs) zero zero b h = absurd omega
+get_set_after (x ∷ xs) zero (suc j) b h = refl
+get_set_after (x ∷ xs) (suc i) zero b h = absurd omega
+get_set_after (x ∷ xs) (suc i) (suc j) b h =
+    get_set_after xs i j b (omega only h)
+
+set_length :
+    (xs : List Byte) (i : Nat) (b : Byte)
+    → List.length (List.set xs i b) ≡ List.length xs
+set_length [] i b = refl
+set_length (x ∷ xs) zero b = refl
+set_length (x ∷ xs) (suc i) b = grind (set_length xs i b)
+
+-- Pointwise characterization, before the written window.
+get_write_before :
+    (mem payload : List Byte) (idx j : Nat)
+    → j < idx
+    → List.get? (write_bytes_at mem idx payload) j ≡ List.get? mem j
+unfolding write_bytes_at
+get_write_before mem [] idx j h = refl
+get_write_before mem (b ∷ bs) idx j h =
+    grind (get_write_before (List.set mem idx b) bs (suc idx) j (omega only h),
+           get_set_before mem idx j b h)
+
+-- Pointwise characterization, inside the written window: the byte at
+-- offset `k` of the payload is what a read at `idx + k` observes,
+-- provided the whole payload fits in memory (the store guard).
+get_write_inside :
+    (mem payload : List Byte) (idx k : Nat)
+    → idx + List.length payload ≤ List.length mem
+    → k < List.length payload
+    → List.get? (write_bytes_at mem idx payload) (idx + k)
+      ≡ List.get? payload k
+unfolding write_bytes_at
+get_write_inside mem [] idx k hfit hk = absurd omega
+get_write_inside mem (b ∷ bs) idx zero hfit hk =
+    grind (get_write_before (List.set mem idx b) bs (suc idx) idx (omega),
+           get_set_same mem idx b (omega only hfit))
+get_write_inside mem (b ∷ bs) idx (suc k) hfit hk =
+    grind (get_write_inside (List.set mem idx b) bs (suc idx) k
+             (omega (hfit, set_length mem idx b)) (omega only hk))
+
+
+-- Pointwise characterization, at or after the end of the window.
+get_write_after :
+    (mem payload : List Byte) (idx j : Nat)
+    → idx + List.length payload ≤ j
+    → List.get? (write_bytes_at mem idx payload) j ≡ List.get? mem j
+unfolding write_bytes_at
+get_write_after mem [] idx j h = refl
+get_write_after mem (b ∷ bs) idx j h =
+    grind (get_write_after (List.set mem idx b) bs (suc idx) j (omega only h),
+           get_set_after mem idx j b (omega only h))
+
+-- `get?` through a dropped prefix shifts the index.
+get_drop :
+    (xs : List Byte) (i k : Nat)
+    → List.get? (List.drop i xs) k ≡ List.get? xs (i + k)
+get_drop xs zero k = grind
+get_drop [] (suc i) k = refl
+get_drop (x ∷ xs) (suc i) k = grind (get_drop xs i k)
+
+-- `get?` through a taken prefix agrees inside the prefix.
+get_take_inside :
+    (xs : List Byte) (n k : Nat)
+    → k < n
+    → List.get? (List.take n xs) k ≡ List.get? xs k
+get_take_inside xs zero k h = absurd omega
+get_take_inside [] (suc n) k h = refl
+get_take_inside (x ∷ xs) (suc n) zero h = refl
+get_take_inside (x ∷ xs) (suc n) (suc k) h =
+    get_take_inside xs n k (omega only h)
+
+-- `get?` through a taken prefix is `none` at or past the cut.
+get_take_outside :
+    (xs : List Byte) (n k : Nat)
+    → n ≤ k
+    → List.get? (List.take n xs) k ≡ none
+get_take_outside xs zero k h = refl
+get_take_outside [] (suc n) k h = refl
+get_take_outside (x ∷ xs) (suc n) zero h = absurd omega
+get_take_outside (x ∷ xs) (suc n) (suc k) h =
+    get_take_outside xs n k (omega only h)
+
+-- A read past the end of a list is `none` (used for payload tails).
+get_past_end :
+    (xs : List Byte) (k : Nat)
+    → List.length xs ≤ k
+    → List.get? xs k ≡ none
+get_past_end [] k h = refl
+get_past_end (x ∷ xs) zero h = absurd omega
+get_past_end (x ∷ xs) (suc k) h = get_past_end xs k (omega only h)
+
+-- Headline slice law: the window just written reads back as exactly
+-- the payload.  This is the byte-level store-to-load forwarding fact
+-- every load-after-store socket proof consumes.
+pub write_readback_slice :
+    (mem payload : List Byte) (idx : Nat)
+    → idx + List.length payload ≤ List.length mem
+    → List.take (List.length payload)
+        (List.drop idx (write_bytes_at mem idx payload))
+      ≡ payload
+write_readback_slice mem payload idx hfit =
+    get_ext _ payload (λ k. split k (omega))
+  where
+    split : (k : Nat) → (k < List.length payload) ⊎ (List.length payload ≤ k)
+        → List.get? (List.take (List.length payload)
+              (List.drop idx (write_bytes_at mem idx payload))) k
+          ≡ List.get? payload k
+    split k (inl hk) =
+        grind (get_take_inside (List.drop idx (write_bytes_at mem idx payload))
+                 (List.length payload) k hk,
+               get_drop (write_bytes_at mem idx payload) idx k,
+               get_write_inside mem payload idx k hfit hk)
+    split k (inr hk) =
+        grind (get_take_outside (List.drop idx (write_bytes_at mem idx payload))
+                 (List.length payload) k hk,
+               get_past_end payload k hk)
+
+-- Frame law, prefix: bytes before the written window are untouched.
+pub write_frame_before :
+    (mem payload : List Byte) (idx : Nat)
+    → List.take idx (write_bytes_at mem idx payload) ≡ List.take idx mem
+write_frame_before mem payload idx =
+    get_ext _ _ (λ k. split k (omega))
+  where
+    split : (k : Nat) → (k < idx) ⊎ (idx ≤ k)
+        → List.get? (List.take idx (write_bytes_at mem idx payload)) k
+          ≡ List.get? (List.take idx mem) k
+    split k (inl hk) =
+        grind (get_take_inside (write_bytes_at mem idx payload) idx k hk,
+               get_take_inside mem idx k hk,
+               get_write_before mem payload idx k hk)
+    split k (inr hk) =
+        grind (get_take_outside (write_bytes_at mem idx payload) idx k hk,
+               get_take_outside mem idx k hk)
+
+-- Frame law, suffix: bytes at or after the end of the written window
+-- are untouched, so a later disjoint access sees the original memory.
+pub write_frame_after :
+    (mem payload : List Byte) (idx : Nat)
+    → List.drop (idx + List.length payload) (write_bytes_at mem idx payload)
+      ≡ List.drop (idx + List.length payload) mem
+write_frame_after mem payload idx =
+    get_ext _ _ (λ k.
+      grind (get_drop (write_bytes_at mem idx payload)
+               (idx + List.length payload) k,
+             get_drop mem (idx + List.length payload) k,
+             get_write_after mem payload idx (idx + List.length payload + k)
+               (omega)))
+
+-- Overwrite law: writing a second payload of at least the same
+-- length over the same window erases the first payload completely;
+-- the result is the single second write on the original memory.
+pub write_overwrite :
+    (mem p q : List Byte) (idx : Nat)
+    → idx + List.length q ≤ List.length mem
+    → List.length p ≤ List.length q
+    → write_bytes_at (write_bytes_at mem idx p) idx q
+      ≡ write_bytes_at mem idx q
+write_overwrite mem p q idx hfit hlen =
+    get_ext _ _ (λ j. split j (omega))
+  where
+    split : (j : Nat)
+        → (j < idx) ⊎ ((idx ≤ j) × (j < idx + List.length q))
+            ⊎ (idx + List.length q ≤ j)
+        → List.get? (write_bytes_at (write_bytes_at mem idx p) idx q) j
+          ≡ List.get? (write_bytes_at mem idx q) j
+    split j (inl hj) =
+        grind (get_write_before (write_bytes_at mem idx p) q idx j hj,
+               get_write_before mem p idx j hj,
+               get_write_before mem q idx j hj)
+    split j (inr (inl (hj1, hj2))) =
+        grind (get_write_inside (write_bytes_at mem idx p) q idx (j - idx)
+                 (omega (hfit, write_bytes_at_length mem p idx)) (omega (hj1, hj2)),
+               get_write_inside mem q idx (j - idx) hfit (omega (hj1, hj2)))
+    split j (inr (inr hj)) =
+        grind (get_write_after (write_bytes_at mem idx p) q idx j hj,
+               get_write_after mem p idx j (omega (hj, hlen)),
+               get_write_after mem q idx j hj)
+
+-- Disjoint stores commute: two payload writes to non-overlapping
+-- windows (first window entirely before the second) can be reordered
+-- without changing memory.  This is the reordering law behind
+-- multi-width store scheduling in the JIT lowering proofs.
+pub write_commute_disjoint :
+    (mem p q : List Byte) (i j : Nat)
+    → i + List.length p ≤ j
+    → j + List.length q ≤ List.length mem
+    → write_bytes_at (write_bytes_at mem i p) j q
+      ≡ write_bytes_at (write_bytes_at mem j q) i p
+write_commute_disjoint mem p q i j hdisj hfit =
+    get_ext _ _ (λ x. split x (omega))
+  where
+    split : (x : Nat)
+        → (x < i) ⊎ ((i ≤ x) × (x < i + List.length p))
+            ⊎ ((i + List.length p ≤ x) × (x < j))
+            ⊎ ((j ≤ x) × (x < j + List.length q))
+            ⊎ (j + List.length q ≤ x)
+        → List.get? (write_bytes_at (write_bytes_at mem i p) j q) x
+          ≡ List.get? (write_bytes_at (write_bytes_at mem j q) i p) x
+    split x (inl hx) =
+        grind (get_write_before (write_bytes_at mem i p) q j x (omega (hx, hdisj)),
+               get_write_before mem p i x hx,
+               get_write_before (write_bytes_at mem j q) p i x hx,
+               get_write_before mem q j x (omega (hx, hdisj)))
+    split x (inr (inl (hx1, hx2))) =
+        grind (get_write_before (write_bytes_at mem i p) q j x (omega (hx2, hdisj)),
+               get_write_inside mem p i (x - i) (omega (hfit, hdisj)) (omega (hx1, hx2)),
+               get_write_inside (write_bytes_at mem j q) p i (x - i)
+                 (omega (hfit, hdisj, write_bytes_at_length mem q j)) (omega (hx1, hx2)))
+    split x (inr (inr (inl (hx1, hx2)))) =
+        grind (get_write_before (write_bytes_at mem i p) q j x hx2,
+               get_write_after mem p i x hx1,
+               get_write_after (write_bytes_at mem j q) p i x hx1,
+               get_write_before mem q j x hx2)
+    split x (inr (inr (inr (inl (hx1, hx2))))) =
+        grind (get_write_inside (write_bytes_at mem i p) q j (x - j)
+                 (omega (hfit, write_bytes_at_length mem p i)) (omega (hx1, hx2)),
+               get_write_inside mem q j (x - j) hfit (omega (hx1, hx2)),
+               get_write_after (write_bytes_at mem j q) p i x (omega (hx1, hdisj)))
+    split x (inr (inr (inr (inr hx)))) =
+        grind (get_write_after (write_bytes_at mem i p) q j x hx,
+               get_write_after mem p i x (omega (hx, hdisj)),
+               get_write_after (write_bytes_at mem j q) p i x (omega (hx, hdisj)),
+               get_write_after mem q j x hx)
+
+-- Store-to-load forwarding at the checked-access level: after a
+-- successful `mem_store_bytes`, loading the same window (same base
+-- and offset, payload width) returns exactly the stored payload.
+pub store_load_forward :
+    (mem payload out : List Byte) (base : U32) (arg : MemArg)
+    → mem_store_bytes mem base arg payload ≡ Result.ok out
+    → mem_load_bytes out base arg (List.length payload)
+      ≡ Result.ok payload
+unfolding mem_store_bytes mem_load_bytes
+store_load_forward mem payload out base arg h =
+    split ((effective_addr base arg + List.length payload) ≤ᵇ List.length mem) refl h
+  where
+    split : (c : Bool)
+        → ((effective_addr base arg + List.length payload) ≤ᵇ List.length mem) ≡ c
+        → (if c
+           then Result.ok (write_bytes_at mem (effective_addr base arg) payload)
+           else Result.trap Trap.OutOfBoundsMemory)
+          ≡ Result.ok out
+        → (if (effective_addr base arg + List.length payload) ≤ᵇ List.length out
+           then Result.ok (List.take (List.length payload)
+                  (List.drop (effective_addr base arg) out))
+           else Result.trap Trap.OutOfBoundsMemory)
+          ≡ Result.ok payload
+    split true hc h =
+        grind (hc, h, write_bytes_at_length mem payload (effective_addr base arg),
+               write_readback_slice mem payload (effective_addr base arg)
+                 (grind (hc, leb_iff (effective_addr base arg + List.length payload)
+                           (List.length mem))))
+    split false hc h = grind (h)
+
+-- Disjoint store-to-load frame at the checked-access level: a load
+-- whose window lies entirely before the stored window observes the
+-- original memory, so the store can be scheduled after the load.
+pub store_load_frame_before :
+    (mem payload out : List Byte) (base : U32) (sarg larg : MemArg) (width : Nat)
+    → effective_addr base larg + width ≤ effective_addr base sarg
+    → mem_store_bytes mem base sarg payload ≡ Result.ok out
+    → mem_load_bytes out base larg width ≡ mem_load_bytes mem base larg width
+unfolding mem_store_bytes mem_load_bytes
+store_load_frame_before mem payload out base sarg larg width hdisj h =
+    split ((effective_addr base sarg + List.length payload) ≤ᵇ List.length mem) refl h
+  where
+    slice_eq :
+        List.take width (List.drop (effective_addr base larg)
+          (write_bytes_at mem (effective_addr base sarg) payload))
+        ≡ List.take width (List.drop (effective_addr base larg) mem)
+    slice_eq =
+        get_ext _ _ (λ k. splitk k (omega))
+      where
+        splitk : (k : Nat) → (k < width) ⊎ (width ≤ k)
+            → List.get? (List.take width (List.drop (effective_addr base larg)
+                  (write_bytes_at mem (effective_addr base sarg) payload))) k
+              ≡ List.get? (List.take width
+                  (List.drop (effective_addr base larg) mem)) k
+        splitk k (inl hk) =
+            grind (get_take_inside (List.drop (effective_addr base larg)
+                     (write_bytes_at mem (effective_addr base sarg) payload))
+                     width k hk,
+                   get_take_inside (List.drop (effective_addr base larg) mem)
+                     width k hk,
+                   get_drop (write_bytes_at mem (effective_addr base sarg) payload)
+                     (effective_addr base larg) k,
+                   get_drop mem (effective_addr base larg) k,
+                   get_write_before mem payload (effective_addr base sarg)
+                     (effective_addr base larg + k) (omega (hdisj, hk)))
+        splitk k (inr hk) =
+            grind (get_take_outside (List.drop (effective_addr base larg)
+                     (write_bytes_at mem (effective_addr base sarg) payload))
+                     width k hk,
+                   get_take_outside (List.drop (effective_addr base larg) mem)
+                     width k hk)
+    split : (c : Bool)
+        → ((effective_addr base sarg + List.length payload) ≤ᵇ List.length mem) ≡ c
+        → (if c
+           then Result.ok (write_bytes_at mem (effective_addr base sarg) payload)
+           else Result.trap Trap.OutOfBoundsMemory)
+          ≡ Result.ok out
+        → (if (effective_addr base larg + width) ≤ᵇ List.length out
+           then Result.ok (List.take width (List.drop (effective_addr base larg) out))
+           else Result.trap Trap.OutOfBoundsMemory)
+          ≡ (if (effective_addr base larg + width) ≤ᵇ List.length mem
+             then Result.ok (List.take width (List.drop (effective_addr base larg) mem))
+             else Result.trap Trap.OutOfBoundsMemory)
+    split true hc h =
+        grind (hc, h, slice_eq,
+               write_bytes_at_length mem payload (effective_addr base sarg))
+    split false hc h = grind (h)

@@ -1,0 +1,71 @@
+-- Shared memory/table limits interface lemmas.
+-- Specializes LimitsAlgebra/LimitsGrow to MemType and TableType limits
+-- as used by validate_module (bound 65536) and validate_module_cfg.
+from VerifiedWasmSpec.Syntax use MemType, TableType
+from VerifiedWasmSpec.Validation use limits_valid
+from VerifiedWasmLemmas.LimitsAlgebra use
+    limits_valid_bound_mono, limits_valid_max_le_bound, limits_valid_min_le_bound
+from VerifiedWasmLemmas.LimitsGrow use limits_valid_grow_none, limits_valid_grow_some
+from X86.Init use Nat, none, some, true, ◌≤◌, ◌≡◌
+
+-- Valid memory limits bound the initial page count by the ambient bound.
+pub mem_limits_min_le_bound :
+    (bound : Nat) (mt : MemType)
+    → limits_valid bound mt.limits ≡ true
+    → mt.limits.min ≤ bound
+mem_limits_min_le_bound bound mt h =
+    let step : mt.limits.min ≤ bound = limits_valid_min_le_bound bound mt.limits h in
+    omega only step
+
+-- Valid table limits bound the initial element count by the ambient bound.
+pub table_limits_min_le_bound :
+    (bound : Nat) (tt : TableType)
+    → limits_valid bound tt.limits ≡ true
+    → tt.limits.min ≤ bound
+table_limits_min_le_bound bound tt h =
+    let step : tt.limits.min ≤ bound = limits_valid_min_le_bound bound tt.limits h in
+    omega only step
+
+-- Valid memory limits bound a declared maximum page count.
+pub mem_limits_max_le_bound :
+    (bound hi : Nat) (mt : MemType)
+    → mt.limits.max ≡ some hi
+    → limits_valid bound mt.limits ≡ true
+    → hi ≤ bound
+mem_limits_max_le_bound bound hi mt hm h =
+    let step : hi ≤ bound = limits_valid_max_le_bound bound hi mt.limits hm h in
+    omega only step
+
+-- Memory limits valid under a tighter engine cap stay valid at the
+-- Core 2.0 page bound whenever the cap itself fits that bound.
+pub mem_limits_valid_65536_of_cap :
+    (cap : Nat) (mt : MemType)
+    → cap ≤ 65536
+    → limits_valid cap mt.limits ≡ true
+    → limits_valid 65536 mt.limits ≡ true
+mem_limits_valid_65536_of_cap cap mt hcap h =
+    limits_valid_bound_mono cap 65536 mt.limits hcap h
+
+-- Growing unbounded-max memory limits within the ambient bound
+-- preserves validity of the grown limits record.
+pub mem_limits_grow_none :
+    (bound new : Nat) (mt : MemType)
+    → mt.limits.max ≡ none
+    → limits_valid bound mt.limits ≡ true
+    → mt.limits.min ≤ new
+    → new ≤ bound
+    → limits_valid bound (record { min = new; max = none }) ≡ true
+mem_limits_grow_none bound new mt hm h hle hbound =
+    limits_valid_grow_none bound new mt.limits hm h hle hbound
+
+-- Growing bounded-max table limits up to the declared maximum
+-- preserves validity of the grown limits record.
+pub table_limits_grow_some :
+    (bound hi new : Nat) (tt : TableType)
+    → tt.limits.max ≡ some hi
+    → limits_valid bound tt.limits ≡ true
+    → tt.limits.min ≤ new
+    → new ≤ hi
+    → limits_valid bound (record { min = new; max = some hi }) ≡ true
+table_limits_grow_some bound hi new tt hm h hle hhi =
+    limits_valid_grow_some bound hi new tt.limits hm h hle hhi

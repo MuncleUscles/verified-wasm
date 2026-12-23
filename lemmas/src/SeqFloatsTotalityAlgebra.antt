@@ -1,0 +1,67 @@
+-- SeqFloatsTotalityAlgebra: float-gate totality invariant. With
+-- floats enabled every instruction and every sequence passes the
+-- gate, by mutual induction over the instruction/sequence structure;
+-- with floats disabled a passing sequence contains no float constant
+-- at its head. Engine-config validator proofs consume totality to
+-- discharge the gate wholesale for float-enabled engines.
+from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, U32, ValType
+from VerifiedWasmSpec.Validation use bt_allowed, instr_floats_ok, seq_floats_ok, type_allowed
+from X86.Init use false, refl, true, ◌&&◌, ◌≡◌
+
+type_allowed_enabled :
+    (ty : ValType) → type_allowed true ty ≡ true
+unfolding type_allowed
+type_allowed_enabled ty = grind_qf
+
+bt_allowed_enabled :
+    (bt : BlockType) → bt_allowed true bt ≡ true
+unfolding bt_allowed
+bt_allowed_enabled bt = grind_qf
+
+mutual
+  unfolding instr_floats_ok seq_floats_ok
+  pub instr_floats_ok_enabled :
+      (ins : Instr) → instr_floats_ok true ins ≡ true
+  instr_floats_ok_enabled (Instr.f32_const _) = refl
+  instr_floats_ok_enabled (Instr.f64_const _) = refl
+  instr_floats_ok_enabled (Instr.f32_binop _) = refl
+  instr_floats_ok_enabled (Instr.f64_binop _) = refl
+  instr_floats_ok_enabled (Instr.mem_load ty _ _) =
+      let h : type_allowed true ty ≡ true = type_allowed_enabled ty in
+      grind_qf
+  instr_floats_ok_enabled (Instr.mem_store ty _ _) =
+      let h : type_allowed true ty ≡ true = type_allowed_enabled ty in
+      grind_qf
+  instr_floats_ok_enabled (Instr.block bt body) =
+      let hb : bt_allowed true bt ≡ true = bt_allowed_enabled bt in
+      let ih : seq_floats_ok true body ≡ true =
+        seq_floats_ok_enabled body in
+      grind_qf
+  instr_floats_ok_enabled (Instr.loop bt body) =
+      let hb : bt_allowed true bt ≡ true = bt_allowed_enabled bt in
+      let ih : seq_floats_ok true body ≡ true =
+        seq_floats_ok_enabled body in
+      grind_qf
+  instr_floats_ok_enabled (Instr.if_else bt tb eb) =
+      let hb : bt_allowed true bt ≡ true = bt_allowed_enabled bt in
+      let ih1 : seq_floats_ok true tb ≡ true = seq_floats_ok_enabled tb in
+      let ih2 : seq_floats_ok true eb ≡ true = seq_floats_ok_enabled eb in
+      grind_qf
+  instr_floats_ok_enabled _ = refl
+
+  pub seq_floats_ok_enabled :
+      (code : InstrSeq) → seq_floats_ok true code ≡ true
+  seq_floats_ok_enabled InstrSeq.snil = refl
+  seq_floats_ok_enabled (InstrSeq.scons ins rest) =
+      let h1 : instr_floats_ok true ins ≡ true =
+        instr_floats_ok_enabled ins in
+      let h2 : seq_floats_ok true rest ≡ true =
+        seq_floats_ok_enabled rest in
+      rw (h1, h2) refl
+
+pub seq_floats_ok_disabled_head :
+    (b : U32) (rest : InstrSeq)
+    → seq_floats_ok false (InstrSeq.scons (Instr.f32_const b) rest)
+      ≡ false
+unfolding seq_floats_ok instr_floats_ok
+seq_floats_ok_disabled_head b rest = refl

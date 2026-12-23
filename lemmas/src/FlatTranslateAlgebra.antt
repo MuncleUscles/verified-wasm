@@ -1,0 +1,253 @@
+-- Shared flat-translation algebra for the JIT sandbox: the
+-- spec's `flat_translate` is the identity translation (physical
+-- address = `Bits.toNat la`) exactly when the access is a user,
+-- non-shadow access that `sandbox_allows_access` admits for the
+-- loaded code length, and it is a permissions page fault in
+-- every other case -- never `unmodelled`, never a different
+-- cause, never a relocated address.  The allowed-region faces
+-- below pin execute to the loaded code interval and read/write
+-- to the same mem-or-scratch union.  Downstream translation,
+-- fetch and containment socket proofs can cite the ok/fault
+-- characterisations and the region faces instead of
+-- re-expanding the boolean gate in `flat_translate` and the
+-- kind dispatch in `sandbox_allows_access` at each use site.
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    SandboxRegions, flat_translate, sandbox_allows_access
+use X86.Base.Bits
+from X86.Base.Prelude use compareNat, leb_iff, ltb_iff, ◌≤ᵇ◌, ◌<ᵇ◌
+from X86.Init use
+    Nat, addNat, false, inl, inr, refl, true, ◌&&◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌,
+    ◌||◌, ◌⊎◌
+from X86.State.Translation use
+    Access, Access-isShadow, Access-isUser, AccessKind,
+    PageFaultCause, Translation
+
+-- The ok characterisation, both directions: translation
+-- succeeds with the unrelocated address exactly when the
+-- access is user, non-shadow and sandbox-allowed.
+pub flat_translate_ok_iff :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64)
+    (acc : Access)
+    → (flat_translate sb code_len la acc
+         ≡ Translation.ok (Bits.toNat la)
+       → (Access-isUser acc ≡ true)
+         × (Access-isShadow acc ≡ false)
+         × (sandbox_allows_access sb code_len acc.kind
+              (Bits.toNat la) ≡ true))
+      × ((Access-isUser acc ≡ true)
+         → (Access-isShadow acc ≡ false)
+         → (sandbox_allows_access sb code_len acc.kind
+              (Bits.toNat la) ≡ true)
+         → flat_translate sb code_len la acc
+             ≡ Translation.ok (Bits.toNat la))
+unfolding flat_translate
+flat_translate_ok_iff sb code_len la acc =
+    (λ h. grind h, λ hu hs ha. grind (hu, hs, ha))
+
+-- The fault characterisation, both directions: translation
+-- faults with `permissions` exactly when at least one of the
+-- three gate conditions fails.
+pub flat_translate_fault_iff :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64)
+    (acc : Access)
+    → (flat_translate sb code_len la acc
+         ≡ Translation.pageFault PageFaultCause.permissions
+       → (Access-isUser acc ≡ false)
+         ⊎ (Access-isShadow acc ≡ true)
+         ⊎ (sandbox_allows_access sb code_len acc.kind
+              (Bits.toNat la) ≡ false))
+      × (((Access-isUser acc ≡ false)
+          ⊎ (Access-isShadow acc ≡ true)
+          ⊎ (sandbox_allows_access sb code_len acc.kind
+               (Bits.toNat la) ≡ false))
+         → flat_translate sb code_len la acc
+             ≡ Translation.pageFault
+                 PageFaultCause.permissions)
+unfolding flat_translate
+flat_translate_fault_iff sb code_len la acc =
+    let ok = flat_translate_ok_iff sb code_len la acc in
+    (λ h. grind (h, ok.0),
+     λ h. grind (h, ok.1))
+
+-- Dichotomy with inversion: every flat translation is either
+-- ok at the unrelocated address or a permissions fault (the
+-- two are distinct), and any ok result pins its address to
+-- `Bits.toNat la` together with all three gate conditions.
+pub flat_translate_dichotomy :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64)
+    (acc : Access) (a : Nat)
+    → ((flat_translate sb code_len la acc
+          ≡ Translation.ok (Bits.toNat la))
+       ⊎ (flat_translate sb code_len la acc
+            ≡ Translation.pageFault
+                PageFaultCause.permissions))
+      × (Translation.ok (Bits.toNat la)
+           ≢ Translation.pageFault
+               PageFaultCause.permissions)
+      × (flat_translate sb code_len la acc
+           ≡ Translation.ok a
+         → (a ≡ Bits.toNat la)
+           × (Access-isUser acc ≡ true)
+           × (Access-isShadow acc ≡ false)
+           × (sandbox_allows_access sb code_len acc.kind
+                (Bits.toNat la) ≡ true))
+unfolding flat_translate
+flat_translate_dichotomy sb code_len la acc a =
+    let ok = flat_translate_ok_iff sb code_len la acc in
+    let fault = flat_translate_fault_iff sb code_len la acc in
+    (grind (ok, fault),
+     grind,
+     λ h. grind (h, ok.0))
+
+-- Each single gate failure already faults: a non-user access,
+-- a shadow access, or a sandbox-disallowed access each yield
+-- the permissions fault on their own, with no assumptions on
+-- the other two conditions.
+pub flat_translate_rejects :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64)
+    (acc : Access)
+    → (Access-isUser acc ≡ false
+       → flat_translate sb code_len la acc
+           ≡ Translation.pageFault
+               PageFaultCause.permissions)
+      × (Access-isShadow acc ≡ true
+         → flat_translate sb code_len la acc
+             ≡ Translation.pageFault
+                 PageFaultCause.permissions)
+      × (sandbox_allows_access sb code_len acc.kind
+           (Bits.toNat la) ≡ false
+         → flat_translate sb code_len la acc
+             ≡ Translation.pageFault
+                 PageFaultCause.permissions)
+unfolding flat_translate
+flat_translate_rejects sb code_len la acc =
+    let fault = flat_translate_fault_iff sb code_len la acc in
+    (λ h. fault.1 (inl h),
+     λ h. fault.1 (inr (inl h)),
+     λ h. fault.1 (inr (inr h)))
+
+-- Execute face: an execute access is allowed exactly inside
+-- the loaded code interval `[code_base, code_base+code_len)`,
+-- stated both as the boolean test and as inequalities.
+pub sandbox_allows_execute_face :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → (sandbox_allows_access sb code_len
+         AccessKind.execute addr
+       ≡ (sb.code_base ≤ᵇ addr)
+         && (addr <ᵇ sb.code_base + code_len))
+      × (sandbox_allows_access sb code_len
+           AccessKind.execute addr ≡ true
+         → (sb.code_base ≤ addr)
+           × (addr < sb.code_base + code_len))
+      × ((sb.code_base ≤ addr)
+         → (addr < sb.code_base + code_len)
+         → sandbox_allows_access sb code_len
+             AccessKind.execute addr ≡ true)
+unfolding sandbox_allows_access
+sandbox_allows_execute_face sb code_len addr =
+    (refl,
+     λ h. grind (h, leb_iff sb.code_base addr,
+                 ltb_iff addr (sb.code_base + code_len)),
+     λ h1 h2. grind (h1, h2, leb_iff sb.code_base addr,
+                     ltb_iff addr
+                       (sb.code_base + code_len)))
+
+-- Read face: a read access is allowed exactly inside the
+-- linear-memory capacity interval or the scratch interval,
+-- stated both as the boolean test and as a disjunction of
+-- inequality pairs.
+pub sandbox_allows_read_face :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → (sandbox_allows_access sb code_len
+         AccessKind.read addr
+       ≡ ((sb.mem_base ≤ᵇ addr)
+            && (addr <ᵇ sb.mem_base + sb.mem_cap))
+         || ((sb.scratch_base ≤ᵇ addr)
+             && (addr <ᵇ sb.scratch_base
+                   + sb.scratch_cap)))
+      × (sandbox_allows_access sb code_len
+           AccessKind.read addr ≡ true
+         → ((sb.mem_base ≤ addr)
+              × (addr < sb.mem_base + sb.mem_cap))
+           ⊎ ((sb.scratch_base ≤ addr)
+              × (addr < sb.scratch_base
+                   + sb.scratch_cap)))
+      × ((((sb.mem_base ≤ addr)
+             × (addr < sb.mem_base + sb.mem_cap))
+          ⊎ ((sb.scratch_base ≤ addr)
+             × (addr < sb.scratch_base
+                  + sb.scratch_cap)))
+         → sandbox_allows_access sb code_len
+             AccessKind.read addr ≡ true)
+unfolding sandbox_allows_access
+sandbox_allows_read_face sb code_len addr =
+    (refl,
+     λ h. grind (h, leb_iff sb.mem_base addr,
+                 ltb_iff addr (sb.mem_base + sb.mem_cap),
+                 leb_iff sb.scratch_base addr,
+                 ltb_iff addr
+                   (sb.scratch_base + sb.scratch_cap)),
+     λ h. grind (h, leb_iff sb.mem_base addr,
+                 ltb_iff addr (sb.mem_base + sb.mem_cap),
+                 leb_iff sb.scratch_base addr,
+                 ltb_iff addr
+                   (sb.scratch_base + sb.scratch_cap)))
+
+-- Read/write symmetry: writes are allowed on exactly the
+-- same mem-or-scratch union as reads (the sandbox is not
+-- read-only anywhere it is writable, nor writable anywhere
+-- it is readable), independently of the loaded code length,
+-- which only gates execute.
+pub sandbox_allows_read_write_sym :
+    (sb : SandboxRegions) (len1 len2 addr : Nat)
+    → (sandbox_allows_access sb len1
+         AccessKind.write addr
+       ≡ sandbox_allows_access sb len1
+           AccessKind.read addr)
+      × (sandbox_allows_access sb len1
+           AccessKind.write addr ≡ true
+         → sandbox_allows_access sb len2
+             AccessKind.read addr ≡ true)
+      × (sandbox_allows_access sb len1
+           AccessKind.read addr ≡ true
+         → sandbox_allows_access sb len2
+             AccessKind.write addr ≡ true)
+unfolding sandbox_allows_access
+sandbox_allows_read_write_sym sb len1 len2 addr =
+    (refl, λ h. h, λ h. h)
+
+-- Shadow kinds are never sandbox-allowed, whatever the
+-- region layout: a shadow read or shadow write access faults
+-- in `flat_translate` even before the user/shadow gate is
+-- consulted, and widening the loaded code length can only
+-- allow more execute addresses, never fewer.
+pub sandbox_allows_shadow_and_execute_mono :
+    (sb : SandboxRegions) (code_len extra addr : Nat)
+    (la : U64) (acc : Access)
+    → (sandbox_allows_access sb code_len
+         AccessKind.shadowRead addr ≡ false)
+      × (sandbox_allows_access sb code_len
+           AccessKind.shadowWrite addr ≡ false)
+      × (acc.kind ≡ AccessKind.shadowRead
+         → flat_translate sb code_len la acc
+             ≡ Translation.pageFault
+                 PageFaultCause.permissions)
+      × (acc.kind ≡ AccessKind.shadowWrite
+         → flat_translate sb code_len la acc
+             ≡ Translation.pageFault
+                 PageFaultCause.permissions)
+      × (sandbox_allows_access sb code_len
+           AccessKind.execute addr ≡ true
+         → sandbox_allows_access sb (code_len + extra)
+             AccessKind.execute addr ≡ true)
+unfolding sandbox_allows_access flat_translate
+sandbox_allows_shadow_and_execute_mono
+    sb code_len extra addr la acc =
+    (refl, refl,
+     λ h. grind h,
+     λ h. grind h,
+     λ h. grind (h, leb_iff sb.code_base addr,
+                 ltb_iff addr (sb.code_base + code_len),
+                 ltb_iff addr
+                   (sb.code_base + (code_len + extra))))

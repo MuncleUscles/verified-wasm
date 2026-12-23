@@ -1,0 +1,397 @@
+-- Exact algebra of the alignment cap `max_align_log2`
+-- (Validation.antt): the cap of every `MemWidth`, classified by width
+-- family, its sharp bounds, which widths attain each value, when an
+-- alignment exponent is over the cap (hence rejected by the
+-- `align ≤ max_align_log2 w` check in the load/store validator), and
+-- how the cap relates to `mem_byte_width` (Semantics.antt):
+-- `2 ^ max_align_log2 w` is exactly the accessed byte count.
+-- Every statement is quantified over the width (and the alignment,
+-- where one appears); the constructor cases are the exhaustive
+-- analysis of that parameter.  This module is about the cap itself;
+-- which widths a value type may use is `width_valid_for`'s business.
+from VerifiedWasmSpec.Syntax use MemWidth
+from VerifiedWasmSpec.Validation use max_align_log2
+from VerifiedWasmSpec.Semantics use mem_byte_width
+from X86.Init use
+    Nat, inl, inr, refl, suc, ◌^◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- The 8-bit family: cap 0, one byte accessed.  Signedness is
+-- irrelevant to both numbers, for either member of the family.
+pub max_align_w8_family :
+    (w : MemWidth)
+    → (w ≡ MemWidth.w8_u) ⊎ (w ≡ MemWidth.w8_s)
+    → (max_align_log2 w ≡ 0) × (mem_byte_width w ≡ 1)
+unfolding max_align_log2 mem_byte_width
+max_align_w8_family w e =
+    elim e [
+      | inl e ↦ (rw e refl, rw e refl)
+      | inr e ↦ (rw e refl, rw e refl)
+    ]
+
+-- The 16-bit family: cap 1, two bytes accessed.
+pub max_align_w16_family :
+    (w : MemWidth)
+    → (w ≡ MemWidth.w16_u) ⊎ (w ≡ MemWidth.w16_s)
+    → (max_align_log2 w ≡ 1) × (mem_byte_width w ≡ 2)
+unfolding max_align_log2 mem_byte_width
+max_align_w16_family w e =
+    elim e [
+      | inl e ↦ (rw e refl, rw e refl)
+      | inr e ↦ (rw e refl, rw e refl)
+    ]
+
+-- The 32-bit family: the signed/unsigned i64 sub-word widths and the
+-- plain 32-bit width all share cap 2 and four bytes accessed; this is
+-- the fall-through row of both frozen tables.
+pub max_align_w32_family :
+    (w : MemWidth)
+    → (w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s) ⊎ (w ≡ MemWidth.w32)
+    → (max_align_log2 w ≡ 2) × (mem_byte_width w ≡ 4)
+unfolding max_align_log2 mem_byte_width
+max_align_w32_family w e =
+    elim e [
+      | inl e ↦ (rw e refl, rw e refl)
+      | inr e ↦ elim e [
+          | inl e ↦ (rw e refl, rw e refl)
+          | inr e ↦ (rw e refl, rw e refl)
+        ]
+    ]
+
+-- The 64-bit width stands alone: cap 3, eight bytes accessed.
+pub max_align_w64_exact :
+    (w : MemWidth)
+    → w ≡ MemWidth.w64
+    → (max_align_log2 w ≡ 3) × (mem_byte_width w ≡ 8)
+unfolding max_align_log2 mem_byte_width
+max_align_w64_exact w e = (rw e refl, rw e refl)
+
+-- Full classification: every width lies in exactly one family row,
+-- and its cap is that row's value -- 0, 1, 2, or 3, nothing else.
+pub max_align_classify :
+    (w : MemWidth) →
+    (((w ≡ MemWidth.w8_u) ⊎ (w ≡ MemWidth.w8_s))
+       × (max_align_log2 w ≡ 0))
+    ⊎ ((((w ≡ MemWidth.w16_u) ⊎ (w ≡ MemWidth.w16_s))
+          × (max_align_log2 w ≡ 1))
+       ⊎ ((((w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s)
+              ⊎ (w ≡ MemWidth.w32))
+             × (max_align_log2 w ≡ 2))
+          ⊎ ((w ≡ MemWidth.w64) × (max_align_log2 w ≡ 3))))
+unfolding max_align_log2
+max_align_classify MemWidth.w8_u = inl (inl refl, refl)
+max_align_classify MemWidth.w8_s = inl (inr refl, refl)
+max_align_classify MemWidth.w16_u = inr (inl (inl refl, refl))
+max_align_classify MemWidth.w16_s = inr (inl (inr refl, refl))
+max_align_classify MemWidth.w32_u = inr (inr (inl (inl refl, refl)))
+max_align_classify MemWidth.w32_s =
+    inr (inr (inl (inr (inl refl), refl)))
+max_align_classify MemWidth.w32 =
+    inr (inr (inl (inr (inr refl), refl)))
+max_align_classify MemWidth.w64 = inr (inr (inr (refl, refl)))
+
+-- Sharp global bounds: no width permits an alignment exponent
+-- above 3, whatever the access type.
+pub max_align_bounds :
+    (w : MemWidth) →
+    (max_align_log2 w ≤ 3) × (max_align_log2 w < 4)
+unfolding max_align_log2
+max_align_bounds MemWidth.w8_u = (omega, omega)
+max_align_bounds MemWidth.w8_s = (omega, omega)
+max_align_bounds MemWidth.w16_u = (omega, omega)
+max_align_bounds MemWidth.w16_s = (omega, omega)
+max_align_bounds MemWidth.w32_u = (omega, omega)
+max_align_bounds MemWidth.w32_s = (omega, omega)
+max_align_bounds MemWidth.w32 = (omega, omega)
+max_align_bounds MemWidth.w64 = (omega, omega)
+
+-- Cap 3 is attained by `w64` alone: the top row is a singleton.
+pub max_align_eq_three_iff_w64 :
+    (w : MemWidth)
+    → (max_align_log2 w ≡ 3 → w ≡ MemWidth.w64)
+      × (w ≡ MemWidth.w64 → max_align_log2 w ≡ 3)
+unfolding max_align_log2
+max_align_eq_three_iff_w64 MemWidth.w8_u = (λ h. cc, λ e. cc)
+max_align_eq_three_iff_w64 MemWidth.w8_s = (λ h. cc, λ e. cc)
+max_align_eq_three_iff_w64 MemWidth.w16_u = (λ h. cc, λ e. cc)
+max_align_eq_three_iff_w64 MemWidth.w16_s = (λ h. cc, λ e. cc)
+max_align_eq_three_iff_w64 MemWidth.w32_u = (λ h. cc, λ e. cc)
+max_align_eq_three_iff_w64 MemWidth.w32_s = (λ h. cc, λ e. cc)
+max_align_eq_three_iff_w64 MemWidth.w32 = (λ h. cc, λ e. cc)
+max_align_eq_three_iff_w64 MemWidth.w64 = (λ _. refl, λ _. refl)
+
+-- Cap 0 is exactly the 8-bit family: a byte access admits no
+-- alignment exponent above zero, and only byte accesses are so
+-- restricted.
+pub max_align_eq_zero_iff_w8 :
+    (w : MemWidth)
+    → (max_align_log2 w ≡ 0
+         → (w ≡ MemWidth.w8_u) ⊎ (w ≡ MemWidth.w8_s))
+      × ((w ≡ MemWidth.w8_u) ⊎ (w ≡ MemWidth.w8_s)
+           → max_align_log2 w ≡ 0)
+unfolding max_align_log2
+max_align_eq_zero_iff_w8 MemWidth.w8_u =
+    (λ _. inl refl, λ _. refl)
+max_align_eq_zero_iff_w8 MemWidth.w8_s =
+    (λ _. inr refl, λ _. refl)
+max_align_eq_zero_iff_w8 MemWidth.w16_u =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+max_align_eq_zero_iff_w8 MemWidth.w16_s =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+max_align_eq_zero_iff_w8 MemWidth.w32_u =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+max_align_eq_zero_iff_w8 MemWidth.w32_s =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+max_align_eq_zero_iff_w8 MemWidth.w32 =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+max_align_eq_zero_iff_w8 MemWidth.w64 =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+
+-- Cap 1 is exactly the 16-bit family.
+pub max_align_eq_one_iff_w16 :
+    (w : MemWidth)
+    → (max_align_log2 w ≡ 1
+         → (w ≡ MemWidth.w16_u) ⊎ (w ≡ MemWidth.w16_s))
+      × ((w ≡ MemWidth.w16_u) ⊎ (w ≡ MemWidth.w16_s)
+           → max_align_log2 w ≡ 1)
+unfolding max_align_log2
+max_align_eq_one_iff_w16 MemWidth.w8_u =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+max_align_eq_one_iff_w16 MemWidth.w8_s =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+max_align_eq_one_iff_w16 MemWidth.w16_u =
+    (λ _. inl refl, λ _. refl)
+max_align_eq_one_iff_w16 MemWidth.w16_s =
+    (λ _. inr refl, λ _. refl)
+max_align_eq_one_iff_w16 MemWidth.w32_u =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+max_align_eq_one_iff_w16 MemWidth.w32_s =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+max_align_eq_one_iff_w16 MemWidth.w32 =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+max_align_eq_one_iff_w16 MemWidth.w64 =
+    (λ h. cc, λ e. elim e [ inl e ↦ cc | inr e ↦ cc ])
+
+-- Cap 2 is exactly the 32-bit family, signed sub-word widths
+-- included.
+pub max_align_eq_two_iff_w32_family :
+    (w : MemWidth)
+    → (max_align_log2 w ≡ 2
+         → (w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s)
+             ⊎ (w ≡ MemWidth.w32))
+      × ((w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s)
+           ⊎ (w ≡ MemWidth.w32)
+           → max_align_log2 w ≡ 2)
+unfolding max_align_log2
+max_align_eq_two_iff_w32_family MemWidth.w8_u =
+    (λ h. cc,
+     λ e. elim e [ inl e ↦ cc | inr e ↦ elim e [ inl e ↦ cc | inr e ↦ cc ] ])
+max_align_eq_two_iff_w32_family MemWidth.w8_s =
+    (λ h. cc,
+     λ e. elim e [ inl e ↦ cc | inr e ↦ elim e [ inl e ↦ cc | inr e ↦ cc ] ])
+max_align_eq_two_iff_w32_family MemWidth.w16_u =
+    (λ h. cc,
+     λ e. elim e [ inl e ↦ cc | inr e ↦ elim e [ inl e ↦ cc | inr e ↦ cc ] ])
+max_align_eq_two_iff_w32_family MemWidth.w16_s =
+    (λ h. cc,
+     λ e. elim e [ inl e ↦ cc | inr e ↦ elim e [ inl e ↦ cc | inr e ↦ cc ] ])
+max_align_eq_two_iff_w32_family MemWidth.w32_u =
+    (λ _. inl refl, λ _. refl)
+max_align_eq_two_iff_w32_family MemWidth.w32_s =
+    (λ _. inr (inl refl), λ _. refl)
+max_align_eq_two_iff_w32_family MemWidth.w32 =
+    (λ _. inr (inr refl), λ _. refl)
+max_align_eq_two_iff_w32_family MemWidth.w64 =
+    (λ h. cc,
+     λ e. elim e [ inl e ↦ cc | inr e ↦ elim e [ inl e ↦ cc | inr e ↦ cc ] ])
+
+-- A positive cap is exactly a non-byte width: every width wider
+-- than 8 bits admits alignment exponent 1, and byte widths do not.
+pub max_align_pos_iff_wider_than_w8 :
+    (w : MemWidth)
+    → (0 < max_align_log2 w
+         → (w ≡ MemWidth.w16_u) ⊎ (w ≡ MemWidth.w16_s)
+             ⊎ (w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s)
+             ⊎ (w ≡ MemWidth.w32) ⊎ (w ≡ MemWidth.w64))
+      × ((w ≡ MemWidth.w16_u) ⊎ (w ≡ MemWidth.w16_s)
+           ⊎ (w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s)
+           ⊎ (w ≡ MemWidth.w32) ⊎ (w ≡ MemWidth.w64)
+           → 0 < max_align_log2 w)
+unfolding max_align_log2
+max_align_pos_iff_wider_than_w8 MemWidth.w8_u =
+    (λ h. absurd (omega only h),
+     λ e. elim e [ inl e ↦ cc
+                 | inr e ↦ elim e [ inl e ↦ cc
+                                  | inr e ↦ elim e [ inl e ↦ cc
+                                                   | inr e ↦ elim e
+                                                       [ inl e ↦ cc
+                                                       | inr e ↦ elim e
+                                                           [ inl e ↦ cc
+                                                           | inr e ↦ cc
+                                                           ]
+                                                       ]
+                                                   ]
+                                  ]
+                 ])
+max_align_pos_iff_wider_than_w8 MemWidth.w8_s =
+    (λ h. absurd (omega only h),
+     λ e. elim e [ inl e ↦ cc
+                 | inr e ↦ elim e [ inl e ↦ cc
+                                  | inr e ↦ elim e [ inl e ↦ cc
+                                                   | inr e ↦ elim e
+                                                       [ inl e ↦ cc
+                                                       | inr e ↦ elim e
+                                                           [ inl e ↦ cc
+                                                           | inr e ↦ cc
+                                                           ]
+                                                       ]
+                                                   ]
+                                  ]
+                 ])
+max_align_pos_iff_wider_than_w8 MemWidth.w16_u =
+    (λ _. inl refl, λ _. omega)
+max_align_pos_iff_wider_than_w8 MemWidth.w16_s =
+    (λ _. inr (inl refl), λ _. omega)
+max_align_pos_iff_wider_than_w8 MemWidth.w32_u =
+    (λ _. inr (inr (inl refl)), λ _. omega)
+max_align_pos_iff_wider_than_w8 MemWidth.w32_s =
+    (λ _. inr (inr (inr (inl refl))), λ _. omega)
+max_align_pos_iff_wider_than_w8 MemWidth.w32 =
+    (λ _. inr (inr (inr (inr (inl refl)))), λ _. omega)
+max_align_pos_iff_wider_than_w8 MemWidth.w64 =
+    (λ _. inr (inr (inr (inr (inr refl)))), λ _. omega)
+
+-- Rejection, general form: an alignment exponent strictly over the
+-- cap can never satisfy the validator's `align ≤ max_align_log2 w`
+-- check, for any width and any exponent.
+pub align_over_max_rejected :
+    (w : MemWidth) (align : Nat)
+    → max_align_log2 w < align
+    → (suc (max_align_log2 w) ≤ align)
+      × (align ≤ max_align_log2 w → align < align)
+align_over_max_rejected w align over =
+    (omega only over,
+     λ accepted. omega only (over, accepted))
+
+-- Rejection, uniform form: an exponent above 3 is over every
+-- width's cap, so it is rejected for all eight widths at once.
+pub align_over_three_rejected :
+    (w : MemWidth) (align : Nat)
+    → 3 < align
+    → (max_align_log2 w < align)
+      × (align ≤ max_align_log2 w → align < align)
+align_over_three_rejected w align over =
+    let cap = (max_align_bounds w).0 in
+    (omega only (cap, over),
+     λ accepted. omega only (cap, over, accepted))
+
+-- Acceptance bounds: an exponent that passes the cap check is at
+-- most 3 (and under 4), uniformly over widths.
+pub align_le_max_bounds :
+    (w : MemWidth) (align : Nat)
+    → align ≤ max_align_log2 w
+    → (align ≤ 3) × (align < 4) × (align ≤ max_align_log2 w)
+align_le_max_bounds w align accepted =
+    let cap = (max_align_bounds w).0 in
+    (omega only (cap, accepted),
+     omega only (cap, accepted),
+     accepted)
+
+-- The cap is the base-2 logarithm of the byte width, exactly:
+-- `2 ^ max_align_log2 w` recovers `mem_byte_width w` for every
+-- width, so the validator's cap and the semantics' access size
+-- cannot drift apart.
+pub pow_two_max_align_eq_mem_byte_width :
+    (w : MemWidth) →
+    2 ^ max_align_log2 w ≡ mem_byte_width w
+unfolding max_align_log2 mem_byte_width
+pow_two_max_align_eq_mem_byte_width MemWidth.w8_u = refl
+pow_two_max_align_eq_mem_byte_width MemWidth.w8_s = refl
+pow_two_max_align_eq_mem_byte_width MemWidth.w16_u = refl
+pow_two_max_align_eq_mem_byte_width MemWidth.w16_s = refl
+pow_two_max_align_eq_mem_byte_width MemWidth.w32_u = refl
+pow_two_max_align_eq_mem_byte_width MemWidth.w32_s = refl
+pow_two_max_align_eq_mem_byte_width MemWidth.w32 = refl
+pow_two_max_align_eq_mem_byte_width MemWidth.w64 = refl
+
+-- Correspondence table: cap and byte width move together through
+-- the four rows (0,1), (1,2), (2,4), (3,8), each row naming its
+-- widths.
+pub max_align_mem_correspondence :
+    (w : MemWidth) →
+    (((w ≡ MemWidth.w8_u) ⊎ (w ≡ MemWidth.w8_s))
+       × (max_align_log2 w ≡ 0) × (mem_byte_width w ≡ 1))
+    ⊎ ((((w ≡ MemWidth.w16_u) ⊎ (w ≡ MemWidth.w16_s))
+          × (max_align_log2 w ≡ 1) × (mem_byte_width w ≡ 2))
+       ⊎ ((((w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s)
+              ⊎ (w ≡ MemWidth.w32))
+             × (max_align_log2 w ≡ 2) × (mem_byte_width w ≡ 4))
+          ⊎ ((w ≡ MemWidth.w64)
+               × (max_align_log2 w ≡ 3) × (mem_byte_width w ≡ 8))))
+unfolding max_align_log2 mem_byte_width
+max_align_mem_correspondence MemWidth.w8_u =
+    inl (inl refl, refl, refl)
+max_align_mem_correspondence MemWidth.w8_s =
+    inl (inr refl, refl, refl)
+max_align_mem_correspondence MemWidth.w16_u =
+    inr (inl (inl refl, refl, refl))
+max_align_mem_correspondence MemWidth.w16_s =
+    inr (inl (inr refl, refl, refl))
+max_align_mem_correspondence MemWidth.w32_u =
+    inr (inr (inl (inl refl, refl, refl)))
+max_align_mem_correspondence MemWidth.w32_s =
+    inr (inr (inl (inr (inl refl), refl, refl)))
+max_align_mem_correspondence MemWidth.w32 =
+    inr (inr (inl (inr (inr refl), refl, refl)))
+max_align_mem_correspondence MemWidth.w64 =
+    inr (inr (inr (refl, refl, refl)))
+
+-- Byte-width extremes read back to the cap: an 8-byte access is
+-- exactly the cap-3 width, a 1-byte access exactly a cap-0 width.
+pub max_align_of_mem_byte_width_extremes :
+    (w : MemWidth)
+    → (mem_byte_width w ≡ 8 → max_align_log2 w ≡ 3)
+      × (mem_byte_width w ≡ 1 → max_align_log2 w ≡ 0)
+      × (max_align_log2 w ≡ 3 → mem_byte_width w ≡ 8)
+      × (max_align_log2 w ≡ 0 → mem_byte_width w ≡ 1)
+unfolding max_align_log2 mem_byte_width
+max_align_of_mem_byte_width_extremes MemWidth.w8_u =
+    (λ h. cc, λ _. refl, λ h. cc, λ _. refl)
+max_align_of_mem_byte_width_extremes MemWidth.w8_s =
+    (λ h. cc, λ _. refl, λ h. cc, λ _. refl)
+max_align_of_mem_byte_width_extremes MemWidth.w16_u =
+    (λ h. cc, λ h. cc, λ h. cc, λ h. cc)
+max_align_of_mem_byte_width_extremes MemWidth.w16_s =
+    (λ h. cc, λ h. cc, λ h. cc, λ h. cc)
+max_align_of_mem_byte_width_extremes MemWidth.w32_u =
+    (λ h. cc, λ h. cc, λ h. cc, λ h. cc)
+max_align_of_mem_byte_width_extremes MemWidth.w32_s =
+    (λ h. cc, λ h. cc, λ h. cc, λ h. cc)
+max_align_of_mem_byte_width_extremes MemWidth.w32 =
+    (λ h. cc, λ h. cc, λ h. cc, λ h. cc)
+max_align_of_mem_byte_width_extremes MemWidth.w64 =
+    (λ _. refl, λ h. cc, λ _. refl, λ h. cc)
+
+-- The cap is strictly below the byte count it logs, and the byte
+-- count itself lies between 1 and 8 for every width.
+pub max_align_lt_mem_byte_width_bounds :
+    (w : MemWidth) →
+    (max_align_log2 w < mem_byte_width w)
+      × (1 ≤ mem_byte_width w)
+      × (mem_byte_width w ≤ 8)
+unfolding max_align_log2 mem_byte_width
+max_align_lt_mem_byte_width_bounds MemWidth.w8_u =
+    (omega, omega, omega)
+max_align_lt_mem_byte_width_bounds MemWidth.w8_s =
+    (omega, omega, omega)
+max_align_lt_mem_byte_width_bounds MemWidth.w16_u =
+    (omega, omega, omega)
+max_align_lt_mem_byte_width_bounds MemWidth.w16_s =
+    (omega, omega, omega)
+max_align_lt_mem_byte_width_bounds MemWidth.w32_u =
+    (omega, omega, omega)
+max_align_lt_mem_byte_width_bounds MemWidth.w32_s =
+    (omega, omega, omega)
+max_align_lt_mem_byte_width_bounds MemWidth.w32 =
+    (omega, omega, omega)
+max_align_lt_mem_byte_width_bounds MemWidth.w64 =
+    (omega, omega, omega)

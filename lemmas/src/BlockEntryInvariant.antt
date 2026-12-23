@@ -1,0 +1,249 @@
+-- Block/loop/if entry invariant for the frozen small-step semantics.
+--
+-- Consumer: Stage-2 structured-control dispatch and Stage-3 lowering
+-- of `block` / `loop` / `if_else`. Entering a structured construct
+-- through `VerifiedWasmSpec.Semantics.exec_instr` must install exactly
+-- one control frame of the right kind (`block_k` with the result
+-- arity, `loop_k` with parameter arity, result arity and the loop
+-- body for re-entry), saving the residual stack below the parameters
+-- and the continuation, keep exactly the parameter values on the
+-- operand stack, select the body or the branch the condition picks,
+-- and leave store, locals and `call_depth` untouched. The only entry
+-- failures are an unresolvable block type and, for `if_else`, a
+-- missing or mistyped condition value. This module states that
+-- frontier forwards and backwards.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `CtrlUnwindAlgebra` proves how branch/return unwinds select and
+--     pop control frames; it never states what frame entry pushes.
+--   * `TrapUnwindAlgebra` gives trap terminality and unwind algebra;
+--     it does not classify block/loop/if entry outcomes.
+--   * `TrapStoreInvariant` proves `Fail` outcomes carry the input
+--     store for every opcode; it does not say entry fails exactly on
+--     unresolvable types or a bad condition stack.
+--   * `CallDepthInvariant` uses entry only as a depth-preserving
+--     `Next`; the pushed kind, saved stack and selected code are not
+--     pinned there.
+--   * `StepClassificationInvariant` classifies `StepResult` sources
+--     generically, leaving the structured-entry arms unopened.
+-- Here entry itself is the theorem, including the exact pushed frame
+-- and the exact failure frontier for all three constructs.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Store, Trap, WasmVal, exec_instr
+from VerifiedWasmSpec.Syntax use
+    BlockType, FuncType, Instr, InstrSeq, U32, U64, WasmModule
+from VerifiedWasmSpec.Validation use resolve_block_type
+use X86.Std.List
+from X86.Init use
+    List, [], eqBits, false, none, refl, some, true,
+    ◌#◌, ◌!=◌, ◌≡◌, ◌∷◌, ◌⊎◌
+
+-- Block entry, exact pushed frame: `block_k` with the result arity,
+-- residual stack and continuation saved, parameter values kept on the
+-- operand stack, body as next code, store/locals/depth unchanged.
+pub block_entry_next_exact :
+    (m : WasmModule) (bt : BlockType) (body rest : InstrSeq)
+    (s : Store) (fr : Frame) (ft : FuncType)
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.block bt body) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { stack = List.take (List.length ft.params) fr.stack;
+                       ctrls = (record
+                         { kind =
+                             VerifiedWasmSpec.Semantics.CtrlKind.block_k
+                               (List.length ft.results);
+                           saved_stack = List.drop
+                             (List.length ft.params) fr.stack;
+                           rest_code = rest }) ∷ fr.ctrls })
+          body
+unfolding exec_instr
+block_entry_next_exact m bt body rest s fr ft h =
+    let key_fact : resolve_block_type m.types bt ≡ some ft = h in
+    rw key_fact refl
+
+-- Loop entry, exact pushed frame: `loop_k` records the parameter
+-- arity (the branch target arity), the result arity and the loop
+-- body itself for re-entry; saved stack, continuation, kept
+-- parameters and untouched store/locals/depth as for blocks.
+pub loop_entry_next_exact :
+    (m : WasmModule) (bt : BlockType) (body rest : InstrSeq)
+    (s : Store) (fr : Frame) (ft : FuncType)
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.loop bt body) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { stack = List.take (List.length ft.params) fr.stack;
+                       ctrls = (record
+                         { kind =
+                             VerifiedWasmSpec.Semantics.CtrlKind.loop_k
+                               (List.length ft.params)
+                               (List.length ft.results) body;
+                           saved_stack = List.drop
+                             (List.length ft.params) fr.stack;
+                           rest_code = rest }) ∷ fr.ctrls })
+          body
+unfolding exec_instr
+loop_entry_next_exact m bt body rest s fr ft h =
+    let key_fact : resolve_block_type m.types bt ≡ some ft = h in
+    rw key_fact refl
+
+-- If entry, nonzero condition: the condition value is consumed, the
+-- then-branch is selected, and a `block_k` frame is pushed over the
+-- residual stack below the parameters of the remaining stack.
+pub if_entry_then_next_exact :
+    (m : WasmModule) (bt : BlockType) (then_b else_b rest : InstrSeq)
+    (s : Store) (fr : Frame) (ft : FuncType) (c : U32)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ tl
+    → (c != 0 # 32) ≡ true
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.if_else bt then_b else_b) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { stack = List.take (List.length ft.params) tl;
+                       ctrls = (record
+                         { kind =
+                             VerifiedWasmSpec.Semantics.CtrlKind.block_k
+                               (List.length ft.results);
+                           saved_stack = List.drop
+                             (List.length ft.params) tl;
+                           rest_code = rest }) ∷ fr.ctrls })
+          then_b
+unfolding exec_instr
+if_entry_then_next_exact m bt then_b else_b rest s fr ft c tl hstack hc hres =
+    let key_fact : (c != 0 # 32) ≡ true = hc in
+    rw (hstack, hres, key_fact) refl
+
+-- If entry, zero condition: the else-branch is selected with the same
+-- pushed `block_k` frame shape as the then-branch.
+pub if_entry_else_next_exact :
+    (m : WasmModule) (bt : BlockType) (then_b else_b rest : InstrSeq)
+    (s : Store) (fr : Frame) (ft : FuncType) (c : U32)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ tl
+    → (c != 0 # 32) ≡ false
+    → resolve_block_type m.types bt ≡ some ft
+    → exec_instr m (Instr.if_else bt then_b else_b) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { stack = List.take (List.length ft.params) tl;
+                       ctrls = (record
+                         { kind =
+                             VerifiedWasmSpec.Semantics.CtrlKind.block_k
+                               (List.length ft.results);
+                           saved_stack = List.drop
+                             (List.length ft.params) tl;
+                           rest_code = rest }) ∷ fr.ctrls })
+          else_b
+unfolding exec_instr
+if_entry_else_next_exact m bt then_b else_b rest s fr ft c tl hstack hc hres =
+    let key_fact : (c != 0 # 32) ≡ false = hc in
+    rw (hstack, hres, key_fact) refl
+
+-- Block entry failure: an unresolvable block type traps
+-- `InvalidModule` with the input store; this is the only block-entry
+-- failure (see the classification below).
+pub block_entry_resolve_none_fail_exact :
+    (m : WasmModule) (bt : BlockType) (body rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → resolve_block_type m.types bt ≡ none
+    → exec_instr m (Instr.block bt body) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+block_entry_resolve_none_fail_exact m bt body rest s fr h =
+    let key_fact : resolve_block_type m.types bt ≡ none = h in
+    rw key_fact refl
+
+-- Loop entry failure: same unresolvable-type frontier as blocks.
+pub loop_entry_resolve_none_fail_exact :
+    (m : WasmModule) (bt : BlockType) (body rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → resolve_block_type m.types bt ≡ none
+    → exec_instr m (Instr.loop bt body) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+loop_entry_resolve_none_fail_exact m bt body rest s fr h =
+    let key_fact : resolve_block_type m.types bt ≡ none = h in
+    rw key_fact refl
+
+-- If entry failure, unresolvable type: with a well-formed condition
+-- on the stack, entry still traps `InvalidModule` before any branch
+-- is selected.
+pub if_entry_resolve_none_fail_exact :
+    (m : WasmModule) (bt : BlockType) (then_b else_b rest : InstrSeq)
+    (s : Store) (fr : Frame) (c : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ tl
+    → resolve_block_type m.types bt ≡ none
+    → exec_instr m (Instr.if_else bt then_b else_b) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+if_entry_resolve_none_fail_exact m bt then_b else_b rest s fr c tl hstack hres =
+    let key_fact : resolve_block_type m.types bt ≡ none = hres in
+    rw (hstack, key_fact) refl
+
+-- If entry failure, empty stack: no condition value traps
+-- `InvalidModule` regardless of the block type.
+pub if_entry_empty_stack_fail_exact :
+    (m : WasmModule) (bt : BlockType) (then_b else_b rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → fr.stack ≡ []
+    → exec_instr m (Instr.if_else bt then_b else_b) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+if_entry_empty_stack_fail_exact m bt then_b else_b rest s fr h =
+    let key_fact : fr.stack ≡ [] = h in
+    rw key_fact refl
+
+-- If entry failure, mistyped condition: an `i64` on top of the stack
+-- is not a condition value and traps `InvalidModule`.
+pub if_entry_wrong_tag_fail_exact :
+    (m : WasmModule) (bt : BlockType) (then_b else_b rest : InstrSeq)
+    (s : Store) (fr : Frame) (x : U64) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v64 x ∷ tl
+    → exec_instr m (Instr.if_else bt then_b else_b) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+if_entry_wrong_tag_fail_exact m bt then_b else_b rest s fr x tl h =
+    let key_fact : fr.stack ≡ WasmVal.v64 x ∷ tl = h in
+    rw key_fact refl
+
+-- Backwards block-entry classification: a continuing block outcome
+-- exhibits the resolved signature and pins the pushed frame, the kept
+-- parameters, the body code, and the untouched locals and depth.
+pub block_entry_next_classification :
+    (m : WasmModule) (bt : BlockType) (body rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.block bt body) rest s fr
+      ≡ InstrOutcome.Next s' fr' code'
+    → (s' ≡ s) × (code' ≡ body)
+      × ((ft : FuncType)
+         × (resolve_block_type m.types bt ≡ some ft)
+         × (fr'.stack ≡ List.take (List.length ft.params) fr.stack)
+         × (fr'.ctrls ≡ (record
+               { kind = VerifiedWasmSpec.Semantics.CtrlKind.block_k
+                   (List.length ft.results);
+                 saved_stack = List.drop
+                   (List.length ft.params) fr.stack;
+                 rest_code = rest }) ∷ fr.ctrls)
+         × (fr'.locals ≡ fr.locals)
+         × (fr'.call_depth ≡ fr.call_depth))
+unfolding exec_instr
+block_entry_next_classification m bt body rest s s' fr fr' code' h =
+    let key_fact : exec_instr m (Instr.block bt body) rest s fr
+        ≡ InstrOutcome.Next s' fr' code' = h in
+    grind (key_fact)
+
+-- Backwards entry-failure classification: block and loop entry fail
+-- exactly on an unresolvable block type, with `InvalidModule` and the
+-- input store; no stack shape can make block/loop entry trap.
+pub block_loop_entry_fail_classification :
+    (m : WasmModule) (bt : BlockType) (body rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → ((exec_instr m (Instr.block bt body) rest s fr
+        ≡ InstrOutcome.Fail s' e)
+       ⊎ (exec_instr m (Instr.loop bt body) rest s fr
+          ≡ InstrOutcome.Fail s' e))
+    → (s' ≡ s) × (e ≡ Trap.InvalidModule)
+      × (resolve_block_type m.types bt ≡ none)
+unfolding exec_instr
+block_loop_entry_fail_classification m bt body rest s s' fr e h =
+    let key_fact : (s' ≡ s) × (e ≡ Trap.InvalidModule)
+        × (resolve_block_type m.types bt ≡ none) = grind (h) in
+    key_fact

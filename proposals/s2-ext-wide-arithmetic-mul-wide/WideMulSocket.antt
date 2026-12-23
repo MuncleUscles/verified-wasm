@@ -1,0 +1,142 @@
+-- Wide-arithmetic widening multiplication: i64.mul_wide_u and
+-- i64.mul_wide_s consume two i64 operands and produce the full
+-- 128-bit product as two i64 limbs, low limb first. This socket
+-- fixes the product value itself (packed low + 2^64 * high, as a
+-- natural below 2^128) against the frozen Core vocabulary: the
+-- unsigned product is Bits.toNat a * Bits.toNat b, and the signed
+-- product is that product corrected by the two sign bits, reduced
+-- modulo 2^128. The add128/sub128 socket defines neither widening
+-- multiply; its contract covers only the four-limb add/subtract.
+from X86.Init use
+    List, Nat, Option, [], addNat, divNat, modNat, mulNat, subNat,
+    false, refl, true, if◌then◌else◌,
+    ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌#◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+from X86.Proofs.Basics use by_cases
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Base.Bits
+use X86.Std.BitVec
+from std.Path use ap
+from VerifiedWasmSpec.Syntax use I64BinOp, U64, ValType
+from VerifiedWasmSpec.Validation use StackState, step_sig
+from VerifiedWasmSpec.Semantics use Result, eval_i64_binop
+
+abbrev pub base64 : Nat
+base64 = 18446744073709551616
+
+abbrev pub modulus128 : Nat
+modulus128 = 340282366920938463463374607431768211456
+
+abbrev pub pack_limbs : Nat → Nat → Nat
+pack_limbs lo hi = lo + base64 * hi
+
+-- The sign bit of a two's-complement i64, as a natural 0 or 1.
+abbrev pub sign_bit : U64 → Nat
+sign_bit a = if 9223372036854775808 ≤ᵇ Bits.toNat a then 1 else 0
+
+pub sign_bit_le_one : (a : U64) → sign_bit a ≤ 1
+sign_bit_le_one a = by_cases (9223372036854775808 ≤ᵇ Bits.toNat a)
+    (λ h. rw h omega) (λ h. rw h omega)
+
+-- Signed value a = Bits.toNat a - sign_bit a * 2^64, so the signed
+-- product expands to the unsigned product minus the two cross
+-- terms plus sign_bit a * sign_bit b * 2^128. Reducing that sum
+-- modulo 2^128 gives the representative packed below 2^128.
+abbrev pub signed_product : U64 → U64 → Nat
+signed_product a b =
+    let cross = base64 * (sign_bit a * Bits.toNat b
+        + sign_bit b * Bits.toNat a) in
+    let shifted = Bits.toNat a * Bits.toNat b + modulus128
+        + sign_bit a * sign_bit b * modulus128 in
+    if shifted ≤ᵇ cross + modulus128 - 1
+    then shifted - cross
+    else shifted - cross - modulus128
+
+pub unsigned_product_lt : (a b : U64) →
+    Bits.toNat a * Bits.toNat b < modulus128
+unsigned_product_lt a b =
+    grind only (BitVec.toNat_lt a, BitVec.toNat_lt b)
+
+-- Splitting a natural below 2^128 at 2^64 gives the two limbs;
+-- each limb is again a legal i64 magnitude.
+pub split_product : (a b : U64) →
+    (lo : Nat) × (hi : Nat) × (lo < base64) × (hi < base64) ×
+    (pack_limbs lo hi ≡ Bits.toNat a * Bits.toNat b)
+split_product a b =
+    let p = Bits.toNat a * Bits.toNat b in
+    (p % base64, p / base64, omega, omega only (unsigned_product_lt a b),
+     omega)
+
+pub signed_product_lt : (a b : U64) → signed_product a b < modulus128
+signed_product_lt a b =
+    grind only (BitVec.toNat_lt a, BitVec.toNat_lt b)
+
+-- Both operands non-negative: signed and unsigned products agree.
+pub signed_agrees_unsigned : (a b : U64) →
+    Bits.toNat a < 9223372036854775808 →
+    Bits.toNat b < 9223372036854775808 →
+    signed_product a b ≡ Bits.toNat a * Bits.toNat b
+signed_agrees_unsigned a b ha hb =
+    grind only (ha, hb, BitVec.toNat_lt a, BitVec.toNat_lt b,
+      unsigned_product_lt a b)
+
+-- The frozen Core i64.mul never traps, unlike div/rem: the widening
+-- forms inherit that totality, which the Result packaging records.
+pub core_mul_total : (a b : U64) →
+    elim (eval_i64_binop I64BinOp.mul a b)
+      [ Result.ok _ ↦ true | Result.trap _ ↦ false ] ≡ true
+unfolding eval_i64_binop
+core_mul_total a b = refl
+
+abbrev pub mul_inputs : List ValType
+mul_inputs = [ ValType.i64, ValType.i64 ]
+
+abbrev pub mul_outputs : List ValType
+mul_outputs = [ ValType.i64, ValType.i64 ]
+
+pub record Stage2WideMulExtSocket : Type 0 where
+  pub validate : StackState → Option StackState
+  pub mul_u : U64 → U64 → Result Nat
+  pub mul_s : U64 → U64 → Result Nat
+  pub typing : (st : StackState) →
+    validate st ≡ step_sig mul_inputs mul_outputs st
+  pub unsigned_exact : (a b : U64) →
+    mul_u a b ≡ Result.ok (Bits.toNat a * Bits.toNat b)
+  pub signed_exact : (a b : U64) →
+    mul_s a b ≡ Result.ok (signed_product a b)
+
+pub socket_witness : Stage2WideMulExtSocket
+socket_witness = record {
+  validate = λ st. step_sig mul_inputs mul_outputs st;
+  mul_u = λ a b. Result.ok (Bits.toNat b * Bits.toNat a);
+  mul_s = λ a b. Result.ok (signed_product a b);
+  typing = λ st. refl;
+  unsigned_exact = λ a b. ap Result.ok (omega);
+  signed_exact = λ a b. refl
+}
+
+-- Concrete faces: (-1) *u 2, (-1) *s 2, (-1) *s (-1) and
+-- INT_MIN *s (-1), matching the WAST oracle values.
+pub neg_one_mul_s_two :
+    signed_product (0xFFFFFFFFFFFFFFFF # 64) (2 # 64) ≡
+      modulus128 - 2
+unfolding BitVec.toNat BitVec.ofNat
+neg_one_mul_s_two = refl
+
+pub neg_one_mul_s_neg_one :
+    signed_product (0xFFFFFFFFFFFFFFFF # 64)
+      (0xFFFFFFFFFFFFFFFF # 64) ≡ 1
+unfolding BitVec.toNat BitVec.ofNat
+neg_one_mul_s_neg_one = refl
+
+pub int_min_mul_s_neg_one :
+    signed_product (0x8000000000000000 # 64)
+      (0xFFFFFFFFFFFFFFFF # 64) ≡ 9223372036854775808
+unfolding BitVec.toNat BitVec.ofNat
+int_min_mul_s_neg_one = refl
+
+pub unsigned_max_square :
+    Bits.toNat (0xFFFFFFFFFFFFFFFF # 64)
+      * Bits.toNat (0xFFFFFFFFFFFFFFFF # 64) ≡
+      modulus128 - 36893488147419103232 + 1
+unfolding BitVec.toNat BitVec.ofNat
+unsigned_max_square = refl

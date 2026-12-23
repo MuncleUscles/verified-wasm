@@ -1,0 +1,370 @@
+-- Wide arithmetic carry/borrow chains: composition laws of two-limb `i64.add128` / `i64.sub128`. Limbs are below 2^64, packed as `lo + 2^64 *
+-- hi` below 2^128. The low carry out is 1 exactly when the low sum reaches 2^64, fed once into the high limb; the low borrow out is 1 exactly
+-- when the low minuend is below the low subtrahend, charged once against the high limb. On top: inverse, commutativity, associativity, zero
+-- identity, self-subtraction and concrete max-limb chains. Distinct from wide-arithmetic (single add/sub evaluation) and mul-wide: here
+-- carries/borrows compose.
+from X86.Init use
+    Nat, addNat, mulNat, refl, subNat, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌
+use X86.Base.Bits
+use X86.Std.BitVec
+from std.Path use ap, sym
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.Semantics use Result
+abbrev pub cc_base : Nat
+cc_base = 18446744073709551616
+abbrev pub cc_modulus : Nat
+cc_modulus = 340282366920938463463374607431768211456
+abbrev pub cc_pack : Nat → Nat → Nat
+cc_pack lo hi = lo + cc_base * hi
+-- Threshold bit [n >= m] from truncated subtraction, valid in the double-width interval where every use below lands.
+abbrev pub cc_threshold : Nat → Nat → Nat
+cc_threshold m n = (n - (m - 1)) - (n - m)
+-- Carry out of the low limb: 1 exactly when `a + b >= 2^64`.
+abbrev pub cc_carry : Nat → Nat → Nat
+cc_carry a b = cc_threshold cc_base (a + b)
+-- Borrow out of the low limb: 1 exactly when `a < b`.
+abbrev pub cc_borrow : Nat → Nat → Nat
+cc_borrow a b = 1 - cc_threshold cc_base (cc_base + a - b)
+-- Borrow out of a limb also charged an incoming borrow `c <= 1`: 1 exactly when `a < b + c`.
+abbrev pub cc_borrow3 : Nat → Nat → Nat → Nat
+cc_borrow3 a b c = 1 - cc_threshold cc_base (cc_base + a - b - c)
+abbrev pub cc_add_lo : Nat → Nat → Nat
+cc_add_lo a b = a + b - cc_base * cc_carry a b
+abbrev pub cc_add_hi : Nat → Nat → Nat → Nat → Nat
+cc_add_hi a_hi b_hi a_lo b_lo =
+    a_hi + b_hi + cc_carry a_lo b_lo
+    - cc_base * cc_threshold cc_base (a_hi + b_hi + cc_carry a_lo b_lo)
+abbrev pub cc_add : Nat → Nat → Nat → Nat → Nat × Nat
+cc_add a_lo a_hi b_lo b_hi =
+    (cc_add_lo a_lo b_lo, cc_add_hi a_hi b_hi a_lo b_lo)
+abbrev pub cc_sub_lo : Nat → Nat → Nat
+cc_sub_lo a b = (a + cc_base * cc_borrow a b) - b
+abbrev pub cc_sub_hi : Nat → Nat → Nat → Nat → Nat
+cc_sub_hi a_hi b_hi a_lo b_lo =
+    a_hi + cc_base * cc_borrow3 a_hi b_hi (cc_borrow a_lo b_lo)
+    - b_hi - cc_borrow a_lo b_lo
+abbrev pub cc_sub : Nat → Nat → Nat → Nat → Nat × Nat
+cc_sub a_lo a_hi b_lo b_hi =
+    (cc_sub_lo a_lo b_lo, cc_sub_hi a_hi b_hi a_lo b_lo)
+abbrev pub cc_reduce : Nat → Nat
+cc_reduce n = n - cc_modulus * cc_threshold cc_modulus n
+pub record Stage2WideArithmeticCarryChainExtSocket : Type 0 where
+  pub add128 : Nat → Nat → Nat → Nat → Nat × Nat
+  pub sub128 : Nat → Nat → Nat → Nat → Nat × Nat
+  pub carry_out : Nat → Nat → Nat
+  pub borrow_out : Nat → Nat → Nat
+  -- Anchored to the frozen spec: limbs are `Bits.toNat` of `U64`
+  -- values (below 2^64 by `BitVec.toNat_lt`); results are `Result.ok` equations.
+  pub exact_add : (a_lo a_hi b_lo b_hi : U64) → Result.ok (add128 (Bits.toNat a_lo) (Bits.toNat a_hi) (Bits.toNat b_lo) (Bits.toNat b_hi))
+      ≡ Result.ok (cc_add (Bits.toNat a_lo) (Bits.toNat a_hi) (Bits.toNat b_lo) (Bits.toNat b_hi))
+  pub exact_sub : (a_lo a_hi b_lo b_hi : U64) → Result.ok (sub128 (Bits.toNat a_lo) (Bits.toNat a_hi) (Bits.toNat b_lo) (Bits.toNat b_hi))
+      ≡ Result.ok (cc_sub (Bits.toNat a_lo) (Bits.toNat a_hi) (Bits.toNat b_lo) (Bits.toNat b_hi))
+  pub exact_carry : (a b : U64) → Result.ok (carry_out (Bits.toNat a) (Bits.toNat b))
+      ≡ Result.ok (cc_carry (Bits.toNat a) (Bits.toNat b))
+  pub exact_borrow : (a b : U64) → Result.ok (borrow_out (Bits.toNat a) (Bits.toNat b))
+      ≡ Result.ok (cc_borrow (Bits.toNat a) (Bits.toNat b))
+  pub exact_add_pack : (a_lo a_hi b_lo b_hi : U64) → Result.ok (cc_pack (add128 (Bits.toNat a_lo) (Bits.toNat a_hi) (Bits.toNat b_lo) (Bits.toNat b_hi)).0 (add128 (Bits.toNat a_lo) (Bits.toNat a_hi) (Bits.toNat b_lo) (Bits.toNat b_hi)).1)
+      ≡ Result.ok (cc_reduce (cc_pack (Bits.toNat a_lo) (Bits.toNat a_hi) + cc_pack (Bits.toNat b_lo) (Bits.toNat b_hi)))
+  pub exact_sub_pack : (a_lo a_hi b_lo b_hi : U64) → Result.ok (cc_pack (sub128 (Bits.toNat a_lo) (Bits.toNat a_hi) (Bits.toNat b_lo) (Bits.toNat b_hi)).0 (sub128 (Bits.toNat a_lo) (Bits.toNat a_hi) (Bits.toNat b_lo) (Bits.toNat b_hi)).1)
+      ≡ Result.ok (cc_reduce (cc_pack (Bits.toNat a_lo) (Bits.toNat a_hi) + cc_modulus - cc_pack (Bits.toNat b_lo) (Bits.toNat b_hi)))
+-- The witness is the limb-pair arithmetic itself; packed equations are the carry/borrow conservation laws over the threshold definitions.
+pub socket_witness : Stage2WideArithmeticCarryChainExtSocket
+unfolding cc_add cc_add_lo cc_add_hi cc_sub cc_sub_lo cc_sub_hi
+    cc_carry cc_borrow cc_borrow3 cc_threshold cc_pack cc_reduce
+    cc_base cc_modulus
+socket_witness = record {
+    add128 = cc_add;
+    sub128 = cc_sub;
+    carry_out = cc_carry;
+    borrow_out = cc_borrow;
+    exact_add = λ a_lo a_hi b_lo b_hi. refl;
+    exact_sub = λ a_lo a_hi b_lo b_hi. refl;
+    exact_carry = λ a b. refl;
+    exact_borrow = λ a b. refl;
+    exact_add_pack = λ a_lo a_hi b_lo b_hi. ap Result.ok (omega only (BitVec.toNat_lt a_lo, BitVec.toNat_lt a_hi, BitVec.toNat_lt b_lo, BitVec.toNat_lt b_hi));
+    exact_sub_pack = λ a_lo a_hi b_lo b_hi. ap Result.ok (omega only (BitVec.toNat_lt a_lo, BitVec.toNat_lt a_hi, BitVec.toNat_lt b_lo, BitVec.toNat_lt b_hi))
+}
+-- Bridge: every valid limb is `Bits.toNat` of a `U64`, reading the anchored contract back as the natural-number limb algebra below.
+pub cc_toNat_lt : (x : U64) → Bits.toNat x < cc_base
+unfolding cc_base
+cc_toNat_lt x = BitVec.toNat_lt x
+pub cc_bridge : (n : Nat) → n < cc_base → Bits.toNat (BitVec.ofNat 64 n) ≡ n
+unfolding cc_base
+cc_bridge n h = rw (BitVec.toNat_ofNat 64 n) omega
+abbrev pub cc_unwrap_nat : Result Nat → Nat
+cc_unwrap_nat r = elim r [ | Result.ok v ↦ v | Result.trap _ ↦ 0 ]
+abbrev pub cc_unwrap_pair : Result (Nat × Nat) → Nat × Nat
+cc_unwrap_pair r = elim r [ | Result.ok v ↦ v | Result.trap _ ↦ (0, 0) ]
+pub cc_exact_add : (s : Stage2WideArithmeticCarryChainExtSocket) (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base → b_lo < cc_base → b_hi < cc_base → s.add128 a_lo a_hi b_lo b_hi ≡ cc_add a_lo a_hi b_lo b_hi
+cc_exact_add s a_lo a_hi b_lo b_hi ha hb hc hd =
+    rw (sym (cc_bridge a_lo ha), sym (cc_bridge a_hi hb), sym (cc_bridge b_lo hc), sym (cc_bridge b_hi hd))
+      (ap cc_unwrap_pair (s.exact_add (BitVec.ofNat 64 a_lo) (BitVec.ofNat 64 a_hi)
+          (BitVec.ofNat 64 b_lo) (BitVec.ofNat 64 b_hi)))
+pub cc_exact_sub : (s : Stage2WideArithmeticCarryChainExtSocket) (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base → b_lo < cc_base → b_hi < cc_base → s.sub128 a_lo a_hi b_lo b_hi ≡ cc_sub a_lo a_hi b_lo b_hi
+cc_exact_sub s a_lo a_hi b_lo b_hi ha hb hc hd =
+    rw (sym (cc_bridge a_lo ha), sym (cc_bridge a_hi hb), sym (cc_bridge b_lo hc), sym (cc_bridge b_hi hd))
+      (ap cc_unwrap_pair (s.exact_sub (BitVec.ofNat 64 a_lo) (BitVec.ofNat 64 a_hi)
+          (BitVec.ofNat 64 b_lo) (BitVec.ofNat 64 b_hi)))
+pub cc_exact_carry : (s : Stage2WideArithmeticCarryChainExtSocket) (a b : Nat) → a < cc_base → b < cc_base
+    → (s.carry_out a b ≡ cc_carry a b) × (a + b < cc_base → s.carry_out a b ≡ 0) × (cc_base ≤ a + b → s.carry_out a b ≡ 1)
+unfolding cc_carry cc_threshold cc_base
+cc_exact_carry s a b ha hb =
+    let e : s.carry_out a b ≡ cc_carry a b = rw (sym (cc_bridge a ha), sym (cc_bridge b hb))
+        (ap cc_unwrap_nat (s.exact_carry (BitVec.ofNat 64 a) (BitVec.ofNat 64 b))) in
+    (e, λ h. rw e omega, λ h. rw e omega)
+pub cc_exact_borrow : (s : Stage2WideArithmeticCarryChainExtSocket) (a b : Nat) → a < cc_base → b < cc_base
+    → (s.borrow_out a b ≡ cc_borrow a b) × (a < b → s.borrow_out a b ≡ 1) × (b ≤ a → s.borrow_out a b ≡ 0)
+unfolding cc_borrow cc_threshold cc_base
+cc_exact_borrow s a b ha hb =
+    let e : s.borrow_out a b ≡ cc_borrow a b = rw (sym (cc_bridge a ha), sym (cc_bridge b hb))
+        (ap cc_unwrap_nat (s.exact_borrow (BitVec.ofNat 64 a) (BitVec.ofNat 64 b))) in
+    (e, λ h. rw e omega, λ h. rw e omega)
+pub cc_exact_add_pack : (s : Stage2WideArithmeticCarryChainExtSocket) (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base → b_lo < cc_base → b_hi < cc_base
+    → ((s.add128 a_lo a_hi b_lo b_hi).0 < cc_base) × ((s.add128 a_lo a_hi b_lo b_hi).1 < cc_base)
+      × (cc_pack (s.add128 a_lo a_hi b_lo b_hi).0 (s.add128 a_lo a_hi b_lo b_hi).1 ≡ cc_reduce (cc_pack a_lo a_hi + cc_pack b_lo b_hi))
+unfolding cc_add cc_add_lo cc_add_hi cc_carry cc_threshold cc_base
+cc_exact_add_pack s a_lo a_hi b_lo b_hi ha hb hc hd =
+    (rw (cc_exact_add s a_lo a_hi b_lo b_hi ha hb hc hd) omega,
+     rw (cc_exact_add s a_lo a_hi b_lo b_hi ha hb hc hd) omega,
+     rw (sym (cc_bridge a_lo ha), sym (cc_bridge a_hi hb), sym (cc_bridge b_lo hc), sym (cc_bridge b_hi hd))
+       (ap cc_unwrap_nat (s.exact_add_pack (BitVec.ofNat 64 a_lo) (BitVec.ofNat 64 a_hi)
+           (BitVec.ofNat 64 b_lo) (BitVec.ofNat 64 b_hi))))
+pub cc_exact_sub_pack : (s : Stage2WideArithmeticCarryChainExtSocket) (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base → b_lo < cc_base → b_hi < cc_base
+    → ((s.sub128 a_lo a_hi b_lo b_hi).0 < cc_base) × ((s.sub128 a_lo a_hi b_lo b_hi).1 < cc_base)
+      × (cc_pack (s.sub128 a_lo a_hi b_lo b_hi).0 (s.sub128 a_lo a_hi b_lo b_hi).1 ≡ cc_reduce (cc_pack a_lo a_hi + cc_modulus - cc_pack b_lo b_hi))
+unfolding cc_sub cc_sub_lo cc_sub_hi cc_borrow cc_borrow3 cc_threshold cc_base
+cc_exact_sub_pack s a_lo a_hi b_lo b_hi ha hb hc hd =
+    (rw (cc_exact_sub s a_lo a_hi b_lo b_hi ha hb hc hd) omega,
+     rw (cc_exact_sub s a_lo a_hi b_lo b_hi ha hb hc hd) omega,
+     rw (sym (cc_bridge a_lo ha), sym (cc_bridge a_hi hb), sym (cc_bridge b_lo hc), sym (cc_bridge b_hi hd))
+       (ap cc_unwrap_nat (s.exact_sub_pack (BitVec.ofNat 64 a_lo) (BitVec.ofNat 64 a_hi)
+           (BitVec.ofNat 64 b_lo) (BitVec.ofNat 64 b_hi))))
+-- A packed limb pair is a genuine 128-bit value.
+pub cc_pack_lt : (lo hi : Nat) → lo < cc_base → hi < cc_base
+    → cc_pack lo hi < cc_modulus
+unfolding cc_pack cc_base cc_modulus
+cc_pack_lt lo hi hlo hhi = omega only (hlo, hhi)
+-- Packing is injective on limb pairs: equal packs with bounded limbs are the same pair, which is how the chain laws below are read back from
+-- packed arithmetic.
+pub cc_pair_eq_of_pack : (l h l' h' : Nat)
+    → l < cc_base → h < cc_base → l' < cc_base → h' < cc_base
+    → cc_pack l h ≡ cc_pack l' h' → ◌≡◌ {A = Nat × Nat} (l, h) (l', h')
+unfolding cc_pack cc_base
+cc_pair_eq_of_pack l h l' h' hl hh hl' hh' heq =
+    grind_qf only (hl, hh, hl', hh', heq)
+-- Reduction modulo 2^128 is the identity below the modulus.
+pub cc_reduce_lt : (n : Nat) → n < cc_modulus → cc_reduce n ≡ n
+unfolding cc_reduce cc_threshold cc_modulus
+cc_reduce_lt n h = omega only h
+-- Result limbs of both operations stay below 2^64, so chains of operations always feed valid limbs into the next operation.
+pub cc_limbs_bounded :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base
+    → b_lo < cc_base → b_hi < cc_base
+    → ((s.add128 a_lo a_hi b_lo b_hi).0 < cc_base)
+      × ((s.add128 a_lo a_hi b_lo b_hi).1 < cc_base)
+      × ((s.sub128 a_lo a_hi b_lo b_hi).0 < cc_base)
+      × ((s.sub128 a_lo a_hi b_lo b_hi).1 < cc_base)
+cc_limbs_bounded s a_lo a_hi b_lo b_hi ha hb hc hd =
+    let pa = cc_exact_add_pack s a_lo a_hi b_lo b_hi ha hb hc hd in
+    let ps = cc_exact_sub_pack s a_lo a_hi b_lo b_hi ha hb hc hd in
+    (pa.0, pa.1, ps.0, ps.1)
+-- Carry dichotomy: the low carry is 0 below the limb boundary and 1 at or past it, with no third value.
+pub cc_carry_dichotomy :
+    (s : Stage2WideArithmeticCarryChainExtSocket) (a b : Nat)
+    → a < cc_base → b < cc_base
+    → (a + b < cc_base → s.carry_out a b ≡ 0)
+      × (cc_base ≤ a + b → s.carry_out a b ≡ 1)
+      × (s.carry_out a b ≤ 1)
+unfolding cc_carry cc_threshold cc_base
+cc_carry_dichotomy s a b ha hb =
+    let e = cc_exact_carry s a b ha hb in
+    (e.1, e.2, rw e.0 omega)
+-- Borrow dichotomy: the low borrow is 1 exactly when the low minuend is below the low subtrahend.
+pub cc_borrow_dichotomy :
+    (s : Stage2WideArithmeticCarryChainExtSocket) (a b : Nat)
+    → a < cc_base → b < cc_base
+    → (a < b → s.borrow_out a b ≡ 1)
+      × (b ≤ a → s.borrow_out a b ≡ 0)
+      × (s.borrow_out a b ≤ 1)
+unfolding cc_borrow cc_threshold cc_base
+cc_borrow_dichotomy s a b ha hb =
+    let e = cc_exact_borrow s a b ha hb in
+    (e.1, e.2, rw e.0 omega)
+-- The high limb of add128 is the high sum plus the low carry, reduced once: the carry crosses the boundary exactly once.
+pub cc_add_hi_exact :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base → b_lo < cc_base → b_hi < cc_base
+    → (s.add128 a_lo a_hi b_lo b_hi).1
+      ≡ cc_add_hi a_hi b_hi a_lo b_lo
+cc_add_hi_exact s a_lo a_hi b_lo b_hi ha hb hc hd =
+    rw (cc_exact_add s a_lo a_hi b_lo b_hi ha hb hc hd) refl
+-- The high limb of sub128 is charged the low borrow exactly once.
+pub cc_sub_hi_exact :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base → b_lo < cc_base → b_hi < cc_base
+    → (s.sub128 a_lo a_hi b_lo b_hi).1
+      ≡ cc_sub_hi a_hi b_hi a_lo b_lo
+cc_sub_hi_exact s a_lo a_hi b_lo b_hi ha hb hc hd =
+    rw (cc_exact_sub s a_lo a_hi b_lo b_hi ha hb hc hd) refl
+-- Low limbs are local: the low result of add128 / sub128 does not depend on either high limb, only on the low carry / borrow.
+pub cc_low_limb_local :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base → b_lo < cc_base → b_hi < cc_base
+    → ((s.add128 a_lo a_hi b_lo b_hi).0 ≡ (s.add128 a_lo 0 b_lo 0).0)
+      × ((s.sub128 a_lo a_hi b_lo b_hi).0 ≡ (s.sub128 a_lo 0 b_lo 0).0)
+cc_low_limb_local s a_lo a_hi b_lo b_hi ha hb hc hd =
+    (rw (cc_exact_add s a_lo a_hi b_lo b_hi ha hb hc hd, cc_exact_add s a_lo 0 b_lo 0 ha omega hc omega) refl,
+     rw (cc_exact_sub s a_lo a_hi b_lo b_hi ha hb hc hd, cc_exact_sub s a_lo 0 b_lo 0 ha omega hc omega) refl)
+-- Inverse law, add then subtract: `(a + b) - b = a` as limb pairs, including when the addition carried out of the top limb.
+pub cc_add_sub_inverse :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base
+    → b_lo < cc_base → b_hi < cc_base
+    → s.sub128 (s.add128 a_lo a_hi b_lo b_hi).0 (s.add128 a_lo a_hi b_lo b_hi).1 b_lo b_hi
+      ≡ (a_lo, a_hi)
+unfolding cc_reduce cc_pack cc_threshold cc_base cc_modulus
+cc_add_sub_inverse s a_lo a_hi b_lo b_hi ha hb hc hd =
+    let pa = cc_exact_add_pack s a_lo a_hi b_lo b_hi ha hb hc hd in
+    let ps = cc_exact_sub_pack s (s.add128 a_lo a_hi b_lo b_hi).0 (s.add128 a_lo a_hi b_lo b_hi).1 b_lo b_hi
+        pa.0 pa.1 hc hd in
+    cc_pair_eq_of_pack _ _ a_lo a_hi ps.0 ps.1 ha hb
+      (omega only (pa.2, ps.2, cc_pack_lt a_lo a_hi ha hb, cc_pack_lt b_lo b_hi hc hd,
+        cc_pack_lt _ _ pa.0 pa.1))
+-- Inverse law, subtract then add: `(a - b) + b = a` as limb pairs, including when the subtraction borrowed past the top.
+pub cc_sub_add_inverse :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base
+    → b_lo < cc_base → b_hi < cc_base
+    → s.add128 (s.sub128 a_lo a_hi b_lo b_hi).0 (s.sub128 a_lo a_hi b_lo b_hi).1 b_lo b_hi
+      ≡ (a_lo, a_hi)
+unfolding cc_reduce cc_pack cc_threshold cc_base cc_modulus
+cc_sub_add_inverse s a_lo a_hi b_lo b_hi ha hb hc hd =
+    let ps = cc_exact_sub_pack s a_lo a_hi b_lo b_hi ha hb hc hd in
+    let pa = cc_exact_add_pack s (s.sub128 a_lo a_hi b_lo b_hi).0 (s.sub128 a_lo a_hi b_lo b_hi).1 b_lo b_hi
+        ps.0 ps.1 hc hd in
+    cc_pair_eq_of_pack _ _ a_lo a_hi pa.0 pa.1 ha hb
+      (omega only (ps.2, pa.2, cc_pack_lt a_lo a_hi ha hb, cc_pack_lt b_lo b_hi hc hd,
+        cc_pack_lt _ _ ps.0 ps.1))
+-- add128 commutes as limb pairs: the carry chain is symmetric in the two operands.
+pub cc_add_comm :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    (a_lo a_hi b_lo b_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base
+    → b_lo < cc_base → b_hi < cc_base
+    → s.add128 a_lo a_hi b_lo b_hi ≡ s.add128 b_lo b_hi a_lo a_hi
+unfolding cc_reduce cc_pack cc_threshold cc_base cc_modulus
+cc_add_comm s a_lo a_hi b_lo b_hi ha hb hc hd =
+    let pa = cc_exact_add_pack s a_lo a_hi b_lo b_hi ha hb hc hd in
+    let pb = cc_exact_add_pack s b_lo b_hi a_lo a_hi hc hd ha hb in
+    cc_pair_eq_of_pack _ _ _ _ pa.0 pa.1 pb.0 pb.1
+      (omega only (pa.2, pb.2))
+-- add128 associates as limb pairs: regrouping a three-operand carry chain does not change the result modulo 2^128.
+pub cc_add_assoc :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    (a_lo a_hi b_lo b_hi c_lo c_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base
+    → b_lo < cc_base → b_hi < cc_base
+    → c_lo < cc_base → c_hi < cc_base
+    → s.add128 (s.add128 a_lo a_hi b_lo b_hi).0 (s.add128 a_lo a_hi b_lo b_hi).1 c_lo c_hi
+      ≡ s.add128 a_lo a_hi (s.add128 b_lo b_hi c_lo c_hi).0 (s.add128 b_lo b_hi c_lo c_hi).1
+unfolding cc_reduce cc_pack cc_threshold cc_base cc_modulus
+cc_add_assoc s a_lo a_hi b_lo b_hi c_lo c_hi ha hb hc hd he hf =
+    let pab = cc_exact_add_pack s a_lo a_hi b_lo b_hi ha hb hc hd in
+    let pbc = cc_exact_add_pack s b_lo b_hi c_lo c_hi hc hd he hf in
+    let pl = cc_exact_add_pack s (s.add128 a_lo a_hi b_lo b_hi).0 (s.add128 a_lo a_hi b_lo b_hi).1 c_lo c_hi
+        pab.0 pab.1 he hf in
+    let pr = cc_exact_add_pack s a_lo a_hi (s.add128 b_lo b_hi c_lo c_hi).0
+        (s.add128 b_lo b_hi c_lo c_hi).1 ha hb pbc.0 pbc.1 in
+    cc_pair_eq_of_pack _ _ _ _ pl.0 pl.1 pr.0 pr.1
+      (omega only (pab.2, pbc.2, pl.2, pr.2, cc_pack_lt a_lo a_hi ha hb, cc_pack_lt b_lo b_hi hc hd,
+        cc_pack_lt c_lo c_hi he hf, cc_pack_lt _ _ pab.0 pab.1, cc_pack_lt _ _ pbc.0 pbc.1))
+-- Zero is a two-sided identity for add128 and a right identity for sub128, limb for limb.
+pub cc_zero_identity :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    (a_lo a_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base
+    → (s.add128 a_lo a_hi 0 0 ≡ (a_lo, a_hi))
+      × (s.add128 0 0 a_lo a_hi ≡ (a_lo, a_hi))
+      × (s.sub128 a_lo a_hi 0 0 ≡ (a_lo, a_hi))
+unfolding cc_reduce cc_pack cc_threshold cc_base cc_modulus
+cc_zero_identity s a_lo a_hi ha hb =
+    let pa = cc_exact_add_pack s a_lo a_hi 0 0 ha hb omega omega in
+    let pb = cc_exact_add_pack s 0 0 a_lo a_hi omega omega ha hb in
+    let ps = cc_exact_sub_pack s a_lo a_hi 0 0 ha hb omega omega in
+    (cc_pair_eq_of_pack _ _ a_lo a_hi pa.0 pa.1 ha hb (omega only (pa.2, cc_pack_lt a_lo a_hi ha hb)),
+     cc_pair_eq_of_pack _ _ a_lo a_hi pb.0 pb.1 ha hb (omega only (pb.2, cc_pack_lt a_lo a_hi ha hb)),
+     cc_pair_eq_of_pack _ _ a_lo a_hi ps.0 ps.1 ha hb (omega only (ps.2, cc_pack_lt a_lo a_hi ha hb)))
+-- Self-subtraction is exactly zero, and the low borrow of a limb against itself is 0: no borrow is manufactured by equality.
+pub cc_sub_self :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    (a_lo a_hi : Nat)
+    → a_lo < cc_base → a_hi < cc_base
+    → (s.sub128 a_lo a_hi a_lo a_hi ≡ (0, 0))
+      × (s.borrow_out a_lo a_lo ≡ 0)
+unfolding cc_reduce cc_pack cc_threshold cc_base cc_modulus
+cc_sub_self s a_lo a_hi ha hb =
+    let ps = cc_exact_sub_pack s a_lo a_hi a_lo a_hi ha hb ha hb in
+    (cc_pair_eq_of_pack _ _ 0 0 ps.0 ps.1 omega omega (omega only (ps.2, cc_pack_lt a_lo a_hi ha hb)),
+     (cc_exact_borrow s a_lo a_lo ha ha).2 omega)
+-- Concrete carry chain at the max limb: `2^64 - 1 + 2` carries 1 into the high limb, so `(max, 5) + (2, 7) = (1, 13)`; without the low carry
+-- the high limbs would simply add.
+pub cc_concrete_carry_chain :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    → (s.carry_out 18446744073709551615 1 ≡ 1)
+      × (s.carry_out 18446744073709551615 0 ≡ 0)
+      × (s.add128 18446744073709551615 5 2 7 ≡ (1, 13))
+      × (s.add128 5 6 7 8 ≡ (12, 14))
+unfolding cc_add cc_add_lo cc_add_hi cc_carry cc_threshold cc_base
+cc_concrete_carry_chain s =
+    ((cc_exact_carry s 18446744073709551615 1 omega omega).2 omega,
+     (cc_exact_carry s 18446744073709551615 0 omega omega).1 omega,
+     rw (cc_exact_add s 18446744073709551615 5 2 7 omega omega omega omega) cc,
+     rw (cc_exact_add s 5 6 7 8 omega omega omega omega) cc)
+-- Concrete wrap: adding 1 to the all-ones 128-bit value carries out of the top limb and wraps to exactly zero.
+pub cc_concrete_add_wrap :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    → s.add128 18446744073709551615 18446744073709551615 1 0
+      ≡ (0, 0)
+unfolding cc_add cc_add_lo cc_add_hi cc_carry cc_threshold cc_base
+cc_concrete_add_wrap s =
+    rw (cc_exact_add s 18446744073709551615 18446744073709551615 1 0 omega omega omega omega) cc
+-- Concrete borrow chain: subtracting 1 from `(0, 1)` borrows from the high limb giving `(max, 0)`; from `(0, 0)` the borrow runs past the top
+-- and wraps to `(max, max)`. Equal low limbs borrow nothing.
+pub cc_concrete_borrow_chain :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    → (s.borrow_out 0 1 ≡ 1)
+      × (s.borrow_out 5 5 ≡ 0)
+      × (s.borrow_out 5 3 ≡ 0)
+      × (s.sub128 0 1 1 0 ≡ (18446744073709551615, 0))
+      × (s.sub128 0 0 1 0 ≡ (18446744073709551615, 18446744073709551615))
+      × (s.sub128 10 3 3 1 ≡ (7, 2))
+unfolding cc_sub cc_sub_lo cc_sub_hi cc_borrow cc_borrow3
+    cc_threshold cc_base
+cc_concrete_borrow_chain s =
+    ((cc_exact_borrow s 0 1 omega omega).1 omega,
+     (cc_exact_borrow s 5 5 omega omega).2 omega,
+     (cc_exact_borrow s 5 3 omega omega).2 omega,
+     rw (cc_exact_sub s 0 1 1 0 omega omega omega omega) cc,
+     rw (cc_exact_sub s 0 0 1 0 omega omega omega omega) cc,
+     rw (cc_exact_sub s 10 3 3 1 omega omega omega omega) cc)
+-- Concrete inverse chains at the boundary: the wrapped sum `(max, max) + (1, 0) = (0, 0)` subtracts back to `(max, max)`, and the borrowed
+-- difference `(2, 19) - (3, 11) = (max, 7)` adds back to `(2, 19)`.
+pub cc_concrete_inverse_chains :
+    (s : Stage2WideArithmeticCarryChainExtSocket)
+    → (s.sub128 (s.add128 18446744073709551615 18446744073709551615 1 0).0 (s.add128 18446744073709551615
+            18446744073709551615 1 0).1 1 0 ≡ (18446744073709551615, 18446744073709551615))
+      × (s.add128 (s.sub128 2 19 3 11).0 (s.sub128 2 19 3 11).1 3 11 ≡ (2, 19))
+cc_concrete_inverse_chains s =
+    (cc_add_sub_inverse s 18446744073709551615 18446744073709551615 1 0 omega omega omega omega,
+     cc_sub_add_inverse s 2 19 3 11 omega omega omega omega)

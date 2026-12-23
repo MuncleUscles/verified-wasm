@@ -1,0 +1,72 @@
+-- Shared stack-effect algebra over the frozen validation rules:
+-- exact `check_instr` outcomes for nop, drop, unreachable, and
+-- the constant pushes, including the stack-polymorphic state
+-- after unreachable. Stage-1 validator bricks import these
+-- instead of unfolding the mutual typechecker per core socket
+-- (20% royalty attribution).
+from VerifiedWasmSpec.Syntax use
+    Instr, InstrSeq, U32, U64, V128, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, check_seq, poly_stack, pop_any,
+    push_list
+from X86.Init use
+    List, Nat, false, none, refl, some, [], ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- Nop is the identity on every stack state, and unreachable
+-- replaces any state with the stack-polymorphic state.
+pub check_nop_unreachable :
+    (ctx : ValCtx) (st : StackState)
+    → (check_instr ctx Instr.nop st ≡ some st)
+      × (check_instr ctx Instr.unreachable st ≡ some poly_stack)
+unfolding check_instr
+check_nop_unreachable ctx st = (refl, refl)
+
+-- Drop consumes exactly the top entry; on a concrete empty stack
+-- it rejects, while on the polymorphic stack it succeeds and
+-- stays polymorphic.
+pub check_drop_exact :
+    (ctx : ValCtx) (t : ValType) (rest : List ValType)
+    (st : StackState)
+    → (check_instr ctx Instr.drop
+          (record { poly = false; stack = t ∷ rest })
+        ≡ some (record { poly = false; stack = rest }))
+      × (check_instr ctx Instr.drop
+          (record { poly = false; stack = [] })
+        ≡ none)
+      × (check_instr ctx Instr.drop poly_stack ≡ some poly_stack)
+unfolding check_instr pop_any poly_stack
+check_drop_exact ctx t rest st = (refl, refl, refl)
+
+-- Every constant instruction pushes exactly its own value type,
+-- independent of the constant payload.
+pub check_const_push :
+    (ctx : ValCtx) (st : StackState)
+    (b32 : U32) (b64 : U64) (b128 : V128)
+    → (check_instr ctx (Instr.i32_const b32) st
+        ≡ some (push_list [ ValType.i32 ] st))
+      × (check_instr ctx (Instr.i64_const b64) st
+        ≡ some (push_list [ ValType.i64 ] st))
+      × (check_instr ctx (Instr.f32_const b32) st
+        ≡ some (push_list [ ValType.f32 ] st))
+      × (check_instr ctx (Instr.f64_const b64) st
+        ≡ some (push_list [ ValType.f64 ] st))
+      × (check_instr ctx (Instr.v128_const b128) st
+        ≡ some (push_list [ ValType.v128 ] st))
+unfolding check_instr
+check_const_push ctx st b32 b64 b128 = (refl, refl, refl, refl, refl)
+
+-- A sequence of n nops checks as the identity on every stack
+-- state, by induction over n; nop padding never disturbs the
+-- operand stack of a following instruction sequence.
+abbrev nop_seq : Nat → InstrSeq
+nop_seq Nat.zero = InstrSeq.snil
+nop_seq (Nat.suc k) = InstrSeq.scons Instr.nop (nop_seq k)
+
+pub check_nop_seq_identity :
+    (ctx : ValCtx) (n : Nat) (st : StackState)
+    → check_seq ctx (nop_seq n) st ≡ some st
+unfolding check_seq check_instr nop_seq
+check_nop_seq_identity ctx Nat.zero st = refl
+check_nop_seq_identity ctx (Nat.suc k) st =
+    grind (check_nop_seq_identity ctx k st)

@@ -1,0 +1,83 @@
+-- ValidateModuleAlgebra: exact decomposition of the frozen
+-- validate_module / validate_func judgments. Module validity is
+-- exactly the conjunction of the at-most-one-memory bound, memory
+-- limits, export validity, resolvable function signatures and
+-- per-function validity; a function body is valid exactly when its
+-- type resolves and its body checks to a finish_frame state.
+-- Downstream consumers: module-validation and function-body sockets.
+from VerifiedWasmSpec.Syntax use FuncBody, FuncType, WasmModule
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_seq, empty_stack, export_valid, finish_frame, limits_valid,
+    resolve_func_sigs, validate_func, validate_module
+from X86.Base.Prelude use compareNat, leb_iff, ◌≤ᵇ◌
+from X86.Init use Bool, List, Nat, Option, false, none, refl, some, true, [], ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+use X86.Std.List
+
+-- Conjunction projections: each gate is necessary for module validity.
+and_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_left false b h = absurd (cc only h)
+and_left true b h = refl
+
+and_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_right false b h = absurd (cc only h)
+and_right true b h = h
+
+pub validate_module_mem_bound : (m : WasmModule) → validate_module m ≡ true → List.length m.mems ≤ 1
+unfolding validate_module
+validate_module_mem_bound m h =
+    let gate : (List.length m.mems ≤ᵇ 1) ≡ true = grind_qf in
+    (leb_iff (List.length m.mems) 1).0 gate
+
+pub validate_module_exports_valid :
+    (m : WasmModule) → validate_module m ≡ true → List.all m.exports (export_valid m) ≡ true
+unfolding validate_module
+validate_module_exports_valid m h =
+    let gate : List.all m.exports (export_valid m) ≡ true = grind_qf in gate
+
+-- Unresolvable function signatures reject the whole module, whatever
+-- the other gates say.
+pub validate_module_no_sigs :
+    (m : WasmModule) → resolve_func_sigs m.types m.funcs ≡ none → validate_module m ≡ false
+unfolding validate_module
+validate_module_no_sigs m h =
+    let gate : resolve_func_sigs m.types m.funcs ≡ none = h in
+    let rejected : validate_module m ≡ false = grind_qf in
+    rejected
+
+-- Sufficiency: all five gates together accept the module.
+pub validate_module_ok : (m : WasmModule) (sigs : List FuncType)
+    → (List.length m.mems ≤ᵇ 1) ≡ true
+    → List.all m.mems (λ mt. limits_valid 65536 mt.limits) ≡ true
+    → List.all m.exports (export_valid m) ≡ true
+    → resolve_func_sigs m.types m.funcs ≡ some sigs
+    → List.all m.funcs (validate_func m sigs) ≡ true
+    → validate_module m ≡ true
+unfolding validate_module
+validate_module_ok m sigs hmem hlim hexp hsig hfunc = rw (hmem, hlim, hexp, hsig, hfunc) refl
+
+pub validate_func_bad_type : (m : WasmModule) (sigs : List FuncType) (fb : FuncBody)
+    → List.get? m.types fb.type_idx ≡ none
+    → validate_func m sigs fb ≡ false
+unfolding validate_func
+validate_func_bad_type m sigs fb h = rw h refl
+
+pub validate_func_ok :
+    (m : WasmModule) (sigs : List FuncType) (fb : FuncBody) (ft : FuncType) (out : StackState)
+    → List.get? m.types fb.type_idx ≡ some ft
+    → check_seq
+        (record {
+          types = m.types;
+          funcs = sigs;
+          tables = m.tables;
+          mems = m.mems;
+          globals = m.globals;
+          locals = ft.params ++ fb.locals;
+          labels = [ ft.results ];
+          return_ty = some ft.results;
+        })
+        fb.body empty_stack
+      ≡ some out
+    → finish_frame ft.results out ≡ true
+    → validate_func m sigs fb ≡ true
+unfolding validate_func
+validate_func_ok m sigs fb ft out htype hbody hfin = rw (htype, hbody, hfin) refl

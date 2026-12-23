@@ -1,0 +1,169 @@
+-- Entry-layout algebra for the JIT spec's `JitEntryState`: the
+-- scratch-region layout of the System V entry convention -- VM
+-- context block, then globals area, then call frames, then the
+-- reserved stack below the initial stack pointer, all inside the
+-- scratch region and 8-byte aligned.  The spec states the layout as
+-- a chain of inequalities between adjacent regions.
+--
+-- Consumer: Stage-3 JIT entry/exit bricks that place the VM-context
+-- block, globals, frames and stack reserve inside scratch and must
+-- show accesses to one region cannot reach another. They cite the
+-- transitive consequences proved here -- the whole chain ordered
+-- and contained in scratch, VM-context field offsets clear of the
+-- globals area, frames plus stack reserve fitting below the
+-- initial stack pointer and inside scratch, region bases staying
+-- 8-aligned under slot stepping -- rather than re-chaining the
+-- adjacent-region inequalities at every use site.
+--
+-- Distinction from the nearest predecessors: `JitEntryState` itself
+-- only records the adjacent inequalities as fields; it states no
+-- transitive containment, disjointness or alignment-under-stepping
+-- consequences. Generic sandbox-containment results bound accesses
+-- against the sandbox regions as a whole and do not separate the
+-- sub-regions inside scratch. This module is the sub-region
+-- separation layer between the two.
+from VerifiedWasmSpec.Semantics use Store, WasmVal
+from VerifiedWasmSpec.Syntax use U64, WasmModule
+from VerifiedWasmSpec.X86JitSpec use JitEntryState, SandboxRegions, X86MachineState
+from X86.Base.Bits use Byte
+from X86.Init use List, Nat, addNat, modNat, mulNat, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌
+use X86.Std.List
+
+-- The layout chain, restated as one conjunction in address order:
+-- scratch base, context block (80 bytes), globals area (one slot per
+-- global), frames (at least 4096 bytes), stack reserve (640 bytes),
+-- initial stack pointer with its return-address slot, scratch end.
+pub jit_entry_layout_chain :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (bytes : List Byte) (ret_rip : U64) (fuel : Nat)
+    (args : List WasmVal) (init_store : Store) (entry : X86MachineState)
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → (sb.scratch_base ≤ h.ctx_addr)
+      × (h.ctx_addr + 80 ≤ h.globals_addr)
+      × (h.globals_addr + 8 * List.length init_store.globals ≤ h.frames_addr)
+      × (4096 ≤ h.frames_cap)
+      × (h.frames_addr + h.frames_cap ≤ h.stack_low)
+      × (h.stack_low + 640 ≤ h.rsp0_nat)
+      × (h.rsp0_nat + 8 ≤ sb.scratch_base + sb.scratch_cap)
+jit_entry_layout_chain _ _ _ _ _ _ _ _ _ h =
+    (h.layout_ctx_in_scratch, h.layout_ctx_before_globals,
+     h.layout_globals_before_frames, h.layout_frames_min,
+     h.layout_frames_before_stack, h.layout_stack_reserve,
+     h.layout_rsp_in_scratch)
+
+-- The context block lies strictly below the initial stack pointer:
+-- between them sit the rest of the context block, the globals area,
+-- at least 4096 bytes of frames and the 640-byte stack reserve.
+pub jit_entry_ctx_below_rsp :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (bytes : List Byte) (ret_rip : U64) (fuel : Nat)
+    (args : List WasmVal) (init_store : Store) (entry : X86MachineState)
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → h.ctx_addr + 80 + 4096 + 640 ≤ h.rsp0_nat
+jit_entry_ctx_below_rsp _ _ _ _ _ _ _ _ _ h =
+    omega only (h.layout_ctx_before_globals, h.layout_globals_before_frames,
+                h.layout_frames_min, h.layout_frames_before_stack,
+                h.layout_stack_reserve)
+
+-- Every layout region is contained in the scratch region: the
+-- context block starts at or after the scratch base and the return
+-- slot at the initial stack pointer ends at or before the scratch
+-- end, with all other regions ordered between them.
+pub jit_entry_layout_in_scratch :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (bytes : List Byte) (ret_rip : U64) (fuel : Nat)
+    (args : List WasmVal) (init_store : Store) (entry : X86MachineState)
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → (sb.scratch_base ≤ h.ctx_addr)
+      × (sb.scratch_base ≤ h.globals_addr)
+      × (sb.scratch_base ≤ h.frames_addr)
+      × (h.frames_addr + h.frames_cap ≤ sb.scratch_base + sb.scratch_cap)
+      × (h.rsp0_nat + 8 ≤ sb.scratch_base + sb.scratch_cap)
+jit_entry_layout_in_scratch _ _ _ _ _ _ _ _ _ h =
+    (h.layout_ctx_in_scratch,
+     omega only (h.layout_ctx_in_scratch, h.layout_ctx_before_globals),
+     omega only (h.layout_ctx_in_scratch, h.layout_ctx_before_globals,
+                 h.layout_globals_before_frames),
+     omega only (h.layout_frames_before_stack, h.layout_stack_reserve,
+                 h.layout_rsp_in_scratch),
+     h.layout_rsp_in_scratch)
+
+-- The ten VM-context fields (offsets 0, 8, ..., 72) are strictly
+-- increasing and the last field still ends before the globals area:
+-- the 80-byte context block reservation is exactly ten slots.
+pub jit_entry_vmctx_offsets :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (bytes : List Byte) (ret_rip : U64) (fuel : Nat)
+    (args : List WasmVal) (init_store : Store) (entry : X86MachineState)
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → (h.ctx_addr + 8 ≤ h.ctx_addr + 72)
+      × (h.ctx_addr + 72 + 8 ≤ h.globals_addr)
+      × (h.ctx_addr + 72 < h.frames_addr)
+jit_entry_vmctx_offsets _ _ _ _ _ _ _ _ _ h =
+    let hctx : h.ctx_addr + 80 ≤ h.globals_addr =
+        h.layout_ctx_before_globals in
+    let hglobals : h.globals_addr + 8 * List.length _ ≤ h.frames_addr =
+        h.layout_globals_before_frames in
+    (omega, omega only hctx, omega only (hctx, hglobals))
+
+-- Region bases are 8-aligned, and stepping by whole slots (the
+-- VM-context fields, the globals slots) preserves alignment.
+pub jit_entry_layout_aligned :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (bytes : List Byte) (ret_rip : U64) (fuel : Nat)
+    (args : List WasmVal) (init_store : Store) (entry : X86MachineState)
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → (h.ctx_addr % 8 ≡ 0)
+      × (h.globals_addr % 8 ≡ 0)
+      × (h.frames_addr % 8 ≡ 0)
+      × (h.rsp0_nat % 8 ≡ 0)
+      × ((h.ctx_addr + 8) % 8 ≡ 0)
+      × ((h.ctx_addr + 72) % 8 ≡ 0)
+      × ((h.globals_addr + 8 * List.length init_store.globals) % 8 ≡ 0)
+jit_entry_layout_aligned _ _ _ _ _ _ _ _ _ h =
+    (h.ctx_aligned, h.globals_aligned, h.frames_aligned, h.rsp0_aligned,
+     omega only h.ctx_aligned, omega only h.ctx_aligned,
+     omega only h.globals_aligned)
+
+-- The frames region plus the stack reserve fits between the frames
+-- base and the initial stack pointer, and the whole span including
+-- the return-address slot stays inside scratch: frame slots and
+-- the reserved stack never overlap the return slot, and neither
+-- region can be the access that escapes the scratch region.
+pub jit_entry_frames_stack_fit :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (bytes : List Byte) (ret_rip : U64) (fuel : Nat)
+    (args : List WasmVal) (init_store : Store) (entry : X86MachineState)
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → (h.frames_addr + h.frames_cap + 640 + 8 ≤ h.rsp0_nat + 8)
+      × (h.frames_addr + h.frames_cap + 640 + 8
+         ≤ sb.scratch_base + sb.scratch_cap)
+jit_entry_frames_stack_fit _ _ sb _ _ _ _ _ _ h =
+    let hframes : h.frames_addr + h.frames_cap ≤ h.stack_low =
+        h.layout_frames_before_stack in
+    let hreserve : h.stack_low + 640 ≤ h.rsp0_nat =
+        h.layout_stack_reserve in
+    let hrsp : h.rsp0_nat + 8 ≤ sb.scratch_base + sb.scratch_cap =
+        h.layout_rsp_in_scratch in
+    (omega only (hframes, hreserve),
+     omega only (hframes, hreserve, hrsp))
+
+-- The globals area is disjoint from the frames region and from the
+-- context block: its slot range ends where frames begin and starts
+-- after the context block ends.
+pub jit_entry_globals_disjoint :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (bytes : List Byte) (ret_rip : U64) (fuel : Nat)
+    (args : List WasmVal) (init_store : Store) (entry : X86MachineState)
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args init_store entry)
+    → (h.ctx_addr + 80 ≤ h.globals_addr)
+      × (h.globals_addr + 8 * List.length init_store.globals ≤ h.frames_addr)
+      × (h.ctx_addr + 80 ≤ h.frames_addr)
+      × (h.globals_addr ≤ h.frames_addr)
+jit_entry_globals_disjoint _ _ _ _ _ _ _ _ _ h =
+    let hctx : h.ctx_addr + 80 ≤ h.globals_addr =
+        h.layout_ctx_before_globals in
+    let hglobals : h.globals_addr + 8 * List.length _ ≤ h.frames_addr =
+        h.layout_globals_before_frames in
+    (hctx, hglobals, omega only (hctx, hglobals),
+     omega only hglobals)

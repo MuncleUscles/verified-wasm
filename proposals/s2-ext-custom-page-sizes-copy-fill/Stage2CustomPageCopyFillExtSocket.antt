@@ -1,0 +1,158 @@
+-- Custom page sizes bulk memory: memory.copy and memory.fill on a
+-- memory whose page size is 1 byte or the Core 65536 bytes. The
+-- byte capacity is pages * page_size, so on a one-byte-page
+-- memory the capacity is the page count itself and a range that
+-- would fit a Core memory of the same page count traps. A range
+-- is in bounds exactly when its mathematical exclusive end does
+-- not pass the byte capacity; a zero-length range may start
+-- flush at the end but not past it, for both copy endpoints and
+-- the fill endpoint. The page-size validity conjunct pins the
+-- two permitted sizes, and the width conjunct pins the i32 index
+-- width custom-page memories take. No carried socket states
+-- this: the custom-page base socket validates limits and growth,
+-- its validation socket checks module types, and the memory64
+-- copy-fill socket fixes the page size at 65536 with i64 indices.
+from X86.Init use Bool, Nat, addNat, false, mulNat, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌*◌, ◌+◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+pub page_size_ok : Nat → Bool
+page_size_ok size =
+    if size ≤ᵇ 1 then 1 ≤ᵇ size
+    else (65536 ≤ᵇ size) && (size ≤ᵇ 65536)
+
+pub cps_range_ok : Nat → Nat → Nat → Bool
+cps_range_ok limit pos n = (pos + n) ≤ᵇ limit
+
+pub cps_copy_ok_of : Nat → Nat → Nat → Nat → Nat → Bool
+cps_copy_ok_of pages size dst src n =
+    page_size_ok size
+    && (width_valid_for ValType.i32 MemWidth.w32
+        && (cps_range_ok (pages * size) dst n
+            && cps_range_ok (pages * size) src n))
+
+pub cps_fill_ok_of : Nat → Nat → Nat → Nat → Bool
+cps_fill_ok_of pages size dst n =
+    page_size_ok size
+    && (width_valid_for ValType.i32 MemWidth.w32
+        && cps_range_ok (pages * size) dst n)
+
+pub record Stage2CustomPageCopyFillExtSocket : Type 0 where
+  pub copy_ok : Nat → Nat → Nat → Nat → Nat → Bool
+  pub fill_ok : Nat → Nat → Nat → Nat → Bool
+  pub exact_copy_ok : (pages : Nat) → (size : Nat) → (dst : Nat) →
+      (src : Nat) → (n : Nat) →
+      copy_ok pages size dst src n ≡
+        ((if size ≤ᵇ 1 then 1 ≤ᵇ size
+          else (65536 ≤ᵇ size) && (size ≤ᵇ 65536))
+         && (width_valid_for ValType.i32 MemWidth.w32
+             && (((dst + n) ≤ᵇ (pages * size))
+                 && ((src + n) ≤ᵇ (pages * size)))))
+  pub exact_fill_ok : (pages : Nat) → (size : Nat) → (dst : Nat) →
+      (n : Nat) →
+      fill_ok pages size dst n ≡
+        ((if size ≤ᵇ 1 then 1 ≤ᵇ size
+          else (65536 ≤ᵇ size) && (size ≤ᵇ 65536))
+         && (width_valid_for ValType.i32 MemWidth.w32
+             && ((dst + n) ≤ᵇ (pages * size))))
+
+pub socket_witness : Stage2CustomPageCopyFillExtSocket
+unfolding cps_copy_ok_of cps_fill_ok_of page_size_ok cps_range_ok
+socket_witness = record {
+  copy_ok = cps_copy_ok_of;
+  fill_ok = cps_fill_ok_of;
+  exact_copy_ok = λ pages size dst src n. refl;
+  exact_fill_ok = λ pages size dst n. refl
+}
+
+-- The i32 index width itself: four bytes, valid for i32, and
+-- the Core page is 8192 such widths... stated as 16384 * 4.
+pub cps_index_width :
+    (mem_byte_width MemWidth.w32 ≡ 4)
+    × (width_valid_for ValType.i32 MemWidth.w32 ≡ true)
+    × (65536 ≡ 16384 * mem_byte_width MemWidth.w32)
+unfolding mem_byte_width width_valid_for
+cps_index_width = (refl, refl, refl)
+
+-- Face theorems on the one-byte-page memory of the wast oracle:
+-- sixteen pages are sixteen bytes.
+pub cps_fill_to_end :
+    cps_fill_ok_of 16 1 12 4 ≡ true
+unfolding cps_fill_ok_of page_size_ok cps_range_ok width_valid_for
+cps_fill_to_end = refl
+
+pub cps_fill_past_end :
+    cps_fill_ok_of 16 1 13 4 ≡ false
+unfolding cps_fill_ok_of page_size_ok cps_range_ok width_valid_for
+cps_fill_past_end = refl
+
+pub cps_copy_both_ends :
+    (cps_copy_ok_of 16 1 0 12 4 ≡ true)
+    × (cps_copy_ok_of 16 1 13 0 4 ≡ false)
+    × (cps_copy_ok_of 16 1 0 13 4 ≡ false)
+unfolding cps_copy_ok_of page_size_ok cps_range_ok width_valid_for
+cps_copy_both_ends = (refl, refl, refl)
+
+-- Zero-length ranges may start flush at the end, not past it.
+pub cps_zero_length_at_end :
+    (cps_fill_ok_of 16 1 16 0 ≡ true)
+    × (cps_fill_ok_of 16 1 17 0 ≡ false)
+    × (cps_copy_ok_of 16 1 16 16 0 ≡ true)
+    × (cps_copy_ok_of 16 1 16 17 0 ≡ false)
+unfolding cps_copy_ok_of cps_fill_ok_of page_size_ok cps_range_ok
+  width_valid_for
+cps_zero_length_at_end = (refl, refl, refl, refl)
+
+-- The same page count at Core page size admits ranges a
+-- one-byte-page memory rejects: capacity scales with page size.
+pub cps_capacity_scales :
+    (cps_fill_ok_of 16 65536 100000 4 ≡ true)
+    × (cps_fill_ok_of 16 1 100000 4 ≡ false)
+    × (cps_copy_ok_of 2 65536 131068 0 4 ≡ true)
+    × (cps_copy_ok_of 2 65536 131069 0 4 ≡ false)
+unfolding cps_copy_ok_of cps_fill_ok_of page_size_ok cps_range_ok
+  width_valid_for
+cps_capacity_scales = (refl, refl, refl, refl)
+
+-- No other page size is admitted, even with an in-range span.
+pub cps_bad_page_size :
+    (cps_fill_ok_of 16 2 0 4 ≡ false)
+    × (cps_copy_ok_of 16 4096 0 0 4 ≡ false)
+    × (cps_fill_ok_of 16 0 0 0 ≡ false)
+unfolding cps_copy_ok_of cps_fill_ok_of page_size_ok cps_range_ok
+  width_valid_for
+cps_bad_page_size = (refl, refl, refl)
+
+-- Growth preserves accepted ranges at either page size: the
+-- capacity only grows with the page count.
+pub cps_fill_growth_preserves : (s : Stage2CustomPageCopyFillExtSocket)
+    (pages size dst n extra : Nat) →
+    s.fill_ok pages size dst n ≡ true →
+    s.fill_ok (pages + extra) size dst n ≡ true
+unfolding width_valid_for
+cps_fill_growth_preserves s pages size dst n extra h =
+    let h2 : ((if size ≤ᵇ 1 then 1 ≤ᵇ size
+               else (65536 ≤ᵇ size) && (size ≤ᵇ 65536))
+              && (width_valid_for ValType.i32 MemWidth.w32
+                  && ((dst + n) ≤ᵇ (pages * size)))) ≡ true =
+        rw (← s.exact_fill_ok pages size dst n) h in
+    rw (s.exact_fill_ok (pages + extra) size dst n)
+      (grind_qf only h2)
+
+pub cps_copy_growth_preserves : (s : Stage2CustomPageCopyFillExtSocket)
+    (pages size dst src n extra : Nat) →
+    s.copy_ok pages size dst src n ≡ true →
+    s.copy_ok (pages + extra) size dst src n ≡ true
+unfolding width_valid_for
+cps_copy_growth_preserves s pages size dst src n extra h =
+    let h2 : ((if size ≤ᵇ 1 then 1 ≤ᵇ size
+               else (65536 ≤ᵇ size) && (size ≤ᵇ 65536))
+              && (width_valid_for ValType.i32 MemWidth.w32
+                  && (((dst + n) ≤ᵇ (pages * size))
+                      && ((src + n) ≤ᵇ (pages * size))))) ≡ true =
+        rw (← s.exact_copy_ok pages size dst src n) h in
+    rw (s.exact_copy_ok (pages + extra) size dst src n)
+      (grind_qf only h2)

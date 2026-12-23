@@ -1,0 +1,70 @@
+-- PageCapacityAlgebra: page arithmetic for the frozen linear
+-- memory: 64KiB pages, at most 65536 pages (the validate_module /
+-- EngineConfig bound), memory.grow's exact success frontier and
+-- the byte length a grow appends. Grow/size lowering bricks and
+-- module-validation bricks share these bounds.
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from VerifiedWasmLemmas.MemByteCompose use zero_bytes_length
+from VerifiedWasmSpec.Semantics use zero_bytes
+from X86.Base.Bits use Byte
+from X86.Init use List, Nat, ◌++◌, ◌≡◌
+use X86.Std.List
+from native.List use length-append
+from std.Logic use ◌⊎◌
+
+-- The grow frontier is exact: current plus delta fits the page
+-- cap, or it exceeds it; there is no third outcome for grow.
+pub page_grow_frontier_dichotomy :
+    (cur delta max_pages : Nat)
+    → (cur + delta ≤ max_pages) ⊎ (max_pages < cur + delta)
+page_grow_frontier_dichotomy cur delta max_pages =
+    let step : (cur + delta ≤ max_pages) ⊎ (max_pages < cur + delta) =
+      grind in
+    step
+
+-- A successful grow keeps both the old size and the delta within
+-- the cap individually.
+pub page_grow_within_cap_parts :
+    (cur delta max_pages : Nat) → cur + delta ≤ max_pages
+    → (cur ≤ max_pages) × (delta ≤ max_pages)
+page_grow_within_cap_parts cur delta max_pages h =
+    let key_fact = h in
+    omega only key_fact
+
+-- The frozen page cap bounds memory at exactly 4GiB: 65536 pages
+-- of 65536 bytes.
+pub page_cap_byte_bound :
+    (pages : Nat) → pages ≤ 65536 → pages * 65536 ≤ 4294967296
+page_cap_byte_bound pages h =
+    let key_fact = h in
+    omega only key_fact
+
+-- Growing appends exactly delta whole pages of zero bytes: the
+-- new memory length is the old length plus delta * 65536.
+pub page_grow_append_length :
+    (mem : List Byte) (delta : Nat)
+    → List.length (mem ++ zero_bytes (delta * 65536))
+      ≡ List.length mem + delta * 65536
+page_grow_append_length mem delta =
+    grind (length-append mem (zero_bytes (delta * 65536)),
+           zero_bytes_length (delta * 65536))
+
+-- Page counts compose additively over successive grows.
+pub page_grow_twice_length :
+    (mem : List Byte) (d1 d2 : Nat)
+    → List.length ((mem ++ zero_bytes (d1 * 65536))
+                   ++ zero_bytes (d2 * 65536))
+      ≡ List.length mem + (d1 + d2) * 65536
+page_grow_twice_length mem d1 d2 =
+    grind (page_grow_append_length mem d1,
+           page_grow_append_length (mem ++ zero_bytes (d1 * 65536)) d2)
+
+-- A memory of whole pages has a page count recoverable from its
+-- byte length bound: pages pages occupy at most the cap bytes and
+-- at least the previous page boundary.
+pub page_bytes_between :
+    (pages : Nat) → 1 ≤ pages
+    → (65536 ≤ pages * 65536) × ((pages - 1) * 65536 < pages * 65536)
+page_bytes_between pages h =
+    let key_fact = h in
+    omega only key_fact

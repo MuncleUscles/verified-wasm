@@ -1,0 +1,313 @@
+-- Store-shape invariant for the frozen small-step semantics: execution
+-- never shrinks linear memory, never changes the number of global slots,
+-- and never changes the declared page cap.
+--
+-- Consumers. Stage-2 memory/global sockets and the memory.grow lowering
+-- need to know, after an arbitrary instruction sequence (not just after
+-- the one instruction they lower), that every previously valid memory
+-- offset is still in bounds and that a global index validated against
+-- the initial store still addresses a slot; the Stage-3 SFI proofs need
+-- the same facts to keep a once-checked base+offset pair inside the
+-- sandbox for the whole run, and to know the `max_pages` guard read by
+-- memory.grow is the one the instance was created with. This module
+-- packages exactly that as one invariant preserved by every instruction
+-- outcome, every `step`, every `run_steps` budget and the metered
+-- runner, plus the index-preservation corollaries those sockets cite.
+--
+-- Distinction from the nearest predecessors. `MemGrowBounds` proves the
+-- length formula of a single grow append and of the checked store path
+-- in isolation; `MemLoadStoreAlgebra` classifies single load/store
+-- instructions. Neither says anything about the other forty-odd
+-- instruction arms, the administrative `snil` step, or iteration under
+-- `run_steps`/`run_metered`. The open GrowFrameCompose PR (#127)
+-- characterises a single memory.grow step exactly (success/failure and
+-- zero-fill) but likewise does not lift any shape fact through
+-- arbitrary execution. Here the point is the opposite direction: no
+-- exact per-instruction formula, but a uniform shape bound for every
+-- reachable store, proved by exhaustive instruction case analysis at
+-- the `exec_instr` level and induction on the step budget above it, so
+-- consumers never re-derive it per opcode or per loop iteration.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, StepResult, Store, Trap, WasmVal, apply_fuel,
+    exec_instr,
+    run_metered, run_steps, step
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from VerifiedWasmLemmas.MemGrowBounds use
+    grow_length_exact, store_ok_length_preserved
+use X86.Std.List
+from X86.Init use
+    List, Nat, [], addNat, mulNat, refl, suc, zero, ◌<◌, ◌≤◌,
+    ◌∷◌, ◌≡◌
+
+-- The shape relation between an initial store and a later store:
+-- memory length monotone, global-slot count and page cap fixed.
+-- Stated as a plain triple so consumers can destructure it directly.
+abbrev pub store_shape_le : Store → Store → Type 0
+store_shape_le s s' =
+    (List.length s.mem ≤ List.length s'.mem)
+    × (List.length s'.globals ≡ List.length s.globals)
+    × (s'.max_pages ≡ s.max_pages)
+
+-- The relation is reflexive: a store that has not run yet trivially
+-- keeps its own shape (the budget-zero / unknown-function cases).
+pub store_shape_le_refl :
+    (s : Store)
+    → (List.length s.mem ≤ List.length s.mem)
+    × (List.length s.globals ≡ List.length s.globals)
+    × (s.max_pages ≡ s.max_pages)
+store_shape_le_refl s =
+    (omega,
+     refl,
+     refl)
+
+-- The relation is transitive, so shape facts compose across sequential
+-- runs (e.g. back-to-back metered calls on one instance) without
+-- unfolding either run.
+pub store_shape_le_trans :
+    (s t u : Store)
+    → store_shape_le s t → store_shape_le t u
+    → (List.length s.mem ≤ List.length u.mem)
+    × (List.length u.globals ≡ List.length s.globals)
+    × (u.max_pages ≡ s.max_pages)
+store_shape_le_trans s t u h₁ h₂ =
+    (omega (h₁.0, h₂.0), omega (h₁.1, h₂.1), omega (h₁.2, h₂.2))
+
+-- In-place global update preserves the slot count, at any index
+-- (induction on the globals list and the index).
+length_set_globals :
+    (xs : List WasmVal) (idx : Nat) (v : WasmVal)
+    → List.length (List.set xs idx v) ≡ List.length xs
+length_set_globals [] idx v = refl
+length_set_globals (x ∷ xs) zero v = refl
+length_set_globals (x ∷ xs) (suc idx) v =
+    omega (length_set_globals xs idx v)
+
+-- Every continuing instruction preserves the store shape. Only three
+-- arms touch the store at all: global.set rewrites one slot in place
+-- (slot count fixed), a successful mem_store rewrites bytes in place
+-- (memory length fixed, by `store_ok_length_preserved`), and a
+-- successful memory.grow appends whole zero pages (memory length grows
+-- by exactly the appended suffix, by `grow_length_exact`); a failed
+-- grow and every other arm return the input store unchanged. Proved by
+-- exhaustive case analysis over the frozen `exec_instr` definition.
+pub exec_next_store_shape :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → store_shape_le s s'
+unfolding exec_instr
+exec_next_store_shape m ins rest s s' fr fr' code' h =
+    grind (length_set_globals, grow_length_exact, store_ok_length_preserved)
+
+-- A finishing instruction does better than shape preservation: the
+-- only `Done` arm is a top-level return, which carries the input store
+-- out untouched.
+pub exec_done_store_shape :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (vals : List WasmVal)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals
+    → (s' ≡ s) × store_shape_le s s'
+unfolding exec_instr
+exec_done_store_shape m Instr.nop rest s s' fr vals h = grind
+exec_done_store_shape m Instr.unreachable rest s s' fr vals h = grind
+exec_done_store_shape m Instr.drop rest s s' fr vals h = grind
+exec_done_store_shape m Instr.select rest s s' fr vals h = grind
+exec_done_store_shape m Instr.i32_eqz rest s s' fr vals h = grind
+exec_done_store_shape m Instr.i64_eqz rest s s' fr vals h = grind
+exec_done_store_shape m Instr.i32_wrap_i64 rest s s' fr vals h = grind
+exec_done_store_shape m Instr.i64_extend_i32_s rest s s' fr vals h = grind
+exec_done_store_shape m Instr.i64_extend_i32_u rest s s' fr vals h = grind
+exec_done_store_shape m Instr.memory_size rest s s' fr vals h = grind
+exec_done_store_shape m Instr.memory_grow rest s s' fr vals h = grind
+exec_done_store_shape m Instr.return_instr rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.i32_const _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.i64_const _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.f32_const _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.f64_const _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.v128_const _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.i32_unop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.i32_binop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.i32_relop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.i64_unop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.i64_binop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.i64_relop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.f32_binop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.f64_binop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.simd_binop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.local_get _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.local_set _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.local_tee _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.global_get _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.global_set _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.br l) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.br_if l) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.call _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.call_indirect _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.mem_load _ _ _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.mem_store _ _ _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.block _ _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.loop _ _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.if_else _ _ _) rest s s' fr vals h = grind
+
+-- A failing instruction likewise carries the input store out untouched
+-- (the shape half of trap-store invariance, stated here so the `step`
+-- and `run_steps` inductions below have all three outcomes in the same
+-- form).
+pub exec_fail_store_shape :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × store_shape_le s s'
+unfolding exec_instr
+exec_fail_store_shape m Instr.nop rest s s' fr e h = grind
+exec_fail_store_shape m Instr.unreachable rest s s' fr e h = grind
+exec_fail_store_shape m Instr.drop rest s s' fr e h = grind
+exec_fail_store_shape m Instr.select rest s s' fr e h = grind
+exec_fail_store_shape m Instr.i32_eqz rest s s' fr e h = grind
+exec_fail_store_shape m Instr.i64_eqz rest s s' fr e h = grind
+exec_fail_store_shape m Instr.i32_wrap_i64 rest s s' fr e h = grind
+exec_fail_store_shape m Instr.i64_extend_i32_s rest s s' fr e h = grind
+exec_fail_store_shape m Instr.i64_extend_i32_u rest s s' fr e h = grind
+exec_fail_store_shape m Instr.memory_size rest s s' fr e h = grind
+exec_fail_store_shape m Instr.memory_grow rest s s' fr e h = grind
+exec_fail_store_shape m Instr.return_instr rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.i32_const _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.i64_const _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.f32_const _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.f64_const _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.v128_const _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.i32_unop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.i32_binop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.i32_relop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.i64_unop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.i64_binop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.i64_relop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.f32_binop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.f64_binop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.simd_binop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.local_get _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.local_set _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.local_tee _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.global_get _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.global_set _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.br l) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.br_if l) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.call _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.call_indirect _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.mem_load _ _ _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.mem_store _ _ _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.block _ _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.loop _ _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.if_else _ _ _) rest s s' fr e h = grind
+
+-- One `step` that keeps running preserves the store shape, including
+-- the administrative `snil` frame-exit step, which pops a control
+-- frame without touching the store.
+pub step_running_store_shape :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store)
+    (fr fr' : Frame) (code code' : InstrSeq)
+    → step m fuel s fr code ≡ StepResult.Running rem s' fr' code'
+    → store_shape_le s s'
+unfolding step apply_fuel exec_instr
+step_running_store_shape m fuel rem s s' fr fr' code code' h =
+    grind (length_set_globals, grow_length_exact, store_ok_length_preserved)
+
+-- One `step` that returns preserves the store shape (the store is in
+-- fact unchanged: both the `snil` exit and the finishing instruction
+-- carry it through).
+pub step_returned_store_shape :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store)
+    (fr : Frame) (code : InstrSeq) (vals : List WasmVal)
+    → step m fuel s fr code ≡ StepResult.Returned rem s' vals
+    → store_shape_le s s'
+unfolding step apply_fuel exec_instr
+step_returned_store_shape m zero rem s s' fr InstrSeq.snil vals h = grind
+step_returned_store_shape m zero rem s s' fr (InstrSeq.scons ins rest) vals h = grind
+step_returned_store_shape m (suc f) rem s s' fr InstrSeq.snil vals h = grind
+step_returned_store_shape m (suc f) rem s s' fr (InstrSeq.scons ins rest) vals h = grind
+
+-- One `step` that traps preserves the store shape, including the
+-- zero-fuel trap, which reports the input store.
+pub step_trapped_store_shape :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store)
+    (fr : Frame) (code : InstrSeq) (e : Trap)
+    → step m fuel s fr code ≡ StepResult.Trapped rem s' e
+    → store_shape_le s s'
+unfolding step apply_fuel exec_instr
+step_trapped_store_shape m zero rem s s' fr InstrSeq.snil e h = grind
+step_trapped_store_shape m zero rem s s' fr (InstrSeq.scons ins rest) e h = grind
+step_trapped_store_shape m (suc f) rem s s' fr InstrSeq.snil e h = grind
+step_trapped_store_shape m (suc f) rem s s' fr (InstrSeq.scons ins rest) e h = grind
+
+-- The headline invariant: for every step budget, the store a
+-- `run_steps` execution ends in -- whether it returns, traps, or runs
+-- out of budget -- has memory at least as long as the initial store,
+-- exactly as many global slots, and the same page cap. Induction on
+-- the budget, composing the one-step shape facts with the induction
+-- hypothesis through `store_shape_le_trans`.
+pub run_steps_store_shape :
+    (budget : Nat) (m : WasmModule) (fuel : Nat) (s : Store)
+    (fr : Frame) (code : InstrSeq)
+    → (List.length s.mem
+        ≤ List.length (run_steps budget m fuel s fr code).store.mem)
+    × (List.length (run_steps budget m fuel s fr code).store.globals
+        ≡ List.length s.globals)
+    × ((run_steps budget m fuel s fr code).store.max_pages
+        ≡ s.max_pages)
+unfolding run_steps
+run_steps_store_shape zero m fuel s fr code = store_shape_le_refl s
+run_steps_store_shape (suc budget) m fuel s fr code =
+    grind (run_steps_store_shape budget, step_running_store_shape,
+           step_returned_store_shape, step_trapped_store_shape,
+           store_shape_le_trans)
+
+-- The metered runner preserves the store shape from instance store to
+-- final store, including the unknown-function and unknown-type traps,
+-- which report the input store.
+pub run_metered_store_shape :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (args : List WasmVal)
+    (s : Store)
+    → (List.length s.mem
+        ≤ List.length (run_metered fuel m idx args s).store.mem)
+    × (List.length (run_metered fuel m idx args s).store.globals
+        ≡ List.length s.globals)
+    × ((run_metered fuel m idx args s).store.max_pages
+        ≡ s.max_pages)
+unfolding run_metered
+run_metered_store_shape fuel m idx args s =
+    grind (run_steps_store_shape,
+           store_shape_le_refl)
+
+-- Consumer form for memory sockets and SFI: a byte offset that was in
+-- bounds before the run is still in bounds in the final store, so a
+-- once-checked access can never be invalidated by execution shrinking
+-- memory underneath it.
+pub run_steps_mem_index_preserved :
+    (budget : Nat) (m : WasmModule) (fuel : Nat) (s : Store)
+    (fr : Frame) (code : InstrSeq) (idx : Nat)
+    → idx < List.length s.mem
+    → idx < List.length (run_steps budget m fuel s fr code).store.mem
+run_steps_mem_index_preserved budget m fuel s fr code idx h =
+    omega ((run_steps_store_shape budget m fuel s fr code).0, h)
+
+-- Consumer form for global sockets: a global index validated against
+-- the initial store still addresses a slot in the final store, because
+-- execution never adds or removes global slots.
+pub run_steps_globals_index_preserved :
+    (budget : Nat) (m : WasmModule) (fuel : Nat) (s : Store)
+    (fr : Frame) (code : InstrSeq) (idx : Nat)
+    → idx < List.length s.globals
+    → idx < List.length (run_steps budget m fuel s fr code).store.globals
+run_steps_globals_index_preserved budget m fuel s fr code idx h =
+    omega ((run_steps_store_shape budget m fuel s fr code).1, h)
+
+-- Consumer form for the memory.grow guard: the page cap the final
+-- store reports is the cap the instance started with, so a grow bound
+-- checked against the initial `max_pages` stays the operative bound
+-- for the whole metered run.
+pub run_metered_max_pages_preserved :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (args : List WasmVal)
+    (s : Store)
+    → (run_metered fuel m idx args s).store.max_pages ≡ s.max_pages
+run_metered_max_pages_preserved fuel m idx args s =
+    (run_metered_store_shape fuel m idx args s).2

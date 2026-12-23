@@ -1,0 +1,182 @@
+from X86.Init use Bool, Nat, addNat, false, mulNat, refl, true, ◌&&◌, ◌*◌,
+    ◌+◌, ◌≤◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Proofs.Basics use and_left, and_right
+from std.Path use sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Nat inputs are the unsigned magnitudes of the memory.init
+-- operands on a memory64 memory of the given page count: dst is
+-- the i64 destination address, src the offset into the passive
+-- data segment, n the byte count, and seg_len the segment's
+-- current length. The initialisation is in bounds exactly when
+-- both mathematical exclusive ends fit: dst + n within
+-- pages * 65536 memory bytes and src + n within seg_len segment
+-- bytes. In particular a zero-length initialisation may start
+-- flush at either end but not past it. The width_valid_for
+-- conjunct pins the i64 destination width: a 64-bit access width
+-- (mem_byte_width MemWidth.w64 = 8) is valid for ValType.i64,
+-- the address type memory64 instructions take. Unlike
+-- memory.copy, the source bound is the data segment length, not
+-- a second memory range.
+pub init_range_ok64 : Nat → Nat → Nat → Bool
+init_range_ok64 limit pos n = (pos + n) ≤ᵇ limit
+
+pub init_ok_of : Nat → Nat → Nat → Nat → Nat → Bool
+init_ok_of pages seg_len dst src n =
+    width_valid_for ValType.i64 MemWidth.w64
+    && (init_range_ok64 (pages * 65536) dst n
+        && init_range_ok64 seg_len src n)
+
+pub record Stage2Memory64InitExtSocket : Type 0 where
+  pub init_ok : Nat → Nat → Nat → Nat → Nat → Bool
+  pub exact_init_ok : (pages : Nat) → (seg_len : Nat) →
+      (dst : Nat) → (src : Nat) → (n : Nat) →
+      init_ok pages seg_len dst src n ≡
+        (width_valid_for ValType.i64 MemWidth.w64
+         && (((dst + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64)))
+             && ((src + n) ≤ᵇ seg_len)))
+
+pub socket_witness : Stage2Memory64InitExtSocket
+unfolding init_ok_of init_range_ok64 mem_byte_width
+socket_witness = record {
+  init_ok = init_ok_of;
+  exact_init_ok = λ pages seg_len dst src n. refl
+}
+
+-- The i64 destination width itself: eight bytes, valid for i64.
+pub init_index_width64 :
+    (mem_byte_width MemWidth.w64 ≡ 8)
+    × (width_valid_for ValType.i64 MemWidth.w64 ≡ true)
+unfolding mem_byte_width width_valid_for
+init_index_width64 = (refl, refl)
+
+-- Containment: an accepted initialisation keeps its destination
+-- end inside the memory and its source end inside the segment.
+pub init_bounds : (s : Stage2Memory64InitExtSocket)
+    (pages seg_len dst src n : Nat) →
+    s.init_ok pages seg_len dst src n ≡ true →
+    (dst + n ≤ pages * 65536) × (src + n ≤ seg_len)
+unfolding mem_byte_width
+init_bounds s pages seg_len dst src n h =
+    let checks = and_right (width_valid_for ValType.i64 MemWidth.w64)
+        (((dst + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64)))
+         && ((src + n) ≤ᵇ seg_len))
+        (sym (s.exact_init_ok pages seg_len dst src n) ∙ h) in
+    let fits = and_left ((dst + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64)))
+        ((src + n) ≤ᵇ seg_len) checks in
+    let safe = and_right ((dst + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64)))
+        ((src + n) ≤ᵇ seg_len) checks in
+    (grind_qf only fits, grind_qf only safe)
+
+-- An initialisation ending flush at both limits is accepted.
+pub init_exact_ends : (s : Stage2Memory64InitExtSocket)
+    (pages seg_len dst src n : Nat) →
+    dst + n ≡ pages * 65536 → src + n ≡ seg_len →
+    s.init_ok pages seg_len dst src n ≡ true
+unfolding width_valid_for mem_byte_width
+init_exact_ends s pages seg_len dst src n hd hs =
+    rw (s.exact_init_ok pages seg_len dst src n)
+      (grind_qf only (hd, hs))
+
+-- One byte past the memory limit traps, however small the
+-- segment range is.
+pub init_dst_oob_one : (s : Stage2Memory64InitExtSocket)
+    (pages seg_len dst src n : Nat) →
+    dst + n ≡ pages * 65536 + 1 →
+    s.init_ok pages seg_len dst src n ≡ false
+unfolding width_valid_for mem_byte_width
+init_dst_oob_one s pages seg_len dst src n hd =
+    rw (s.exact_init_ok pages seg_len dst src n) (grind_qf only hd)
+
+-- One byte past the segment length traps, however small the
+-- destination range is.
+pub init_src_oob_one : (s : Stage2Memory64InitExtSocket)
+    (pages seg_len dst src n : Nat) →
+    src + n ≡ seg_len + 1 →
+    s.init_ok pages seg_len dst src n ≡ false
+unfolding width_valid_for mem_byte_width
+init_src_oob_one s pages seg_len dst src n hs =
+    rw (s.exact_init_ok pages seg_len dst src n) (grind_qf only hs)
+
+-- A zero-length initialisation at the very end of both the
+-- memory and the segment is accepted.
+pub init_zero_at_ends : (s : Stage2Memory64InitExtSocket)
+    (pages seg_len : Nat) →
+    s.init_ok pages seg_len (pages * 65536) seg_len 0 ≡ true
+unfolding width_valid_for mem_byte_width
+init_zero_at_ends s pages seg_len =
+    rw (s.exact_init_ok pages seg_len (pages * 65536) seg_len 0)
+      grind_qf
+
+-- But a zero-length initialisation starting one byte past
+-- either end traps.
+pub init_zero_past_ends : (s : Stage2Memory64InitExtSocket)
+    (pages seg_len : Nat) →
+    (s.init_ok pages seg_len (pages * 65536 + 1) 0 0 ≡ false)
+    × (s.init_ok pages seg_len 0 (seg_len + 1) 0 ≡ false)
+unfolding width_valid_for mem_byte_width
+init_zero_past_ends s pages seg_len =
+    (rw (s.exact_init_ok pages seg_len (pages * 65536 + 1) 0 0) grind_qf,
+     rw (s.exact_init_ok pages seg_len 0 (seg_len + 1) 0) grind_qf)
+
+-- Growth only widens the destination limit: an accepted
+-- initialisation stays accepted after growing by any number
+-- of pages, with the segment bound unchanged.
+pub init_grow_accepts : (s : Stage2Memory64InitExtSocket)
+    (pages delta seg_len dst src n : Nat) →
+    s.init_ok pages seg_len dst src n ≡ true →
+    s.init_ok (pages + delta) seg_len dst src n ≡ true
+unfolding width_valid_for mem_byte_width
+init_grow_accepts s pages delta seg_len dst src n h =
+    let (hd, hs) = init_bounds s pages seg_len dst src n h in
+    rw (s.exact_init_ok (pages + delta) seg_len dst src n)
+      (grind_qf only (hd, hs))
+
+-- Shrinking the byte count keeps an accepted initialisation
+-- accepted on both sides.
+pub init_shrink_n : (s : Stage2Memory64InitExtSocket)
+    (pages seg_len dst src n m : Nat) →
+    s.init_ok pages seg_len dst src n ≡ true → m ≤ n →
+    s.init_ok pages seg_len dst src m ≡ true
+unfolding width_valid_for mem_byte_width
+init_shrink_n s pages seg_len dst src n m h hm =
+    let (hd, hs) = init_bounds s pages seg_len dst src n h in
+    rw (s.exact_init_ok pages seg_len dst src m)
+      (grind_qf only (hd, hs, hm))
+
+-- A dropped (empty) segment accepts only the zero-length
+-- initialisation at offset zero.
+pub init_dropped_segment : (s : Stage2Memory64InitExtSocket)
+    (pages : Nat) →
+    (s.init_ok pages 0 0 0 0 ≡ true)
+    × (s.init_ok pages 0 0 0 1 ≡ false)
+    × (s.init_ok pages 0 0 1 0 ≡ false)
+unfolding width_valid_for mem_byte_width
+init_dropped_segment s pages =
+    (rw (s.exact_init_ok pages 0 0 0 0) grind_qf,
+     rw (s.exact_init_ok pages 0 0 0 1) grind_qf,
+     rw (s.exact_init_ok pages 0 0 1 0) grind_qf)
+
+-- Strictly more is reachable after one page of growth: the
+-- first byte of the new page cannot be initialised before,
+-- and can after, given a one-byte segment.
+pub init_new_page : (s : Stage2Memory64InitExtSocket)
+    (pages : Nat) →
+    (s.init_ok pages 1 (pages * 65536) 0 1 ≡ false)
+    × (s.init_ok (pages + 1) 1 (pages * 65536) 0 1 ≡ true)
+unfolding width_valid_for mem_byte_width
+init_new_page s pages =
+    (rw (s.exact_init_ok pages 1 (pages * 65536) 0 1) grind_qf,
+     rw (s.exact_init_ok (pages + 1) 1 (pages * 65536) 0 1) grind_qf)
+
+-- The segment bound is independent of memory size: even with
+-- a huge memory, reading past the segment traps.
+pub init_segment_bound_independent : (s : Stage2Memory64InitExtSocket)
+    (pages seg_len : Nat) →
+    s.init_ok pages seg_len 0 seg_len 1 ≡ false
+unfolding width_valid_for mem_byte_width
+init_segment_bound_independent s pages seg_len =
+    rw (s.exact_init_ok pages seg_len 0 seg_len 1) grind_qf

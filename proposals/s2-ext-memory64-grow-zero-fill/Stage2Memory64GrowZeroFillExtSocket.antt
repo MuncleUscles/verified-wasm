@@ -1,0 +1,138 @@
+-- Memory64 grow byte content: a successful memory.grow
+-- on a memory64 memory preserves every existing byte and
+-- appends exactly delta * 65536 zero bytes (the frozen
+-- zero_bytes), while a grow past the declared maximum
+-- (or past the 2^48-page space with no maximum) fails
+-- and leaves the byte store unchanged. The memory is
+-- described by its frozen MemType and the frozen Store;
+-- limits must be valid at the 2^48-page bound. No
+-- carried socket states this: the memory64 grow socket
+-- fixes the result and page count, the custom-page base
+-- socket zero-fills memory32 growth, and none fixes the
+-- byte content of memory64 growth.
+from X86.Init use Bool, Nat, Option, [], addNat,
+    mulNat, none, refl, some, suc, true, zero,
+    if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌, ◌+◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌,
+    ◌∷◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.List
+from std.Path use ap
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+from VerifiedWasmSpec.Semantics use Store, zero_bytes
+
+pub grow64zf_cap_of : MemType → Nat
+grow64zf_cap_of mt = elim mt.limits.max
+  [ none ↦ 281474976710656 | some hi ↦ hi ]
+
+pub grow64zf_cond : MemType → Nat → Nat → Bool
+grow64zf_cond mt pages delta =
+    limits_valid 281474976710656 mt.limits
+    && ((pages + delta) ≤ᵇ grow64zf_cap_of mt)
+
+-- some grown store on success, none on failure.
+pub grow64zf_store_of :
+    MemType → Nat → Store → Nat → Option Store
+grow64zf_store_of mt pages s delta =
+    if grow64zf_cond mt pages delta
+    then some (record s
+      { mem = s.mem ++ zero_bytes (delta * 65536) })
+    else none
+
+pub record Stage2Memory64GrowZeroFillExtSocket
+    : Type 0 where
+  pub grow_store :
+    MemType → Nat → Store → Nat → Option Store
+  pub exact_grow_store : (mt : MemType) →
+      (pages : Nat) → (s : Store) → (delta : Nat) →
+      grow_store mt pages s delta ≡
+        (if (limits_valid 281474976710656 mt.limits
+             && ((pages + delta) ≤ᵇ elim mt.limits.max
+                   [ none ↦ 281474976710656
+                   | some hi ↦ hi ]))
+         then some (record s
+           { mem = s.mem ++ zero_bytes (delta * 65536) })
+         else none)
+
+pub socket_witness :
+    Stage2Memory64GrowZeroFillExtSocket
+unfolding grow64zf_store_of grow64zf_cond grow64zf_cap_of
+socket_witness = record {
+  grow_store = grow64zf_store_of;
+  exact_grow_store = λ mt pages s delta. refl
+}
+
+pub length_zero_bytes_zf :
+    (n : Nat) → List.length (zero_bytes n) ≡ n
+unfolding zero_bytes
+length_zero_bytes_zf zero = refl
+length_zero_bytes_zf (suc k) =
+    ap suc (length_zero_bytes_zf k)
+
+-- General law: on success the grown store is exactly the
+-- old store with the frozen zero_bytes appended, so its
+-- byte length grows by exactly delta * 65536.
+pub grow64zf_success_store :
+    (skt : Stage2Memory64GrowZeroFillExtSocket)
+    (mt : MemType) (pages : Nat) (s : Store)
+    (delta : Nat) →
+    limits_valid 281474976710656 mt.limits ≡ true →
+    pages + delta ≤ grow64zf_cap_of mt →
+    skt.grow_store mt pages s delta
+      ≡ some (record s
+          { mem = s.mem ++ zero_bytes (delta * 65536) })
+unfolding grow64zf_cap_of
+grow64zf_success_store skt mt pages s delta hvalid hle =
+    rw (skt.exact_grow_store mt pages s delta)
+      (grind_qf only (hvalid, hle))
+
+-- Past the cap the grow fails: no store is produced.
+pub grow64zf_over_cap :
+    (skt : Stage2Memory64GrowZeroFillExtSocket)
+    (mt : MemType) (pages : Nat) (s : Store)
+    (delta : Nat) →
+    grow64zf_cap_of mt < pages + delta →
+    skt.grow_store mt pages s delta ≡ none
+unfolding grow64zf_cap_of
+grow64zf_over_cap skt mt pages s delta hgt =
+    rw (skt.exact_grow_store mt pages s delta)
+      (grind_qf only hgt)
+
+-- Concrete: growing by zero pages keeps the exact bytes.
+pub grow64zf_zero_delta :
+    grow64zf_store_of
+      (record { limits = record { min = 1; max = some 3 } })
+      1
+      (record { mem = [ 1 # 8, 2 # 8 ];
+                max_pages = 3; globals = [] })
+      0
+    ≡ some (record { mem = [ 1 # 8, 2 # 8 ];
+                     max_pages = 3; globals = [] })
+unfolding grow64zf_store_of grow64zf_cond grow64zf_cap_of
+  limits_valid zero_bytes
+grow64zf_zero_delta = refl
+
+-- Concrete failure past the declared maximum.
+pub grow64zf_past_max_fails :
+    grow64zf_store_of
+      (record { limits = record { min = 1; max = some 3 } })
+      3
+      (record { mem = [ 1 # 8 ];
+                max_pages = 3; globals = [] })
+      1
+    ≡ none
+unfolding grow64zf_store_of grow64zf_cond grow64zf_cap_of
+  limits_valid
+grow64zf_past_max_fails = refl
+
+-- Invalid limits never grow, not even by zero.
+pub grow64zf_invalid_limits :
+    grow64zf_store_of
+      (record { limits = record { min = 3; max = some 2 } })
+      3
+      (record { mem = []; max_pages = 2; globals = [] })
+      0
+    ≡ none
+unfolding grow64zf_store_of grow64zf_cond grow64zf_cap_of
+  limits_valid
+grow64zf_invalid_limits = refl

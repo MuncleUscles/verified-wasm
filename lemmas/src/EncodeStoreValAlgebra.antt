@@ -1,0 +1,68 @@
+-- Exact encoding of stored values into bytes: narrow stores keep
+-- only the low access-width bits, full-width stores emit the whole
+-- word, and float/vector stores emit the raw bit pattern.
+from VerifiedWasmSpec.Semantics use WasmVal, encode_store_val
+from VerifiedWasmSpec.Syntax use MemWidth, U32, U64, V128
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Init use List, refl, ◌≡◌
+
+pub encode_v32_narrow_exact :
+    (v w : U32)
+    → (encode_store_val MemWidth.w8_u (WasmVal.v32 v)
+        ≡ Bits.toBytes (Bits.zext 8 v))
+      × (encode_store_val MemWidth.w16_s (WasmVal.v32 w)
+        ≡ Bits.toBytes (Bits.zext 16 w))
+unfolding encode_store_val
+encode_v32_narrow_exact v w =
+    let bs : List Byte = encode_store_val MemWidth.w8_u (WasmVal.v32 v) in
+    (refl, refl)
+
+pub encode_v32_full_exact :
+    (v w : U32)
+    → (encode_store_val MemWidth.w32 (WasmVal.v32 v) ≡ Bits.toBytes v)
+      × (encode_store_val MemWidth.w64 (WasmVal.v32 w) ≡ Bits.toBytes w)
+unfolding encode_store_val
+encode_v32_full_exact v w =
+    let bs : List Byte = encode_store_val MemWidth.w32 (WasmVal.v32 v) in
+    (refl, refl)
+
+pub encode_v64_narrow_exact :
+    (v w x : U64)
+    → (encode_store_val MemWidth.w8_s (WasmVal.v64 v)
+        ≡ Bits.toBytes (Bits.zext 8 v))
+      × (encode_store_val MemWidth.w16_u (WasmVal.v64 w)
+        ≡ Bits.toBytes (Bits.zext 16 w))
+      × (encode_store_val MemWidth.w32_s (WasmVal.v64 x)
+        ≡ Bits.toBytes (Bits.zext 32 x))
+unfolding encode_store_val
+encode_v64_narrow_exact v w x =
+    let bs : List Byte = encode_store_val MemWidth.w32_s (WasmVal.v64 x) in
+    (refl, refl, refl)
+
+pub encode_v64_float_full_exact :
+    (v : U64) (a : U32) (b : U64)
+    → (encode_store_val MemWidth.w64 (WasmVal.v64 v) ≡ Bits.toBytes v)
+      × (encode_store_val MemWidth.w32 (WasmVal.vf32 a) ≡ Bits.toBytes a)
+      × (encode_store_val MemWidth.w64 (WasmVal.vf64 b) ≡ Bits.toBytes b)
+unfolding encode_store_val
+encode_v64_float_full_exact v a b =
+    let bs : List Byte = encode_store_val MemWidth.w64 (WasmVal.v64 v) in
+    (refl, refl, refl)
+
+pub encode_v128_of_bytes :
+    (v : V128) (bs : List Byte) → Bits.toBytes v ≡ bs
+    → encode_store_val MemWidth.w64 (WasmVal.vv128 v) ≡ bs
+unfolding encode_store_val
+encode_v128_of_bytes v bs h = rw h refl
+
+pub encode_v32_byte_signed_unsigned :
+    (v w : U32)
+    → (encode_store_val MemWidth.w8_s (WasmVal.v32 v)
+        ≡ encode_store_val MemWidth.w8_u (WasmVal.v32 v))
+      × (encode_store_val MemWidth.w16_u (WasmVal.v32 w)
+        ≡ encode_store_val MemWidth.w16_s (WasmVal.v32 w))
+unfolding encode_store_val
+encode_v32_byte_signed_unsigned v w =
+    let bs : List Byte = encode_store_val MemWidth.w8_s (WasmVal.v32 v) in
+    (refl, refl)

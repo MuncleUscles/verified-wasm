@@ -1,0 +1,303 @@
+-- Stage-1 extended-const result typing: an extended constant
+-- expression has a result type exactly when it typechecks
+-- against the frozen check_seq judgment from an empty stack
+-- finishing with that single type on the stack AND every
+-- instruction is on the extended-const whitelist: i32.const /
+-- i64.const, global.get of an immutable i32/i64 global, and
+-- i32/i64 add/sub/mul. The result type is then read off the
+-- finished stack, so i32 add/sub/mul produce ValType.i32, i64
+-- add/sub/mul produce ValType.i64 and an immutable global.get
+-- produces the global's own type; operand types must agree
+-- with the operator, so i32.add over i64 operands (or i64.add
+-- over i32 operands) has no result type, and neither do a
+-- mutable or non-integer global, a non-whitelist operator, an
+-- empty expression or one leaving extra values. The carried
+-- s1-ext-extended-const-validation socket states the boolean
+-- whitelist judgment at a given type; this socket states the
+-- result-type judgment that infers the type, and acceptance
+-- at a type as agreement with the inferred result.
+from X86.Init use Bool, List, Option, [], false, none, refl, some,
+    true, if◌then◌else◌, ◌#◌, ◌&&◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use
+    GlobalType, I32BinOp, I64BinOp, Instr, InstrSeq, ValType,
+    eqValType
+from VerifiedWasmSpec.Validation use
+    ValCtx, check_instr, check_seq, empty_stack, finish_frame, pop_list,
+    pop_one, push_list, step_sig
+
+pub ecty_seq_to_list : InstrSeq → List Instr
+ecty_seq_to_list InstrSeq.snil =
+    elim InstrSeq.snil [
+      | InstrSeq.snil ↦ []
+      | InstrSeq.scons i k ↦ [ i ]
+    ]
+ecty_seq_to_list (InstrSeq.scons i k) = i ∷ ecty_seq_to_list k
+
+pub ecty_instr_ok : List GlobalType → Instr → Bool
+ecty_instr_ok globals i =
+    elim i [
+      | Instr.i32_const _ ↦ true
+      | Instr.i64_const _ ↦ true
+      | Instr.global_get idx ↦
+          elim (List.get? globals idx) [
+            | none ↦ false
+            | some gt ↦
+                (if gt.mutable then false
+                 else elim gt.val_type [
+                   | ValType.i32 ↦ true
+                   | ValType.i64 ↦ true
+                   | _ ↦ false
+                 ])
+          ]
+      | Instr.i32_binop op ↦
+          elim op [
+            | I32BinOp.add ↦ true
+            | I32BinOp.sub ↦ true
+            | I32BinOp.mul ↦ true
+            | _ ↦ false
+          ]
+      | Instr.i64_binop op ↦
+          elim op [
+            | I64BinOp.add ↦ true
+            | I64BinOp.sub ↦ true
+            | I64BinOp.mul ↦ true
+            | _ ↦ false
+          ]
+      | _ ↦ false
+    ]
+
+pub ecty_whitelist_seq : List GlobalType → InstrSeq → Bool
+ecty_whitelist_seq globals code =
+    List.all (ecty_seq_to_list code) (ecty_instr_ok globals)
+
+pub ecty_result_type_of : ValCtx → InstrSeq → Option ValType
+ecty_result_type_of ctx code =
+    elim (check_seq ctx code empty_stack) [
+      | none ↦ none
+      | some out ↦ elim out.stack [
+          | [] ↦ none
+          | ty ∷ rest ↦ elim rest [
+              | [] ↦ if ecty_whitelist_seq ctx.globals code
+                     then some ty else none
+              | _ ∷ _ ↦ none
+            ]
+        ]
+    ]
+
+pub ecty_accepts_at : ValCtx → InstrSeq → ValType → Bool
+ecty_accepts_at ctx code ty =
+    (elim (check_seq ctx code empty_stack) [
+       | none ↦ false
+       | some out ↦ finish_frame [ ty ] out
+     ]) && ecty_whitelist_seq ctx.globals code
+
+pub record Stage1ExtendedConstTypingExtSocket : Type 0 where
+  pub result_type : ValCtx → InstrSeq → Option ValType
+  pub accepts_at : ValCtx → InstrSeq → ValType → Bool
+  pub exact_result : (ctx : ValCtx) → (code : InstrSeq) →
+    result_type ctx code ≡
+      (elim (check_seq ctx code empty_stack) [
+         | none ↦ none
+         | some out ↦ elim out.stack [
+             | [] ↦ none
+             | ty ∷ rest ↦ elim rest [
+                 | [] ↦ if ecty_whitelist_seq ctx.globals code
+                        then some ty else none
+                 | _ ∷ _ ↦ none
+               ]
+           ]
+       ])
+  pub exact_accepts : (ctx : ValCtx) → (code : InstrSeq) →
+      (ty : ValType) →
+    accepts_at ctx code ty ≡
+      ((elim (check_seq ctx code empty_stack) [
+          | none ↦ false
+          | some out ↦ finish_frame [ ty ] out
+        ]) && ecty_whitelist_seq ctx.globals code)
+
+pub socket_witness : Stage1ExtendedConstTypingExtSocket
+unfolding ecty_result_type_of ecty_accepts_at
+socket_witness = record {
+  result_type = ecty_result_type_of;
+  accepts_at = ecty_accepts_at;
+  exact_result = λ ctx code. refl;
+  exact_accepts = λ ctx code ty. refl
+}
+
+pub ecty_ctx : ValCtx
+ecty_ctx = record {
+  types = []; funcs = []; tables = []; mems = [];
+  globals = [
+    record { val_type = ValType.i32; mutable = false },
+    record { val_type = ValType.i64; mutable = false },
+    record { val_type = ValType.i32; mutable = true },
+    record { val_type = ValType.f32; mutable = false }
+  ];
+  locals = []; labels = []; return_ty = none
+}
+
+pub ecty_i32_add_result_i32 :
+    ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i32_const (40 # 32))
+        (InstrSeq.scons (Instr.i32_const (2 # 32))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.add)
+            InstrSeq.snil)))
+      ≡ some ValType.i32
+unfolding ecty_result_type_of ecty_ctx ecty_whitelist_seq
+  ecty_seq_to_list ecty_instr_ok check_seq check_instr step_sig
+  pop_list pop_one push_list
+ecty_i32_add_result_i32 = refl
+
+pub ecty_i32_sub_mul_result_i32 :
+    (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i32_const (50 # 32))
+        (InstrSeq.scons (Instr.i32_const (8 # 32))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.sub)
+            InstrSeq.snil)))
+      ≡ some ValType.i32)
+    × (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i32_const (6 # 32))
+        (InstrSeq.scons (Instr.i32_const (7 # 32))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.mul)
+            InstrSeq.snil)))
+      ≡ some ValType.i32)
+unfolding ecty_result_type_of ecty_ctx ecty_whitelist_seq
+  ecty_seq_to_list ecty_instr_ok check_seq check_instr step_sig
+  pop_list pop_one push_list
+ecty_i32_sub_mul_result_i32 = (refl, refl)
+
+pub ecty_i64_add_result_i64 :
+    ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i64_const (40 # 64))
+        (InstrSeq.scons (Instr.i64_const (2 # 64))
+          (InstrSeq.scons (Instr.i64_binop I64BinOp.add)
+            InstrSeq.snil)))
+      ≡ some ValType.i64
+unfolding ecty_result_type_of ecty_ctx ecty_whitelist_seq
+  ecty_seq_to_list ecty_instr_ok check_seq check_instr step_sig
+  pop_list pop_one push_list
+ecty_i64_add_result_i64 = refl
+
+pub ecty_i64_sub_mul_result_i64 :
+    (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i64_const (50 # 64))
+        (InstrSeq.scons (Instr.i64_const (8 # 64))
+          (InstrSeq.scons (Instr.i64_binop I64BinOp.sub)
+            InstrSeq.snil)))
+      ≡ some ValType.i64)
+    × (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i64_const (6 # 64))
+        (InstrSeq.scons (Instr.i64_const (7 # 64))
+          (InstrSeq.scons (Instr.i64_binop I64BinOp.mul)
+            InstrSeq.snil)))
+      ≡ some ValType.i64)
+unfolding ecty_result_type_of ecty_ctx ecty_whitelist_seq
+  ecty_seq_to_list ecty_instr_ok check_seq check_instr step_sig
+  pop_list pop_one push_list
+ecty_i64_sub_mul_result_i64 = (refl, refl)
+
+-- An immutable global.get produces the global's own type, and
+-- composes with a same-type operator.
+pub ecty_global_results :
+    (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.global_get 0) InstrSeq.snil)
+      ≡ some ValType.i32)
+    × (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.global_get 1) InstrSeq.snil)
+      ≡ some ValType.i64)
+    × (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.global_get 1)
+        (InstrSeq.scons (Instr.i64_const (3 # 64))
+          (InstrSeq.scons (Instr.i64_binop I64BinOp.mul)
+            InstrSeq.snil)))
+      ≡ some ValType.i64)
+unfolding ecty_result_type_of ecty_ctx ecty_whitelist_seq
+  ecty_seq_to_list ecty_instr_ok check_seq check_instr step_sig
+  pop_list pop_one push_list
+ecty_global_results = (refl, refl, refl)
+
+-- Operand types must agree with the operator: i32.add over
+-- i64 operands and i64.add over i32 operands have no result
+-- type, and neither does a mixed pair.
+pub ecty_operand_type_mismatch_none :
+    (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i64_const (40 # 64))
+        (InstrSeq.scons (Instr.i64_const (2 # 64))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.add)
+            InstrSeq.snil)))
+      ≡ none)
+    × (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i32_const (40 # 32))
+        (InstrSeq.scons (Instr.i32_const (2 # 32))
+          (InstrSeq.scons (Instr.i64_binop I64BinOp.add)
+            InstrSeq.snil)))
+      ≡ none)
+    × (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i32_const (40 # 32))
+        (InstrSeq.scons (Instr.i64_const (2 # 64))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.add)
+            InstrSeq.snil)))
+      ≡ none)
+unfolding ecty_result_type_of ecty_ctx ecty_whitelist_seq
+  ecty_seq_to_list ecty_instr_ok check_seq check_instr step_sig
+  pop_list pop_one push_list
+ecty_operand_type_mismatch_none = (refl, refl, refl)
+
+pub ecty_mutable_and_float_global_none :
+    (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.global_get 2) InstrSeq.snil) ≡ none)
+    × (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.global_get 3) InstrSeq.snil) ≡ none)
+    × (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.global_get 9) InstrSeq.snil) ≡ none)
+unfolding ecty_result_type_of ecty_ctx ecty_whitelist_seq
+  ecty_seq_to_list ecty_instr_ok check_seq check_instr push_list
+ecty_mutable_and_float_global_none = (refl, refl, refl)
+
+-- Division typechecks as ordinary code but is not an
+-- extended-const operator, so it has no result type here.
+pub ecty_div_result_none :
+    ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i32_const (40 # 32))
+        (InstrSeq.scons (Instr.i32_const (2 # 32))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.div_s)
+            InstrSeq.snil)))
+      ≡ none
+unfolding ecty_result_type_of ecty_ctx ecty_whitelist_seq
+  ecty_seq_to_list ecty_instr_ok check_seq check_instr step_sig
+  pop_list pop_one push_list
+ecty_div_result_none = refl
+
+pub ecty_empty_and_leftover_none :
+    (ecty_result_type_of ecty_ctx InstrSeq.snil ≡ none)
+    × (ecty_result_type_of ecty_ctx
+      (InstrSeq.scons (Instr.i32_const (1 # 32))
+        (InstrSeq.scons (Instr.i64_const (2 # 64)) InstrSeq.snil))
+      ≡ none)
+unfolding ecty_result_type_of ecty_ctx ecty_whitelist_seq
+  ecty_seq_to_list ecty_instr_ok check_seq check_instr push_list
+ecty_empty_and_leftover_none = (refl, refl)
+
+-- Acceptance at a type is agreement with the inferred
+-- result type.
+pub ecty_accepts_faces :
+    (ecty_accepts_at ecty_ctx
+      (InstrSeq.scons (Instr.i32_const (40 # 32))
+        (InstrSeq.scons (Instr.i32_const (2 # 32))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.add)
+            InstrSeq.snil)))
+      ValType.i32 ≡ true)
+    × (ecty_accepts_at ecty_ctx
+      (InstrSeq.scons (Instr.i32_const (40 # 32))
+        (InstrSeq.scons (Instr.i32_const (2 # 32))
+          (InstrSeq.scons (Instr.i32_binop I32BinOp.add)
+            InstrSeq.snil)))
+      ValType.i64 ≡ false)
+    × (ecty_accepts_at ecty_ctx
+      (InstrSeq.scons (Instr.global_get 1) InstrSeq.snil)
+      ValType.i64 ≡ true)
+unfolding ecty_accepts_at ecty_result_type_of ecty_ctx finish_frame
+  ecty_whitelist_seq ecty_seq_to_list ecty_instr_ok check_seq
+  check_instr step_sig pop_list pop_one push_list
+ecty_accepts_faces = (refl, refl, refl)

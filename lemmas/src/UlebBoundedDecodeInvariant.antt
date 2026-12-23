@@ -1,0 +1,394 @@
+-- Exact success/failure frontier of the canonical bounded ULEB128 decoder `decode_uleb_bounded` (spec `Validation`): success carries the value
+-- bound, an exact consumed-prefix/suffix decomposition inside the byte budget, and a complete terminal/continuation case split; failure is
+-- classified exhaustively; success is monotone in the byte budget and failure antitone; u32/u64 inherit the shape at 5/10 bytes, 2^32/2^64.
+--
+-- Consumers. The Stage-1 decoder socket needs, per LEB128 field, more than "the value fits": where the field ends (tail is the exact
+-- remaining suffix, consumed length at most `max_bytes`), exactly which first bytes terminate, overflow, or continue (so malformed-input
+-- rejection matches the spec frontier), and that re-decoding under a larger byte budget cannot move the value or the cursor.
+--
+-- Distinction from nearest predecessors, item by item. `UlebBound` proves only the value bound `decode_uleb_bounded_lt` plus
+-- boolean-guarded one-step equations: no consumed prefix, tail, failure classification, or budget comparison. `UlebPrefix` proves the
+-- consumed-prefix decomposition, append stability, cursor bounds and a u32 pair split: no value bound, no terminal-overflow or
+-- continuation-no-room frontier, no two-budget comparison. `Leb128Bits` is pure `Nat` payload arithmetic mentioning no decoder.
+-- `SignedLeb128Bounds` is about the signed shape, not this decoder. Spec `overlong_uleb32_rejected`/`highbit_uleb32_rejected` are two
+-- concrete byte strings, not the general frontier. New here: the joint package above. The spec has no encoder, so no encode/decode readback
+-- is stated; exact base-128 digit extraction plus cross-budget uniqueness stand in for it.
+from VerifiedWasmLemmas.UlebBound use decode_uleb_bounded_lt
+from VerifiedWasmLemmas.UlebPrefix use uleb_prefix_cut
+from VerifiedWasmSpec.Validation use decode_uleb32, decode_uleb64, decode_uleb_bounded
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌, ◌<ᵇ◌
+from Prim.Native.Nat use suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from X86.Init use List, Nat, Option, [], false, none, some, true, ◌++◌, ◌∷◌
+from X86.Proofs.Basics use by_cases
+from native.List use length
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Wrap a continuation byte's payload onto the inner decode result.
+abbrev pub uleb_bounded_wrap : Nat → Option (Nat × List Byte) → Option (Nat × List Byte)
+uleb_bounded_wrap raw = elim [ none ↦ none | some (hi, tail) ↦ some (raw % 128 + 128 * hi, tail) ]
+
+-- One step: terminal byte whose payload fits the remaining bits.
+decode_terminal_step : (mb rb : Nat) (b : Byte) (more : List Byte)
+    → Bits.toNat b < 128 → Bits.toNat b % 128 < 2 ^ rb
+    → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ some (Bits.toNat b % 128, more)
+unfolding decode_uleb_bounded
+decode_terminal_step mb rb b more hraw hfit =
+    let e1 : (128 ≤ᵇ Bits.toNat b) ≡ false = grind hraw in
+    let e2 : (Bits.toNat b % 128 <ᵇ 2 ^ rb) ≡ true = grind hfit in
+    rw (e1, e2) refl
+
+-- One step: terminal byte whose payload overflows the remaining bits.
+decode_terminal_overflow_step : (mb rb : Nat) (b : Byte) (more : List Byte)
+    → Bits.toNat b < 128 → 2 ^ rb ≤ Bits.toNat b % 128
+    → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ none
+unfolding decode_uleb_bounded
+decode_terminal_overflow_step mb rb b more hraw hover =
+    let e1 : (128 ≤ᵇ Bits.toNat b) ≡ false = grind hraw in
+    let e2 : (Bits.toNat b % 128 <ᵇ 2 ^ rb) ≡ false = grind hover in
+    rw (e1, e2) refl
+
+-- One step: continuation byte with at most 7 bits remaining.
+decode_cont_short_step : (mb rb : Nat) (b : Byte) (more : List Byte)
+    → 128 ≤ Bits.toNat b → rb ≤ 7
+    → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ none
+unfolding decode_uleb_bounded
+decode_cont_short_step mb rb b more hraw hroom =
+    let e1 : (128 ≤ᵇ Bits.toNat b) ≡ true = grind hraw in
+    let e2 : (rb ≤ᵇ 7) ≡ true = grind hroom in
+    rw (e1, e2) refl
+
+-- One step: continuation byte with room, exact recursion equation.
+decode_cont_step : (mb rb : Nat) (b : Byte) (more : List Byte)
+    → 128 ≤ Bits.toNat b → 7 < rb
+    → decode_uleb_bounded (suc mb) rb (b ∷ more)
+      ≡ uleb_bounded_wrap (Bits.toNat b) (decode_uleb_bounded mb (rb - 7) more)
+unfolding decode_uleb_bounded
+decode_cont_step mb rb b more hraw hroom =
+    let e1 : (128 ≤ᵇ Bits.toNat b) ≡ true = grind hraw in
+    let e2 : (rb ≤ᵇ 7) ≡ false = grind hroom in
+    rw (e1, e2) refl
+
+-- A successful continuation step exposes the inner decode exactly.
+cont_inner_of_success : (mb rb : Nat) (b : Byte) (more : List Byte) (v : Nat) (tail : List Byte)
+    → 128 ≤ Bits.toNat b → 7 < rb
+    → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ some (v, tail)
+    → (hi : Nat) × (decode_uleb_bounded mb (rb - 7) more ≡ some (hi, tail))
+      × (v ≡ Bits.toNat b % 128 + 128 * hi)
+cont_inner_of_success mb rb b more v tail hraw hroom h =
+    let step = decode_cont_step mb rb b more hraw hroom in
+    go (decode_uleb_bounded mb (rb - 7) more) refl step
+  where
+    go : (inner : Option (Nat × List Byte)) → decode_uleb_bounded mb (rb - 7) more ≡ inner
+        → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ uleb_bounded_wrap (Bits.toNat b) inner
+        → (hi : Nat) × (decode_uleb_bounded mb (rb - 7) more ≡ some (hi, tail))
+          × (v ≡ Bits.toNat b % 128 + 128 * hi)
+    go none e step = absurd (cc only (h, step))
+    go (some (hi, t)) e step =
+        let ht : t ≡ tail = cc only (h, step) in
+        let hv : v ≡ Bits.toNat b % 128 + 128 * hi = cc only (h, step) in
+        (hi, e ∙ ap (λ xs. some (hi, xs)) ht, hv)
+
+-- Length of an append, for cursor arithmetic.
+length_join : (xs ys : List Byte) → length (xs ++ ys) ≡ length xs + length ys
+length_join [] ys =
+    let h : length ys ≡ 0 + length ys = omega in
+    h
+length_join (b ∷ xs) ys =
+    let ih : length (xs ++ ys) ≡ length xs + length ys = length_join xs ys in
+    omega only ih
+
+-- Zero budget always fails, whatever the input.
+decode_zero_budget : (rb : Nat) (xs : List Byte) → decode_uleb_bounded zero rb xs ≡ none
+unfolding decode_uleb_bounded
+decode_zero_budget rb xs =
+    let e : decode_uleb_bounded zero rb xs ≡ none = refl in
+    e
+
+-- Empty input always fails, whatever the budget.
+decode_empty_input : (mb rb : Nat) → decode_uleb_bounded mb rb [] ≡ none
+unfolding decode_uleb_bounded
+decode_empty_input zero rb =
+    let e : decode_uleb_bounded zero rb [] ≡ none = refl in
+    e
+decode_empty_input (suc mb) rb =
+    let e : decode_uleb_bounded (suc mb) rb [] ≡ none = refl in
+    e
+
+-- Success needs a positive budget and a nonempty input.
+success_pos_input : (mb rb : Nat) (xs : List Byte) (v : Nat) (tail : List Byte)
+    → decode_uleb_bounded mb rb xs ≡ some (v, tail)
+    → (0 < mb) × (b : Byte) × (more : List Byte) × (xs ≡ b ∷ more)
+unfolding decode_uleb_bounded
+success_pos_input zero rb xs v tail h = absurd (cc only h)
+success_pos_input (suc mb) rb [] v tail h = absurd (cc only h)
+success_pos_input (suc mb) rb (b ∷ more) v tail h =
+    let hpos : 0 < suc mb = omega in
+    (hpos, b, more, refl)
+
+-- Headline shape: value fits the remaining bits, input splits as a nonempty consumed prefix of at most `mb` bytes plus exactly the tail,
+-- so the tail is a strict suffix of the input.
+pub uleb_bounded_success_shape : (mb rb : Nat) (xs : List Byte) (v : Nat) (tail : List Byte)
+    → decode_uleb_bounded mb rb xs ≡ some (v, tail)
+    → (v < 2 ^ rb) × (word : List Byte) × (xs ≡ word ++ tail)
+      × (0 < length word) × (length word ≤ mb) × (length tail < length xs)
+uleb_bounded_success_shape mb rb xs v tail h =
+    let hlt : v < 2 ^ rb = decode_uleb_bounded_lt mb rb xs v tail h in
+    let (word, eq, pos, bound, _) = uleb_prefix_cut mb rb xs v tail h in
+    let size : length xs ≡ length word + length tail = ap length eq ∙ length_join word tail in
+    (hlt, word, eq, pos, bound, omega only (size, pos))
+
+-- Exhaustive one-step success classification: fitting terminal byte, or continuation byte with room whose inner decode succeeded.
+pub uleb_bounded_some_cases : (mb rb : Nat) (b : Byte) (more : List Byte) (v : Nat) (tail : List Byte)
+    → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ some (v, tail)
+    → ((Bits.toNat b % 128 < 2 ^ rb) × (Bits.toNat b < 128)
+        × (v ≡ Bits.toNat b % 128) × (tail ≡ more))
+      ⊎ ((128 ≤ Bits.toNat b) × (7 < rb)
+        × (hi : Nat) × (decode_uleb_bounded mb (rb - 7) more ≡ some (hi, tail))
+        × (v ≡ Bits.toNat b % 128 + 128 * hi) × (hi < 2 ^ (rb - 7)))
+uleb_bounded_some_cases mb rb b more v tail h =
+    by_cases (128 ≤ᵇ Bits.toNat b)
+      (λ hcont.
+        let hraw : 128 ≤ Bits.toNat b = grind hcont in
+        by_cases (rb ≤ᵇ 7)
+          (λ hshort.
+            let hroom : rb ≤ 7 = grind hshort in
+            let e : decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ none =
+                decode_cont_short_step mb rb b more hraw hroom in
+            absurd (cc only (e, h)))
+          (λ hroom_b.
+            let hroom : 7 < rb = grind hroom_b in
+            let (hi, inner, hv) = cont_inner_of_success mb rb b more v tail hraw hroom h in
+            let hhi : hi < 2 ^ (rb - 7) =
+                decode_uleb_bounded_lt mb (rb - 7) more hi tail inner in
+            inr (hraw, hroom, hi, inner, hv, hhi)))
+      (λ hterm.
+        let hraw : Bits.toNat b < 128 = grind hterm in
+        by_cases (Bits.toNat b % 128 <ᵇ 2 ^ rb)
+          (λ hfit_b.
+            let hfit : Bits.toNat b % 128 < 2 ^ rb = grind hfit_b in
+            let e : decode_uleb_bounded (suc mb) rb (b ∷ more)
+                ≡ some (Bits.toNat b % 128, more) =
+                decode_terminal_step mb rb b more hraw hfit in
+            inl (hfit, hraw, cc only (e, h), cc only (e, h)))
+          (λ hover_b.
+            let hover : 2 ^ rb ≤ Bits.toNat b % 128 = grind hover_b in
+            let e : decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ none =
+                decode_terminal_overflow_step mb rb b more hraw hover in
+            absurd (cc only (e, h))))
+
+-- Exhaustive one-step failure classification: terminal overflow, continuation with no room, or continuation with failing inner decode.
+pub uleb_bounded_none_cases : (mb rb : Nat) (b : Byte) (more : List Byte)
+    → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ none
+    → ((Bits.toNat b < 128) × (2 ^ rb ≤ Bits.toNat b % 128))
+      ⊎ ((128 ≤ Bits.toNat b) × (rb ≤ 7))
+      ⊎ ((128 ≤ Bits.toNat b) × (7 < rb) × (decode_uleb_bounded mb (rb - 7) more ≡ none))
+uleb_bounded_none_cases mb rb b more h =
+    by_cases (128 ≤ᵇ Bits.toNat b)
+      (λ hcont.
+        let hraw : 128 ≤ Bits.toNat b = grind hcont in
+        by_cases (rb ≤ᵇ 7)
+          (λ hshort.
+            let hroom : rb ≤ 7 = grind hshort in
+            inr (inl (hraw, hroom)))
+          (λ hroom_b.
+            let hroom : 7 < rb = grind hroom_b in
+            let step = decode_cont_step mb rb b more hraw hroom in
+            inr (inr (hraw, hroom, go (decode_uleb_bounded mb (rb - 7) more) refl step))))
+      (λ hterm.
+        let hraw : Bits.toNat b < 128 = grind hterm in
+        by_cases (Bits.toNat b % 128 <ᵇ 2 ^ rb)
+          (λ hfit_b.
+            let hfit : Bits.toNat b % 128 < 2 ^ rb = grind hfit_b in
+            let e : decode_uleb_bounded (suc mb) rb (b ∷ more)
+                ≡ some (Bits.toNat b % 128, more) =
+                decode_terminal_step mb rb b more hraw hfit in
+            absurd (cc only (e, h)))
+          (λ hover_b.
+            let hover : 2 ^ rb ≤ Bits.toNat b % 128 = grind hover_b in
+            inl (hraw, hover)))
+  where
+    go : (inner : Option (Nat × List Byte)) → decode_uleb_bounded mb (rb - 7) more ≡ inner
+        → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ uleb_bounded_wrap (Bits.toNat b) inner
+        → decode_uleb_bounded mb (rb - 7) more ≡ none
+    go none e _ =
+        let e' : decode_uleb_bounded mb (rb - 7) more ≡ none = e in
+        e'
+    go (some (hi, tail)) e step = absurd (cc only (h, step))
+
+-- Terminal-byte frontier, all directions: a byte below 128 ends the field iff its payload fits, tail is exactly the rest, and payload
+-- overflow past `2 ^ rb` is exactly the failure mode.
+pub uleb_bounded_terminal_frontier : (mb rb : Nat) (b : Byte) (more : List Byte)
+    → Bits.toNat b < 128
+    → (Bits.toNat b % 128 < 2 ^ rb
+        → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ some (Bits.toNat b % 128, more))
+      × (2 ^ rb ≤ Bits.toNat b % 128 → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ none)
+      × ((v : Nat) (tail : List Byte)
+        → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ some (v, tail)
+        → (v ≡ Bits.toNat b % 128) × (tail ≡ more) × (Bits.toNat b % 128 < 2 ^ rb))
+uleb_bounded_terminal_frontier mb rb b more hraw =
+    (λ hfit. decode_terminal_step mb rb b more hraw hfit,
+      λ hover. decode_terminal_overflow_step mb rb b more hraw hover,
+      λ v tail h. elim (uleb_bounded_some_cases mb rb b more v tail h) [
+        | inl x ↦ (x.2, x.3, x.0)
+        | inr y ↦ absurd (omega only (hraw, y.0))
+      ])
+
+-- Continuation-byte frontier: at most 7 bits left always fails; with room the decode is exactly the `rb - 7` recursion, and success
+-- exposes the inner value, its bound, and the exact base-128 digits.
+pub uleb_bounded_continuation_frontier : (mb rb : Nat) (b : Byte) (more : List Byte)
+    → 128 ≤ Bits.toNat b
+    → (rb ≤ 7 → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ none)
+      × (7 < rb → decode_uleb_bounded (suc mb) rb (b ∷ more)
+          ≡ uleb_bounded_wrap (Bits.toNat b) (decode_uleb_bounded mb (rb - 7) more))
+      × (7 < rb → (v : Nat) (tail : List Byte)
+          → decode_uleb_bounded (suc mb) rb (b ∷ more) ≡ some (v, tail)
+          → (hi : Nat) × (decode_uleb_bounded mb (rb - 7) more ≡ some (hi, tail))
+            × (v ≡ Bits.toNat b % 128 + 128 * hi) × (hi < 2 ^ (rb - 7))
+            × (v % 128 ≡ Bits.toNat b % 128) × (v / 128 ≡ hi))
+uleb_bounded_continuation_frontier mb rb b more hraw =
+    (λ hroom. decode_cont_short_step mb rb b more hraw hroom,
+      λ hroom. decode_cont_step mb rb b more hraw hroom,
+      λ hroom v tail h.
+        let (hi, inner, hv) = cont_inner_of_success mb rb b more v tail hraw hroom h in
+        let hhi : hi < 2 ^ (rb - 7) = decode_uleb_bounded_lt mb (rb - 7) more hi tail inner in
+        let hpay : Bits.toNat b % 128 < 128 = omega in
+        (hi, inner, hv, hhi, grind (hv, hpay), grind (hv, hpay)))
+
+-- Budget/input frontier: zero budget or empty input always fails; conversely success has positive budget and nonempty input.
+pub uleb_bounded_budget_input_frontier : (mb rb : Nat) (xs : List Byte)
+    → ((mb ≡ 0) ⊎ (xs ≡ []) → decode_uleb_bounded mb rb xs ≡ none)
+      × ((v : Nat) (tail : List Byte) → decode_uleb_bounded mb rb xs ≡ some (v, tail)
+          → (0 < mb) × (b : Byte) × (more : List Byte) × (xs ≡ b ∷ more))
+uleb_bounded_budget_input_frontier mb rb xs =
+    (λ hbad. elim hbad [
+        | inl e ↦ rw e (decode_zero_budget rb xs)
+        | inr e ↦ rw e (decode_empty_input mb rb)
+      ],
+      λ v tail h. success_pos_input mb rb xs v tail h)
+
+-- Budget monotonicity, additive form: enlarging the byte budget by any amount preserves success with the same value and tail.
+pub uleb_bounded_mono_max_bytes_add : (mb d rb : Nat) (xs : List Byte) (v : Nat) (tail : List Byte)
+    → decode_uleb_bounded mb rb xs ≡ some (v, tail)
+    → decode_uleb_bounded (mb + d) rb xs ≡ some (v, tail)
+unfolding decode_uleb_bounded
+uleb_bounded_mono_max_bytes_add zero d rb xs v tail h = absurd (cc only h)
+uleb_bounded_mono_max_bytes_add (suc mb) d rb [] v tail h = absurd (cc only h)
+uleb_bounded_mono_max_bytes_add (suc mb) d rb (b ∷ more) v tail h =
+    let hadd : suc mb + d ≡ suc (mb + d) = omega in
+    elim (uleb_bounded_some_cases mb rb b more v tail h) [
+      | inl x ↦
+          let e : decode_uleb_bounded (suc (mb + d)) rb (b ∷ more)
+              ≡ some (Bits.toNat b % 128, more) =
+              decode_terminal_step (mb + d) rb b more x.1 x.0 in
+          let e2 : some (Bits.toNat b % 128, more) ≡ some (v, tail) = grind (x.2, x.3) in
+          rw hadd (e ∙ e2)
+      | inr y ↦
+          let ih : decode_uleb_bounded (mb + d) (rb - 7) more ≡ some (y.2, tail) =
+              uleb_bounded_mono_max_bytes_add mb d (rb - 7) more y.2 tail y.3 in
+          let step : decode_uleb_bounded (suc (mb + d)) rb (b ∷ more)
+              ≡ uleb_bounded_wrap (Bits.toNat b) (decode_uleb_bounded (mb + d) (rb - 7) more) =
+              decode_cont_step (mb + d) rb b more y.0 y.1 in
+          rw hadd (step ∙ ap (uleb_bounded_wrap (Bits.toNat b)) ih
+            ∙ ap (λ n. some (n, tail)) (sym y.4))
+    ]
+
+-- Budget monotonicity, order form: success under a smaller budget is success with identical value and tail under any larger budget.
+pub uleb_bounded_mono_max_bytes : (mb mb2 rb : Nat) (xs : List Byte) (v : Nat) (tail : List Byte)
+    → mb ≤ mb2 → decode_uleb_bounded mb rb xs ≡ some (v, tail)
+    → decode_uleb_bounded mb2 rb xs ≡ some (v, tail)
+uleb_bounded_mono_max_bytes mb mb2 rb xs v tail hle h =
+    let hadd : mb + (mb2 - mb) ≡ mb2 = omega only hle in
+    let grown : decode_uleb_bounded (mb + (mb2 - mb)) rb xs ≡ some (v, tail) =
+        uleb_bounded_mono_max_bytes_add mb (mb2 - mb) rb xs v tail h in
+    rw hadd at grown
+
+-- Failure antitonicity: if the larger budget fails, so does every smaller budget on the same input.
+pub uleb_bounded_none_of_none_larger_budget : (mb mb2 rb : Nat) (xs : List Byte)
+    → mb ≤ mb2 → decode_uleb_bounded mb2 rb xs ≡ none
+    → decode_uleb_bounded mb rb xs ≡ none
+uleb_bounded_none_of_none_larger_budget mb mb2 rb xs hle hnone =
+    go (decode_uleb_bounded mb rb xs) refl
+  where
+    go : (inner : Option (Nat × List Byte)) → decode_uleb_bounded mb rb xs ≡ inner
+        → decode_uleb_bounded mb rb xs ≡ none
+    go none e =
+        let e' : decode_uleb_bounded mb rb xs ≡ none = e in
+        e'
+    go (some (v, tail)) e =
+        let grown : decode_uleb_bounded mb2 rb xs ≡ some (v, tail) =
+            uleb_bounded_mono_max_bytes mb mb2 rb xs v tail hle e in
+        absurd (cc only (grown, hnone))
+
+-- Cross-budget determinism: two successful decodes of one input under comparable budgets agree on value and tail.
+pub uleb_bounded_cross_budget_unique : (mb mb2 rb : Nat) (xs : List Byte)
+    (v v2 : Nat) (tail tail2 : List Byte)
+    → mb ≤ mb2 → decode_uleb_bounded mb rb xs ≡ some (v, tail)
+    → decode_uleb_bounded mb2 rb xs ≡ some (v2, tail2)
+    → (v ≡ v2) × (tail ≡ tail2)
+uleb_bounded_cross_budget_unique mb mb2 rb xs v v2 tail tail2 hle h1 h2 =
+    let grown : decode_uleb_bounded mb2 rb xs ≡ some (v, tail) =
+        uleb_bounded_mono_max_bytes mb mb2 rb xs v tail hle h1 in
+    let hv : v ≡ v2 = cc only (grown, h2) in
+    let ht : tail ≡ tail2 = cc only (grown, h2) in
+    (hv, ht)
+
+-- Single-byte frontier: one byte decodes iff terminal with fitting payload (empty tail); a lone continuation byte always fails.
+pub uleb_bounded_single_byte_frontier : (mb rb : Nat) (b : Byte)
+    → (Bits.toNat b < 128 → Bits.toNat b % 128 < 2 ^ rb
+        → decode_uleb_bounded (suc mb) rb [ b ] ≡ some (Bits.toNat b % 128, []))
+      × (Bits.toNat b < 128 → 2 ^ rb ≤ Bits.toNat b % 128
+        → decode_uleb_bounded (suc mb) rb [ b ] ≡ none)
+      × (128 ≤ Bits.toNat b → decode_uleb_bounded (suc mb) rb [ b ] ≡ none)
+uleb_bounded_single_byte_frontier mb rb b =
+    (λ hraw hfit. decode_terminal_step mb rb b [] hraw hfit,
+      λ hraw hover. decode_terminal_overflow_step mb rb b [] hraw hover,
+      λ hraw. by_cases (rb ≤ᵇ 7)
+        (λ hshort.
+          let hroom : rb ≤ 7 = grind hshort in
+          decode_cont_short_step mb rb b [] hraw hroom)
+        (λ hroom_b.
+          let hroom : 7 < rb = grind hroom_b in
+          let step = decode_cont_step mb rb b [] hraw hroom in
+          let hempty : decode_uleb_bounded mb (rb - 7) [] ≡ none =
+              decode_empty_input mb (rb - 7) in
+          step ∙ ap (uleb_bounded_wrap (Bits.toNat b)) hempty))
+
+-- Zero remaining bits: only a single zero-payload terminal byte succeeds, consuming exactly it and returning value zero.
+pub uleb_bounded_zero_bits_value : (mb : Nat) (xs : List Byte) (v : Nat) (tail : List Byte)
+    → decode_uleb_bounded mb zero xs ≡ some (v, tail)
+    → (v ≡ 0) × (b : Byte) × (xs ≡ b ∷ tail)
+      × (Bits.toNat b < 128) × (Bits.toNat b % 128 ≡ 0)
+unfolding decode_uleb_bounded
+uleb_bounded_zero_bits_value zero xs v tail h = absurd (cc only h)
+uleb_bounded_zero_bits_value (suc mb) [] v tail h = absurd (cc only h)
+uleb_bounded_zero_bits_value (suc mb) (b ∷ more) v tail h =
+    elim (uleb_bounded_some_cases mb zero b more v tail h) [
+      | inl x ↦
+          let hpay : Bits.toNat b % 128 ≡ 0 = omega only x.0 in
+          let hv : v ≡ 0 = x.2 ∙ hpay in
+          (hv, b, ap (λ ys. b ∷ ys) (sym x.3), x.1, hpay)
+      | inr y ↦ absurd (omega only y.1)
+    ]
+
+-- u32 specialization: value below 2^32, consumed prefix nonempty and at most 5 bytes, tail exactly the remaining suffix.
+pub uleb32_bounded_success_shape : (xs : List Byte) (v : Nat) (tail : List Byte)
+    → decode_uleb32 xs ≡ some (v, tail)
+    → (v < 2 ^ 32) × (word : List Byte) × (xs ≡ word ++ tail)
+      × (0 < length word) × (length word ≤ 5) × (length tail < length xs)
+uleb32_bounded_success_shape xs v tail h =
+    let shape = uleb_bounded_success_shape 5 32 xs v tail h in
+    let hlt : v < 2 ^ 32 = shape.0 in
+    (hlt, shape.1, shape.2, shape.3, shape.4, shape.5)
+
+-- u64 specialization: value below 2^64, consumed prefix nonempty and at most 10 bytes, tail exactly the remaining suffix.
+pub uleb64_bounded_success_shape : (xs : List Byte) (v : Nat) (tail : List Byte)
+    → decode_uleb64 xs ≡ some (v, tail)
+    → (v < 2 ^ 64) × (word : List Byte) × (xs ≡ word ++ tail)
+      × (0 < length word) × (length word ≤ 10) × (length tail < length xs)
+uleb64_bounded_success_shape xs v tail h =
+    let shape = uleb_bounded_success_shape 10 64 xs v tail h in
+    let hlt : v < 2 ^ 64 = shape.0 in
+    (hlt, shape.1, shape.2, shape.3, shape.4, shape.5)

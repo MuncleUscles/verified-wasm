@@ -1,0 +1,86 @@
+-- DefaultLocalsInvariantAlgebra: the frame-initialisation invariant.
+-- A callee frame's locals are the argument values followed by one
+-- default value per declared local (exec_instr call / run_metered).
+-- The default region has exactly the declared length, every declared
+-- local index resolves to that type's default value, and the whole
+-- initialised locals list has length args + declared, all by
+-- induction over the declared types. Call-entry and locals-typing
+-- proofs consume this instead of re-deriving frame shape per call.
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Semantics use WasmVal, default_val
+use X86.Std.List
+from X86.Init use
+    Add, List, Nat, addNat, refl, some, suc, zero, [], ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+from native.Nat use suc-add, zero-add
+from std.Path use ap
+
+length_append_vals :
+    (xs ys : List WasmVal)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_vals [] ys = simp zero-add refl
+length_append_vals (x ∷ xs) ys =
+    simp suc-add (ap suc (length_append_vals xs ys))
+
+get_append_right_vals :
+    (xs ys : List WasmVal) (i : Nat)
+    → List.get? (xs ++ ys) (List.length xs + i) ≡ List.get? ys i
+get_append_right_vals [] ys i = simp zero-add refl
+get_append_right_vals (x ∷ xs) ys i =
+    let ih : List.get? (xs ++ ys) (List.length xs + i)
+        ≡ List.get? ys i =
+      get_append_right_vals xs ys i in
+    grind_qf
+
+pub default_locals_length :
+    (ts : List ValType)
+    → List.length (List.map default_val ts) ≡ List.length ts
+default_locals_length [] = refl
+default_locals_length (t ∷ ts) =
+    let ih : List.length (List.map default_val ts)
+        ≡ List.length ts =
+      default_locals_length ts in
+    grind_qf
+
+pub default_local_at :
+    (ts : List ValType) (i : Nat) (t : ValType)
+    → List.get? ts i ≡ some t
+    → List.get? (List.map default_val ts) i ≡ some (default_val t)
+default_local_at [] i t h = grind_qf
+default_local_at (x ∷ ts) zero t h =
+    let e : x ≡ t = cc only h in
+    ap (λ (u : ValType). some (default_val u)) e
+default_local_at (x ∷ ts) (suc i) t h =
+    let ih : List.get? (List.map default_val ts) i
+        ≡ some (default_val t) =
+      default_local_at ts i t h in
+    grind_qf
+
+pub frame_locals_length :
+    (args : List WasmVal) (ts : List ValType)
+    → List.length (args ++ List.map default_val ts)
+      ≡ List.length args + List.length ts
+frame_locals_length args ts =
+    let appended : List.length (args ++ List.map default_val ts)
+        ≡ List.length args
+          + List.length (List.map default_val ts) =
+      length_append_vals args (List.map default_val ts) in
+    let defaults : List.length (List.map default_val ts)
+        ≡ List.length ts =
+      default_locals_length ts in
+    grind_qf
+
+pub frame_default_local_at :
+    (args : List WasmVal) (ts : List ValType) (i : Nat) (t : ValType)
+    → List.get? ts i ≡ some t
+    → List.get? (args ++ List.map default_val ts)
+        (List.length args + i)
+      ≡ some (default_val t)
+frame_default_local_at args ts i t h =
+    let shifted : List.get? (args ++ List.map default_val ts)
+          (List.length args + i)
+        ≡ List.get? (List.map default_val ts) i =
+      get_append_right_vals args (List.map default_val ts) i in
+    let at : List.get? (List.map default_val ts) i
+        ≡ some (default_val t) =
+      default_local_at ts i t h in
+    grind_qf

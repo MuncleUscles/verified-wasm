@@ -1,0 +1,202 @@
+-- Conditional-branch execution algebra for `br_if` (and its
+-- unconditional sibling `br`) in the spec's `exec_instr`.  A zero
+-- condition falls through with the condition popped and nothing else
+-- changed; a nonzero condition delegates to `unwind_branch`, whose
+-- success installs the unwound locals/stack/control frames and whose
+-- failure (no such label, or a function-frame barrier) traps as
+-- `InvalidModule`.  A missing or wrongly-typed condition traps the
+-- same way.
+--
+-- Consumer: the Stage-2 structured-control sockets (`br`, `br_if`,
+-- block/loop/function exit) and the Stage-3 control-flow lowering,
+-- which must know not only the exact successor frame on each face
+-- but also that the faces are disjoint: a fall-through or a
+-- successful unwind is never a `Fail`, and every trap face is never
+-- a `Next`.  Each theorem below therefore pairs the exact outcome
+-- equation with that classification, so a consumer dispatching on
+-- the outcome constructor (fuel stamping, trap propagation, JIT
+-- exit) cites one lemma per face instead of re-unfolding the
+-- interpreter and re-deriving constructor disjointness.
+--
+-- Distinction from the nearest predecessors: the credited
+-- BranchCheckAlgebra proves the *typing* rules for `br`/`br_if` in
+-- `check_instr` (label types consumed, unknown labels rejected) and
+-- says nothing about execution; the credited StoreFrameInvariant
+-- classifies which instructions may write which `Store` component
+-- across all outcomes, but does not give the branch successor frame,
+-- the call-depth adjustment, or the trap faces.  This module is the
+-- execution semantics of the two branch opcodes themselves: what
+-- `unwind_branch` success and failure install, and when `br_if`
+-- falls through instead of unwinding.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, Frame, InstrOutcome, Store, Trap, WasmVal, exec_instr,
+    unwind_branch
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, WasmModule
+from X86.Base.Bits use Bits
+from X86.Init use
+    List, Nat, [], eqBits, false, none, some, subNat,
+    ◌-◌, ◌==◌, ◌#◌, ◌∷◌, ◌≡◌, ◌≢◌
+
+-- Zero condition: fall through to the rest of the sequence with the
+-- condition popped; store, locals and control frames are untouched,
+-- and the outcome is never a `Fail` -- a zero condition cannot trap
+-- however the label index is chosen.
+pub exec_br_if_zero :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 (0 # 32) ∷ tl
+    → (exec_instr m (Instr.br_if l) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = tl }) rest)
+      × ((s2 : Store) (t : Trap)
+          → exec_instr m (Instr.br_if l) rest s fr
+            ≢ InstrOutcome.Fail s2 t)
+unfolding exec_instr
+exec_br_if_zero m l rest s fr tl h =
+    let e : exec_instr m (Instr.br_if l) rest s fr
+            ≡ InstrOutcome.Next s (record fr { stack = tl }) rest =
+        grind h in
+    (e, λ s2 t contra. grind (e, contra))
+
+-- Nonzero condition with a successful unwind: execution continues at
+-- the unwind target with the unwound locals, stack and control
+-- frames, and the call depth reduced by the unwind's pop count
+-- (one exactly when the target is the function frame); the outcome
+-- is never a `Fail`.
+pub exec_br_if_nonzero_unwind :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (c : U32) (tl : List WasmVal)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame) (nxt : InstrSeq) (p : Nat)
+    → fr.stack ≡ WasmVal.v32 c ∷ tl
+    → (c == 0 # 32) ≡ false
+    → unwind_branch l tl fr.ctrls fr.locals ≡ some (locs, stk, cfs, nxt, p)
+    → (exec_instr m (Instr.br_if l) rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr { locals = locs; stack = stk; ctrls = cfs;
+                         call_depth = fr.call_depth - p }) nxt)
+      × ((s2 : Store) (t : Trap)
+          → exec_instr m (Instr.br_if l) rest s fr
+            ≢ InstrOutcome.Fail s2 t)
+unfolding exec_instr
+exec_br_if_nonzero_unwind m l rest s fr c tl locs stk cfs nxt p hstack hc hunwind =
+    let e : exec_instr m (Instr.br_if l) rest s fr
+            ≡ InstrOutcome.Next s
+                (record fr { locals = locs; stack = stk; ctrls = cfs;
+                             call_depth = fr.call_depth - p }) nxt =
+        grind (hstack, hc, hunwind) in
+    (e, λ s2 t contra. grind (e, contra))
+
+-- Nonzero condition whose label does not resolve (out of range, or
+-- crossing a function-frame barrier) traps as `InvalidModule`, and
+-- the outcome is never a `Next`: there is no fall-through on a
+-- nonzero condition.
+pub exec_br_if_nonzero_no_label :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (c : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ tl
+    → (c == 0 # 32) ≡ false
+    → unwind_branch l tl fr.ctrls fr.locals ≡ none
+    → (exec_instr m (Instr.br_if l) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × ((s2 : Store) (fr2 : Frame) (rest2 : InstrSeq)
+          → exec_instr m (Instr.br_if l) rest s fr
+            ≢ InstrOutcome.Next s2 fr2 rest2)
+unfolding exec_instr
+exec_br_if_nonzero_no_label m l rest s fr c tl hstack hc hunwind =
+    let e : exec_instr m (Instr.br_if l) rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        grind (hstack, hc, hunwind) in
+    (e, λ s2 fr2 rest2 contra. grind (e, contra))
+
+-- A missing condition traps; `br_if` never falls through on an
+-- empty stack, and the outcome is never a `Next`.
+pub exec_br_if_empty :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → fr.stack ≡ []
+    → (exec_instr m (Instr.br_if l) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × ((s2 : Store) (fr2 : Frame) (rest2 : InstrSeq)
+          → exec_instr m (Instr.br_if l) rest s fr
+            ≢ InstrOutcome.Next s2 fr2 rest2)
+unfolding exec_instr
+exec_br_if_empty m l rest s fr h =
+    let e : exec_instr m (Instr.br_if l) rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        grind h in
+    (e, λ s2 fr2 rest2 contra. grind (e, contra))
+
+-- A wrongly-typed condition traps: the condition must be a 32-bit
+-- value, so a 64-bit value on top of the stack is `InvalidModule`
+-- and never a `Next`.
+pub exec_br_if_wrong_type :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (a : Bits 64) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v64 a ∷ tl
+    → (exec_instr m (Instr.br_if l) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × ((s2 : Store) (fr2 : Frame) (rest2 : InstrSeq)
+          → exec_instr m (Instr.br_if l) rest s fr
+            ≢ InstrOutcome.Next s2 fr2 rest2)
+unfolding exec_instr
+exec_br_if_wrong_type m l rest s fr a tl h =
+    let e : exec_instr m (Instr.br_if l) rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        grind h in
+    (e, λ s2 fr2 rest2 contra. grind (e, contra))
+
+-- Unconditional `br` with a successful unwind installs the unwound
+-- state exactly as the nonzero `br_if` face does, without consuming
+-- a condition, and the outcome is never a `Fail`.
+pub exec_br_unwind :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame) (nxt : InstrSeq) (p : Nat)
+    → unwind_branch l fr.stack fr.ctrls fr.locals ≡ some (locs, stk, cfs, nxt, p)
+    → (exec_instr m (Instr.br l) rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr { locals = locs; stack = stk; ctrls = cfs;
+                         call_depth = fr.call_depth - p }) nxt)
+      × ((s2 : Store) (t : Trap)
+          → exec_instr m (Instr.br l) rest s fr
+            ≢ InstrOutcome.Fail s2 t)
+unfolding exec_instr
+exec_br_unwind m l rest s fr locs stk cfs nxt p hunwind =
+    let e : exec_instr m (Instr.br l) rest s fr
+            ≡ InstrOutcome.Next s
+                (record fr { locals = locs; stack = stk; ctrls = cfs;
+                             call_depth = fr.call_depth - p }) nxt =
+        grind hunwind in
+    (e, λ s2 t contra. grind (e, contra))
+
+-- Unconditional `br` to an unresolvable label traps, and the
+-- outcome is never a `Next`.
+pub exec_br_no_label :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → unwind_branch l fr.stack fr.ctrls fr.locals ≡ none
+    → (exec_instr m (Instr.br l) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × ((s2 : Store) (fr2 : Frame) (rest2 : InstrSeq)
+          → exec_instr m (Instr.br l) rest s fr
+            ≢ InstrOutcome.Next s2 fr2 rest2)
+unfolding exec_instr
+exec_br_no_label m l rest s fr hunwind =
+    let e : exec_instr m (Instr.br l) rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        grind hunwind in
+    (e, λ s2 fr2 rest2 contra. grind (e, contra))
+
+-- With no control frames at all, every branch label is
+-- unresolvable: `br` traps regardless of the label index and stack,
+-- and the outcome is never a `Next`.
+pub exec_br_no_ctrls :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → fr.ctrls ≡ []
+    → (exec_instr m (Instr.br l) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × ((s2 : Store) (fr2 : Frame) (rest2 : InstrSeq)
+          → exec_instr m (Instr.br l) rest s fr
+            ≢ InstrOutcome.Next s2 fr2 rest2)
+unfolding exec_instr unwind_branch
+exec_br_no_ctrls m l rest s fr h =
+    let e : exec_instr m (Instr.br l) rest s fr
+            ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        grind h in
+    (e, λ s2 fr2 rest2 contra. grind (e, contra))

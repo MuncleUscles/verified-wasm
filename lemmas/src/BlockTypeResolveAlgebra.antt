@@ -1,0 +1,65 @@
+-- Exact resolution rules for block types: `empty` and `val` resolve
+-- without consulting the type section, while `type_idx` resolves
+-- exactly when the index is in range and then yields that entry
+-- unchanged. Structured-control sockets cite these per block.
+from VerifiedWasmSpec.Syntax use BlockType, FuncType, ValType
+from VerifiedWasmSpec.Validation use resolve_block_type
+from X86.Init use [], List, Nat, none, refl, some, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+pub resolve_block_empty :
+    (types : List FuncType) (idx : Nat) (ft : FuncType)
+    → List.get? types idx ≡ some ft
+    → (resolve_block_type types BlockType.empty
+        ≡ some (record { params = []; results = [] }))
+      × (resolve_block_type types (BlockType.type_idx idx) ≡ some ft)
+unfolding resolve_block_type
+resolve_block_empty types idx ft h = rw h (refl, refl)
+
+pub resolve_block_val :
+    (types : List FuncType) (t : ValType) (idx : Nat) (ft : FuncType)
+    → List.get? types idx ≡ some ft
+    → (resolve_block_type types (BlockType.val t)
+        ≡ some (record { params = []; results = [ t ] }))
+      × (resolve_block_type types (BlockType.type_idx idx) ≡ some ft)
+unfolding resolve_block_type
+resolve_block_val types t idx ft h = rw h (refl, refl)
+
+pub resolve_block_type_idx_none :
+    (types : List FuncType) (idx : Nat) (t : ValType)
+    → List.get? types idx ≡ none
+    → (resolve_block_type types (BlockType.type_idx idx) ≡ none)
+      × (resolve_block_type types (BlockType.val t)
+        ≡ some (record { params = []; results = [ t ] }))
+      × (resolve_block_type types BlockType.empty
+        ≡ some (record { params = []; results = [] }))
+unfolding resolve_block_type
+resolve_block_type_idx_none types idx t h = rw h (refl, refl, refl)
+
+-- The shorthand forms ignore the type section entirely: they
+-- resolve the same over any two type lists, even empty ones.
+pub resolve_block_shorthand_types_indep :
+    (types1 types2 : List FuncType) (t : ValType) (idx : Nat)
+    → types1 ≡ types2
+    → (resolve_block_type types1 (BlockType.type_idx idx)
+        ≡ resolve_block_type types2 (BlockType.type_idx idx))
+      × (resolve_block_type types1 (BlockType.val t)
+        ≡ resolve_block_type types2 (BlockType.val t))
+      × (resolve_block_type types1 BlockType.empty
+        ≡ resolve_block_type types2 BlockType.empty)
+unfolding resolve_block_type
+resolve_block_shorthand_types_indep types1 types2 t idx h =
+    rw h (refl, refl, refl)
+
+-- All three forms together: with the index in range, resolution is
+-- total and each form yields exactly its declared signature.
+pub resolve_block_all_forms :
+    (types : List FuncType) (t : ValType) (idx : Nat) (ft : FuncType)
+    → List.get? types idx ≡ some ft
+    → (resolve_block_type types BlockType.empty
+        ≡ some (record { params = []; results = [] }))
+      × (resolve_block_type types (BlockType.val t)
+        ≡ some (record { params = []; results = [ t ] }))
+      × (resolve_block_type types (BlockType.type_idx idx) ≡ some ft)
+unfolding resolve_block_type
+resolve_block_all_forms types t idx ft h = rw h (refl, refl, refl)

@@ -1,0 +1,276 @@
+-- Relaxed SIMD `i16x8.relaxed_dot_i8x16_i7x16_s`: each 16-bit result
+-- lane is the dot product of a pair of adjacent byte lanes of the
+-- two operands. The proposal only fixes the result when the second
+-- operand's byte lanes are 7-bit values; outside that range an
+-- implementation may read them as signed or as unsigned bytes. This
+-- socket commits to the deterministic signed refinement for every
+-- lane: both operands' bytes are read as signed 8-bit values, the
+-- two products of a pair are added, and the sum is taken modulo
+-- 2^16, which is exactly the two's-complement i16 lane. The signed
+-- reading is spelled out below as a residue modulo 2^16 (`signed_rep`),
+-- so no signed arithmetic vocabulary is assumed. The reference
+-- assembles its eight lanes and passes the assembled vector through
+-- the frozen `eval_simd_binop SimdOp.v128_and` vocabulary, anchoring
+-- the socket equation in the frozen SIMD semantics exactly as the
+-- credited relaxed-laneselect and relaxed-swizzle sockets do. The
+-- extra theorems pin the observable behaviour of every inhabitant:
+-- the per-lane formula, agreement with the plain unsigned product
+-- sum on non-negative bytes (the region every implementation and
+-- the WAST probe agree on), commutativity of the two operands, and
+-- annihilation by the zero vector on either side.
+from VerifiedWasmSpec.Semantics use eval_simd_binop
+from VerifiedWasmSpec.Syntax use SimdOp, V128
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+use X86.Std.BitVec
+from X86.Init use
+    List, Nat, addNat, divNat, modNat, mulNat, refl, suc, zero,
+    ◌#◌, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌≡◌, ◌^◌, ◌&&&◌, ◌+◌
+from Prim.Native.Nat use bit_and
+from native.Bits use bit_and_self
+from native.Bool use leb, leb-eq-true_iff
+from native.Nat use div-le_self, mul-zero, min-eq_left, mul_comm, mod-eq_of_lt as reduce_bounded
+from std.Bool use cond
+from std.List use map
+from std.Path use ap, sym, ◌∙◌
+
+-- The residue modulo 2^16 of a byte read as a signed 8-bit value:
+-- a byte below 128 is its own value, and a byte of 128 or more is
+-- the negative value `byte - 256`, whose residue is `byte + 65280`.
+-- Multiplying and adding these residues modulo 2^16 therefore
+-- computes the signed dot product's i16 lane exactly.
+abbrev signed_rep : Byte → Nat
+signed_rep x =
+    cond (leb (Bits.toNat x) 127)
+      (Bits.toNat x)
+      (Bits.toNat x + 65280)
+
+-- One result lane of the signed refinement: result lane `j` pairs
+-- byte lanes `2 * j` and `2 * j + 1` of the two operands.
+abbrev dot_lane : V128 → V128 → Nat → Bits 16
+dot_lane a b j =
+    ((signed_rep (Bits.lane a 8 (2 * j))
+        * signed_rep (Bits.lane b 8 (2 * j))
+      + signed_rep (Bits.lane a 8 (2 * j + 1))
+        * signed_rep (Bits.lane b 8 (2 * j + 1))) % 65536) # 16
+
+-- The reference vector: the eight committed lanes assembled with
+-- `Bits.ofLanes 128 16`, coupled to the frozen semantics through
+-- `eval_simd_binop SimdOp.v128_and` of the assembled vector with
+-- itself, which the lane theorems below discharge.
+abbrev reference : V128 → V128 → V128
+reference a b =
+    eval_simd_binop SimdOp.v128_and
+      (Bits.ofLanes 128 16 (dot_lane a b))
+      (Bits.ofLanes 128 16 (dot_lane a b))
+
+pub record Stage2RelaxedDotExtSocket : Type 0 where
+  pub dot : V128 → V128 → V128
+  pub exact_dot : (a b : V128) → dot a b ≡ reference a b
+
+toNat_and_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x &&& y) ≡ bit_and (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+toNat_and_bits x y = cc
+
+and_bits_self :
+    {n : Nat} (x : Bits n) → x &&& x ≡ x
+and_bits_self {n} x =
+    BitVec.ext _ _ (rw (toNat_and_bits x x,
+        bit_and_self (Bits.toNat x), reduce_bounded (BitVec.toNat_lt x))
+      refl)
+
+-- The witness assembles the eight committed lanes directly; the
+-- reference reaches the same vector through the frozen `v128_and`,
+-- and `and_bits_self` is the step between the two routes.
+abbrev witness_dot : V128 → V128 → V128
+witness_dot a b = Bits.ofLanes 128 16 (dot_lane a b)
+
+witness_correct : (a b : V128) → witness_dot a b ≡ reference a b
+unfolding eval_simd_binop
+witness_correct a b = sym (and_bits_self _)
+
+pub socket_witness : Stage2RelaxedDotExtSocket
+socket_witness = record {
+    dot = witness_dot;
+    exact_dot = witness_correct
+}
+
+-- The numeric value of a lane is the corresponding digit block of
+-- the whole vector: shift the lane down to bit 0, then mask to its
+-- width.
+toNat_lane_v128 :
+    (a : V128) (w i : Nat) → w * i ≤ 128
+    → Bits.toNat (Bits.lane a w i) ≡ Bits.toNat a / 2 ^ (w * i) % 2 ^ w
+unfolding Bits.lane Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+toNat_lane_v128 a w i h =
+    let small : Bits.toNat a / 2 ^ (w * i) < 2 ^ 128 =
+      omega (div-le_self (Bits.toNat a) (2 ^ (w * i)),
+        BitVec.toNat_lt a) in
+    rw (BitVec.toNat_ofNat w, BitVec.toNat_ofNat 128, min-eq_left h,
+      reduce_bounded small)
+
+-- Assembling eight 16-bit lanes and projecting lane `i` returns
+-- exactly the assembled lane, for every in-range index.
+pub ofLanes_i16x8_lane :
+    (f : Nat → Bits 16) (i : Nat) → i < 8
+    → Bits.lane (Bits.ofLanes 128 16 f) 16 i ≡ f i
+unfolding Bits.lane Bits.slice Bits.zext Bits.ofLanes Bits.ofList
+    BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+ofLanes_i16x8_lane f zero _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3), BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7)))
+ofLanes_i16x8_lane f (suc zero) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3), BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7)))
+ofLanes_i16x8_lane f (suc (suc (zero))) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3), BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7)))
+ofLanes_i16x8_lane f (suc (suc (suc (zero)))) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3), BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7)))
+ofLanes_i16x8_lane f (suc (suc (suc (suc (zero))))) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3), BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7)))
+ofLanes_i16x8_lane f (suc (suc (suc (suc (suc (zero)))))) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3), BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7)))
+ofLanes_i16x8_lane f (suc (suc (suc (suc (suc (suc (zero))))))) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3), BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7)))
+ofLanes_i16x8_lane f (suc (suc (suc (suc (suc (suc (suc (zero)))))))) _ =
+    BitVec.ext _ _ (omega (BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3), BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7)))
+ofLanes_i16x8_lane f (suc (suc (suc (suc (suc (suc (suc (suc (_))))))))) h = absurd omega
+
+-- Lane projection of the reference is the committed lane function.
+pub lane_reference :
+    (a b : V128) (i : Nat) → i < 8
+    → Bits.lane (reference a b) 16 i ≡ dot_lane a b i
+unfolding eval_simd_binop
+lane_reference a b i h =
+    rw (and_bits_self _) (ofLanes_i16x8_lane (dot_lane a b) i h)
+
+-- Observable lane law for every inhabitant of the socket,
+-- including any later implementation.
+pub lane_law :
+    (s : Stage2RelaxedDotExtSocket) (a b : V128) (i : Nat)
+    → i < 8
+    → Bits.lane (s.dot a b) 16 i ≡ dot_lane a b i
+lane_law s a b i h =
+    ap (λ x. Bits.lane x 16 i) (s.exact_dot a b)
+      ∙ lane_reference a b i h
+
+-- Two vectors with the same eight 16-bit lanes are equal.
+pub i16x8_lane_ext :
+    (a b : V128)
+    → ((i : Nat) → i < 8 → Bits.lane a 16 i ≡ Bits.lane b 16 i)
+    → a ≡ b
+i16x8_lane_ext a b h =
+    BitVec.ext _ _ (omega (
+        toNat_lane_v128 a 16 0 omega, toNat_lane_v128 a 16 1 omega,
+        toNat_lane_v128 a 16 2 omega, toNat_lane_v128 a 16 3 omega,
+        toNat_lane_v128 a 16 4 omega, toNat_lane_v128 a 16 5 omega,
+        toNat_lane_v128 a 16 6 omega, toNat_lane_v128 a 16 7 omega,
+        toNat_lane_v128 b 16 0 omega, toNat_lane_v128 b 16 1 omega,
+        toNat_lane_v128 b 16 2 omega, toNat_lane_v128 b 16 3 omega,
+        toNat_lane_v128 b 16 4 omega, toNat_lane_v128 b 16 5 omega,
+        toNat_lane_v128 b 16 6 omega, toNat_lane_v128 b 16 7 omega,
+        ap Bits.toNat (h 0 omega), ap Bits.toNat (h 1 omega),
+        ap Bits.toNat (h 2 omega), ap Bits.toNat (h 3 omega),
+        ap Bits.toNat (h 4 omega), ap Bits.toNat (h 5 omega),
+        ap Bits.toNat (h 6 omega), ap Bits.toNat (h 7 omega),
+        BitVec.toNat_lt a, BitVec.toNat_lt b))
+
+-- On non-negative bytes the signed reading is the byte value
+-- itself, so the lane is the plain product sum of the four byte
+-- values, taken modulo 2^16. This covers the proposal's fixed
+-- region: a second operand whose lanes are 7-bit values and a
+-- first operand with non-negative lanes, where signed and
+-- unsigned readings coincide and every implementation agrees.
+pub nonneg_lane :
+    (s : Stage2RelaxedDotExtSocket) (a b : V128) (i : Nat)
+    → i < 8
+    → Bits.toNat (Bits.lane a 8 (2 * i)) < 128
+    → Bits.toNat (Bits.lane a 8 (2 * i + 1)) < 128
+    → Bits.toNat (Bits.lane b 8 (2 * i)) < 128
+    → Bits.toNat (Bits.lane b 8 (2 * i + 1)) < 128
+    → Bits.lane (s.dot a b) 16 i
+      ≡ ((Bits.toNat (Bits.lane a 8 (2 * i))
+            * Bits.toNat (Bits.lane b 8 (2 * i))
+          + Bits.toNat (Bits.lane a 8 (2 * i + 1))
+            * Bits.toNat (Bits.lane b 8 (2 * i + 1))) % 65536) # 16
+nonneg_lane s a b i h ha0 ha1 hb0 hb1 =
+    lane_law s a b i h
+      ∙ rw ((leb-eq-true_iff (Bits.toNat (Bits.lane a 8 (2 * i))) 127).1
+              (omega only ha0),
+            (leb-eq-true_iff (Bits.toNat (Bits.lane a 8 (2 * i + 1))) 127).1
+              (omega only ha1),
+            (leb-eq-true_iff (Bits.toNat (Bits.lane b 8 (2 * i))) 127).1
+              (omega only hb0),
+            (leb-eq-true_iff (Bits.toNat (Bits.lane b 8 (2 * i + 1))) 127).1
+              (omega only hb1))
+          refl
+
+-- The dot product commutes: swapping the operands swaps the
+-- factors of each product and nothing else, for every inhabitant.
+pub dot_comm :
+    (s : Stage2RelaxedDotExtSocket) (a b : V128)
+    → s.dot a b ≡ s.dot b a
+dot_comm s a b =
+    i16x8_lane_ext _ _ λ i h.
+      lane_law s a b i h
+        ∙ rw (mul_comm (signed_rep (Bits.lane a 8 (2 * i)))
+                (signed_rep (Bits.lane b 8 (2 * i))),
+              mul_comm (signed_rep (Bits.lane a 8 (2 * i + 1)))
+                (signed_rep (Bits.lane b 8 (2 * i + 1))))
+            (sym (lane_law s b a i h))
+
+-- Every lane of the zero vector is the zero lane of that width.
+pub lane_zero :
+    (w i : Nat) → w * i ≤ 128
+    → Bits.lane (0 # 128) w i ≡ 0 # w
+unfolding BitVec.toNat Bits.lane BitVec.ofNat
+lane_zero w i h =
+    BitVec.ext _ _ (omega (toNat_lane_v128 (0 # 128) w i h))
+
+-- The zero byte has signed residue zero.
+pub signed_rep_zero : signed_rep (0 # 8) ≡ 0
+unfolding BitVec.toNat BitVec.ofNat
+signed_rep_zero = cc
+
+-- The zero vector annihilates the dot product on the right: every
+-- product in every lane has a zero factor.
+pub dot_zero_right :
+    (s : Stage2RelaxedDotExtSocket) (a : V128)
+    → s.dot a (0 # 128) ≡ 0 # 128
+dot_zero_right s a =
+    i16x8_lane_ext _ _ λ i h.
+      lane_law s a (0 # 128) i h
+        ∙ rw (lane_zero 8 (2 * i) (omega only h),
+              lane_zero 8 (2 * i + 1) (omega only h),
+              signed_rep_zero,
+              mul-zero (signed_rep (Bits.lane a 8 (2 * i))),
+              mul-zero (signed_rep (Bits.lane a 8 (2 * i + 1))))
+            (sym (lane_zero 16 i (omega only h)))
+
+-- And on the left, by commutativity.
+pub dot_zero_left :
+    (s : Stage2RelaxedDotExtSocket) (b : V128)
+    → s.dot (0 # 128) b ≡ 0 # 128
+dot_zero_left s b = dot_comm s (0 # 128) b ∙ dot_zero_right s b
+
+-- Byte-array interface of the proposed Rattle helper, in Wasm byte
+-- order. The fixed array type supplies the lengths and the u8
+-- element bounds.
+abbrev pack : List Nat → V128
+pack bytes = Bits.ofBytes 128 (map (λ x. x # 8) bytes)
+
+abbrev unpack : V128 → List Nat
+unpack x = map (λ byte. Bits.toNat byte) (Bits.toBytes x)
+
+abbrev pub MatchesRelaxedDot : List Nat → List Nat → List Nat → Type 0
+MatchesRelaxedDot a b result =
+    (s : Stage2RelaxedDotExtSocket)
+      → result ≡ unpack (s.dot (pack a) (pack b))
+
+-- A byte implementation can discharge the universal postcondition
+-- by showing equality to the frozen reference once.
+pub matches_of_reference : (a b result : List Nat)
+    → result ≡ unpack (reference (pack a) (pack b))
+    → MatchesRelaxedDot a b result
+matches_of_reference a b result exact s =
+    exact ∙ ap unpack (sym (s.exact_dot (pack a) (pack b)))

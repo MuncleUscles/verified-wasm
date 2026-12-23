@@ -1,0 +1,94 @@
+-- Shared exact algebra for the EngineConfig float gate
+-- (`VerifiedWasmSpec.Validation.type_allowed` / `bt_allowed` /
+-- `instr_floats_ok` / `seq_floats_ok`): with floats enabled every
+-- instruction sequence passes; with floats disabled any float
+-- instruction anywhere in a sequence rejects the whole sequence.
+from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, ValType
+from VerifiedWasmSpec.Validation use bt_allowed, instr_floats_ok, seq_floats_ok, type_allowed
+from X86.Init use Bool, Nat, false, refl, true, ◌&&◌, ◌≡◌
+
+-- Value-type gate: float types pass exactly when floats are enabled,
+-- every other type passes unconditionally.
+pub type_allowed_float_iff :
+    (fl : Bool)
+    → (type_allowed fl ValType.f32 ≡ fl) × (type_allowed fl ValType.f64 ≡ fl)
+unfolding type_allowed
+type_allowed_float_iff fl = (refl, refl)
+
+pub type_allowed_nonfloat :
+    (fl : Bool)
+    → (type_allowed fl ValType.i32 ≡ true)
+      × (type_allowed fl ValType.i64 ≡ true)
+      × (type_allowed fl ValType.v128 ≡ true)
+unfolding type_allowed
+type_allowed_nonfloat fl = (refl, refl, refl)
+
+-- Block-type gate: only a float result type is gated; empty blocks
+-- and type-index blocks pass under either setting.
+pub bt_allowed_float_iff :
+    (fl : Bool)
+    → (bt_allowed fl (BlockType.val ValType.f32) ≡ fl)
+      × (bt_allowed fl (BlockType.val ValType.f64) ≡ fl)
+unfolding bt_allowed type_allowed
+bt_allowed_float_iff fl = (refl, refl)
+
+pub bt_allowed_nonfloat :
+    (fl : Bool) (idx : Nat)
+    → (bt_allowed fl BlockType.empty ≡ true)
+      × (bt_allowed fl (BlockType.val ValType.i32) ≡ true)
+      × (bt_allowed fl (BlockType.type_idx idx) ≡ true)
+unfolding bt_allowed type_allowed
+bt_allowed_nonfloat fl idx = (refl, refl, refl)
+
+-- With floats enabled the gate is vacuous for every instruction,
+-- including nested block/loop/if bodies (mutual induction).
+type_allowed_enabled : (t : ValType) → type_allowed true t ≡ true
+unfolding type_allowed
+type_allowed_enabled ValType.i32 = refl
+type_allowed_enabled ValType.i64 = refl
+type_allowed_enabled ValType.f32 = refl
+type_allowed_enabled ValType.f64 = refl
+type_allowed_enabled ValType.v128 = refl
+
+bt_allowed_enabled : (bt : BlockType) → bt_allowed true bt ≡ true
+unfolding bt_allowed type_allowed
+bt_allowed_enabled BlockType.empty = refl
+bt_allowed_enabled (BlockType.val t) = type_allowed_enabled t
+bt_allowed_enabled (BlockType.type_idx _) = refl
+
+mutual
+  unfolding instr_floats_ok seq_floats_ok bt_allowed type_allowed
+  pub instr_floats_ok_enabled :
+      (ins : Instr) → instr_floats_ok true ins ≡ true
+  instr_floats_ok_enabled (Instr.block bt body) =
+      rw (bt_allowed_enabled bt, seq_floats_ok_enabled body) refl
+  instr_floats_ok_enabled (Instr.loop bt body) =
+      rw (bt_allowed_enabled bt, seq_floats_ok_enabled body) refl
+  instr_floats_ok_enabled (Instr.if_else bt tb eb) =
+      rw (bt_allowed_enabled bt, seq_floats_ok_enabled tb, seq_floats_ok_enabled eb) refl
+  instr_floats_ok_enabled _ = grind_qf
+  pub seq_floats_ok_enabled :
+      (s : InstrSeq) → seq_floats_ok true s ≡ true
+  seq_floats_ok_enabled InstrSeq.snil = refl
+  seq_floats_ok_enabled (InstrSeq.scons h t) =
+      rw (instr_floats_ok_enabled h, seq_floats_ok_enabled t) refl
+
+-- With floats disabled, a float instruction at the head rejects the
+-- whole sequence regardless of what follows it.
+pub seq_floats_disabled_head_rejects :
+    (ins : Instr) (rest : InstrSeq)
+    → instr_floats_ok false ins ≡ false
+    → seq_floats_ok false (InstrSeq.scons ins rest) ≡ false
+unfolding seq_floats_ok
+seq_floats_disabled_head_rejects ins rest h = rw h refl
+
+pub seq_floats_disabled_tail_rejects :
+    (ins : Instr) (rest : InstrSeq)
+    → seq_floats_ok false rest ≡ false
+    → seq_floats_ok false (InstrSeq.scons ins rest) ≡ false
+unfolding seq_floats_ok
+seq_floats_disabled_tail_rejects ins rest h = split (instr_floats_ok false ins)
+  where
+    split : (b : Bool) → (b && seq_floats_ok false rest) ≡ false
+    split true = h
+    split false = refl

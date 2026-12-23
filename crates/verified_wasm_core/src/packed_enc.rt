@@ -1,0 +1,106 @@
+//! Instruction encodings of up to eight bytes, built in one register and appended with one store.
+//!
+//! The one byte displacements here and the memory operands in `straight_run` have no theorem in
+//! `jit_proofs/src/X86EncoderProofs.antt`. Execution tests cover them.
+use crate::x86_enc::{CondCode, Reg};
+
+/// Append the low `len` bytes of `word`, which is at most eight.
+#[inline(always)]
+pub fn emit_packed(code: &mut Vec<u8>, word: u64, len: u32) {
+    let start = code.len();
+    code.extend_from_slice(&word.to_le_bytes());
+    code.truncate(start.wrapping_add(len as usize));
+}
+
+/// Append an instruction whose memory operand is local `idx`, which is `[rbp + 8 * idx]`.
+/// `opcode` holds `len` bytes, the first one lowest, and `len` is at most three. The first
+/// sixteen locals fit a one byte displacement.
+#[inline(always)]
+pub fn emit_local(code: &mut Vec<u8>, opcode: u32, len: u32, reg: Reg, idx: u32) {
+    let at = len.wrapping_shl(3);
+    let word = opcode as u64 | ((reg.code() & 7) as u64).wrapping_shl(at.wrapping_add(3))
+        | (idx.wrapping_shl(3) as u64).wrapping_shl(at.wrapping_add(8));
+    if idx < 16 {
+        emit_packed(code, word | 0x45u64.wrapping_shl(at), len.wrapping_add(2));
+    } else {
+        emit_packed(code, word | 0x85u64.wrapping_shl(at), len.wrapping_add(5));
+    }
+}
+
+/// Append a local access and then the `tail_len` bytes of `tail`, which are at most four and act on
+/// the registers.
+#[inline(always)]
+pub fn emit_local_then(code: &mut Vec<u8>, opcode: u32, len: u32, reg: Reg, idx: u32, tail: u64, tail_len: u32) {
+    if idx < 16 {
+        let at = len.wrapping_shl(3);
+        let word = opcode as u64 | (0x45 | ((reg.code() & 7) as u64).wrapping_shl(3)).wrapping_shl(at)
+            | (idx.wrapping_shl(3) as u64).wrapping_shl(at.wrapping_add(8)) | tail.wrapping_shl(at.wrapping_add(16));
+        emit_packed(code, word, len.wrapping_add(2).wrapping_add(tail_len));
+    } else {
+        emit_local(code, opcode, len, reg, idx);
+        emit_packed(code, tail, tail_len);
+    }
+}
+
+/// The displacement to `target` of a jump that ends at `end`. It is exact if both fit 31 bits.
+#[inline(always)]
+fn distance(target: usize, end: usize) -> u64 { (target.wrapping_sub(end) & 0xFFFF_FFFF) as u64 }
+
+/// `jcc rel32` to code that is already there.
+#[inline(always)]
+pub fn emit_trap_jcc(code: &mut Vec<u8>, cc: CondCode, target: usize) {
+    let rel = distance(target, code.len().wrapping_add(6));
+    emit_packed(code, 0x800f | ((cc.nib() & 15) as u64).wrapping_shl(8) | rel.wrapping_shl(16), 6);
+}
+
+/// `jmp rel32` to code that is already there.
+#[inline(always)]
+pub fn emit_trap_jmp(code: &mut Vec<u8>, target: usize) {
+    let rel = distance(target, code.len().wrapping_add(5));
+    emit_packed(code, 0xe9 | rel.wrapping_shl(8), 5);
+}
+
+/// `mov rax, [local]`
+#[inline(always)]
+pub fn emit_local_load(code: &mut Vec<u8>, idx: u32) { emit_local(code, 0x8b48, 2, Reg::Rax, idx); }
+
+/// `mov [local], rax`
+#[inline(always)]
+pub fn emit_local_store(code: &mut Vec<u8>, idx: u32) { emit_local(code, 0x8948, 2, Reg::Rax, idx); }
+
+/// Clear RAX and store it to every local from `from` up to `to`.
+#[inline(never)]
+pub fn emit_zero_locals(mut code: Vec<u8>, from: u32, to: u32) -> Vec<u8> {
+    emit_packed(&mut code, 0xc031, 2);
+    let mut idx = from;
+    while idx < to {
+        emit_local_store(&mut code, idx);
+        idx += 1;
+    }
+    code
+}
+
+/// An opcode byte and its 32-bit immediate, such as `add eax, imm32`.
+#[inline(always)]
+pub fn emit_imm32(code: &mut Vec<u8>, opcode: u8, value: u32) {
+    emit_packed(code, opcode as u64 | (value as u64).wrapping_shl(8), 5);
+}
+
+/// `c1 /n ib`, with a register ModRM byte.
+#[inline(always)]
+pub fn emit_shift_imm(code: &mut Vec<u8>, modrm: u8, amount: u32) {
+    emit_packed(code, 0xc1 | (modrm as u64).wrapping_shl(8) | ((amount & 31) as u64).wrapping_shl(16), 3);
+}
+
+/// Append the bytes after the first one, which says how many count.
+#[inline(always)]
+pub fn emit_snippet(code: &mut Vec<u8>, snippet: &[u8; 16]) {
+    let end = code.len().wrapping_add(snippet[0] as usize);
+    let b = *snippet;
+    code.extend_from_slice(&[b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15],0]);
+    code.truncate(end);
+}
+
+/// Push RAX onto the operand stack: `mov [rsi], rax; add rsi, 8`.
+#[inline(always)]
+pub fn emit_spill(code: &mut Vec<u8>) { emit_packed(code, 0x08c6_8348_0689_48, 7); }

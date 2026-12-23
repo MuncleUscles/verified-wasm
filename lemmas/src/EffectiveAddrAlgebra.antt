@@ -1,0 +1,226 @@
+-- Exact algebra of effective_addr (mathematical base + offset sum, no
+-- wraparound, alignment irrelevant) and mem_byte_width (exact 1/2/4/8
+-- table), so bounds proofs need not unfold the semantics again.
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, U32
+from VerifiedWasmSpec.Semantics use effective_addr, mem_byte_width
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Init use Nat, addNat, subNat, inl, inr, refl, zero, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+-- The defining decomposition, exposed once for every later proof.
+effective_addr_eq : (base : U32) (arg : MemArg) →
+    effective_addr base arg ≡ Bits.toNat base + arg.offset
+unfolding effective_addr
+effective_addr_eq base arg = refl
+-- A zero static offset leaves the zero-extended base untouched, whatever
+-- alignment the MemArg declares.
+pub effective_addr_zero_offset : (base : U32) (align : Nat) →
+    effective_addr base (record { align = align; offset = zero })
+      ≡ Bits.toNat base
+effective_addr_zero_offset base align =
+    let unfolded = effective_addr_eq base
+          (record { align = align; offset = zero }) in
+    let trimmed : Bits.toNat base + zero ≡ Bits.toNat base = omega in
+    rw unfolded trimmed
+-- Same for an arbitrary MemArg whose offset happens to be zero: only
+-- the offset field matters, never the alignment field.
+pub effective_addr_offset_zero : (base : U32) (arg : MemArg) →
+    arg.offset ≡ zero → effective_addr base arg ≡ Bits.toNat base
+effective_addr_offset_zero base arg h =
+    let unfolded = effective_addr_eq base arg in
+    let trimmed : Bits.toNat base + arg.offset ≡ Bits.toNat base =
+        omega only h in
+    rw unfolded trimmed
+-- Alignment is a validation hint only: MemArgs differing solely in
+-- align compute the identical effective address for every base.
+pub effective_addr_align_irrelevant :
+    (base : U32) (align₁ align₂ offset : Nat) →
+    effective_addr base (record { align = align₁; offset = offset })
+      ≡ effective_addr base (record { align = align₂; offset = offset })
+effective_addr_align_irrelevant base align₁ align₂ offset =
+    let left = effective_addr_eq base
+          (record { align = align₁; offset = offset }) in
+    let right = effective_addr_eq base
+          (record { align = align₂; offset = offset }) in
+    rw (left, right) refl
+-- The address dominates both summands, with no wraparound discount.
+pub effective_addr_ge_summands : (base : U32) (arg : MemArg) →
+    (Bits.toNat base ≤ effective_addr base arg)
+      × (arg.offset ≤ effective_addr base arg)
+effective_addr_ge_summands base arg =
+    let unfolded = effective_addr_eq base arg in
+    let ge_base : Bits.toNat base ≤ Bits.toNat base + arg.offset = omega in
+    let ge_offset : arg.offset ≤ Bits.toNat base + arg.offset = omega in
+    (rw unfolded ge_base, rw unfolded ge_offset)
+-- Subtracting either summand recovers the other exactly, so the
+-- decomposition loses no information about base or offset.
+pub effective_addr_sub_summands : (base : U32) (arg : MemArg) →
+    (effective_addr base arg - arg.offset ≡ Bits.toNat base)
+      × (effective_addr base arg - Bits.toNat base ≡ arg.offset)
+effective_addr_sub_summands base arg =
+    let unfolded = effective_addr_eq base arg in
+    let sub_offset : Bits.toNat base + arg.offset - arg.offset
+          ≡ Bits.toNat base = omega in
+    let sub_base : Bits.toNat base + arg.offset - Bits.toNat base
+          ≡ arg.offset = omega in
+    (rw unfolded sub_offset, rw unfolded sub_base)
+-- Monotonicity in the static offset, at fixed base and alignment.
+pub effective_addr_offset_mono :
+    (base : U32) (align offset₁ offset₂ : Nat) → offset₁ ≤ offset₂ →
+    effective_addr base (record { align = align; offset = offset₁ })
+      ≤ effective_addr base (record { align = align; offset = offset₂ })
+effective_addr_offset_mono base align offset₁ offset₂ h =
+    let left = effective_addr_eq base
+          (record { align = align; offset = offset₁ }) in
+    let right = effective_addr_eq base
+          (record { align = align; offset = offset₂ }) in
+    let summed : Bits.toNat base + offset₁ ≤ Bits.toNat base + offset₂ =
+        omega only h in
+    rw (left, right) summed
+pub effective_addr_offset_strict_mono :
+    (base : U32) (align offset₁ offset₂ : Nat) → offset₁ < offset₂ →
+    effective_addr base (record { align = align; offset = offset₁ })
+      < effective_addr base (record { align = align; offset = offset₂ })
+effective_addr_offset_strict_mono base align offset₁ offset₂ h =
+    let left = effective_addr_eq base
+          (record { align = align; offset = offset₁ }) in
+    let right = effective_addr_eq base
+          (record { align = align; offset = offset₂ }) in
+    let summed : Bits.toNat base + offset₁ < Bits.toNat base + offset₂ =
+        omega only h in
+    rw (left, right) summed
+-- Monotonicity in the base, at fixed MemArg: ordering of the
+-- zero-extended bases survives adding the same static offset.
+pub effective_addr_base_mono : (base₁ base₂ : U32) (arg : MemArg) →
+    Bits.toNat base₁ ≤ Bits.toNat base₂ →
+    effective_addr base₁ arg ≤ effective_addr base₂ arg
+effective_addr_base_mono base₁ base₂ arg h =
+    let left = effective_addr_eq base₁ arg in
+    let right = effective_addr_eq base₂ arg in
+    let summed : Bits.toNat base₁ + arg.offset
+          ≤ Bits.toNat base₂ + arg.offset = omega only h in
+    rw (left, right) summed
+-- Shifting the static offset by k shifts the address by exactly k.
+pub effective_addr_add_offset : (base : U32) (align offset k : Nat) →
+    effective_addr base (record { align = align; offset = offset + k })
+      ≡ effective_addr base (record { align = align; offset = offset }) + k
+effective_addr_add_offset base align offset k =
+    let shifted = effective_addr_eq base
+          (record { align = align; offset = offset + k }) in
+    let plain = effective_addr_eq base
+          (record { align = align; offset = offset }) in
+    let assoc : Bits.toNat base + (offset + k)
+          ≡ (Bits.toNat base + offset) + k = omega in
+    rw (shifted, plain) assoc
+-- At a fixed base the address determines the offset: distinct offsets
+-- never alias onto one address through wraparound.
+pub effective_addr_offset_injective : (base : U32) (arg₁ arg₂ : MemArg) →
+    effective_addr base arg₁ ≡ effective_addr base arg₂ →
+    arg₁.offset ≡ arg₂.offset
+effective_addr_offset_injective base arg₁ arg₂ h =
+    let left = effective_addr_eq base arg₁ in
+    let right = effective_addr_eq base arg₂ in
+    let summed : Bits.toNat base + arg₁.offset
+          ≡ Bits.toNat base + arg₂.offset = rw (left, right) at h in
+    omega only summed
+-- The base contributes strictly less than 2^32, so bounding the static
+-- offset bounds the whole address below 2^32 + bound.
+pub effective_addr_lt_of_offset_le :
+    (base : U32) (arg : MemArg) (bound : Nat) → arg.offset ≤ bound →
+    effective_addr base arg < 4294967296 + bound
+effective_addr_lt_of_offset_le base arg bound h =
+    let unfolded = effective_addr_eq base arg in
+    let base_lt = BitVec.toNat_lt base in
+    let summed : Bits.toNat base + arg.offset < 4294967296 + bound =
+        omega only (base_lt, h) in
+    rw unfolded summed
+-- The width table, by cases on the tag: every MemWidth accesses
+-- exactly 1, 2, 4, or 8 bytes.
+pub mem_byte_width_cases : (w : MemWidth) →
+    (mem_byte_width w ≡ 1) ⊎ (mem_byte_width w ≡ 2)
+      ⊎ (mem_byte_width w ≡ 4) ⊎ (mem_byte_width w ≡ 8)
+unfolding mem_byte_width
+mem_byte_width_cases MemWidth.w8_u = inl refl
+mem_byte_width_cases MemWidth.w8_s = inl refl
+mem_byte_width_cases MemWidth.w16_u = inr (inl refl)
+mem_byte_width_cases MemWidth.w16_s = inr (inl refl)
+mem_byte_width_cases MemWidth.w32_u = inr (inr (inl refl))
+mem_byte_width_cases MemWidth.w32_s = inr (inr (inl refl))
+mem_byte_width_cases MemWidth.w32 = inr (inr (inl refl))
+mem_byte_width_cases MemWidth.w64 = inr (inr (inr refl))
+-- Uniform bounds from the table: no access is empty, none exceeds 8.
+pub mem_byte_width_bounds : (w : MemWidth) →
+    (1 ≤ mem_byte_width w) × (mem_byte_width w ≤ 8)
+mem_byte_width_bounds w =
+    elim (mem_byte_width_cases w) [
+      | inl h ↦ (omega only h, omega only h)
+      | inr rest ↦ elim rest [
+          | inl h ↦ (omega only h, omega only h)
+          | inr rest₂ ↦ elim rest₂ [
+              | inl h ↦ (omega only h, omega only h)
+              | inr h ↦ (omega only h, omega only h)
+            ]
+        ]
+    ]
+-- Exact preimage of each table entry: at a given width, signedness is
+-- the only freedom in the tag.
+pub mem_byte_width_eq_one : (w : MemWidth) → mem_byte_width w ≡ 1 →
+    (w ≡ MemWidth.w8_u) ⊎ (w ≡ MemWidth.w8_s)
+unfolding mem_byte_width
+mem_byte_width_eq_one MemWidth.w8_u _ = inl refl
+mem_byte_width_eq_one MemWidth.w8_s _ = inr refl
+mem_byte_width_eq_one MemWidth.w16_u h = cc
+mem_byte_width_eq_one MemWidth.w16_s h = cc
+mem_byte_width_eq_one MemWidth.w32_u h = cc
+mem_byte_width_eq_one MemWidth.w32_s h = cc
+mem_byte_width_eq_one MemWidth.w32 h = cc
+mem_byte_width_eq_one MemWidth.w64 h = cc
+pub mem_byte_width_eq_two : (w : MemWidth) → mem_byte_width w ≡ 2 →
+    (w ≡ MemWidth.w16_u) ⊎ (w ≡ MemWidth.w16_s)
+unfolding mem_byte_width
+mem_byte_width_eq_two MemWidth.w8_u h = cc
+mem_byte_width_eq_two MemWidth.w8_s h = cc
+mem_byte_width_eq_two MemWidth.w16_u _ = inl refl
+mem_byte_width_eq_two MemWidth.w16_s _ = inr refl
+mem_byte_width_eq_two MemWidth.w32_u h = cc
+mem_byte_width_eq_two MemWidth.w32_s h = cc
+mem_byte_width_eq_two MemWidth.w32 h = cc
+mem_byte_width_eq_two MemWidth.w64 h = cc
+-- The 4-byte entry is the table's default arm: the two 32-bit load
+-- tags and the plain 32-bit tag, and nothing else.
+pub mem_byte_width_eq_four : (w : MemWidth) → mem_byte_width w ≡ 4 →
+    (w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s) ⊎ (w ≡ MemWidth.w32)
+unfolding mem_byte_width
+mem_byte_width_eq_four MemWidth.w8_u h = cc
+mem_byte_width_eq_four MemWidth.w8_s h = cc
+mem_byte_width_eq_four MemWidth.w16_u h = cc
+mem_byte_width_eq_four MemWidth.w16_s h = cc
+mem_byte_width_eq_four MemWidth.w32_u _ = inl refl
+mem_byte_width_eq_four MemWidth.w32_s _ = inr (inl refl)
+mem_byte_width_eq_four MemWidth.w32 _ = inr (inr refl)
+mem_byte_width_eq_four MemWidth.w64 h = cc
+pub mem_byte_width_eq_eight : (w : MemWidth) →
+    mem_byte_width w ≡ 8 → w ≡ MemWidth.w64
+unfolding mem_byte_width
+mem_byte_width_eq_eight MemWidth.w8_u h = cc
+mem_byte_width_eq_eight MemWidth.w8_s h = cc
+mem_byte_width_eq_eight MemWidth.w16_u h = cc
+mem_byte_width_eq_eight MemWidth.w16_s h = cc
+mem_byte_width_eq_eight MemWidth.w32_u h = cc
+mem_byte_width_eq_eight MemWidth.w32_s h = cc
+mem_byte_width_eq_eight MemWidth.w32 h = cc
+mem_byte_width_eq_eight MemWidth.w64 _ = refl
+-- Access span combining both functions: the end of an access lies
+-- strictly past its address and at most 8 bytes past it.
+pub effective_addr_access_span : (base : U32) (arg : MemArg)
+    (w : MemWidth) →
+    (effective_addr base arg < effective_addr base arg + mem_byte_width w)
+      × (effective_addr base arg + mem_byte_width w
+           ≤ effective_addr base arg + 8)
+effective_addr_access_span base arg w =
+    let bounds = mem_byte_width_bounds w in
+    let nonempty : effective_addr base arg
+          < effective_addr base arg + mem_byte_width w =
+        omega only bounds.0 in
+    let capped : effective_addr base arg + mem_byte_width w
+          ≤ effective_addr base arg + 8 = omega only bounds.1 in
+    (nonempty, capped)

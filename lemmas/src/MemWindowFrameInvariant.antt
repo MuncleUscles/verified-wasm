@@ -1,0 +1,395 @@
+-- Memory window frame invariant for the frozen linear-memory semantics:
+-- a byte-window write changes exactly the bytes inside its window and
+-- no others, and a successful memory.grow keeps every old byte at its
+-- old index while the appended region reads back as zeros.
+--
+-- Consumer: SFI and store-forwarding frame proofs. A guarded lowering
+-- that caches a byte (or a whole guest region) across a store may keep
+-- the cached value only for indices provably outside the store's
+-- effective window `[ea, ea + payload_length)`; symmetrically, a load
+-- from inside the window must see the payload byte, not the stale
+-- memory byte. After a grow, previously validated guest pointers must
+-- still address the same bytes and freshly grown pages must read as
+-- zero before any store touches them. This module supplies those
+-- facts pointwise, for arbitrary indices, payloads and deltas: the
+-- frame below and above the window, the exact value inside the
+-- window, the checked-store and `exec_instr` mem_store lifts (with
+-- globals, page cap and memory length framed), and the grow prefix /
+-- zero-fill / exact-length package at both append and instruction
+-- level. The core is induction on the payload through `List.set`,
+-- generalising the memory and the write index at every step.
+--
+-- Distinction from the nearest predecessors: StoreFrameInvariant is
+-- component-level only -- it classifies which instructions may write
+-- `Store.mem` at all, but says nothing about which bytes inside
+-- memory a store touches. MemByteCompose pins length and append
+-- composition of byte writes, not the pointwise value at an arbitrary
+-- index inside or outside the window. The open StoreLoadForwarding
+-- work is about store-to-load value forwarding for a later load of
+-- the stored window; it is not a frame theorem for arbitrary indices
+-- disjoint from the window, nor a grow prefix / zero-fill invariant.
+-- Here the window itself is the unit of reasoning, uniformly for
+-- writes, checked stores, the store instruction and growth.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Result, Store, Trap, WasmVal, effective_addr,
+    encode_store_val, exec_instr, mem_store_bytes, write_bytes_at,
+    zero_bytes
+from VerifiedWasmSpec.Syntax use
+    Instr, InstrSeq, MemArg, MemWidth, U32, ValType, WasmModule
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.List
+from std.Path use ap, ◌∙◌
+from X86.Init use
+    Bool, List, Nat, [], addNat, divNat, false,
+    if◌then◌else◌, mulNat, refl, some, suc, true,
+    zero, ◌#◌, ◌++◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌, ◌⊎◌
+
+-- Pointwise set, below the written index: an in-place update at `idx`
+-- cannot disturb a strictly smaller index (induction on memory and
+-- both indices).
+mw_get_set_below :
+    (mem : List Byte) (idx i : Nat) (b : Byte)
+    → i < idx
+    → List.get? (List.set mem idx b) i ≡ List.get? mem i
+mw_get_set_below [] idx i b h = refl
+mw_get_set_below (x ∷ xs) zero i b h = absurd omega
+mw_get_set_below (x ∷ xs) (suc idx) zero b h = refl
+mw_get_set_below (x ∷ xs) (suc idx) (suc i) b h =
+    mw_get_set_below xs idx i b (omega only h)
+
+-- Pointwise set, above the written index.
+mw_get_set_above :
+    (mem : List Byte) (idx i : Nat) (b : Byte)
+    → idx < i
+    → List.get? (List.set mem idx b) i ≡ List.get? mem i
+mw_get_set_above [] idx i b h = refl
+mw_get_set_above (x ∷ xs) idx zero b h = absurd omega
+mw_get_set_above (x ∷ xs) zero (suc i) b h = refl
+mw_get_set_above (x ∷ xs) (suc idx) (suc i) b h =
+    mw_get_set_above xs idx i b (omega only h)
+
+-- Pointwise set, at the written index: inside the list the new byte
+-- is exactly what a later read sees.
+mw_get_set_same :
+    (mem : List Byte) (idx : Nat) (b : Byte)
+    → idx < List.length mem
+    → List.get? (List.set mem idx b) idx ≡ some b
+mw_get_set_same [] idx b h = absurd omega
+mw_get_set_same (x ∷ xs) zero b h = refl
+mw_get_set_same (x ∷ xs) (suc idx) b h =
+    mw_get_set_same xs idx b (omega only h)
+
+-- In-place update preserves length, at any index.
+mw_length_set :
+    (mem : List Byte) (idx : Nat) (b : Byte)
+    → List.length (List.set mem idx b) ≡ List.length mem
+mw_length_set [] idx b = refl
+mw_length_set (x ∷ xs) zero b = refl
+mw_length_set (x ∷ xs) (suc idx) b = ap suc (mw_length_set xs idx b)
+
+-- Sequential window writes preserve length for every payload.
+mw_length_write :
+    (mem payload : List Byte) (idx : Nat)
+    → List.length (write_bytes_at mem idx payload) ≡ List.length mem
+unfolding write_bytes_at
+mw_length_write mem [] idx = refl
+mw_length_write mem (b ∷ bs) idx =
+    mw_length_write (List.set mem idx b) bs (suc idx)
+      ∙ mw_length_set mem idx b
+
+-- Append length, by induction on the prefix.
+mw_length_append :
+    (xs ys : List Byte)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+mw_length_append [] ys = omega
+mw_length_append (x ∷ xs) ys = omega (mw_length_append xs ys)
+
+-- Zero-fill materialises exactly the requested number of bytes.
+mw_zero_length :
+    (k : Nat) → List.length (zero_bytes k) ≡ k
+unfolding zero_bytes
+mw_zero_length zero = refl
+mw_zero_length (suc k) = ap suc (mw_zero_length k)
+
+-- Taking the prefix length of an append recovers the prefix exactly:
+-- the old memory is a literal prefix of the grown memory.
+mw_take_append_self :
+    (xs ys : List Byte)
+    → List.take (List.length xs) (xs ++ ys) ≡ xs
+mw_take_append_self [] ys = refl
+mw_take_append_self (x ∷ xs) ys = ap (λ zs. x ∷ zs) (mw_take_append_self xs ys)
+
+-- Reads below the append seam see the prefix byte.
+mw_get_append_below :
+    (xs ys : List Byte) (i : Nat)
+    → i < List.length xs
+    → List.get? (xs ++ ys) i ≡ List.get? xs i
+mw_get_append_below [] ys i h = absurd omega
+mw_get_append_below (x ∷ xs) ys zero h = refl
+mw_get_append_below (x ∷ xs) ys (suc i) h =
+    mw_get_append_below xs ys i (omega only h)
+
+-- Reads at or past the append seam see the suffix byte, shifted by
+-- exactly the prefix length.
+mw_get_append_shift :
+    (xs ys : List Byte) (k : Nat)
+    → List.get? (xs ++ ys) (List.length xs + k) ≡ List.get? ys k
+mw_get_append_shift [] ys k = grind
+mw_get_append_shift (x ∷ xs) ys k = grind (mw_get_append_shift xs ys k)
+
+-- Every byte of a zero-fill block inside its range reads as zero.
+mw_get_zero :
+    (n k : Nat) → k < n
+    → List.get? (zero_bytes n) k ≡ some (0 # 8)
+unfolding zero_bytes
+mw_get_zero zero k h = absurd omega
+mw_get_zero (suc n) zero h = refl
+mw_get_zero (suc n) (suc k) h = mw_get_zero n k (omega only h)
+
+-- Window frame, below the window: writing a payload at `idx` leaves
+-- every byte at a strictly smaller index untouched, for arbitrary
+-- payloads (induction on the payload, generalising memory and index;
+-- each step frames both the tail write and the head set).
+pub write_bytes_window_frame_below :
+    (mem payload : List Byte) (idx i : Nat)
+    → i < idx
+    → List.get? (write_bytes_at mem idx payload) i ≡ List.get? mem i
+unfolding write_bytes_at
+write_bytes_window_frame_below mem [] idx i h = refl
+write_bytes_window_frame_below mem (b ∷ bs) idx i h =
+    write_bytes_window_frame_below (List.set mem idx b) bs (suc idx) i
+        (omega only h)
+      ∙ mw_get_set_below mem idx i b h
+
+-- Window frame, above the window: every byte at or past the end of
+-- the written window `[idx, idx + length payload)` is untouched.
+pub write_bytes_window_frame_above :
+    (mem payload : List Byte) (idx i : Nat)
+    → idx + List.length payload ≤ i
+    → List.get? (write_bytes_at mem idx payload) i ≡ List.get? mem i
+unfolding write_bytes_at
+write_bytes_window_frame_above mem [] idx i h = refl
+write_bytes_window_frame_above mem (b ∷ bs) idx i h =
+    write_bytes_window_frame_above (List.set mem idx b) bs (suc idx) i
+        (omega only h)
+      ∙ mw_get_set_above mem idx i b (omega only h)
+
+-- Inside the window the payload wins: when the whole window fits in
+-- memory, the byte at `idx + k` after the write is exactly the k-th
+-- payload byte. The head byte is framed against the tail write by
+-- the below-window frame; deeper bytes recurse into the tail.
+pub write_bytes_window_inside :
+    (mem payload : List Byte) (idx k : Nat)
+    → idx + List.length payload ≤ List.length mem
+    → k < List.length payload
+    → List.get? (write_bytes_at mem idx payload) (idx + k)
+      ≡ List.get? payload k
+unfolding write_bytes_at
+write_bytes_window_inside mem [] idx k hbound hk = absurd omega
+write_bytes_window_inside mem (b ∷ bs) idx zero hbound hk =
+    grind (write_bytes_window_frame_below (List.set mem idx b) bs
+             (suc idx) idx (omega),
+           mw_get_set_same mem idx b (omega only hbound))
+write_bytes_window_inside mem (b ∷ bs) idx (suc k) hbound hk =
+    grind (write_bytes_window_inside (List.set mem idx b) bs (suc idx) k
+             (grind only (mw_length_set mem idx b, hbound))
+             (omega only hk))
+
+-- Checked store, below-window frame: a successful `mem_store_bytes`
+-- preserves every byte below the effective address, and the exact
+-- memory length. The trap arm is excluded by the ok hypothesis.
+pub mem_store_window_frame_below :
+    (mem payload out : List Byte) (base : U32) (arg : MemArg) (i : Nat)
+    → mem_store_bytes mem base arg payload ≡ Result.ok out
+    → i < effective_addr base arg
+    → (List.get? out i ≡ List.get? mem i)
+      × (List.length out ≡ List.length mem)
+unfolding mem_store_bytes
+mem_store_window_frame_below mem payload out base arg i h hi =
+    split ((effective_addr base arg + List.length payload)
+             ≤ᵇ List.length mem)
+          refl h
+  where
+    split : (c : Bool)
+        → ((effective_addr base arg + List.length payload)
+             ≤ᵇ List.length mem) ≡ c
+        → (if c
+           then Result.ok
+                  (write_bytes_at mem (effective_addr base arg) payload)
+           else Result.trap Trap.OutOfBoundsMemory) ≡ Result.ok out
+        → (List.get? out i ≡ List.get? mem i)
+          × (List.length out ≡ List.length mem)
+    split true _ h =
+        grind (write_bytes_window_frame_below mem payload
+                 (effective_addr base arg) i hi,
+               mw_length_write mem payload (effective_addr base arg))
+    split false _ h = grind
+
+-- Checked store, above-window frame: a successful store preserves
+-- every byte at or past the end of its effective window, and the
+-- exact memory length.
+pub mem_store_window_frame_above :
+    (mem payload out : List Byte) (base : U32) (arg : MemArg) (i : Nat)
+    → mem_store_bytes mem base arg payload ≡ Result.ok out
+    → effective_addr base arg + List.length payload ≤ i
+    → (List.get? out i ≡ List.get? mem i)
+      × (List.length out ≡ List.length mem)
+unfolding mem_store_bytes
+mem_store_window_frame_above mem payload out base arg i h hi =
+    split ((effective_addr base arg + List.length payload)
+             ≤ᵇ List.length mem)
+          refl h
+  where
+    split : (c : Bool)
+        → ((effective_addr base arg + List.length payload)
+             ≤ᵇ List.length mem) ≡ c
+        → (if c
+           then Result.ok
+                  (write_bytes_at mem (effective_addr base arg) payload)
+           else Result.trap Trap.OutOfBoundsMemory) ≡ Result.ok out
+        → (List.get? out i ≡ List.get? mem i)
+          × (List.length out ≡ List.length mem)
+    split true _ h =
+        grind (write_bytes_window_frame_above mem payload
+                 (effective_addr base arg) i hi,
+               mw_length_write mem payload (effective_addr base arg))
+    split false _ h = grind
+
+-- Checked store, inside the window: a successful store makes the
+-- k-th payload byte readable at `ea + k`, so a forwarding load from
+-- inside the window sees the stored byte, not stale memory.
+pub mem_store_window_inside :
+    (mem payload out : List Byte) (base : U32) (arg : MemArg) (k : Nat)
+    → mem_store_bytes mem base arg payload ≡ Result.ok out
+    → k < List.length payload
+    → List.get? out (effective_addr base arg + k)
+      ≡ List.get? payload k
+unfolding mem_store_bytes
+mem_store_window_inside mem payload out base arg k h hk =
+    split ((effective_addr base arg + List.length payload)
+             ≤ᵇ List.length mem)
+          refl h
+  where
+    split : (c : Bool)
+        → ((effective_addr base arg + List.length payload)
+             ≤ᵇ List.length mem) ≡ c
+        → (if c
+           then Result.ok
+                  (write_bytes_at mem (effective_addr base arg) payload)
+           else Result.trap Trap.OutOfBoundsMemory) ≡ Result.ok out
+        → List.get? out (effective_addr base arg + k)
+          ≡ List.get? payload k
+    split true hguard h =
+        grind (write_bytes_window_inside mem payload
+                 (effective_addr base arg) k
+                 (grind only hguard) hk)
+    split false _ h = grind
+
+-- Instruction-level store frame: a continuing `mem_store` step
+-- changes memory only inside its effective window -- every byte
+-- outside `[ea, ea + encoded length)` keeps its old value -- and
+-- frames globals, the page cap and the exact memory length. This is
+-- the licence a forwarding proof needs to carry a cached byte
+-- across a store whose window it can prove disjoint.
+pub exec_mem_store_window_frame :
+    (m : WasmModule) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (rest : InstrSeq) (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    (val : WasmVal) (addr : U32) (tl : List WasmVal) (i : Nat)
+    → fr.stack ≡ val ∷ WasmVal.v32 addr ∷ tl
+    → exec_instr m (Instr.mem_store ty w arg) rest s fr
+      ≡ InstrOutcome.Next s' fr' code'
+    → (i < effective_addr addr arg)
+      ⊎ (effective_addr addr arg
+           + List.length (encode_store_val w val) ≤ i)
+    → (List.get? s'.mem i ≡ List.get? s.mem i)
+      × (s'.globals ≡ s.globals)
+      × (s'.max_pages ≡ s.max_pages)
+      × (List.length s'.mem ≡ List.length s.mem)
+unfolding exec_instr
+exec_mem_store_window_frame m ty w arg rest s s' fr fr' code'
+    val addr tl i hstack hexec hi =
+    split (mem_store_bytes s.mem addr arg (encode_store_val w val)) refl
+  where
+    split : (r : Result (List Byte))
+        → mem_store_bytes s.mem addr arg (encode_store_val w val) ≡ r
+        → (List.get? s'.mem i ≡ List.get? s.mem i)
+          × (s'.globals ≡ s.globals)
+          × (s'.max_pages ≡ s.max_pages)
+          × (List.length s'.mem ≡ List.length s.mem)
+    split (Result.ok new_mem) hstore =
+        grind (mem_store_window_frame_below s.mem
+                 (encode_store_val w val) new_mem addr arg i hstore,
+               mem_store_window_frame_above s.mem
+                 (encode_store_val w val) new_mem addr arg i hstore,
+               hstack, hexec, hstore, hi)
+    split (Result.trap t) hstore =
+        grind (hstack, hexec, hstore)
+
+-- Grow prefix and zero-fill package: appending `delta` whole zero
+-- pages keeps the old memory as an exact prefix, every appended
+-- byte reads as zero, and the new length is exact. Previously
+-- validated guest offsets therefore keep addressing the same bytes,
+-- and fresh pages are zero before any store.
+pub grow_window_prefix_zero :
+    (mem : List Byte) (delta : Nat)
+    → (List.take (List.length mem)
+         (mem ++ zero_bytes (delta * 65536)) ≡ mem)
+      × ((k : Nat) → k < delta * 65536
+         → List.get? (mem ++ zero_bytes (delta * 65536))
+             (List.length mem + k) ≡ some (0 # 8))
+      × (List.length (mem ++ zero_bytes (delta * 65536))
+         ≡ List.length mem + delta * 65536)
+grow_window_prefix_zero mem delta =
+    (mw_take_append_self mem (zero_bytes (delta * 65536)),
+     λ k hk. mw_get_append_shift mem (zero_bytes (delta * 65536)) k
+               ∙ mw_get_zero (delta * 65536) k hk,
+     mw_length_append mem (zero_bytes (delta * 65536))
+       ∙ ap (λ n. List.length mem + n) (mw_zero_length (delta * 65536)))
+
+-- Grow old-region frame: every pre-existing byte keeps its value at
+-- its old index after growth, pointwise -- the frame half of the
+-- prefix fact, in the form a cached-byte proof cites directly.
+pub grow_window_old_frame :
+    (mem : List Byte) (delta i : Nat)
+    → i < List.length mem
+    → List.get? (mem ++ zero_bytes (delta * 65536)) i
+      ≡ List.get? mem i
+grow_window_old_frame mem delta i hi =
+    mw_get_append_below mem (zero_bytes (delta * 65536)) i hi
+
+-- Instruction-level grow invariant: a successful `memory_grow` step
+-- (guard satisfied) continues with the old memory as an exact
+-- prefix of the new memory, the appended pages all zero, exact new
+-- length, and globals / page cap framed. A forwarding or SFI proof
+-- may therefore carry every old guest byte across the grow and may
+-- assume fresh pages read as zero.
+pub exec_memory_grow_window_success :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (delta_u32 : U32) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 delta_u32 ∷ tl
+    → ((List.length s.mem / 65536 + Bits.toNat delta_u32)
+         ≤ᵇ s.max_pages) ≡ true
+    → (exec_instr m Instr.memory_grow rest s fr
+       ≡ InstrOutcome.Next
+           (record s { mem = s.mem
+                               ++ zero_bytes
+                                    (Bits.toNat delta_u32 * 65536) })
+           (record fr { stack = WasmVal.v32
+                                  (Bits.ofNat 32
+                                     (List.length s.mem / 65536))
+                                ∷ tl })
+           rest)
+      × (List.take (List.length s.mem)
+           (s.mem ++ zero_bytes (Bits.toNat delta_u32 * 65536))
+         ≡ s.mem)
+      × ((k : Nat) → k < Bits.toNat delta_u32 * 65536
+         → List.get? (s.mem ++ zero_bytes (Bits.toNat delta_u32 * 65536))
+             (List.length s.mem + k) ≡ some (0 # 8))
+      × (List.length (s.mem ++ zero_bytes (Bits.toNat delta_u32 * 65536))
+         ≡ List.length s.mem + Bits.toNat delta_u32 * 65536)
+unfolding exec_instr
+exec_memory_grow_window_success m rest s fr delta_u32 tl hstack hguard =
+    grind (grow_window_prefix_zero s.mem (Bits.toNat delta_u32),
+           hstack, hguard)

@@ -1,0 +1,179 @@
+-- Exact algebra of the validator's typed `select` check: concrete
+-- success and mismatch, polymorphic absorption, flag preservation,
+-- and stack-height accounting.
+from VerifiedWasmSpec.Syntax use ValType, eqValType
+from VerifiedWasmSpec.Validation use
+    StackState, check_select, pop_any, pop_one, push_list
+from VerifiedWasmLemmas.StackPolyAlgebra use pop_one_preserves_poly
+from X86.Init use
+    List, Option, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌==◌, ◌∷◌, ◌≡◌
+from std.Path use ◌∙◌
+
+-- Two equal operand types under an i32 condition select cleanly,
+-- leaving exactly one copy above the untouched residue.
+pub select_concrete :
+    (t : ValType) (st : StackState)
+    → check_select
+        (record st { stack = ValType.i32 ∷ t ∷ t ∷ st.stack })
+      ≡ some (record st { stack = t ∷ st.stack })
+unfolding check_select pop_one pop_any push_list
+select_concrete t st = grind_qf (eqValType.beq_self t)
+
+-- Two different concrete operand types are rejected outright,
+-- whatever residue lies below them.
+pub select_mismatch :
+    (t1 t2 : ValType) (st : StackState)
+    → eqValType.beq t1 t2 ≡ false
+    → check_select
+        (record st { stack = ValType.i32 ∷ t2 ∷ t1 ∷ st.stack })
+      ≡ none
+unfolding check_select pop_one pop_any
+select_mismatch t1 t2 st h = grind_qf h
+
+-- A concrete non-i32 condition top is rejected before either
+-- operand type is even inspected.
+pub select_condition_not_i32 :
+    (c t2 t1 : ValType) (st : StackState)
+    → eqValType.beq c ValType.i32 ≡ false
+    → check_select
+        (record st { stack = c ∷ t2 ∷ t1 ∷ st.stack })
+      ≡ none
+unfolding check_select pop_one
+select_condition_not_i32 c t2 t1 st h = grind_qf h
+
+-- After `unreachable`, select is absorbed by the polymorphic stack:
+-- condition and both operands are invented and one result remains
+-- polymorphic, so the state is unchanged.
+pub select_poly_absorbed :
+    (st : StackState) → st.poly ≡ true → st.stack ≡ []
+    → check_select st ≡ some st
+unfolding check_select pop_one pop_any
+select_poly_absorbed st hp hs = grind_qf (hp, hs)
+
+-- A successful select preserves stack polymorphism exactly.
+pop_any_preserves_poly :
+    (st : StackState) (r : Option ValType) (out : StackState)
+    → pop_any st ≡ some (r, out) → out.poly ≡ st.poly
+unfolding pop_any
+pop_any_preserves_poly st r out h = split st.stack refl
+  where
+    split : (xs : List ValType) → st.stack ≡ xs → out.poly ≡ st.poly
+    split [] e = grind_qf
+    split (x ∷ xs) e = grind_qf
+
+pub select_preserves_poly :
+    (st out : StackState)
+    → check_select st ≡ some out → out.poly ≡ st.poly
+unfolding check_select push_list
+select_preserves_poly st out h =
+    split (pop_one ValType.i32 st) refl h
+  where
+    split : (r : Option StackState) → pop_one ValType.i32 st ≡ r
+        → (elim r [
+            | none ↦ none
+            | some st1 ↦ elim (pop_any st1) [
+              | none ↦ none
+              | some (t2_opt, st2) ↦ elim (pop_any st2) [
+                | none ↦ none
+                | some (t1_opt, st3) ↦ elim t2_opt [
+                  | none ↦ elim t1_opt [
+                      | none ↦ some st3
+                      | some t1 ↦ some (record st3 { stack = t1 ∷ st3.stack })
+                    ]
+                  | some t2 ↦ elim t1_opt [
+                      | none ↦ some (record st3 { stack = t2 ∷ st3.stack })
+                      | some t1 ↦
+                          if t1 == t2
+                          then some (record st3 { stack = t1 ∷ st3.stack })
+                          else none
+                    ]
+                ]
+              ]
+            ]
+          ]) ≡ some out
+        → out.poly ≡ st.poly
+    split none _ bad = cc
+    split (some st1) e rest =
+        split2 (pop_any st1) refl rest
+          ∙ pop_one_preserves_poly ValType.i32 st st1 e
+      where
+        split2 : (r2 : Option (Option ValType × StackState))
+            → pop_any st1 ≡ r2
+            → (elim r2 [
+                | none ↦ none
+                | some (t2_opt, st2) ↦ elim (pop_any st2) [
+                    | none ↦ none
+                    | some (t1_opt, st3) ↦ elim t2_opt [
+                        | none ↦ elim t1_opt [
+                            | none ↦ some st3
+                            | some t1 ↦
+                                some (record st3 { stack = t1 ∷ st3.stack })
+                          ]
+                        | some t2 ↦ elim t1_opt [
+                            | none ↦
+                                some (record st3 { stack = t2 ∷ st3.stack })
+                            | some t1 ↦
+                                if t1 == t2
+                                then some (record st3
+                                    { stack = t1 ∷ st3.stack })
+                                else none
+                          ]
+                      ]
+                  ]
+              ]) ≡ some out
+            → out.poly ≡ st1.poly
+        split2 none _ bad = cc
+        split2 (some (t2_opt, st2)) e2 rest2 =
+            split3 (pop_any st2) refl rest2
+              ∙ pop_any_preserves_poly st1 t2_opt st2 e2
+          where
+            split3 : (r3 : Option (Option ValType × StackState))
+                → pop_any st2 ≡ r3
+                → (elim r3 [
+                    | none ↦ none
+                    | some (t1_opt, st3) ↦ elim t2_opt [
+                        | none ↦ elim t1_opt [
+                            | none ↦ some st3
+                            | some t1 ↦
+                                some (record st3 { stack = t1 ∷ st3.stack })
+                          ]
+                        | some t2 ↦ elim t1_opt [
+                            | none ↦
+                                some (record st3 { stack = t2 ∷ st3.stack })
+                            | some t1 ↦
+                                if t1 == t2
+                                then some (record st3
+                                    { stack = t1 ∷ st3.stack })
+                                else none
+                          ]
+                      ]
+                  ]) ≡ some out
+                → out.poly ≡ st2.poly
+            split3 none _ bad = cc
+            split3 (some (t1_opt, st3)) e3 rest3 =
+                finish t2_opt t1_opt rest3
+                  ∙ pop_any_preserves_poly st2 t1_opt st3 e3
+              where
+                finish : (a b : Option ValType)
+                    → (elim a [
+                        | none ↦ elim b [
+                            | none ↦ some st3
+                            | some t1 ↦
+                                some (record st3 { stack = t1 ∷ st3.stack })
+                          ]
+                        | some t2 ↦ elim b [
+                            | none ↦
+                                some (record st3 { stack = t2 ∷ st3.stack })
+                            | some t1 ↦
+                                if t1 == t2
+                                then some (record st3
+                                    { stack = t1 ∷ st3.stack })
+                                else none
+                          ]
+                      ]) ≡ some out
+                    → out.poly ≡ st3.poly
+                finish none none hfin = grind_qf hfin
+                finish none (some t1) hfin = grind_qf hfin
+                finish (some t2) none hfin = grind_qf hfin
+                finish (some t2) (some t1) hfin = grind_qf hfin

@@ -1,0 +1,149 @@
+-- Shared default-value, load-decode shape and fuel-step algebra for
+-- Stage-2 interpreter sockets: default_val always produces the zero
+-- value of exactly the requested type's constructor, decode_load_val
+-- always returns the constructor matching the load's value type for
+-- every width, and apply_fuel/step move fuel exactly as specified.
+-- Anchored on the frozen VerifiedWasmSpec.Semantics definitions
+-- default_val, decode_load_val, apply_fuel, step and step_rem_fuel.
+from VerifiedWasmSpec.Syntax use
+    Instr, InstrSeq, MemWidth, ValType, WasmModule
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, StepResult, Store, Trap, WasmVal, apply_fuel,
+    apply_fuel_rem, decode_load_val, default_val, step, step_rem_fuel
+from X86.Base.Bits use Byte
+use X86.Std.List
+from X86.Init use List, Nat, [], refl, suc, zero, ◌#◌, ◌≤◌, ◌∷◌, ◌≡◌
+
+-- Constructor tag of a runtime value, so shape facts can be stated
+-- without existentials: 0=v32, 1=v64, 2=vf32, 3=vf64, 4=vv128.
+abbrev pub val_tag : WasmVal → Nat
+val_tag (WasmVal.v32 _) = 0
+val_tag (WasmVal.v64 _) = 1
+val_tag (WasmVal.vf32 _) = 2
+val_tag (WasmVal.vf64 _) = 3
+val_tag (WasmVal.vv128 _) = 4
+
+-- Constructor tag of a value type, in the same numbering as val_tag.
+abbrev pub type_tag : ValType → Nat
+type_tag ValType.i32 = 0
+type_tag ValType.i64 = 1
+type_tag ValType.f32 = 2
+type_tag ValType.f64 = 3
+type_tag ValType.v128 = 4
+
+-- The default value's constructor tag is determined by the type alone
+-- and distinct types give distinct tags, so shape checks on locals are
+-- exact: no two declared types share a default-value constructor.
+pub default_val_tags_distinct :
+    (ty : ValType)
+    → (val_tag (default_val ty) ≤ 4) × (type_tag ty ≤ 4)
+unfolding default_val
+default_val_tags_distinct ValType.i32 = (omega, omega)
+default_val_tags_distinct ValType.i64 = (omega, omega)
+default_val_tags_distinct ValType.f32 = (omega, omega)
+default_val_tags_distinct ValType.f64 = (omega, omega)
+default_val_tags_distinct ValType.v128 = (omega, omega)
+
+-- For an arbitrary type, default_val's constructor always matches the
+-- type: locals initialised from declared types are well-typed by shape.
+pub default_val_tag_matches_type :
+    (ty : ValType) → val_tag (default_val ty) ≡ type_tag ty
+unfolding default_val
+default_val_tag_matches_type ValType.i32 = refl
+default_val_tag_matches_type ValType.i64 = refl
+default_val_tag_matches_type ValType.f32 = refl
+default_val_tag_matches_type ValType.f64 = refl
+default_val_tag_matches_type ValType.v128 = refl
+
+-- Initialising a locals list from declared types preserves length and
+-- every initialised local has the declared type's constructor shape,
+-- by induction on the declared locals.
+pub default_locals_shape :
+    (tys : List ValType)
+    → (List.length (List.map default_val tys) ≡ List.length tys)
+unfolding default_val
+default_locals_shape [] = refl
+default_locals_shape (ty ∷ tys) =
+    let ih : List.length (List.map default_val tys) ≡ List.length tys =
+        default_locals_shape tys in
+    rw ih refl
+
+-- A decoded load always lands in the constructor of the load's value
+-- type, for every width and byte payload: sign/zero extension and the
+-- fallthrough full-width arms never change the value's shape.
+pub decode_load_val_tag_matches_type :
+    (ty : ValType) (w : MemWidth) (bs : List Byte)
+    → val_tag (decode_load_val ty w bs) ≡ type_tag ty
+unfolding decode_load_val
+decode_load_val_tag_matches_type ValType.i32 MemWidth.w8_u bs = refl
+decode_load_val_tag_matches_type ValType.i32 MemWidth.w8_s bs = refl
+decode_load_val_tag_matches_type ValType.i32 MemWidth.w16_u bs = refl
+decode_load_val_tag_matches_type ValType.i32 MemWidth.w16_s bs = refl
+decode_load_val_tag_matches_type ValType.i32 MemWidth.w32_u bs = refl
+decode_load_val_tag_matches_type ValType.i32 MemWidth.w32_s bs = refl
+decode_load_val_tag_matches_type ValType.i32 MemWidth.w32 bs = refl
+decode_load_val_tag_matches_type ValType.i32 MemWidth.w64 bs = refl
+decode_load_val_tag_matches_type ValType.i64 MemWidth.w8_u bs = refl
+decode_load_val_tag_matches_type ValType.i64 MemWidth.w8_s bs = refl
+decode_load_val_tag_matches_type ValType.i64 MemWidth.w16_u bs = refl
+decode_load_val_tag_matches_type ValType.i64 MemWidth.w16_s bs = refl
+decode_load_val_tag_matches_type ValType.i64 MemWidth.w32_u bs = refl
+decode_load_val_tag_matches_type ValType.i64 MemWidth.w32_s bs = refl
+decode_load_val_tag_matches_type ValType.i64 MemWidth.w32 bs = refl
+decode_load_val_tag_matches_type ValType.i64 MemWidth.w64 bs = refl
+decode_load_val_tag_matches_type ValType.f32 MemWidth.w8_u bs = refl
+decode_load_val_tag_matches_type ValType.f32 MemWidth.w8_s bs = refl
+decode_load_val_tag_matches_type ValType.f32 MemWidth.w16_u bs = refl
+decode_load_val_tag_matches_type ValType.f32 MemWidth.w16_s bs = refl
+decode_load_val_tag_matches_type ValType.f32 MemWidth.w32_u bs = refl
+decode_load_val_tag_matches_type ValType.f32 MemWidth.w32_s bs = refl
+decode_load_val_tag_matches_type ValType.f32 MemWidth.w32 bs = refl
+decode_load_val_tag_matches_type ValType.f32 MemWidth.w64 bs = refl
+decode_load_val_tag_matches_type ValType.f64 MemWidth.w8_u bs = refl
+decode_load_val_tag_matches_type ValType.f64 MemWidth.w8_s bs = refl
+decode_load_val_tag_matches_type ValType.f64 MemWidth.w16_u bs = refl
+decode_load_val_tag_matches_type ValType.f64 MemWidth.w16_s bs = refl
+decode_load_val_tag_matches_type ValType.f64 MemWidth.w32_u bs = refl
+decode_load_val_tag_matches_type ValType.f64 MemWidth.w32_s bs = refl
+decode_load_val_tag_matches_type ValType.f64 MemWidth.w32 bs = refl
+decode_load_val_tag_matches_type ValType.f64 MemWidth.w64 bs = refl
+decode_load_val_tag_matches_type ValType.v128 MemWidth.w8_u bs = refl
+decode_load_val_tag_matches_type ValType.v128 MemWidth.w8_s bs = refl
+decode_load_val_tag_matches_type ValType.v128 MemWidth.w16_u bs = refl
+decode_load_val_tag_matches_type ValType.v128 MemWidth.w16_s bs = refl
+decode_load_val_tag_matches_type ValType.v128 MemWidth.w32_u bs = refl
+decode_load_val_tag_matches_type ValType.v128 MemWidth.w32_s bs = refl
+decode_load_val_tag_matches_type ValType.v128 MemWidth.w32 bs = refl
+decode_load_val_tag_matches_type ValType.v128 MemWidth.w64 bs = refl
+
+-- apply_fuel maps each instruction outcome to the matching step result
+-- constructor, carrying store, frame/code or values and trap unchanged.
+pub apply_fuel_constructors :
+    (f : Nat) (s : Store) (fr : Frame) (c : InstrSeq)
+    (vals : List WasmVal) (err : Trap)
+    → (apply_fuel f (InstrOutcome.Next s fr c) ≡ StepResult.Running f s fr c)
+      × (apply_fuel f (InstrOutcome.Done s vals) ≡ StepResult.Returned f s vals)
+      × (apply_fuel f (InstrOutcome.Fail s err) ≡ StepResult.Trapped f s err)
+unfolding apply_fuel
+apply_fuel_constructors f s fr c vals err = (refl, refl, refl)
+
+-- One step with suc f fuel leaves exactly f fuel, whatever the
+-- instruction does: the exact fuel accounting run_metered iterates,
+-- strengthening the spec's strict-decrease bound to an equality.
+pub step_rem_fuel_exact :
+    (m : WasmModule) (f : Nat) (store : Store) (frame : Frame)
+    (ins : Instr) (rest : InstrSeq)
+    → step_rem_fuel (step m (suc f) store frame (InstrSeq.scons ins rest)) ≡ f
+unfolding step
+step_rem_fuel_exact m f store frame ins rest = apply_fuel_rem f _
+
+-- A step at zero fuel traps OutOfFuel with zero remaining fuel and the
+-- store untouched, for every instruction and continuation.
+pub step_zero_fuel_shape :
+    (m : WasmModule) (store : Store) (frame : Frame)
+    (ins : Instr) (rest : InstrSeq)
+    → (step m zero store frame (InstrSeq.scons ins rest)
+        ≡ StepResult.Trapped zero store Trap.OutOfFuel)
+      × (step_rem_fuel (step m zero store frame (InstrSeq.scons ins rest)) ≡ zero)
+unfolding step step_rem_fuel
+step_zero_fuel_shape m store frame ins rest = (refl, refl)

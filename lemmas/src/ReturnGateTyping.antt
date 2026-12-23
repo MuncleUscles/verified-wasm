@@ -1,0 +1,126 @@
+-- ReturnGateTyping: exact typing fiber for `return` in the frozen
+-- check_instr. Credited typing modules cover call/call_indirect/
+-- br_if (CallTyping), locals/globals (LocalGlobalTyping) and memory
+-- arms (MemoryInstrTyping); nothing characterizes the return arm.
+-- It is exactly the return_ty gate composed with consuming the
+-- declared result types in reverse order, landing on the
+-- polymorphic stack, and every other context field is irrelevant.
+-- Downstream function-body and return-lowering bricks can cite
+-- these laws instead of re-unfolding the mutual checker.
+from VerifiedWasmSpec.Syntax use
+    FuncType, GlobalType, Instr, MemType, TableType, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, poly_stack, pop_list
+from X86.Init use List, none, some, ◌≡◌
+use X86.Std.List
+
+-- No declared return type: return never typechecks, whatever the
+-- stack holds; the gate fires before any stack check.
+pub check_return_no_ty :
+    (ctx : ValCtx) (st : StackState)
+    → ctx.return_ty ≡ none
+    → check_instr ctx Instr.return_instr st ≡ none
+unfolding check_instr
+check_return_no_ty ctx st h =
+    let step : check_instr ctx Instr.return_instr st ≡ none = grind h in
+    step
+
+-- Declared results present on the stack: return succeeds and the
+-- continuation stack is polymorphic (code after return is dead).
+pub check_return_some_poly :
+    (ctx : ValCtx) (rtys : List ValType) (st out : StackState)
+    → ctx.return_ty ≡ some rtys
+    → pop_list (List.reverse rtys) st ≡ some out
+    → check_instr ctx Instr.return_instr st ≡ some poly_stack
+unfolding check_instr
+check_return_some_poly ctx rtys st out hty hpop =
+    let step : check_instr ctx Instr.return_instr st ≡ some poly_stack =
+        grind (hty, hpop) in
+    step
+
+-- Declared results missing or mistyped on the stack: return fails,
+-- even though the return-type gate itself passed.
+pub check_return_pop_none :
+    (ctx : ValCtx) (rtys : List ValType) (st : StackState)
+    → ctx.return_ty ≡ some rtys
+    → pop_list (List.reverse rtys) st ≡ none
+    → check_instr ctx Instr.return_instr st ≡ none
+unfolding check_instr
+check_return_pop_none ctx rtys st hty hpop =
+    let step : check_instr ctx Instr.return_instr st ≡ none =
+        grind (hty, hpop) in
+    step
+
+-- Context irrelevance: only return_ty and the stack decide the
+-- return verdict. Replacing labels, locals, tables, memories,
+-- globals, functions or types leaves it fixed, so a return checked
+-- inside nested blocks keeps its verdict when the label stack grows.
+pub check_return_labels_irrel :
+    (ctx : ValCtx) (labels : List (List ValType)) (st : StackState)
+    → check_instr (record ctx { labels = labels }) Instr.return_instr st
+      ≡ check_instr ctx Instr.return_instr st
+unfolding check_instr
+check_return_labels_irrel ctx labels st =
+    let step : check_instr (record ctx { labels = labels }) Instr.return_instr st
+        ≡ check_instr ctx Instr.return_instr st = grind in
+    step
+
+pub check_return_locals_irrel :
+    (ctx : ValCtx) (locals : List ValType) (st : StackState)
+    → check_instr (record ctx { locals = locals }) Instr.return_instr st
+      ≡ check_instr ctx Instr.return_instr st
+unfolding check_instr
+check_return_locals_irrel ctx locals st =
+    let step : check_instr (record ctx { locals = locals }) Instr.return_instr st
+        ≡ check_instr ctx Instr.return_instr st = grind in
+    step
+
+pub check_return_tables_irrel :
+    (ctx : ValCtx) (tables : List TableType) (st : StackState)
+    → check_instr (record ctx { tables = tables }) Instr.return_instr st
+      ≡ check_instr ctx Instr.return_instr st
+unfolding check_instr
+check_return_tables_irrel ctx tables st =
+    let step : check_instr (record ctx { tables = tables }) Instr.return_instr st
+        ≡ check_instr ctx Instr.return_instr st = grind in
+    step
+
+pub check_return_mems_irrel :
+    (ctx : ValCtx) (mems : List MemType) (st : StackState)
+    → check_instr (record ctx { mems = mems }) Instr.return_instr st
+      ≡ check_instr ctx Instr.return_instr st
+unfolding check_instr
+check_return_mems_irrel ctx mems st =
+    let step : check_instr (record ctx { mems = mems }) Instr.return_instr st
+        ≡ check_instr ctx Instr.return_instr st = grind in
+    step
+
+pub check_return_globals_irrel :
+    (ctx : ValCtx) (globals : List GlobalType) (st : StackState)
+    → check_instr (record ctx { globals = globals }) Instr.return_instr st
+      ≡ check_instr ctx Instr.return_instr st
+unfolding check_instr
+check_return_globals_irrel ctx globals st =
+    let step : check_instr (record ctx { globals = globals }) Instr.return_instr st
+        ≡ check_instr ctx Instr.return_instr st = grind in
+    step
+
+pub check_return_funcs_irrel :
+    (ctx : ValCtx) (funcs : List FuncType) (st : StackState)
+    → check_instr (record ctx { funcs = funcs }) Instr.return_instr st
+      ≡ check_instr ctx Instr.return_instr st
+unfolding check_instr
+check_return_funcs_irrel ctx funcs st =
+    let step : check_instr (record ctx { funcs = funcs }) Instr.return_instr st
+        ≡ check_instr ctx Instr.return_instr st = grind in
+    step
+
+pub check_return_types_irrel :
+    (ctx : ValCtx) (types : List FuncType) (st : StackState)
+    → check_instr (record ctx { types = types }) Instr.return_instr st
+      ≡ check_instr ctx Instr.return_instr st
+unfolding check_instr
+check_return_types_irrel ctx types st =
+    let step : check_instr (record ctx { types = types }) Instr.return_instr st
+        ≡ check_instr ctx Instr.return_instr st = grind in
+    step

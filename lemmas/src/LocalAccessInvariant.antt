@@ -1,0 +1,311 @@
+-- Local-access execution invariant for the frozen small-step semantics:
+-- the exact `VerifiedWasmSpec.Semantics.exec_instr` outcome of
+-- `local_get`, `local_set` and `local_tee` for every locals list, stack
+-- shape and index, including the precise failure frontier.
+--
+-- Consumer: Stage-2 interpreter dispatch and Stage-3 JIT local-slot
+-- lowering proofs. A lowering that caches a local in a register, or a
+-- simulation proof that steps a `local.*` instruction on both sides,
+-- needs the whole outcome at once: which store comes back (always the
+-- input store), what the new stack is, that locals/ctrls/call-depth are
+-- untouched except for the one written slot, that the locals length is
+-- preserved, and exactly when the instruction fails instead. This
+-- module packages that per-instruction contract so consumers cite it
+-- instead of unfolding `exec_instr` and re-splitting on the stack and
+-- the index lookup each time.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `LocalGlobalCheckAlgebra` is validation-time: it classifies the
+--     `check_instr` typing outcome from the context lookup. It says
+--     nothing about the runtime store, stack or failure outcome.
+--   * `LocalGlobalRoundtripAlgebra` proves set-then-get roundtrips and
+--     slot-count preservation of the underlying list operations. It
+--     does not give the full `exec_instr` outcome, the stack effect,
+--     or the failure frontier of each local instruction.
+--   * `TrapStoreInvariant` proves every `Fail` returns the input
+--     store, for all opcodes; it does not say which local accesses
+--     fail, nor what a successful one pushes, pops or writes.
+--   * `DefaultValAlgebra` fixes the shape of initialised locals; it
+--     does not execute a local access.
+-- Here the subject is the execution outcome itself. Note the exact
+-- frontier the frozen semantics implements: `local_get` fails iff the
+-- index lookup misses, while `local_set`/`local_tee` fail iff the
+-- stack is empty -- an out-of-range write index does NOT fail, it
+-- leaves the locals list unchanged (the `List.set` no-op), which the
+-- last theorems pin down explicitly.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Store, Trap, WasmVal, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use
+    List, Nat, [], none, refl, some, suc, zero, ◌≤◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- Writing one slot never changes the number of locals, at any index.
+set_locals_length :
+    (xs : List WasmVal) (idx : Nat) (v : WasmVal)
+    → List.length (List.set xs idx v) ≡ List.length xs
+set_locals_length [] idx v =
+    let empty_locals : List WasmVal = [] in
+    let key_fact :
+        List.length (List.set empty_locals idx v)
+        ≡ List.length empty_locals =
+        refl in
+    key_fact
+set_locals_length (x ∷ xs) zero v =
+    let key_fact :
+        List.length (List.set (x ∷ xs) zero v) ≡ List.length (x ∷ xs) =
+        refl in
+    key_fact
+set_locals_length (x ∷ xs) (suc idx) v =
+    let key_fact :
+        List.length (List.set xs idx v) ≡ List.length xs =
+        set_locals_length xs idx v in
+    grind only key_fact
+
+-- A missed lookup means the index is at or past the end of the locals.
+get_none_locals_length :
+    (xs : List WasmVal) (idx : Nat)
+    → List.get? xs idx ≡ none
+    → List.length xs ≤ idx
+get_none_locals_length [] idx h =
+    let empty_locals : List WasmVal = [] in
+    let key_fact : List.length empty_locals ≤ idx = grind in
+    key_fact
+get_none_locals_length (x ∷ xs) zero h =
+    let key_fact : List.length (x ∷ xs) ≤ zero = grind only h in
+    key_fact
+get_none_locals_length (x ∷ xs) (suc idx) h =
+    let key_fact : List.length xs ≤ idx =
+        get_none_locals_length xs idx h in
+    grind only key_fact
+
+-- An out-of-range write is the identity on the locals list: this is
+-- why `local_set`/`local_tee` with a missing index still continue.
+set_locals_oob_identity :
+    (xs : List WasmVal) (idx : Nat) (v : WasmVal)
+    → List.length xs ≤ idx
+    → List.set xs idx v ≡ xs
+set_locals_oob_identity [] idx v h =
+    let key_fact : List.set [] idx v ≡ [] = refl in
+    key_fact
+set_locals_oob_identity (x ∷ xs) zero v h =
+    let key_fact : List.set (x ∷ xs) zero v ≡ x ∷ xs = grind only h in
+    key_fact
+set_locals_oob_identity (x ∷ xs) (suc idx) v h =
+    let key_fact : List.set xs idx v ≡ xs =
+        set_locals_oob_identity xs idx v (grind only h) in
+    grind only key_fact
+
+-- `local_get` on a present index pushes exactly the looked-up value,
+-- returns the input store verbatim, and continues with `rest`; the
+-- locals, control frames and call depth are untouched.
+pub local_get_some_exact :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal)
+    → List.get? fr.locals idx ≡ some v
+    → (exec_instr m (Instr.local_get idx) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = v ∷ fr.stack }) rest)
+      × ((record fr { stack = v ∷ fr.stack }).locals ≡ fr.locals)
+      × ((record fr { stack = v ∷ fr.stack }).ctrls ≡ fr.ctrls)
+      × ((record fr { stack = v ∷ fr.stack }).call_depth
+          ≡ fr.call_depth)
+unfolding exec_instr
+local_get_some_exact m idx rest s fr v h =
+    let key_fact :
+        exec_instr m (Instr.local_get idx) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = v ∷ fr.stack }) rest =
+        rw h refl in
+    (key_fact, refl, refl, refl)
+
+-- `local_get` on a missing index fails with `InvalidModule`, returns
+-- the input store, and the miss certifies the index is out of range.
+pub local_get_none_fail_exact :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → List.get? fr.locals idx ≡ none
+    → (exec_instr m (Instr.local_get idx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (List.length fr.locals ≤ idx)
+unfolding exec_instr
+local_get_none_fail_exact m idx rest s fr h =
+    let key_fact :
+        exec_instr m (Instr.local_get idx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        rw h refl in
+    (key_fact, get_none_locals_length fr.locals idx h)
+
+-- The failure frontier of `local_get`, backwards: any failure is the
+-- missing-index failure, with the input store and `InvalidModule`.
+-- Together with the two theorems above this is the exact iff.
+pub local_get_fail_iff_missing :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m (Instr.local_get idx) rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s)
+      × (e ≡ Trap.InvalidModule)
+      × (List.get? fr.locals idx ≡ none)
+      × (List.length fr.locals ≤ idx)
+unfolding exec_instr
+local_get_fail_iff_missing m idx rest s s' fr e h =
+    let key_fact :
+        (s' ≡ s) × (e ≡ Trap.InvalidModule)
+        × (List.get? fr.locals idx ≡ none) = grind in
+    (key_fact.0, key_fact.1, key_fact.2,
+     get_none_locals_length fr.locals idx key_fact.2)
+
+-- `local_set` on a nonempty stack pops exactly the top value into the
+-- addressed slot: store unchanged, stack tail exposed, locals length
+-- preserved, control frames and call depth untouched, code is `rest`.
+pub local_set_cons_invariant :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → (s' : Store) × (fr' : Frame) × (code : InstrSeq)
+      × (exec_instr m (Instr.local_set idx) rest s fr
+          ≡ InstrOutcome.Next s' fr' code)
+      × (s' ≡ s)
+      × (fr'.locals ≡ List.set fr.locals idx v)
+      × (List.length fr'.locals ≡ List.length fr.locals)
+      × (fr'.stack ≡ tl)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+local_set_cons_invariant m idx rest s fr v tl h =
+    let key_fact :
+        exec_instr m (Instr.local_set idx) rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr { locals = List.set fr.locals idx v; stack = tl })
+            rest =
+        rw h refl in
+    (s, record fr { locals = List.set fr.locals idx v; stack = tl },
+     rest, key_fact, refl, refl,
+     set_locals_length fr.locals idx v, refl, refl, refl, refl)
+
+-- `local_set` fails exactly on the empty stack: the empty case fails
+-- with the input store and `InvalidModule`, and every failure comes
+-- from the empty stack. A missing index never fails a set.
+pub local_set_fail_iff_empty :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m (Instr.local_set idx) rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (e ≡ Trap.InvalidModule) × (fr.stack ≡ [])
+unfolding exec_instr
+local_set_fail_iff_empty m idx rest s s' fr e h =
+    let key_fact :
+        (s' ≡ s) × (e ≡ Trap.InvalidModule) × (fr.stack ≡ []) =
+        grind in
+    key_fact
+
+pub local_set_empty_fail_exact :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → fr.stack ≡ []
+    → exec_instr m (Instr.local_set idx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+local_set_empty_fail_exact m idx rest s fr h =
+    let key_fact :
+        exec_instr m (Instr.local_set idx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        rw h refl in
+    key_fact
+
+-- `local_tee` writes the top value into the slot but keeps it on the
+-- stack: store and stack are both unchanged, only the slot moves,
+-- and the locals length is preserved.
+pub local_tee_cons_invariant :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → (s' : Store) × (fr' : Frame) × (code : InstrSeq)
+      × (exec_instr m (Instr.local_tee idx) rest s fr
+          ≡ InstrOutcome.Next s' fr' code)
+      × (s' ≡ s)
+      × (fr'.locals ≡ List.set fr.locals idx v)
+      × (List.length fr'.locals ≡ List.length fr.locals)
+      × (fr'.stack ≡ fr.stack)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+local_tee_cons_invariant m idx rest s fr v tl h =
+    let key_fact :
+        exec_instr m (Instr.local_tee idx) rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr { locals = List.set fr.locals idx v }) rest =
+        rw h refl in
+    (s, record fr { locals = List.set fr.locals idx v }, rest,
+     key_fact, refl, refl, set_locals_length fr.locals idx v,
+     refl, refl, refl, refl)
+
+-- `local_tee` has the same failure frontier as `local_set`: empty
+-- stack only, input store, `InvalidModule`; missing index is fine.
+pub local_tee_fail_iff_empty :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m (Instr.local_tee idx) rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (e ≡ Trap.InvalidModule) × (fr.stack ≡ [])
+unfolding exec_instr
+local_tee_fail_iff_empty m idx rest s s' fr e h =
+    let key_fact :
+        (s' ≡ s) × (e ≡ Trap.InvalidModule) × (fr.stack ≡ []) =
+        grind in
+    key_fact
+
+pub local_tee_empty_fail_exact :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → fr.stack ≡ []
+    → exec_instr m (Instr.local_tee idx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+local_tee_empty_fail_exact m idx rest s fr h =
+    let key_fact :
+        exec_instr m (Instr.local_tee idx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        rw h refl in
+    key_fact
+
+-- Out-of-range writes continue with the locals list literally
+-- unchanged: `local_set` still pops, `local_tee` still keeps the top
+-- value, and neither fails. This is the half of the frontier that a
+-- validation-time reading of the index would get wrong.
+pub local_set_oob_locals_unchanged :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → List.length fr.locals ≤ idx
+    → (fr' : Frame)
+      × (exec_instr m (Instr.local_set idx) rest s fr
+          ≡ InstrOutcome.Next s fr' rest)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.stack ≡ tl)
+unfolding exec_instr
+local_set_oob_locals_unchanged m idx rest s fr v tl h hoob =
+    let key_fact :
+        List.set fr.locals idx v ≡ fr.locals =
+        set_locals_oob_identity fr.locals idx v hoob in
+    (record fr { locals = List.set fr.locals idx v; stack = tl },
+     rw h refl, key_fact, refl)
+
+pub local_tee_oob_locals_unchanged :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → List.length fr.locals ≤ idx
+    → (fr' : Frame)
+      × (exec_instr m (Instr.local_tee idx) rest s fr
+          ≡ InstrOutcome.Next s fr' rest)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.stack ≡ fr.stack)
+unfolding exec_instr
+local_tee_oob_locals_unchanged m idx rest s fr v tl h hoob =
+    let key_fact :
+        List.set fr.locals idx v ≡ fr.locals =
+        set_locals_oob_identity fr.locals idx v hoob in
+    (record fr { locals = List.set fr.locals idx v },
+     rw h refl, key_fact, refl)

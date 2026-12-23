@@ -1,0 +1,197 @@
+-- Slot-array algebra for the JIT entry convention's `HasSlotVals`:
+-- a list of Wasm values laid out in consecutive 8-byte slots starting
+-- at a base address (function arguments in frame 0, globals in the
+-- globals area).  The spec defines the predicate by recursion on the
+-- value list with the base advancing by 8 per slot.
+--
+-- Consumer: Stage-3 JIT entry/exit bricks that must discharge or
+-- consume the `args_in_frame0` / `globals_in_mem` fields of
+-- `JitEntryState`, and read a combined argument/local (or global)
+-- area back in pieces. Those proofs need the array as a whole --
+-- head/tail projection, append at the shifted base, splitting an
+-- appended array back into its two halves, the single-slot and snoc
+-- faces, and the end-offset identity `base + 8 * length` that pins
+-- where the next region may start -- not one slot at a time.
+--
+-- Distinction from the nearest predecessors: the spec itself only
+-- defines `HasSlotVals` recursively and states no composition laws,
+-- and byte-level load/store lemmas characterise single accesses,
+-- not arrays. Nothing there lets two independently laid-out groups
+-- be joined into one slot array (or a joined array be split) with
+-- the shifted-base arithmetic discharged; that is exactly the gap
+-- the append/split pair below closes, with the end offset carried
+-- explicitly so consumers need not recompute it.
+from VerifiedWasmSpec.Semantics use WasmVal
+from VerifiedWasmSpec.X86JitSpec use HasSlotVals, encode_wasm_val64, read_u64_mem
+from X86.Base.Address use Contents
+from X86.Init use
+    List, Nat, [], addNat, mulNat, ◌++◌, ◌*◌, ◌+◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- Length of an appended value list (the arithmetic backbone of the
+-- end-offset identities below).
+length_append_vals : (vs ws : List WasmVal)
+    → List.length (vs ++ ws) ≡ List.length vs + List.length ws
+length_append_vals [] ws = grind
+length_append_vals (_ ∷ vs) ws = grind (length_append_vals vs ws)
+
+-- The empty array: a value list of length zero occupies no slots at
+-- any base, and its end offset is the base itself, so the next
+-- region may start exactly where the empty array was placed.
+pub has_slot_vals_nil :
+    (mem : Contents) (base : Nat) (vs : List WasmVal)
+    → List.length vs ≡ 0
+    → HasSlotVals mem base vs × (base + 8 * List.length vs ≡ base)
+has_slot_vals_nil mem base [] _ =
+    let hempty : HasSlotVals mem base [] = tt in
+    let hend : base + 8 * List.length {A = WasmVal} [] ≡ base = grind in
+    (hempty, hend)
+has_slot_vals_nil _ _ (_ ∷ _) hlen = grind hlen
+
+-- A one-value array is exactly the head slot equation, in both
+-- directions: projecting it reads the slot, and a slot equation
+-- alone builds the array (the tail past the single slot is empty).
+pub has_slot_vals_singleton :
+    (mem : Contents) (base : Nat) (v : WasmVal)
+    → (HasSlotVals mem base [ v ]
+       → read_u64_mem mem base ≡ encode_wasm_val64 v)
+      × (read_u64_mem mem base ≡ encode_wasm_val64 v
+         → HasSlotVals mem base [ v ])
+has_slot_vals_singleton mem base v =
+    let fwd : HasSlotVals mem base [ v ]
+              → read_u64_mem mem base ≡ encode_wasm_val64 v =
+        λ h. h.0 in
+    let bwd : read_u64_mem mem base ≡ encode_wasm_val64 v
+              → HasSlotVals mem base [ v ] =
+        λ heq. (heq, tt) in
+    (fwd, bwd)
+
+-- Head/tail decomposition: an array for `v ∷ vs` is a head slot
+-- equation at `base` together with the tail array one slot later;
+-- both halves are returned so a consumer stepping over the first
+-- argument keeps the remaining array in hand.
+pub has_slot_vals_head :
+    (mem : Contents) (base : Nat) (v : WasmVal) (vs : List WasmVal)
+    → HasSlotVals mem base (v ∷ vs)
+    → (read_u64_mem mem base ≡ encode_wasm_val64 v)
+      × HasSlotVals mem (base + 8) vs
+has_slot_vals_head mem base v vs h =
+    let hhead : read_u64_mem mem base ≡ encode_wasm_val64 v = h.0 in
+    let htail : HasSlotVals mem (base + 8) vs = h.1 in
+    (hhead, htail)
+
+-- Tail projection with its end offset: the rest of the array starts
+-- one slot later and ends where the whole array ends, so dropping
+-- the head argument does not move the region boundary.
+pub has_slot_vals_tail :
+    (mem : Contents) (base : Nat) (v : WasmVal) (vs : List WasmVal)
+    → HasSlotVals mem base (v ∷ vs)
+    → HasSlotVals mem (base + 8) vs
+      × ((base + 8) + 8 * List.length vs
+         ≡ base + 8 * List.length (v ∷ vs))
+has_slot_vals_tail mem base v vs h =
+    let htail : HasSlotVals mem (base + 8) vs = h.1 in
+    let hend : (base + 8) + 8 * List.length vs
+               ≡ base + 8 * List.length (v ∷ vs) = grind in
+    (htail, hend)
+
+-- Cons construction from a head equation and a shifted tail array.
+pub has_slot_vals_cons :
+    (mem : Contents) (base : Nat) (v : WasmVal) (vs : List WasmVal)
+    → read_u64_mem mem base ≡ encode_wasm_val64 v
+    → HasSlotVals mem (base + 8) vs
+    → HasSlotVals mem base (v ∷ vs)
+has_slot_vals_cons mem base v vs hhead htail =
+    let hjoined : HasSlotVals mem base (v ∷ vs) = (hhead, htail) in
+    hjoined
+
+-- Append composition: an array for `vs` at `base` followed by an
+-- array for `ws` at the base shifted past `vs`'s slots is an array
+-- for `vs ++ ws` at `base`, ending exactly one `ws`-array past the
+-- shifted base.  This is the law that lets arguments and locals
+-- (or two global groups) be laid out independently and then read
+-- as one slot array.
+pub has_slot_vals_append :
+    (mem : Contents) (base : Nat) (vs ws : List WasmVal)
+    → HasSlotVals mem base vs
+    → HasSlotVals mem (base + 8 * List.length vs) ws
+    → HasSlotVals mem base (vs ++ ws)
+      × (base + 8 * List.length (vs ++ ws)
+         ≡ (base + 8 * List.length vs) + 8 * List.length ws)
+has_slot_vals_append mem base [] ws _ hws =
+    let hjoined : HasSlotVals mem base ([] ++ ws) = grind hws in
+    let hend : base + 8 * List.length ([] ++ ws)
+               ≡ (base + 8 * List.length {A = WasmVal} []) + 8 * List.length ws =
+        grind in
+    (hjoined, hend)
+has_slot_vals_append mem base (v ∷ vs) ws hvs hws =
+    let ih = has_slot_vals_append mem (base + 8) vs ws hvs.1 (grind hws) in
+    let hjoined : HasSlotVals mem base ((v ∷ vs) ++ ws) = (hvs.0, ih.0) in
+    let hend : base + 8 * List.length ((v ∷ vs) ++ ws)
+               ≡ (base + 8 * List.length (v ∷ vs)) + 8 * List.length ws =
+        grind ih.1 in
+    (hjoined, hend)
+
+-- Splitting: an array for `vs ++ ws` restricts to an array for `vs`
+-- at the same base and an array for `ws` at the shifted base, with
+-- the same end offset, so a combined argument/local area can be
+-- read back in two pieces without moving its boundary.
+pub has_slot_vals_split :
+    (mem : Contents) (base : Nat) (vs ws : List WasmVal)
+    → HasSlotVals mem base (vs ++ ws)
+    → HasSlotVals mem base vs
+      × HasSlotVals mem (base + 8 * List.length vs) ws
+      × (base + 8 * List.length (vs ++ ws)
+         ≡ (base + 8 * List.length vs) + 8 * List.length ws)
+has_slot_vals_split mem base [] ws h =
+    let hleft : HasSlotVals mem base [] = tt in
+    let hright : HasSlotVals mem (base + 8 * List.length {A = WasmVal} []) ws =
+        grind h in
+    let hend : base + 8 * List.length ([] ++ ws)
+               ≡ (base + 8 * List.length {A = WasmVal} []) + 8 * List.length ws =
+        grind in
+    (hleft, hright, hend)
+has_slot_vals_split mem base (v ∷ vs) ws h =
+    let ih = has_slot_vals_split mem (base + 8) vs ws h.1 in
+    let ihleft : HasSlotVals mem (base + 8) vs = ih.0 in
+    let ihright0 : HasSlotVals mem ((base + 8) + 8 * List.length vs) ws =
+        ih.1 in
+    let ihend : (base + 8) + 8 * List.length (vs ++ ws)
+                ≡ ((base + 8) + 8 * List.length vs)
+                  + 8 * List.length ws = ih.2 in
+    let hleft : HasSlotVals mem base (v ∷ vs) = (h.0, ihleft) in
+    let hright : HasSlotVals mem (base + 8 * List.length (v ∷ vs)) ws =
+        grind ihright0 in
+    let hend : base + 8 * List.length ((v ∷ vs) ++ ws)
+               ≡ (base + 8 * List.length (v ∷ vs)) + 8 * List.length ws =
+        grind ihend in
+    (hleft, hright, hend)
+
+-- Snoc face: appending one value at the end needs exactly the slot
+-- equation at the shifted base past the existing array, and the
+-- extended array ends one slot past the old end.
+pub has_slot_vals_snoc :
+    (mem : Contents) (base : Nat) (vs : List WasmVal) (v : WasmVal)
+    → HasSlotVals mem base vs
+    → read_u64_mem mem (base + 8 * List.length vs) ≡ encode_wasm_val64 v
+    → HasSlotVals mem base (vs ++ [ v ])
+      × (base + 8 * List.length (vs ++ [ v ])
+         ≡ (base + 8 * List.length vs) + 8)
+has_slot_vals_snoc mem base vs v hvs hlast =
+    let happ = has_slot_vals_append mem base vs [ v ] hvs (hlast, tt) in
+    let hend : base + 8 * List.length (vs ++ [ v ])
+               ≡ (base + 8 * List.length vs) + 8 = grind happ.1 in
+    (happ.0, hend)
+
+-- Two arrays at the same base agree on the head slot's encoding:
+-- overlapping entry layouts cannot disagree on the first slot, so
+-- the value read back from a shared base is determined.
+pub has_slot_vals_head_unique :
+    (mem : Contents) (base : Nat) (v w : WasmVal) (vs ws : List WasmVal)
+    → HasSlotVals mem base (v ∷ vs)
+    → HasSlotVals mem base (w ∷ ws)
+    → encode_wasm_val64 v ≡ encode_wasm_val64 w
+has_slot_vals_head_unique mem base v w vs ws h1 h2 =
+    let hhead1 : read_u64_mem mem base ≡ encode_wasm_val64 v = h1.0 in
+    let hhead2 : read_u64_mem mem base ≡ encode_wasm_val64 w = h2.0 in
+    grind (hhead1, hhead2)

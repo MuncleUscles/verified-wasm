@@ -1,0 +1,378 @@
+-- Deep invariant for the JIT spec's `ModelWp`: the total no-fault weakest
+-- precondition of multi-step x86-model execution, with an explicit step
+-- budget, characterised exactly at every budget shape and equipped with
+-- the composition laws its consumers need.
+--
+-- Consumer: the Stage-3 JIT `ExecutesOnModel` / `ModelStep` sockets, whose
+-- WP composition must unfold one budgeted step into a dispatched
+-- instruction followed by the remaining budget, weaken the final
+-- postcondition (including its access trace), reassociate access appends
+-- inside that postcondition, and absorb extra budget at the exit --
+-- without re-expanding the `elim` on `rip == stop_rip` and on
+-- `fetch_decode_at_rip` at every use site.  The laws below are that
+-- interface: exact zero / at-exit / fetch forms, general `ProgWp`
+-- weakening, induced `ModelWp` weakening, access-append reassociation
+-- in the postcondition, and budget monotonicity.
+--
+-- Distinction from the nearest predecessors, one by one.
+-- `ProgWpAlgebra` is the single-instruction `Prog` ask surface (ret /
+-- exit / any / choice / translate / fetch / load / store / rmw / fence /
+-- persist unfoldings, plus weakening only at a return); it has no
+-- step-budget layer, no `rip` / stop-address case, and no fetch decode at
+-- the instruction pointer.  Here general `ProgWp` weakening for arbitrary
+-- computations is proved once and lifted through the budget recursion.
+-- `ExecutesOnModelAlgebra` is the relational face (at-exit / step / run
+-- append); it says nothing about weakest preconditions, budgets, or
+-- postcondition weakening.  `ModelStepAlgebra` characterises fetch/decode
+-- determinism and the step-length bound; it does not unfold `ModelWp`,
+-- and a failed fetch there is a `none` equation, whereas here it is
+-- exactly `⊥` as a precondition.  The subject here is `ModelWp` itself.
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    MemoryAccess, ModelWp, ProgWp, SandboxRegions, X86MachineState,
+    bytes_to_accesses, fetch_decode_at_rip, flat_translate, loc_to_accesses
+from X86.Base.Address use Contents, Contents-read, Contents-write, Loc-place
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use
+    Bool, List, Nat, [], addBits, addNat, eqBits, mulNat, false, none, some, suc, true, zero,
+    ◌++◌, ◌*◌, ◌+◌, ◌==◌, ◌≡◌, ◌≤◌, ◌≢◌
+from X86.Insn.Instr use dispatch
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Basics use beq_false_of_ne, beq_self, by_cases, eq_of_beq
+from X86.State.Regs use Regs
+from X86.Syntax.Instr use Instr as X86Instr
+use X86.Std.List
+from std.List use append_assoc
+from std.Logic use ◌↔◌
+from std.Path use sym
+
+-- The boolean stop-address test, from a propositional equality.
+beq64_true_of_eq : (a b : U64) → a ≡ b → (a == b) ≡ true
+beq64_true_of_eq a b h =
+    let h' : a ≡ b = h in
+    rw h' (beq_self b)
+
+-- A false boolean stop-address test is a propositional inequality.
+ne_of_beq64_false : (a b : U64) → (a == b) ≡ false → a ≢ b
+ne_of_beq64_false a b h =
+    λ heq.
+      let ht : (a == b) ≡ true = beq64_true_of_eq a b heq in
+      grind (h, ht)
+
+-- Zero budget, exactly: already at the stop address, with the
+-- postcondition at the unchanged state and the empty access trace.
+pub model_wp_zero_exact : (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop : U64) (st : X86MachineState) (Post : X86MachineState → List MemoryAccess → Type 0)
+    → ModelWp zero cpu sb bytes stop st Post ↔ (st.regs.rip ≡ stop) × Post st []
+unfolding ModelWp
+model_wp_zero_exact cpu sb bytes stop st Post =
+    (λ h. let hexit = h.0 in let hpost = h.1 in (hexit, hpost),
+     λ h. let hexit = h.0 in let hpost = h.1 in
+       let wp : ModelWp zero cpu sb bytes stop st Post = (hexit, hpost) in wp)
+
+-- Zero-budget introduction: arrival plus the empty-trace postcondition
+-- gives the precondition, and the boolean stop test is true.
+pub model_wp_zero_intro : (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop : U64) (st : X86MachineState) (Post : X86MachineState → List MemoryAccess → Type 0)
+    → st.regs.rip ≡ stop → Post st []
+    → ModelWp zero cpu sb bytes stop st Post × ((st.regs.rip == stop) ≡ true)
+model_wp_zero_intro cpu sb bytes stop st Post hexit hpost =
+    let wp = (model_wp_zero_exact cpu sb bytes stop st Post).1 (hexit, hpost) in
+    let hbeq : (st.regs.rip == stop) ≡ true = beq64_true_of_eq st.regs.rip stop hexit in
+    (wp, hbeq)
+
+-- Zero budget away from the stop address is impossible, under every
+-- postcondition: the step that would be needed cannot be taken.
+pub model_wp_zero_not_at_exit_absurd : (cpu : CpuModel) (sb : SandboxRegions)
+    (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → st.regs.rip ≢ stop → ModelWp zero cpu sb bytes stop st Post → ⊥
+model_wp_zero_not_at_exit_absurd cpu sb bytes stop st Post hne h =
+    let hexit : st.regs.rip ≡ stop = ((model_wp_zero_exact cpu sb bytes stop st Post).0 h).0 in
+    let impossible : ⊥ = hne hexit in
+    impossible
+
+-- Successor budget at the stop address, exactly: the remaining budget
+-- is not consumed and nothing is fetched; just `Post st []`.
+pub model_wp_suc_at_exit_exact : (k : Nat) (cpu : CpuModel) (sb : SandboxRegions)
+    (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → st.regs.rip ≡ stop → ModelWp (suc k) cpu sb bytes stop st Post ↔ Post st []
+unfolding ModelWp
+model_wp_suc_at_exit_exact k cpu sb bytes stop st Post hexit =
+    let hbeq : (st.regs.rip == stop) ≡ true = beq64_true_of_eq st.regs.rip stop hexit in
+    (λ h. let hpost : Post st [] = grind (h, hbeq) in hpost,
+     λ h. let wp : ModelWp (suc k) cpu sb bytes stop st Post = grind (h, hbeq) in wp)
+
+-- Arrival absorbs any budget: at the stop address the empty-trace
+-- postcondition gives the precondition at every budget alike.
+pub model_wp_at_exit_any_budget : (steps : Nat) (cpu : CpuModel) (sb : SandboxRegions)
+    (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → st.regs.rip ≡ stop → Post st [] → ModelWp steps cpu sb bytes stop st Post
+model_wp_at_exit_any_budget zero cpu sb bytes stop st Post hexit hpost =
+    let wp : ModelWp zero cpu sb bytes stop st Post =
+        (model_wp_zero_intro cpu sb bytes stop st Post hexit hpost).0 in
+    wp
+model_wp_at_exit_any_budget (suc k) cpu sb bytes stop st Post hexit hpost =
+    let wp : ModelWp (suc k) cpu sb bytes stop st Post =
+        (model_wp_suc_at_exit_exact k cpu sb bytes stop st Post hexit).1 hpost in
+    wp
+
+-- Successor budget away from the stop address with a failed fetch is
+-- exactly absurd: no instruction to dispatch, so the precondition is `⊥`.
+pub model_wp_suc_fetch_none_exact : (k : Nat) (cpu : CpuModel) (sb : SandboxRegions)
+    (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → st.regs.rip ≢ stop → fetch_decode_at_rip cpu sb bytes st.regs ≡ none
+    → ModelWp (suc k) cpu sb bytes stop st Post ↔ ⊥
+unfolding ModelWp
+model_wp_suc_fetch_none_exact k cpu sb bytes stop st Post hne hfetch =
+    let hbeq : (st.regs.rip == stop) ≡ false = beq_false_of_ne st.regs.rip stop hne in
+    (λ h. let impossible : ⊥ = grind (h, hbeq, hfetch) in impossible,
+     λ h. let wp : ModelWp (suc k) cpu sb bytes stop st Post = absurd h in wp)
+
+-- Successor budget away from the stop address with a successful fetch,
+-- exactly: the dispatched instruction's `ProgWp`, whose continuation at
+-- the successor state with accesses `a1` is the remaining budget's
+-- `ModelWp` with final trace `a1 ++ a2`.  The one-step unfolding.
+pub model_wp_suc_fetch_some_exact : (k : Nat) (cpu : CpuModel) (sb : SandboxRegions)
+    (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0) (ins : X86Instr) (step_len : Nat)
+    → st.regs.rip ≢ stop → fetch_decode_at_rip cpu sb bytes st.regs ≡ some (ins, step_len)
+    → ModelWp (suc k) cpu sb bytes stop st Post
+      ↔ ProgWp sb bytes
+          (dispatch ins (record { cpu = cpu; start = st.regs })
+            (record st.regs { rip = st.regs.rip + Bits.ofNat 64 step_len })) st.mem
+          (λ next_r next_m a1. ModelWp k cpu sb bytes stop
+             (record { regs = next_r; mem = next_m }) (λ final a2. Post final (a1 ++ a2)))
+unfolding ModelWp
+model_wp_suc_fetch_some_exact k cpu sb bytes stop st Post ins step_len hne hfetch =
+    let hbeq : (st.regs.rip == stop) ≡ false = beq_false_of_ne st.regs.rip stop hne in
+    (λ h. let hprog : ProgWp sb bytes
+             (dispatch ins (record { cpu = cpu; start = st.regs })
+               (record st.regs { rip = st.regs.rip + Bits.ofNat 64 step_len })) st.mem
+             (λ next_r next_m a1. ModelWp k cpu sb bytes stop
+                (record { regs = next_r; mem = next_m })
+                (λ final a2. Post final (a1 ++ a2))) = grind (h, hbeq, hfetch) in
+           hprog,
+     λ h. let wp : ModelWp (suc k) cpu sb bytes stop st Post =
+             grind (h, hbeq, hfetch) in wp)
+
+-- General postcondition weakening for `ProgWp`, arbitrary computation:
+-- pointwise implication (every registers, memory, trace) lifts through
+-- every request; load / store / rmw apply it at the prefixed trace, a
+-- store keeps orderedness, unanswerable requests stay absurd.  This
+-- extends `ProgWpAlgebra`'s return-only weakening, by induction on `Prog`.
+pub prog_wp_weaken_general : (sb : SandboxRegions) (bytes : List Byte)
+    (prog : Prog (Unit {0} × Regs)) (mem : Contents)
+    (Post Q : Regs → Contents → List MemoryAccess → Type 0)
+    → ((r : Regs) (m : Contents) (acc : List MemoryAccess) → Post r m acc → Q r m acc)
+    → ProgWp sb bytes prog mem Post → ProgWp sb bytes prog mem Q
+unfolding ProgWp
+prog_wp_weaken_general sb bytes (Prog.ret (_, r)) mem Post Q hw h =
+    let hp : Post r mem [] = h in
+    let wp : ProgWp sb bytes (Prog.ret (tt, r)) mem Q = hw r mem [] hp in wp
+prog_wp_weaken_general sb bytes (Prog.exit x) mem Post Q hw h =
+    let bad : ⊥ = h in
+    let wp : ProgWp sb bytes (Prog.exit x) mem Q = absurd bad in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.any bound) k) mem Post Q hw h =
+    let cont : (n : Nat) → n ≤ bound → ProgWp sb bytes (k n) mem Q =
+        λ n hn. prog_wp_weaken_general sb bytes (k n) mem Post Q hw (h n hn) in
+    let wp : ProgWp sb bytes (Prog.ask (Req.any bound) k) mem Q = cont in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.choice d) k) mem Post Q hw h =
+    let cont : (b : Bool) → ProgWp sb bytes (k b) mem Q =
+        λ b. prog_wp_weaken_general sb bytes (k b) mem Post Q hw (h b) in
+    let wp : ProgWp sb bytes (Prog.ask (Req.choice d) k) mem Q = cont in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.translate la a) k) mem Post Q hw h =
+    let cont = prog_wp_weaken_general sb bytes
+          (k (flat_translate sb (List.length bytes) la a)) mem Post Q hw h in
+    let wp : ProgWp sb bytes (Prog.ask (Req.translate la a) k) mem Q = cont in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.fetch loc) k) mem Post Q hw h =
+    let hcont : (fetched : List Byte) → ProgWp sb bytes (k (some fetched)) mem Post
+          → ProgWp sb bytes (k (some fetched)) mem Q =
+        λ fetched hc. prog_wp_weaken_general sb bytes (k (some fetched)) mem Post Q hw hc in
+    let wp : ProgWp sb bytes (Prog.ask (Req.fetch loc) k) mem Q = grind (h, hcont) in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.load loc) k) mem Post Q hw h =
+    let hw' : (r : Regs) (m : Contents) (acc : List MemoryAccess)
+          → Post r m (loc_to_accesses false loc ++ acc)
+          → Q r m (loc_to_accesses false loc ++ acc) =
+        λ r m acc hp. hw r m (loc_to_accesses false loc ++ acc) hp in
+    let cont = prog_wp_weaken_general sb bytes
+          (k (Contents-read mem (8 * List.length loc) loc)) mem _ _ hw' h in
+    let wp : ProgWp sb bytes (Prog.ask (Req.load loc) k) mem Q = cont in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.store kind bs) k) mem Post Q hw h =
+    let hw' : (r : Regs) (m : Contents) (acc : List MemoryAccess)
+          → Post r m (bytes_to_accesses bs ++ acc) → Q r m (bytes_to_accesses bs ++ acc) =
+        λ r m acc hp. hw r m (bytes_to_accesses bs ++ acc) hp in
+    let cont = prog_wp_weaken_general sb bytes (k tt) (Contents-write mem bs) _ _ hw' h.1 in
+    let wp : ProgWp sb bytes (Prog.ask (Req.store kind bs) k) mem Q = (h.0, cont) in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.rmw who loc upd) k) mem Post Q hw h =
+    let hw' : (r : Regs) (m : Contents) (acc : List MemoryAccess)
+          → Post r m ((loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc)
+          → Q r m ((loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc) =
+        λ r m acc hp.
+          hw r m ((loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc) hp in
+    let old = Contents-read mem (8 * List.length loc) loc in
+    let next_mem = Contents-write mem (Loc-place loc (upd old)) in
+    let cont = prog_wp_weaken_general sb bytes (k old) next_mem _ _ hw' h in
+    let wp : ProgWp sb bytes (Prog.ask (Req.rmw who loc upd) k) mem Q = cont in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.fence f) k) mem Post Q hw h =
+    let cont = prog_wp_weaken_general sb bytes (k tt) mem Post Q hw h in
+    let wp : ProgWp sb bytes (Prog.ask (Req.fence f) k) mem Q = cont in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.persist fn) k) mem Post Q hw h =
+    let cont = prog_wp_weaken_general sb bytes (k tt) mem Post Q hw h in
+    let wp : ProgWp sb bytes (Prog.ask (Req.persist fn) k) mem Q = cont in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.translatePhysical a kind) k) mem Post Q hw h =
+    let bad : ⊥ = h in
+    let wp : ProgWp sb bytes (Prog.ask (Req.translatePhysical a kind) k) mem Q = absurd bad in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.changeTlb v) k) mem Post Q hw h =
+    let bad : ⊥ = h in
+    let wp : ProgWp sb bytes (Prog.ask (Req.changeTlb v) k) mem Q = absurd bad in wp
+prog_wp_weaken_general sb bytes (Prog.ask Req.readApic k) mem Post Q hw h =
+    let bad : ⊥ = h in
+    let wp : ProgWp sb bytes (Prog.ask Req.readApic k) mem Q = absurd bad in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.writeApic f) k) mem Post Q hw h =
+    let bad : ⊥ = h in
+    let wp : ProgWp sb bytes (Prog.ask (Req.writeApic f) k) mem Q = absurd bad in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.platform q) k) mem Post Q hw h =
+    let bad : ⊥ = h in
+    let wp : ProgWp sb bytes (Prog.ask (Req.platform q) k) mem Q = absurd bad in wp
+prog_wp_weaken_general sb bytes (Prog.ask (Req.virt q) k) mem Post Q hw h =
+    let bad : ⊥ = h in
+    let wp : ProgWp sb bytes (Prog.ask (Req.virt q) k) mem Q = absurd bad in wp
+
+-- One successor step mapped at the continuation: if the empty-trace
+-- postcondition weakens at the entry state and every successor state's
+-- remaining-budget precondition maps `Post` to `Q` (accesses prefixed,
+-- budget allowed to change `k` to `k'`), the successor precondition maps
+-- too.  At-exit uses the first hypothesis; fetch failure is absurd;
+-- fetch success goes through dispatched `ProgWp` weakening.  Both
+-- `ModelWp` weakening and budget monotonicity below are instances.
+pub model_wp_suc_continuation_map : (k k' : Nat) (cpu : CpuModel) (sb : SandboxRegions)
+    (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post Q : X86MachineState → List MemoryAccess → Type 0)
+    → (Post st [] → Q st [])
+    → ((next_r : Regs) (next_m : Contents) (a1 : List MemoryAccess)
+       → ModelWp k cpu sb bytes stop (record { regs = next_r; mem = next_m })
+           (λ final a2. Post final (a1 ++ a2))
+       → ModelWp k' cpu sb bytes stop (record { regs = next_r; mem = next_m })
+           (λ final a2. Q final (a1 ++ a2)))
+    → ModelWp (suc k) cpu sb bytes stop st Post → ModelWp (suc k') cpu sb bytes stop st Q
+model_wp_suc_continuation_map k k' cpu sb bytes stop st Post Q hexit hmap h =
+    by_cases (st.regs.rip == stop)
+      (λ hc. let hrip : st.regs.rip ≡ stop = eq_of_beq st.regs.rip stop hc in
+         let hpost = (model_wp_suc_at_exit_exact k cpu sb bytes stop st Post hrip).0 h in
+         let wp : ModelWp (suc k') cpu sb bytes stop st Q =
+             (model_wp_suc_at_exit_exact k' cpu sb bytes stop st Q hrip).1 (hexit hpost) in wp)
+      (λ hc. let hne : st.regs.rip ≢ stop = ne_of_beq64_false st.regs.rip stop hc in
+         let wp : ModelWp (suc k') cpu sb bytes stop st Q =
+             grind (h, hc, hne, hmap, prog_wp_weaken_general,
+                    model_wp_suc_fetch_none_exact k cpu sb bytes stop st Post hne,
+                    model_wp_suc_fetch_some_exact k cpu sb bytes stop st Post,
+                    model_wp_suc_fetch_some_exact k' cpu sb bytes stop st Q) in wp)
+
+-- Postcondition weakening for `ModelWp` at every budget: pointwise
+-- implication at every final state and access trace lifts through the
+-- whole execution, by induction on the budget via the continuation map.
+pub model_wp_weaken : (steps : Nat) (cpu : CpuModel) (sb : SandboxRegions)
+    (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post Q : X86MachineState → List MemoryAccess → Type 0)
+    → ((final : X86MachineState) (acc : List MemoryAccess) → Post final acc → Q final acc)
+    → ModelWp steps cpu sb bytes stop st Post → ModelWp steps cpu sb bytes stop st Q
+model_wp_weaken zero cpu sb bytes stop st Post Q hw h =
+    let hpair = (model_wp_zero_exact cpu sb bytes stop st Post).0 h in
+    let wp : ModelWp zero cpu sb bytes stop st Q =
+        (model_wp_zero_exact cpu sb bytes stop st Q).1 (hpair.0, hw st [] hpair.1) in wp
+model_wp_weaken (suc k) cpu sb bytes stop st Post Q hw h =
+    let hmap : (next_r : Regs) (next_m : Contents) (a1 : List MemoryAccess)
+          → ModelWp k cpu sb bytes stop (record { regs = next_r; mem = next_m })
+              (λ final a2. Post final (a1 ++ a2))
+          → ModelWp k cpu sb bytes stop (record { regs = next_r; mem = next_m })
+              (λ final a2. Q final (a1 ++ a2)) =
+        λ next_r next_m a1 hcont.
+          model_wp_weaken k cpu sb bytes stop (record { regs = next_r; mem = next_m }) _ _
+            (λ final a2 hp. hw final (a1 ++ a2) hp) hcont in
+    let wp : ModelWp (suc k) cpu sb bytes stop st Q =
+        model_wp_suc_continuation_map k k cpu sb bytes stop st Post Q
+          (λ hpost. hw st [] hpost) hmap h in wp
+
+-- Access-append reassociation in the postcondition: recorded blocks
+-- `a1`, `a2` in front of the produced trace `acc` regroup either way,
+-- `Post final ((a1 ++ a2) ++ acc)` versus `Post final (a1 ++ (a2 ++ acc))`,
+-- without changing the precondition -- the split a containment proof needs.
+pub model_wp_post_append_assoc : (steps : Nat) (cpu : CpuModel) (sb : SandboxRegions)
+    (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0) (a1 a2 : List MemoryAccess)
+    → ModelWp steps cpu sb bytes stop st (λ final acc. Post final ((a1 ++ a2) ++ acc))
+      ↔ ModelWp steps cpu sb bytes stop st (λ final acc. Post final (a1 ++ (a2 ++ acc)))
+model_wp_post_append_assoc steps cpu sb bytes stop st Post a1 a2 =
+    (λ h. let hw : (final : X86MachineState) (acc : List MemoryAccess)
+             → Post final ((a1 ++ a2) ++ acc) → Post final (a1 ++ (a2 ++ acc)) =
+             λ final acc hp. rw (sym (append_assoc a1 a2 acc)) hp in
+       let wp = model_wp_weaken steps cpu sb bytes stop st _ _ hw h in wp,
+     λ h. let hw : (final : X86MachineState) (acc : List MemoryAccess)
+             → Post final (a1 ++ (a2 ++ acc)) → Post final ((a1 ++ a2) ++ acc) =
+             λ final acc hp. rw (append_assoc a1 a2 acc) hp in
+       let wp = model_wp_weaken steps cpu sb bytes stop st _ _ hw h in wp)
+
+-- Access-append reassociation at a fixed composite trace: a
+-- postcondition at `(a1 ++ a2) ++ a3` is the same precondition as at
+-- `a1 ++ (a2 ++ a3)`, for three fixed access blocks.
+pub model_wp_access_append_assoc_fixed : (steps : Nat) (cpu : CpuModel)
+    (sb : SandboxRegions) (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0) (a1 a2 a3 : List MemoryAccess)
+    → ModelWp steps cpu sb bytes stop st (λ final _. Post final ((a1 ++ a2) ++ a3))
+      ↔ ModelWp steps cpu sb bytes stop st (λ final _. Post final (a1 ++ (a2 ++ a3)))
+model_wp_access_append_assoc_fixed steps cpu sb bytes stop st Post a1 a2 a3 =
+    (λ h. let hw : (final : X86MachineState) (acc : List MemoryAccess)
+             → Post final ((a1 ++ a2) ++ a3) → Post final (a1 ++ (a2 ++ a3)) =
+             λ final acc hp. rw (sym (append_assoc a1 a2 a3)) hp in
+       let wp = model_wp_weaken steps cpu sb bytes stop st _ _ hw h in wp,
+     λ h. let hw : (final : X86MachineState) (acc : List MemoryAccess)
+             → Post final (a1 ++ (a2 ++ a3)) → Post final ((a1 ++ a2) ++ a3) =
+             λ final acc hp. rw (append_assoc a1 a2 a3) hp in
+       let wp = model_wp_weaken steps cpu sb bytes stop st _ _ hw h in wp)
+
+-- Budget monotonicity, one step: extra budget never destroys the
+-- precondition.  At zero the hypothesis is already at the exit, which
+-- absorbs it; at a successor the continuation map recurses.
+pub model_wp_budget_suc : (k : Nat) (cpu : CpuModel) (sb : SandboxRegions)
+    (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → ModelWp k cpu sb bytes stop st Post → ModelWp (suc k) cpu sb bytes stop st Post
+model_wp_budget_suc zero cpu sb bytes stop st Post h =
+    let hpair = (model_wp_zero_exact cpu sb bytes stop st Post).0 h in
+    let wp : ModelWp (suc zero) cpu sb bytes stop st Post =
+        model_wp_at_exit_any_budget (suc zero) cpu sb bytes stop st Post hpair.0 hpair.1 in wp
+model_wp_budget_suc (suc k) cpu sb bytes stop st Post h =
+    let hmap : (next_r : Regs) (next_m : Contents) (a1 : List MemoryAccess)
+          → ModelWp k cpu sb bytes stop (record { regs = next_r; mem = next_m })
+              (λ final a2. Post final (a1 ++ a2))
+          → ModelWp (suc k) cpu sb bytes stop (record { regs = next_r; mem = next_m })
+              (λ final a2. Post final (a1 ++ a2)) =
+        λ next_r next_m a1 hcont.
+          model_wp_budget_suc k cpu sb bytes stop
+            (record { regs = next_r; mem = next_m }) _ hcont in
+    let wp : ModelWp (suc (suc k)) cpu sb bytes stop st Post =
+        model_wp_suc_continuation_map k (suc k) cpu sb bytes stop st Post Post
+          (λ hpost. hpost) hmap h in wp
+
+-- Budget monotonicity, any added budget: padding by any `d` steps
+-- preserves the precondition, iterating the one-step law, so a chunk
+-- proved in a tight budget states at the looser budget a socket allows.
+pub model_wp_budget_add : (d k : Nat) (cpu : CpuModel) (sb : SandboxRegions)
+    (bytes : List Byte) (stop : U64) (st : X86MachineState)
+    (Post : X86MachineState → List MemoryAccess → Type 0)
+    → ModelWp k cpu sb bytes stop st Post → ModelWp (k + d) cpu sb bytes stop st Post
+model_wp_budget_add zero k cpu sb bytes stop st Post h =
+    let e : k + zero ≡ k = omega in
+    let wp : ModelWp (k + zero) cpu sb bytes stop st Post = rw e h in wp
+model_wp_budget_add (suc d) k cpu sb bytes stop st Post h =
+    let e : k + suc d ≡ suc (k + d) = omega in
+    let hpad = model_wp_budget_add d k cpu sb bytes stop st Post h in
+    let hsuc = model_wp_budget_suc (k + d) cpu sb bytes stop st Post hpad in
+    let wp : ModelWp (k + suc d) cpu sb bytes stop st Post = rw e hsuc in wp

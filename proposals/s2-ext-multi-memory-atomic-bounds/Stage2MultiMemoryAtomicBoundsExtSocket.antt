@@ -1,0 +1,98 @@
+from X86.Init use Bool, List, Nat, [], addNat, false, modNat, mulNat,
+    none, refl, some, true, ◌&&◌, ◌%◌, ◌*◌, ◌+◌, ◌≡◌, ◌∷◌
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use max_align_log2, width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Stage-2 multi-memory atomic access bounds: an atomic load,
+-- store or read-modify-write naming its memory explicitly
+-- traps unless that memory index resolves, the effective
+-- address is naturally aligned to the access width, and the
+-- whole access fits the selected memory alone. The same
+-- aligned access therefore succeeds in a two-page memory and
+-- traps in its one-page neighbour, and an unknown index
+-- rejects at every address. Alignment is decided by the
+-- frozen max_align_log2 discipline: the address must be a
+-- multiple of mem_byte_width w. Carried multi-memory sockets
+-- type atomic load/store at an index and bound indexed scalar
+-- load/store, copy, fill and init ranges, but none fixes the
+-- run-time natural-alignment bound against the selected
+-- memory; the carried memory64 atomic-bounds socket has no
+-- memory index to resolve.
+
+pub mm_atomic_ok_of :
+    List Nat → Nat → MemWidth → Nat → Nat → Bool
+mm_atomic_ok_of pages_list idx w addr offset =
+    elim (List.get? pages_list idx) [
+      | none ↦ false
+      | some pages ↦
+          width_valid_for ValType.i32 MemWidth.w32
+          && ((addr + offset) % mem_byte_width w ≤ᵇ 0)
+          && (addr + offset + mem_byte_width w
+              ≤ᵇ pages * 65536)
+          && (max_align_log2 w ≤ᵇ 3)
+    ]
+
+pub record Stage2MultiMemoryAtomicBoundsExtSocket : Type 0 where
+  pub atomic_ok : List Nat → Nat → MemWidth → Nat → Nat → Bool
+  pub exact_atomic_ok : (pages_list : List Nat) → (idx : Nat) →
+    (w : MemWidth) → (addr : Nat) → (offset : Nat) →
+    atomic_ok pages_list idx w addr offset ≡
+      elim (List.get? pages_list idx) [
+        | none ↦ false
+        | some pages ↦
+            width_valid_for ValType.i32 MemWidth.w32
+            && ((addr + offset) % mem_byte_width w ≤ᵇ 0)
+            && (addr + offset + mem_byte_width w
+                ≤ᵇ pages * (8192 * mem_byte_width MemWidth.w64))
+            && (max_align_log2 w ≤ᵇ 3)
+      ]
+
+pub socket_witness : Stage2MultiMemoryAtomicBoundsExtSocket
+unfolding mm_atomic_ok_of mem_byte_width
+socket_witness = record {
+  atomic_ok = mm_atomic_ok_of;
+  exact_atomic_ok = λ pages_list idx w addr offset. grind_qf
+}
+
+-- An aligned eight-byte access ending flush at 131072 fits
+-- the two-page memory at index 1.
+pub mm_atomic_second_memory_accepted :
+    mm_atomic_ok_of [ 1, 2 ] 1 MemWidth.w64 131064 0 ≡ true
+unfolding mm_atomic_ok_of mem_byte_width width_valid_for
+  max_align_log2
+mm_atomic_second_memory_accepted = refl
+
+-- The identical access traps in the one-page memory at
+-- index 0: the bound is the selected memory alone.
+pub mm_atomic_first_memory_rejected :
+    mm_atomic_ok_of [ 1, 2 ] 0 MemWidth.w64 131064 0 ≡ false
+unfolding mm_atomic_ok_of mem_byte_width width_valid_for
+  max_align_log2
+mm_atomic_first_memory_rejected = refl
+
+-- An unknown memory index rejects even for a byte access at
+-- address zero.
+pub mm_atomic_unknown_index_rejected :
+    mm_atomic_ok_of [ 1, 2 ] 2 MemWidth.w8_u 0 0 ≡ false
+unfolding mm_atomic_ok_of mem_byte_width width_valid_for
+  max_align_log2
+mm_atomic_unknown_index_rejected = refl
+
+-- One byte past the aligned flush address is misaligned for
+-- an eight-byte access and rejects in the two-page memory.
+pub mm_atomic_misaligned_rejected :
+    mm_atomic_ok_of [ 1, 2 ] 1 MemWidth.w64 131065 0 ≡ false
+unfolding mm_atomic_ok_of mem_byte_width width_valid_for
+  max_align_log2
+mm_atomic_misaligned_rejected = refl
+
+-- A byte access is always aligned and fits on the last byte
+-- of the selected two-page memory.
+pub mm_atomic_byte_last_accepted :
+    mm_atomic_ok_of [ 1, 2 ] 1 MemWidth.w8_u 131071 0 ≡ true
+unfolding mm_atomic_ok_of mem_byte_width width_valid_for
+  max_align_log2
+mm_atomic_byte_last_accepted = refl

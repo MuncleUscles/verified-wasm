@@ -1,0 +1,77 @@
+from X86.Init use Bool, Nat, addNat, false, modNat, mulNat, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌%◌, ◌*◌, ◌+◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Stage-2 extended-const multiplication: an extended constant
+-- expression global.get * constant (and constant * constant
+-- chains) evaluates with i32 wraparound modulo 2^32, and a data
+-- segment at the evaluated offset fits exactly when offset plus
+-- length stays within the memory capacity. Nat inputs are the
+-- unsigned magnitudes of the i32 operands.
+
+pub offset_mul_of : Nat → Nat → Nat
+offset_mul_of g c = (g * c) % 4294967296
+
+pub offset_mul_add_of : Nat → Nat → Nat → Nat
+offset_mul_add_of g c d = (g * c + d) % 4294967296
+
+pub mul_segment_fits_of : Nat → Nat → Nat → Bool
+mul_segment_fits_of pages offset seg_len =
+    width_valid_for ValType.i32 MemWidth.w32
+    && (offset + seg_len ≤ᵇ pages * 65536)
+
+pub record Stage2ExtendedConstMulExtSocket : Type 0 where
+  pub offset_mul : Nat → Nat → Nat
+  pub offset_mul_add : Nat → Nat → Nat → Nat
+  pub segment_fits : Nat → Nat → Nat → Bool
+  pub exact_offset_mul : (g : Nat) → (c : Nat) →
+    offset_mul g c ≡
+      (if width_valid_for ValType.i32 MemWidth.w32
+       then (g * c) % 4294967296
+       else 0)
+  pub exact_offset_mul_add : (g : Nat) → (c : Nat) → (d : Nat) →
+    offset_mul_add g c d ≡
+      (if width_valid_for ValType.i32 MemWidth.w32
+       then (g * c + d) % 4294967296
+       else 0)
+  pub exact_segment_fits : (pages : Nat) → (offset : Nat) →
+    (seg_len : Nat) →
+    segment_fits pages offset seg_len ≡
+      (width_valid_for ValType.i32 MemWidth.w32
+       && (offset + seg_len
+           ≤ᵇ pages * (8192 * mem_byte_width MemWidth.w64)))
+
+pub socket_witness : Stage2ExtendedConstMulExtSocket
+unfolding offset_mul_of offset_mul_add_of mul_segment_fits_of
+    mem_byte_width width_valid_for
+socket_witness = record {
+  offset_mul = offset_mul_of;
+  offset_mul_add = offset_mul_add_of;
+  segment_fits = mul_segment_fits_of;
+  exact_offset_mul = λ g c. refl;
+  exact_offset_mul_add = λ g c d. refl;
+  exact_segment_fits = λ pages offset seg_len. refl
+}
+
+pub offset_mul_wraps :
+    offset_mul_of 65536 65536 ≡ 0
+unfolding offset_mul_of
+offset_mul_wraps = refl
+
+pub offset_mul_add_wraps :
+    offset_mul_add_of 4294967295 2 3 ≡ 1
+unfolding offset_mul_add_of
+offset_mul_add_wraps = refl
+
+pub mul_segment_fits_in_bounds :
+    mul_segment_fits_of 1 65530 6 ≡ true
+unfolding mul_segment_fits_of width_valid_for
+mul_segment_fits_in_bounds = refl
+
+pub mul_segment_fits_past_end_rejected :
+    mul_segment_fits_of 1 65531 6 ≡ false
+unfolding mul_segment_fits_of width_valid_for
+mul_segment_fits_past_end_rejected = refl

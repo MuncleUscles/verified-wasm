@@ -1,0 +1,317 @@
+-- Linear-memory page-shape invariant for the frozen small-step semantics:
+-- a store whose memory is a whole number of 64KiB pages, at or under its
+-- declared page cap, stays that way under every instruction outcome,
+-- every `step`, every `run_steps` budget and the metered runner; and the
+-- two page instructions read and move that page count exactly.
+--
+-- Consumers. The Stage-2 memory.size / memory.grow sockets and the
+-- Stage-3 SFI lowering both need more than "memory never shrinks": the
+-- size socket must know the value it pushes is the exact page count of
+-- the memory it guards (not a floor of a ragged byte length), the grow
+-- socket must know success is decided by the page-count frontier
+-- `pages + delta ≤ max_pages` with the grown memory landing on exactly
+-- `pages + delta` whole pages, and SFI must know a once-established
+-- page-aligned, cap-respecting memory cannot become ragged or over-cap
+-- later in the run. This module packages that as one invariant plus the
+-- exact size/grow frontier, so none of those sockets re-derives it per
+-- opcode or per loop iteration.
+--
+-- Distinction from the nearest predecessors. `MemGrowBounds` proves the
+-- length formula of a single grow append and of the checked store path
+-- in isolation (`grow_pages_exact` is about one append, with no cap
+-- conjunct and no statement about the other forty-odd instruction arms,
+-- the administrative `snil` step, or iteration). `StoreShapeInvariant`
+-- lifts only monotonicity of the byte length, the globals count and the
+-- cap through execution; it never says the length stays a whole number
+-- of pages or that the page count stays under the cap, and it gives no
+-- frontier for memory.size / memory.grow. `StoreFrameInvariant`
+-- classifies which instructions may write `mem` at all. Here the point
+-- is the page-exact shape itself, preserved uniformly, with the exact
+-- read/write frontier of the two page instructions as corollaries.
+--
+-- Note on tables: the frozen `Store` has no table component and the
+-- instruction set has no table.get/set/grow/size arm (`call_indirect`
+-- always traps `IndirectCallMismatch`), so there is no table shape to
+-- preserve in this semantics; the page shape above is the corresponding
+-- store-shape invariant that does exist.
+from VerifiedWasmLemmas.MemGrowBounds use grow_length_exact, store_ok_length_preserved
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, StepResult, Store, Trap, WasmVal, apply_fuel, exec_instr, run_metered,
+    run_steps, step, zero_bytes
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, WasmModule
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    List, Nat, [], addNat, divNat, false, mulNat, refl, suc, true, zero, ◌#◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌,
+    ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+use X86.Std.BitVec
+use X86.Std.List
+
+-- The page count memory.size reports for a store.
+abbrev pub mem_pages : Store → Nat
+mem_pages s = List.length s.mem / 65536
+
+-- The invariant: memory length is exactly a whole number of pages and
+-- that page count is at or under the declared cap. Exported conclusions
+-- below spell the pair out so consumers can destructure it directly.
+abbrev pub mem_page_shape : Store → Type 0
+mem_page_shape s =
+    (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+    × (List.length s.mem / 65536 ≤ s.max_pages)
+
+-- Page arithmetic: appending whole pages adds page counts exactly.
+div_page_add : (p d : Nat) → (p * 65536 + d * 65536) / 65536 ≡ p + d
+div_page_add p d = omega
+
+-- Page arithmetic: a whole-page byte length divides back to its count.
+div_page_mul : (p : Nat) → (p * 65536) / 65536 ≡ p
+div_page_mul p = omega
+
+-- The boolean guard in the grow arm, read forwards.
+ble_true_intro : (a b : Nat) → a ≤ b → (a ≤ᵇ b) ≡ true
+ble_true_intro a b h = grind h
+
+-- The boolean guard in the grow arm, read backwards.
+ble_true_elim : (a b : Nat) → (a ≤ᵇ b) ≡ true → a ≤ b
+ble_true_elim a b h = grind h
+
+-- The boolean guard in the grow arm, failure side.
+ble_false_intro : (a b : Nat) → b < a → (a ≤ᵇ b) ≡ false
+ble_false_intro a b h = grind h
+
+-- Appending nothing changes no memory (the zero-delta grow suffix).
+mem_append_nil : (mem : List Byte) → mem ++ [] ≡ mem
+mem_append_nil [] = refl
+mem_append_nil (b ∷ mem) = grind (mem_append_nil mem)
+
+-- Establishing the invariant from a page count: a memory of exactly
+-- `p` whole pages under a cap of at least `p` has the page shape, and
+-- the page count memory.size would report is `p` itself.
+pub mem_page_shape_of_pages : (s : Store) (p : Nat)
+    → List.length s.mem ≡ p * 65536
+    → p ≤ s.max_pages
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+      × (List.length s.mem / 65536 ≡ p)
+mem_page_shape_of_pages s p hlen hcap = grind (hlen, hcap, div_page_mul p)
+
+-- Every continuing instruction preserves the page shape. Only two arms
+-- touch memory: a successful mem_store rewrites bytes in place (length
+-- fixed, by `store_ok_length_preserved`) and a successful memory.grow
+-- appends whole zero pages under the cap guard (page count rises by
+-- exactly the delta and stays under the cap); a failed grow and every
+-- other arm return the input store unchanged. Proved by exhaustive case
+-- analysis over the frozen `exec_instr` definition.
+pub exec_next_mem_page_shape :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → (List.length s'.mem ≡ (List.length s'.mem / 65536) * 65536)
+      × (List.length s'.mem / 65536 ≤ s'.max_pages)
+unfolding exec_instr
+exec_next_mem_page_shape m ins rest s s' fr fr' code' hshape h =
+    grind (hshape, h, grow_length_exact, store_ok_length_preserved, div_page_add, ble_true_elim)
+
+-- A finishing instruction carries the input store out untouched (the
+-- only `Done` arm is a top-level return), so the shape is preserved
+-- with the store itself unchanged.
+pub exec_done_mem_page_shape :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store) (fr : Frame)
+    (vals : List WasmVal)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals
+    → (s' ≡ s)
+      × (List.length s'.mem ≡ (List.length s'.mem / 65536) * 65536)
+      × (List.length s'.mem / 65536 ≤ s'.max_pages)
+unfolding exec_instr
+exec_done_mem_page_shape m ins rest s s' fr vals hshape h = grind (hshape, h)
+
+-- A failing instruction likewise carries the input store out
+-- untouched, including a trapping grow-adjacent access: no trap can
+-- leave a ragged or over-cap memory behind.
+pub exec_fail_mem_page_shape :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store) (fr : Frame) (e : Trap)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s)
+      × (List.length s'.mem ≡ (List.length s'.mem / 65536) * 65536)
+      × (List.length s'.mem / 65536 ≤ s'.max_pages)
+unfolding exec_instr
+exec_fail_mem_page_shape m ins rest s s' fr e hshape h = grind (hshape, h)
+
+-- One `step` that keeps running preserves the page shape, including
+-- the administrative `snil` frame-exit step, which pops a control
+-- frame without touching the store.
+pub step_running_mem_page_shape :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr fr' : Frame) (code code' : InstrSeq)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → step m fuel s fr code ≡ StepResult.Running rem s' fr' code'
+    → (List.length s'.mem ≡ (List.length s'.mem / 65536) * 65536)
+      × (List.length s'.mem / 65536 ≤ s'.max_pages)
+unfolding step apply_fuel
+step_running_mem_page_shape m fuel rem s s' fr fr' code code' hshape h =
+    grind (hshape, h, exec_next_mem_page_shape m)
+
+-- One `step` that returns preserves the page shape: both the `snil`
+-- exit and the finishing instruction carry the store through.
+pub step_returned_mem_page_shape :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr : Frame) (code : InstrSeq)
+    (vals : List WasmVal)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → step m fuel s fr code ≡ StepResult.Returned rem s' vals
+    → (List.length s'.mem ≡ (List.length s'.mem / 65536) * 65536)
+      × (List.length s'.mem / 65536 ≤ s'.max_pages)
+unfolding step apply_fuel
+step_returned_mem_page_shape m fuel rem s s' fr code vals hshape h =
+    grind (hshape, h, exec_done_mem_page_shape m)
+
+-- One `step` that traps preserves the page shape, including the
+-- zero-fuel trap, which reports the input store.
+pub step_trapped_mem_page_shape :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store) (fr : Frame) (code : InstrSeq) (e : Trap)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → step m fuel s fr code ≡ StepResult.Trapped rem s' e
+    → (List.length s'.mem ≡ (List.length s'.mem / 65536) * 65536)
+      × (List.length s'.mem / 65536 ≤ s'.max_pages)
+unfolding step apply_fuel
+step_trapped_mem_page_shape m fuel rem s s' fr code e hshape h =
+    grind (hshape, h, exec_fail_mem_page_shape m)
+
+-- The headline invariant: for every step budget, the store a
+-- `run_steps` execution ends in -- whether it returns, traps, or runs
+-- out of budget -- still has a whole number of pages, still at or
+-- under the cap, and the cap itself is the one it started with.
+-- Induction on the budget, composing the one-step shape facts.
+pub run_steps_mem_page_shape :
+    (budget : Nat) (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → (List.length (run_steps budget m fuel s fr code).store.mem
+        ≡ (List.length (run_steps budget m fuel s fr code).store.mem / 65536) * 65536)
+      × (List.length (run_steps budget m fuel s fr code).store.mem / 65536
+          ≤ (run_steps budget m fuel s fr code).store.max_pages)
+      × ((run_steps budget m fuel s fr code).store.max_pages ≡ s.max_pages)
+unfolding run_steps step apply_fuel exec_instr
+run_steps_mem_page_shape zero m fuel s fr code hshape = grind hshape
+run_steps_mem_page_shape (suc budget) m fuel s fr code hshape = grind (hshape,
+    run_steps_mem_page_shape budget m, step_running_mem_page_shape m,
+    step_returned_mem_page_shape m, step_trapped_mem_page_shape m)
+
+-- The metered runner preserves the page shape from instance store to
+-- final store, including the unknown-function and unknown-type traps,
+-- which report the input store.
+pub run_metered_mem_page_shape :
+    (fuel : Nat) (m : WasmModule) (idx : Nat) (args : List WasmVal) (s : Store)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → (List.length (run_metered fuel m idx args s).store.mem
+        ≡ (List.length (run_metered fuel m idx args s).store.mem / 65536) * 65536)
+      × (List.length (run_metered fuel m idx args s).store.mem / 65536
+          ≤ (run_metered fuel m idx args s).store.max_pages)
+      × ((run_metered fuel m idx args s).store.max_pages ≡ s.max_pages)
+unfolding run_metered
+run_metered_mem_page_shape fuel m idx args s hshape = grind (hshape, run_steps_mem_page_shape)
+
+-- Consumer form for the size socket: under the invariant, memory.size
+-- always continues, pushes exactly the page count (so the pushed value
+-- times 65536 is the byte length, with no ragged remainder), that count
+-- is at or under the cap, and neither store nor locals nor control
+-- frames move.
+pub exec_memory_size_exact : (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → (fr' : Frame) × (exec_instr m Instr.memory_size rest s fr ≡ InstrOutcome.Next s fr' rest)
+      × (fr'.stack ≡ WasmVal.v32 (Bits.ofNat 32 (List.length s.mem / 65536)) ∷ fr.stack)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+unfolding exec_instr
+exec_memory_size_exact m rest s fr hshape =
+    let hpage : List.length s.mem ≡ (List.length s.mem / 65536) * 65536 = hshape.0 in
+    let hcap : List.length s.mem / 65536 ≤ s.max_pages = hshape.1 in
+    grind (hpage, hcap)
+
+-- Consumer form for the grow socket, success side of the frontier:
+-- when the page count plus the requested delta fits the cap, grow
+-- always continues, the memory lands on exactly `pages + delta` whole
+-- pages (hence still has the shape), the pushed result is the old page
+-- count, and globals and cap are untouched.
+pub exec_memory_grow_success_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame) (delta : U32) (tl : List WasmVal)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → fr.stack ≡ WasmVal.v32 delta ∷ tl
+    → List.length s.mem / 65536 + Bits.toNat delta ≤ s.max_pages
+    → (s' : Store) × (fr' : Frame) × (exec_instr m Instr.memory_grow rest s fr
+        ≡ InstrOutcome.Next s' fr' rest)
+      × (List.length s'.mem ≡ (List.length s.mem / 65536 + Bits.toNat delta) * 65536)
+      × (List.length s'.mem ≡ (List.length s'.mem / 65536) * 65536)
+      × (List.length s'.mem / 65536 ≤ s'.max_pages)
+      × (fr'.stack ≡ WasmVal.v32 (Bits.ofNat 32 (List.length s.mem / 65536)) ∷ tl)
+      × (s'.globals ≡ s.globals)
+      × (s'.max_pages ≡ s.max_pages)
+unfolding exec_instr
+exec_memory_grow_success_exact m rest s fr delta tl hshape hstack hguard = grind (hshape, hstack,
+    hguard, grow_length_exact s.mem (Bits.toNat delta),
+    div_page_add (List.length s.mem / 65536) (Bits.toNat delta),
+    ble_true_intro (List.length s.mem / 65536 + Bits.toNat delta) s.max_pages hguard)
+
+-- Consumer form for the grow socket, failure side of the frontier:
+-- when the page count plus the delta exceeds the cap, grow still
+-- continues (it never traps), pushes the all-ones failure value, and
+-- leaves the store -- hence the page shape -- exactly as it was.
+pub exec_memory_grow_failure_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame) (delta : U32) (tl : List WasmVal)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → fr.stack ≡ WasmVal.v32 delta ∷ tl
+    → s.max_pages < List.length s.mem / 65536 + Bits.toNat delta
+    → (fr' : Frame) × (exec_instr m Instr.memory_grow rest s fr ≡ InstrOutcome.Next s fr' rest)
+      × (fr'.stack ≡ WasmVal.v32 (0xFFFFFFFF # 32) ∷ tl)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+unfolding exec_instr
+exec_memory_grow_failure_exact m rest s fr delta tl hshape hstack hguard = grind (hshape, hstack,
+    hguard, ble_false_intro (List.length s.mem / 65536 + Bits.toNat delta) s.max_pages hguard)
+
+-- Growing by zero pages is the identity on the store and reports the
+-- current page count, whenever the shape holds (the frontier's success
+-- side is then automatic, since pages already fit the cap).
+pub exec_memory_grow_zero_pages :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame) (tl : List WasmVal)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → fr.stack ≡ WasmVal.v32 (0 # 32) ∷ tl
+    → (fr' : Frame) × (exec_instr m Instr.memory_grow rest s fr ≡ InstrOutcome.Next s fr' rest)
+      × (fr'.stack ≡ WasmVal.v32 (Bits.ofNat 32 (List.length s.mem / 65536)) ∷ tl)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+unfolding exec_instr zero_bytes BitVec.toNat BitVec.ofNat
+exec_memory_grow_zero_pages m rest s fr tl hshape hstack =
+    (record fr { stack = WasmVal.v32 (Bits.ofNat 32 (List.length s.mem / 65536)) ∷ tl },
+      grind (hshape, hstack, mem_append_nil s.mem,
+        ble_true_intro (List.length s.mem / 65536 + zero) s.max_pages (omega only hshape.1)),
+      grind hstack, grind hstack, grind hstack)
+
+-- Consumer form for SFI: after any budget of execution the page count
+-- is still at or under the cap the instance started with, so a sandbox
+-- bound checked against the initial `max_pages` stays operative for
+-- the whole run.
+pub run_steps_mem_pages_le_max :
+    (budget : Nat) (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame) (code : InstrSeq)
+    → (List.length s.mem ≡ (List.length s.mem / 65536) * 65536)
+      × (List.length s.mem / 65536 ≤ s.max_pages)
+    → List.length (run_steps budget m fuel s fr code).store.mem / 65536 ≤ s.max_pages
+run_steps_mem_pages_le_max budget m fuel s fr code hshape =
+    let h = run_steps_mem_page_shape budget m fuel s fr code hshape in omega (h.1, h.2)

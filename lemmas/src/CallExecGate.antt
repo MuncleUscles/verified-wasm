@@ -1,0 +1,134 @@
+-- CallExecGate: exact operational gates for call and call_indirect
+-- in the frozen exec_instr. Credited CallTyping pins the validation
+-- side and CallDepthFuelBounds the depth frontier arithmetic;
+-- nothing pins execution: at or above MAX_CALL_DEPTH a call traps
+-- CallStackExhausted before any lookup, below it a missing function
+-- or type index traps InvalidModule, a resolved call enters the
+-- callee body with arguments plus default locals at depth+1, and
+-- call_indirect traps IndirectCallMismatch unconditionally in this
+-- spec. Downstream call lowering and metered-execution bricks can
+-- cite these outcomes instead of re-unfolding exec_instr.
+from VerifiedWasmSpec.Semantics use
+    CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, Store, Trap,
+    default_val, exec_instr
+from VerifiedWasmSpec.Syntax use
+    FuncBody, FuncType, Instr, InstrSeq, WasmModule
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use Nat, [], false, none, some, suc, true, ◌++◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- Depth gate first: at or above the cap, call traps
+-- CallStackExhausted whatever the function index resolves to.
+pub exec_call_depth_exhausted :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ true
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.CallStackExhausted
+unfolding exec_instr
+exec_call_depth_exhausted m fidx rest s fr h =
+    let step : exec_instr m (Instr.call fidx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.CallStackExhausted = grind h in
+    step
+
+-- Below the cap, an unresolved function index traps InvalidModule.
+pub exec_call_no_func :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false
+    → List.get? m.funcs fidx ≡ none
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+exec_call_no_func m fidx rest s fr hdepth hfunc =
+    let step : exec_instr m (Instr.call fidx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule = grind (hdepth, hfunc) in
+    step
+
+-- Below the cap with a resolved function whose type index does not
+-- resolve, call likewise traps InvalidModule before entering.
+pub exec_call_no_type :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (callee : FuncBody)
+    → (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false
+    → List.get? m.funcs fidx ≡ some callee
+    → List.get? m.types callee.type_idx ≡ none
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+exec_call_no_type m fidx rest s fr callee hdepth hfunc htype =
+    let step : exec_instr m (Instr.call fidx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        grind (hdepth, hfunc, htype) in
+    step
+
+-- Resolved call below the cap: enters the callee body with the
+-- argument prefix (reversed into order) followed by default-valued
+-- declared locals, an empty operand stack, a function control frame
+-- saving caller locals and the remaining stack, at depth+1. The
+-- conclusion is the spec's let-form fully expanded, so the proof is
+-- a direct unfolding closed by grind on the three gate hypotheses.
+pub exec_call_some :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (callee : FuncBody) (ft : FuncType)
+    → (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false
+    → List.get? m.funcs fidx ≡ some callee
+    → List.get? m.types callee.type_idx ≡ some ft
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Next s
+          (record {
+            locals = List.reverse (List.take (List.length ft.params) fr.stack)
+              ++ List.map default_val callee.locals;
+            stack = [];
+            ctrls = record {
+              kind = CtrlKind.func_k (List.length ft.results) fr.locals;
+              saved_stack = List.drop (List.length ft.params) fr.stack;
+              rest_code = rest
+            } ∷ fr.ctrls;
+            call_depth = suc fr.call_depth
+          })
+          callee.body
+unfolding exec_instr
+exec_call_some m fidx rest s fr callee ft hdepth hfunc htype =
+    let step : exec_instr m (Instr.call fidx) rest s fr
+        ≡ InstrOutcome.Next s
+            (record {
+              locals = List.reverse (List.take (List.length ft.params) fr.stack)
+                ++ List.map default_val callee.locals;
+              stack = [];
+              ctrls = record {
+                kind = CtrlKind.func_k (List.length ft.results) fr.locals;
+                saved_stack = List.drop (List.length ft.params) fr.stack;
+                rest_code = rest
+              } ∷ fr.ctrls;
+              call_depth = suc fr.call_depth
+            })
+            callee.body =
+        grind (hdepth, hfunc, htype) in
+    step
+
+-- call_indirect traps IndirectCallMismatch unconditionally in the
+-- frozen spec: no module, stack, or type index changes the verdict.
+pub exec_call_indirect_always :
+    (m : WasmModule) (tidx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → exec_instr m (Instr.call_indirect tidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.IndirectCallMismatch
+unfolding exec_instr
+exec_call_indirect_always m tidx rest s fr =
+    let step : exec_instr m (Instr.call_indirect tidx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.IndirectCallMismatch = grind in
+    step
+
+-- The call_indirect verdict is module- and continuation-blind: two
+-- executions differing only in module and rest code agree.
+pub exec_call_indirect_irrel :
+    (m1 m2 : WasmModule) (tidx : Nat) (rest1 rest2 : InstrSeq)
+    (s : Store) (fr : Frame)
+    → exec_instr m1 (Instr.call_indirect tidx) rest1 s fr
+      ≡ exec_instr m2 (Instr.call_indirect tidx) rest2 s fr
+unfolding exec_instr
+exec_call_indirect_irrel m1 m2 tidx rest1 rest2 s fr =
+    let step : exec_instr m1 (Instr.call_indirect tidx) rest1 s fr
+        ≡ exec_instr m2 (Instr.call_indirect tidx) rest2 s fr = grind in
+    step

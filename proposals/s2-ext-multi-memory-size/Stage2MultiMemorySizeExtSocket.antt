@@ -1,0 +1,120 @@
+-- Multi-memory memory.size: with several memories declared,
+-- memory.size x reports the current page count of the memory
+-- named by the explicit index x, and no other memory's size
+-- enters the result. The page counts are modelled as a list
+-- in declaration order; size_at resolves the index exactly
+-- (List.get?), so an index naming no declared memory has no
+-- size result, the first memory's size is the head count, and
+-- appending further memories never changes an already
+-- declared memory's reported size. The s2-ext-multi-memory-
+-- grow socket fixes the per-index run-time grow result and
+-- the s1 multi-memory sockets module validation and typing;
+-- none fixes the per-index size report itself.
+from X86.Init use List, Nat, Option, [], addNat, none, refl, some, true,
+    if◌then◌else◌, ◌+◌, ◌∷◌, ◌++◌, ◌≡◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- The width_valid_for conjunct pins the i32 result width
+-- memory.size pushes on a memory32 memory: a 32-bit access
+-- width (mem_byte_width MemWidth.w32 = 4) is valid for
+-- ValType.i32.
+pub size_at_of : List Nat → Nat → Option Nat
+size_at_of pages idx =
+    if width_valid_for ValType.i32 MemWidth.w32
+    then List.get? pages idx
+    else none
+
+pub record Stage2MultiMemorySizeExtSocket : Type 0 where
+  pub size_at : List Nat → Nat → Option Nat
+  pub exact_size_at : (pages : List Nat) → (idx : Nat) →
+      size_at pages idx ≡
+        (if width_valid_for ValType.i32 MemWidth.w32
+         then List.get? pages idx
+         else none)
+
+pub socket_witness : Stage2MultiMemorySizeExtSocket
+unfolding size_at_of
+socket_witness = record {
+  size_at = size_at_of;
+  exact_size_at = λ pages idx. refl
+}
+
+-- The i32 result width itself: four bytes, valid for i32.
+pub size_result_width :
+    (mem_byte_width MemWidth.w32 ≡ 4)
+    × (width_valid_for ValType.i32 MemWidth.w32 ≡ true)
+unfolding mem_byte_width width_valid_for
+size_result_width = (refl, refl)
+
+-- The first memory's size is the head page count, whatever
+-- follows it.
+pub size_first : (s : Stage2MultiMemorySizeExtSocket)
+    (n : Nat) (rest : List Nat) →
+    s.size_at (n ∷ rest) 0 ≡ some n
+unfolding width_valid_for
+size_first s n rest = s.exact_size_at (n ∷ rest) 0
+
+-- The second memory reports its own count, not the first's.
+pub size_second : (s : Stage2MultiMemorySizeExtSocket)
+    (a b : Nat) (rest : List Nat) →
+    s.size_at (a ∷ b ∷ rest) 1 ≡ some b
+unfolding width_valid_for
+size_second s a b rest = s.exact_size_at (a ∷ b ∷ rest) 1
+
+pub size_third : (s : Stage2MultiMemorySizeExtSocket)
+    (a b c : Nat) (rest : List Nat) →
+    s.size_at (a ∷ b ∷ c ∷ rest) 2 ≡ some c
+unfolding width_valid_for
+size_third s a b c rest = s.exact_size_at (a ∷ b ∷ c ∷ rest) 2
+
+-- Face theorems on the three-memory module of the wast
+-- oracle: sizes 1, 2 and 3 pages at indices 0, 1 and 2, and
+-- no size at index 3.
+pub size_faces :
+    (size_at_of [ 1, 2, 3 ] 0 ≡ some 1)
+    × (size_at_of [ 1, 2, 3 ] 1 ≡ some 2)
+    × (size_at_of [ 1, 2, 3 ] 2 ≡ some 3)
+    × (size_at_of [ 1, 2, 3 ] 3 ≡ none)
+unfolding size_at_of width_valid_for
+size_faces = (refl, refl, refl, refl)
+
+-- With no memories declared there is no size to report.
+pub size_no_memories : (s : Stage2MultiMemorySizeExtSocket)
+    (idx : Nat) →
+    s.size_at [] idx ≡ none
+unfolding width_valid_for
+size_no_memories s idx = s.exact_size_at [] idx
+
+-- Growing the second memory changes only its own reported
+-- size: the first and third memories keep theirs. Stated on
+-- the concrete three-memory shape with a symbolic delta.
+pub size_grow_frame : (delta : Nat) →
+    (size_at_of [ 1, 2 + delta, 3 ] 0 ≡ some 1)
+    × (size_at_of [ 1, 2 + delta, 3 ] 1 ≡ some (2 + delta))
+    × (size_at_of [ 1, 2 + delta, 3 ] 2 ≡ some 3)
+unfolding size_at_of width_valid_for
+size_grow_frame delta = (refl, refl, refl)
+
+-- Appending a further declared memory does not change the
+-- size reported for an already declared index.
+pub size_append_frame : (extra : Nat) →
+    (size_at_of ([ 1, 2, 3 ] ++ [ extra ]) 0 ≡ some 1)
+    × (size_at_of ([ 1, 2, 3 ] ++ [ extra ]) 1 ≡ some 2)
+    × (size_at_of ([ 1, 2, 3 ] ++ [ extra ]) 2 ≡ some 3)
+    × (size_at_of ([ 1, 2, 3 ] ++ [ extra ]) 3 ≡ some extra)
+unfolding size_at_of width_valid_for
+size_append_frame extra = (refl, refl, refl, refl)
+
+-- Distinct memories report distinct sizes when their page
+-- counts differ: index selection is not collapsed to the
+-- first memory.
+pub size_index_matters :
+    (size_at_of [ 1, 5 ] 0 ≡ some 1)
+    × (size_at_of [ 1, 5 ] 1 ≡ some 5)
+    × (size_at_of [ 5, 1 ] 0 ≡ some 5)
+    × (size_at_of [ 5, 1 ] 1 ≡ some 1)
+unfolding size_at_of width_valid_for
+size_index_matters = (refl, refl, refl, refl)

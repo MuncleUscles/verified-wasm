@@ -1,0 +1,104 @@
+from X86.Init use Bool, Nat, false, mulNat, refl, true,
+    if◌then◌else◌, ◌&&◌, ◌*◌, ◌||◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Stage-2 wide-arithmetic comparison: ordering of 128-bit
+-- integers held as two i64 limbs (low below high). Unsigned
+-- comparison decides on the high limb first and the low limb
+-- only on equality; signed comparison interprets the high limb
+-- as signed, so a high limb at or above 2^63 is negative and
+-- orders below every non-negative high limb. Equality is limb
+-- equality. Nat inputs are the unsigned magnitudes of the limbs.
+-- The width_valid_for conjunct pins the i64 limb width.
+
+pub lt128_u_of : Nat → Nat → Nat → Nat → Bool
+lt128_u_of alo ahi blo bhi =
+    width_valid_for ValType.i64 MemWidth.w64
+    && ((ahi <ᵇ bhi)
+        || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi) && (alo <ᵇ blo)))
+
+pub lt128_s_of : Nat → Nat → Nat → Nat → Bool
+lt128_s_of alo ahi blo bhi =
+    width_valid_for ValType.i64 MemWidth.w64
+    && (if 9223372036854775808 ≤ᵇ ahi then
+          if 9223372036854775808 ≤ᵇ bhi then
+            (ahi <ᵇ bhi)
+            || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi) && (alo <ᵇ blo))
+          else true
+        else if 9223372036854775808 ≤ᵇ bhi then false
+        else (ahi <ᵇ bhi)
+             || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi) && (alo <ᵇ blo)))
+
+pub eq128_of : Nat → Nat → Nat → Nat → Bool
+eq128_of alo ahi blo bhi =
+    width_valid_for ValType.i64 MemWidth.w64
+    && (alo ≤ᵇ blo) && (blo ≤ᵇ alo)
+    && (ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi)
+
+pub record Stage2WideArithmeticCompareExtSocket : Type 0 where
+  pub lt_u : Nat → Nat → Nat → Nat → Bool
+  pub lt_s : Nat → Nat → Nat → Nat → Bool
+  pub eq128 : Nat → Nat → Nat → Nat → Bool
+  pub exact_lt_u : (alo : Nat) → (ahi : Nat) → (blo : Nat) →
+    (bhi : Nat) →
+    lt_u alo ahi blo bhi ≡
+      (width_valid_for ValType.i64 MemWidth.w64
+       && ((ahi <ᵇ bhi)
+           || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi) && (alo <ᵇ blo))))
+  pub exact_lt_s : (alo : Nat) → (ahi : Nat) → (blo : Nat) →
+    (bhi : Nat) →
+    lt_s alo ahi blo bhi ≡
+      (width_valid_for ValType.i64 MemWidth.w64
+       && (if 9223372036854775808 ≤ᵇ ahi then
+             if 9223372036854775808 ≤ᵇ bhi then
+               (ahi <ᵇ bhi)
+               || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi) && (alo <ᵇ blo))
+             else true
+           else if 9223372036854775808 ≤ᵇ bhi then false
+           else (ahi <ᵇ bhi)
+                || ((ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi) && (alo <ᵇ blo))))
+  pub exact_eq128 : (alo : Nat) → (ahi : Nat) → (blo : Nat) →
+    (bhi : Nat) →
+    eq128 alo ahi blo bhi ≡
+      (width_valid_for ValType.i64 MemWidth.w64
+       && (alo ≤ᵇ blo) && (blo ≤ᵇ alo)
+       && (ahi ≤ᵇ bhi) && (bhi ≤ᵇ ahi))
+
+pub socket_witness : Stage2WideArithmeticCompareExtSocket
+unfolding lt128_u_of lt128_s_of eq128_of mem_byte_width
+socket_witness = record {
+  lt_u = lt128_u_of;
+  lt_s = lt128_s_of;
+  eq128 = eq128_of;
+  exact_lt_u = λ alo ahi blo bhi. refl;
+  exact_lt_s = λ alo ahi blo bhi. refl;
+  exact_eq128 = λ alo ahi blo bhi. refl
+}
+
+pub lt128_high_decides :
+    lt128_u_of 18446744073709551615 0 0 1 ≡ true
+unfolding lt128_u_of width_valid_for
+lt128_high_decides = refl
+
+pub lt128_low_decides :
+    lt128_u_of 5 7 6 7 ≡ true
+unfolding lt128_u_of width_valid_for
+lt128_low_decides = refl
+
+pub lt128_signed_negative_first :
+    lt128_s_of 0 18446744073709551615 0 0 ≡ true
+unfolding lt128_s_of width_valid_for
+lt128_signed_negative_first = refl
+
+pub lt128_unsigned_negative_last :
+    lt128_u_of 0 18446744073709551615 0 0 ≡ false
+unfolding lt128_u_of width_valid_for
+lt128_unsigned_negative_last = refl
+
+pub eq128_refl_witness :
+    eq128_of 5 7 5 7 ≡ true
+unfolding eq128_of width_valid_for
+eq128_refl_witness = refl

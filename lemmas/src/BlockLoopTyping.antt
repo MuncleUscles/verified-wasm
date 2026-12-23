@@ -1,0 +1,94 @@
+-- BlockLoopTyping: exact decomposition of the structured-control
+-- check_instr arms (block, loop, if_else). Each arm is exactly:
+-- resolve the block type, pop the params from the outer stack, check
+-- the body from the pushed params on an empty stack with the label
+-- types consed onto the context, require finish_frame on the results,
+-- and push the results onto the outer stack. Downstream consumers:
+-- s2-ctrl-block-if, s2-ctrl-loop-br and s1-typecheck-control-calls.
+from VerifiedWasmSpec.Syntax use BlockType, FuncType, Instr, InstrSeq, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, check_seq, empty_stack, finish_frame, pop_list, pop_one,
+    push_list, resolve_block_type
+from X86.Init use none, refl, some, true, ◌∷◌, ◌≡◌
+from std.List use reverse
+
+pub check_block_ok :
+    (ctx : ValCtx) (bt : BlockType) (body : InstrSeq) (ft : FuncType) (st outer end_st : StackState)
+    → resolve_block_type ctx.types bt ≡ some ft
+    → pop_list (reverse ft.params) st ≡ some outer
+    → check_seq
+        (record ctx { labels = ft.results ∷ ctx.labels })
+        body
+        (push_list ft.params empty_stack)
+      ≡ some end_st
+    → finish_frame ft.results end_st ≡ true
+    → check_instr ctx (Instr.block bt body) st ≡ some (push_list ft.results outer)
+unfolding check_instr
+check_block_ok ctx bt body ft st outer end_st hres hpop hbody hfin =
+    rw (hres, hpop, hbody, hfin) refl
+
+pub check_block_bad_type : (ctx : ValCtx) (bt : BlockType) (body : InstrSeq) (st : StackState)
+    → resolve_block_type ctx.types bt ≡ none
+    → check_instr ctx (Instr.block bt body) st ≡ none
+unfolding check_instr
+check_block_bad_type ctx bt body st hres = rw hres refl
+
+pub check_block_body_none :
+    (ctx : ValCtx) (bt : BlockType) (body : InstrSeq) (ft : FuncType) (st outer : StackState)
+    → resolve_block_type ctx.types bt ≡ some ft
+    → pop_list (reverse ft.params) st ≡ some outer
+    → check_seq
+        (record ctx { labels = ft.results ∷ ctx.labels })
+        body
+        (push_list ft.params empty_stack)
+      ≡ none
+    → check_instr ctx (Instr.block bt body) st ≡ none
+unfolding check_instr
+check_block_body_none ctx bt body ft st outer hres hpop hbody = rw (hres, hpop, hbody) refl
+
+-- Loop labels carry the params (branching to a loop head re-enters with
+-- the params), unlike block labels which carry the results.
+pub check_loop_ok :
+    (ctx : ValCtx) (bt : BlockType) (body : InstrSeq) (ft : FuncType) (st outer end_st : StackState)
+    → resolve_block_type ctx.types bt ≡ some ft
+    → pop_list (reverse ft.params) st ≡ some outer
+    → check_seq
+        (record ctx { labels = ft.params ∷ ctx.labels })
+        body
+        (push_list ft.params empty_stack)
+      ≡ some end_st
+    → finish_frame ft.results end_st ≡ true
+    → check_instr ctx (Instr.loop bt body) st ≡ some (push_list ft.results outer)
+unfolding check_instr
+check_loop_ok ctx bt body ft st outer end_st hres hpop hbody hfin =
+    rw (hres, hpop, hbody, hfin) refl
+
+pub check_if_ok :
+    (ctx : ValCtx) (bt : BlockType) (then_body else_body : InstrSeq) (ft : FuncType)
+    (st st_c outer t_end e_end : StackState)
+    → pop_one ValType.i32 st ≡ some st_c
+    → resolve_block_type ctx.types bt ≡ some ft
+    → pop_list (reverse ft.params) st_c ≡ some outer
+    → check_seq
+        (record ctx { labels = ft.results ∷ ctx.labels })
+        then_body
+        (push_list ft.params empty_stack)
+      ≡ some t_end
+    → check_seq
+        (record ctx { labels = ft.results ∷ ctx.labels })
+        else_body
+        (push_list ft.params empty_stack)
+      ≡ some e_end
+    → finish_frame ft.results t_end ≡ true
+    → finish_frame ft.results e_end ≡ true
+    → check_instr ctx (Instr.if_else bt then_body else_body) st ≡ some (push_list ft.results outer)
+unfolding check_instr
+check_if_ok ctx bt then_body else_body ft st st_c outer t_end e_end hcond hres hpop hthen helse hfin_t hfin_e =
+    rw (hcond, hres, hpop, hthen, helse, hfin_t, hfin_e) refl
+
+pub check_if_bad_cond :
+    (ctx : ValCtx) (bt : BlockType) (then_body else_body : InstrSeq) (st : StackState)
+    → pop_one ValType.i32 st ≡ none
+    → check_instr ctx (Instr.if_else bt then_body else_body) st ≡ none
+unfolding check_instr
+check_if_bad_cond ctx bt then_body else_body st hcond = rw hcond refl

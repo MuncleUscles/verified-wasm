@@ -1,0 +1,69 @@
+-- Exact typing rules for i64 binary operators: every `i64_binop`
+-- consumes two i64s and produces one i64, independent of the
+-- operator; on a concrete stack it rewrites exactly the top two
+-- slots. Validator sockets cite these per binop use.
+from VerifiedWasmSpec.Syntax use I64BinOp, Instr, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, poly_stack, pop_list, pop_one, push_list, step_sig
+from X86.Init use [], List, false, none, refl, some, ◌∷◌, ◌≡◌
+
+pub check_i64_binop_step :
+    (ctx : ValCtx) (op : I64BinOp) (st out : StackState)
+    → step_sig [ ValType.i64, ValType.i64 ] [ ValType.i64 ] st ≡ some out
+    → check_instr ctx (Instr.i64_binop op) st ≡ some out
+unfolding check_instr
+check_i64_binop_step ctx op st out h = rw h refl
+
+pub check_i64_binop_reject :
+    (ctx : ValCtx) (op : I64BinOp) (st : StackState)
+    → step_sig [ ValType.i64, ValType.i64 ] [ ValType.i64 ] st ≡ none
+    → check_instr ctx (Instr.i64_binop op) st ≡ none
+unfolding check_instr
+check_i64_binop_reject ctx op st h = rw h refl
+
+-- Operator independence: arithmetic, bitwise and shift forms all
+-- share the one signature, so swapping the operator cannot change
+-- whether or how the instruction checks.
+pub check_i64_binop_op_indep :
+    (ctx : ValCtx) (op1 op2 op3 : I64BinOp) (st out : StackState)
+    → step_sig [ ValType.i64, ValType.i64 ] [ ValType.i64 ] st ≡ some out
+    → (check_instr ctx (Instr.i64_binop op1) st ≡ some out)
+      × (check_instr ctx (Instr.i64_binop op2) st ≡ some out)
+      × (check_instr ctx (Instr.i64_binop op3) st ≡ some out)
+unfolding check_instr
+check_i64_binop_op_indep ctx op1 op2 op3 st out h = rw h (refl, refl, refl)
+
+pub check_i64_binop_op_indep_reject :
+    (ctx : ValCtx) (op1 op2 : I64BinOp) (st : StackState)
+    → step_sig [ ValType.i64, ValType.i64 ] [ ValType.i64 ] st ≡ none
+    → (check_instr ctx (Instr.i64_binop op1) st ≡ none)
+      × (check_instr ctx (Instr.i64_binop op2) st ≡ none)
+unfolding check_instr
+check_i64_binop_op_indep_reject ctx op1 op2 st h = rw h (refl, refl)
+
+-- Concrete stack: two i64s on top collapse to one, the rest of the
+-- stack and the non-polymorphic flag are preserved exactly.
+pub check_i64_binop_concrete :
+    (ctx : ValCtx) (op : I64BinOp) (rest : List ValType) (st : StackState)
+    → st ≡ record { poly = false; stack = ValType.i64 ∷ ValType.i64 ∷ rest }
+    → check_instr ctx (Instr.i64_binop op) st
+      ≡ some (record { poly = false; stack = ValType.i64 ∷ rest })
+unfolding check_instr step_sig pop_list pop_one push_list
+check_i64_binop_concrete ctx op rest st h = rw h refl
+
+-- A wrong-typed top slot rejects even with an i64 below it; i32
+-- operands never satisfy an i64 binop.
+pub check_i64_binop_wrong_top :
+    (ctx : ValCtx) (op : I64BinOp) (rest : List ValType) (st : StackState)
+    → st ≡ record { poly = false; stack = ValType.i32 ∷ ValType.i64 ∷ rest }
+    → check_instr ctx (Instr.i64_binop op) st ≡ none
+unfolding check_instr step_sig pop_list pop_one push_list
+check_i64_binop_wrong_top ctx op rest st h = rw h refl
+
+pub check_i64_binop_on_poly :
+    (ctx : ValCtx) (op : I64BinOp) (st : StackState)
+    → st ≡ poly_stack
+    → check_instr ctx (Instr.i64_binop op) st
+      ≡ some (push_list [ ValType.i64 ] poly_stack)
+unfolding check_instr step_sig pop_list pop_one push_list
+check_i64_binop_on_poly ctx op st h = rw h refl

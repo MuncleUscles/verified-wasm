@@ -1,0 +1,76 @@
+-- RunBudgetAlgebra: budget monotonicity of the frozen fuel-metered
+-- runner. A run that returns, or traps for any reason other than
+-- fuel exhaustion, within a given step budget produces exactly the
+-- same outcome (result, store and remaining fuel) under every larger
+-- budget: extra budget can only rescue the artificial
+-- budget-exhaustion trap, never change a genuine terminal outcome.
+-- Proved by induction on the budget, splitting each step outcome.
+-- Downstream interpreter/JIT metering proofs import this to compose
+-- budgeted runs without re-proving the induction.
+from VerifiedWasmSpec.Semantics use
+    ExecOutcome, Frame, Result, StepResult, Store, Trap, WasmVal,
+    run_steps, step
+from VerifiedWasmSpec.Syntax use InstrSeq, WasmModule
+from native.Nat use suc-add
+from X86.Init use List, Nat, addNat, refl, suc, zero, ◌+◌, ◌≡◌
+
+-- Genuine terminal outcomes are stable under budget extension. The
+-- hypothesis excludes exactly the artificial zero-budget trap.
+pub run_steps_terminal_budget_stable :
+    (budget k : Nat) (m : WasmModule) (fuel : Nat) (s : Store)
+    (fr : Frame) (code : InstrSeq) (out : ExecOutcome)
+    → run_steps budget m fuel s fr code ≡ out
+    → (out.result ≡ Result.trap Trap.OutOfFuel → ⊥)
+    → run_steps (budget + k) m fuel s fr code ≡ out
+unfolding run_steps
+run_steps_terminal_budget_stable zero k m fuel s fr code out h hne =
+    absurd (hne (cc only h))
+run_steps_terminal_budget_stable (suc budget) k m fuel s fr code out h hne =
+    split (step m fuel s fr code) refl
+      (λ nf ns nfr nc out' h' hne'.
+        run_steps_terminal_budget_stable budget k m nf ns nfr nc out' h' hne')
+      h
+  where
+    split : (r : StepResult) → step m fuel s fr code ≡ r
+        → ((nf : Nat) (ns : Store) (nfr : Frame) (nc : InstrSeq)
+            (out' : ExecOutcome)
+            → run_steps budget m nf ns nfr nc ≡ out'
+            → (out'.result ≡ Result.trap Trap.OutOfFuel → ⊥)
+            → run_steps (budget + k) m nf ns nfr nc ≡ out')
+        → (elim r [
+              StepResult.Running nf ns nfr nc ↦
+                run_steps budget m nf ns nfr nc
+            | StepResult.Returned rem ns vals ↦
+                record { result = Result.ok vals; store = ns; rem_fuel = rem }
+            | StepResult.Trapped rem ns err ↦
+                record { result = Result.trap err; store = ns; rem_fuel = rem }
+            ]) ≡ out
+        → run_steps (suc budget + k) m fuel s fr code ≡ out
+    split (StepResult.Running nf ns nfr nc) e ihf rest =
+        let ih : run_steps (budget + k) m nf ns nfr nc ≡ out =
+          ihf nf ns nfr nc out rest hne in
+        rw (suc-add budget k, run_steps, e) ih
+    split (StepResult.Returned rem ns vals) e _ rest = rw (suc-add budget k, run_steps, e) rest
+    split (StepResult.Trapped rem ns err) e _ rest = rw (suc-add budget k, run_steps, e) rest
+
+pub run_steps_ok_budget_stable :
+    (budget k : Nat) (m : WasmModule) (fuel : Nat) (s : Store)
+    (fr : Frame) (code : InstrSeq) (out : ExecOutcome)
+    (vals : List WasmVal)
+    → run_steps budget m fuel s fr code ≡ out
+    → out.result ≡ Result.ok vals
+    → run_steps (budget + k) m fuel s fr code ≡ out
+run_steps_ok_budget_stable budget k m fuel s fr code out vals h hok =
+    run_steps_terminal_budget_stable budget k m fuel s fr code out h
+      (λ bad. absurd (cc only (hok, bad)))
+
+pub run_steps_trap_budget_stable :
+    (budget k : Nat) (m : WasmModule) (fuel : Nat) (s : Store)
+    (fr : Frame) (code : InstrSeq) (out : ExecOutcome) (err : Trap)
+    → run_steps budget m fuel s fr code ≡ out
+    → out.result ≡ Result.trap err
+    → (err ≡ Trap.OutOfFuel → ⊥)
+    → run_steps (budget + k) m fuel s fr code ≡ out
+run_steps_trap_budget_stable budget k m fuel s fr code out err h ht hne =
+    run_steps_terminal_budget_stable budget k m fuel s fr code out h
+      (λ bad. hne (cc only (ht, bad)))

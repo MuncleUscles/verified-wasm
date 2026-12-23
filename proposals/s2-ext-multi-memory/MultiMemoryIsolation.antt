@@ -1,0 +1,147 @@
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use List, Nat, Option, [], addNat, false, none, some, suc, true, zero, if◌then◌else◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.List
+from std.Path use ap
+from VerifiedWasmSpec.Semantics use Result, Trap, write_bytes_at
+
+-- One entry per resolved store address, using the byte representation of Store.mem.
+abbrev pub Memory : Type 0
+Memory = List Byte
+
+unfoldable pub read_mem : List Memory → Nat → Option Memory
+read_mem = elim [
+  | [] ↦ λ i. none
+  | m ∷ (ms → recRead) ↦ elim [ zero ↦ some m | suc i ↦ recRead i ]
+  ]
+
+unfoldable pub update_mem : List Memory → Nat → Memory → List Memory
+update_mem = elim [
+  | [] ↦ λ i v. []
+  | m ∷ (ms → recUpdate) ↦ elim [
+      | zero ↦ λ v. v ∷ ms
+      | suc i ↦ λ v. m ∷ recUpdate i v
+    ]
+  ]
+
+-- No validity assumption on either index is needed for the frame law.
+pub read_other : (ms : List Memory) (i j : Nat) (v : Memory) →
+    (i ≡ j → Prim.⊥) → read_mem (update_mem ms i v) j ≡ read_mem ms j
+unfolding read_mem update_mem
+read_other [] _ _ _ _ = cc
+read_other (_ ∷ _) zero zero _ ne = absurd (ne omega)
+read_other (_ ∷ _) zero (suc _) _ _ = cc
+read_other (_ ∷ _) (suc _) zero _ _ = cc
+read_other (_ ∷ ms) (suc i) (suc j) v ne =
+    read_other ms i j v (λ eq. ne (ap suc eq))
+
+pub read_same : (ms : List Memory) (i : Nat) (v : Memory) →
+    i < List.length ms → read_mem (update_mem ms i v) i ≡ some v
+unfolding read_mem update_mem List.length
+read_same [] _ _ h = absurd (omega only h)
+read_same (_ ∷ _) zero _ _ = cc
+read_same (_ ∷ ms) (suc i) v h = read_same ms i v (omega only h)
+
+-- The source slice is taken from the pre-state even if both slots coincide.
+unfoldable pub checked_copy : List Memory → Nat → Memory → Memory → Nat → Nat → Nat → Result (List Memory)
+checked_copy ms dst toMem fromMem d s n =
+    if d + n ≤ᵇ List.length toMem then
+      if s + n ≤ᵇ List.length fromMem then
+        Result.ok (update_mem ms dst (write_bytes_at toMem d (List.take n (List.drop s fromMem))))
+      else Result.trap Trap.OutOfBoundsMemory
+    else Result.trap Trap.OutOfBoundsMemory
+
+pub destination_oob : (ms : List Memory) (dst : Nat) (a b : Memory) (d s n : Nat) →
+    ((d + n) ≤ᵇ List.length a) ≡ false →
+    checked_copy ms dst a b d s n ≡ Result.trap Trap.OutOfBoundsMemory
+unfolding checked_copy
+destination_oob _ _ _ _ _ _ _ bad = rw bad
+
+pub source_oob : (ms : List Memory) (dst : Nat) (a b : Memory) (d s n : Nat) →
+    ((s + n) ≤ᵇ List.length b) ≡ false →
+    checked_copy ms dst a b d s n ≡ Result.trap Trap.OutOfBoundsMemory
+unfolding checked_copy
+source_oob _ _ a _ d _ n bad =
+    by_cases (d + n ≤ᵇ List.length a) (λ h. rw (h, bad)) (λ h. rw h)
+
+pub copy_in_bounds : (ms : List Memory) (dst : Nat) (a b : Memory) (d s n : Nat) →
+    ((d + n) ≤ᵇ List.length a) ≡ true → ((s + n) ≤ᵇ List.length b) ≡ true →
+    checked_copy ms dst a b d s n ≡
+      Result.ok (update_mem ms dst (write_bytes_at a d (List.take n (List.drop s b))))
+unfolding checked_copy
+copy_in_bounds _ _ _ _ _ _ _ hd hs = rw (hd, hs)
+
+-- Observe a resolved copy through the original store on failure. A failed
+-- range check cannot expose a partially written destination.
+unfoldable pub observe : List Memory → Nat → Result (List Memory) → Option Memory
+observe ms j r = elim r [
+  | Result.trap _ ↦ read_mem ms j
+  | Result.ok after ↦ read_mem after j
+  ]
+
+pub copy_frame : (ms : List Memory) (dst j : Nat) (a b : Memory) (d s n : Nat) →
+    (dst ≡ j → Prim.⊥) →
+    observe ms j (checked_copy ms dst a b d s n) ≡ read_mem ms j
+unfolding observe
+copy_frame ms dst j a b d s n ne =
+    by_cases (d + n ≤ᵇ List.length a)
+      (λ hd. by_cases (s + n ≤ᵇ List.length b)
+        (λ hs. rw (copy_in_bounds ms dst a b d s n hd hs)
+          (read_other ms dst j (write_bytes_at a d (List.take n (List.drop s b))) ne))
+        (λ hs. rw (source_oob ms dst a b d s n hs)))
+      (λ hd. rw (destination_oob ms dst a b d s n hd))
+
+pub copy_destination : (ms : List Memory) (dst : Nat) (a b : Memory) (d s n : Nat) →
+    dst < List.length ms →
+    ((d + n) ≤ᵇ List.length a) ≡ true → ((s + n) ≤ᵇ List.length b) ≡ true →
+    observe ms dst (checked_copy ms dst a b d s n) ≡
+      some (write_bytes_at a d (List.take n (List.drop s b)))
+unfolding observe
+copy_destination ms dst a b d s n valid hd hs =
+    rw (copy_in_bounds ms dst a b d s n hd hs)
+      (read_same ms dst (write_bytes_at a d (List.take n (List.drop s b))) valid)
+
+pub record Stage2MultiMemoryIsolationExtSocket : Type 0 where
+  pub copy : List Memory → Nat → Nat → Nat → Nat → Nat → Result (List Memory)
+  pub exact_copy : (ms : List Memory) → (dst : Nat) → (src : Nat) → (d : Nat) → (s : Nat) → (n : Nat) →
+    copy ms dst src d s n ≡
+      (elim (read_mem ms dst) [
+        | none ↦ Result.trap Trap.InvalidModule
+        | some a ↦ elim (read_mem ms src) [
+            | none ↦ Result.trap Trap.InvalidModule
+            | some b ↦ checked_copy ms dst a b d s n
+          ]
+      ])
+
+-- The witness resolves the source first. Prove agreement for both lookup orders.
+unfoldable pub source_first : List Memory → Nat → Option Memory → Option Memory → Nat → Nat → Nat → Result (List Memory)
+source_first ms dst x y d s n =
+    elim y [
+      | none ↦ Result.trap Trap.InvalidModule
+      | some b ↦ elim x [
+          | none ↦ Result.trap Trap.InvalidModule
+          | some a ↦ checked_copy ms dst a b d s n
+        ]
+    ]
+
+pub lookup_order : (ms : List Memory) (dst : Nat) (x y : Option Memory) (d s n : Nat) →
+    source_first ms dst x y d s n ≡
+      (elim x [
+        | none ↦ Result.trap Trap.InvalidModule
+        | some a ↦ elim y [
+            | none ↦ Result.trap Trap.InvalidModule
+            | some b ↦ checked_copy ms dst a b d s n
+          ]
+      ])
+unfolding source_first
+lookup_order _ _ none none _ _ _ = cc
+lookup_order _ _ none (some _) _ _ _ = cc
+lookup_order _ _ (some _) none _ _ _ = cc
+lookup_order _ _ (some _) (some _) _ _ _ = cc
+
+pub socket_witness : Stage2MultiMemoryIsolationExtSocket
+socket_witness = record {
+  copy = λ ms dst src d s n. source_first ms dst (read_mem ms dst) (read_mem ms src) d s n;
+  exact_copy = λ ms dst src d s n. lookup_order ms dst (read_mem ms dst) (read_mem ms src) d s n
+}

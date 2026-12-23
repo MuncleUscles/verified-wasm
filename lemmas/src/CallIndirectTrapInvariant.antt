@@ -1,0 +1,157 @@
+-- Call-indirect trap invariant for the frozen small-step semantics.
+--
+-- Consumer: Stage-2 dispatch and Stage-3 lowering proofs that must
+-- dispose of the `call_indirect` arm. In the frozen semantics
+-- `VerifiedWasmSpec.Semantics.exec_instr` does not implement indirect
+-- calls at all: every `call_indirect`, at every type index, in every
+-- module, frame and store, fails with `Trap.IndirectCallMismatch` and
+-- the input store -- it never continues and never finishes. This
+-- module pins that arm exactly at the instruction level, through one
+-- funded `step` (a `Trapped` result charging one fuel unit, never
+-- `Running` or `Returned`), through the first step of
+-- `VerifiedWasmSpec.Semantics.run_steps`, and contrasts the zero-fuel
+-- step, where the fuel gate fires first with `OutOfFuel`.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `TrapStoreInvariant` proves every `Fail` carries the input
+--     store; it does not say `call_indirect` always fails, nor with
+--     which reason.
+--   * `TrapUnwindAlgebra` proves a known `Fail` crosses the `step`
+--     boundary and traps are terminal in `run_steps`; it transports
+--     the outcome and never identifies the `call_indirect` arm as an
+--     unconditional `IndirectCallMismatch` source.
+--   * `StepClassificationInvariant` classifies `StepResult` sources
+--     generically, leaving which instruction traps how unopened.
+--   * `CallDepthInvariant` / `CtrlUnwindAlgebra` concern depth and
+--     control-frame accounting across continuing outcomes; neither
+--     disposes of the indirect-call arm.
+-- Here the arm itself is the theorem, so dispatch proofs can close
+-- the `call_indirect` case by citation.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Result, StepResult, Store, Trap, WasmVal,
+    apply_fuel, exec_instr, run_steps, step
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use List, Nat, refl, suc, zero, ◌≡◌, ◌≢◌
+from std.Logic use ◌↔◌
+
+-- The arm itself: `call_indirect` always fails with
+-- `IndirectCallMismatch` and the input store, unconditionally.
+pub call_indirect_trap_always_fail_exact :
+    (m : WasmModule) (tidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → exec_instr m (Instr.call_indirect tidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.IndirectCallMismatch
+unfolding exec_instr
+call_indirect_trap_always_fail_exact m tidx rest s fr =
+    let key_fact : exec_instr m (Instr.call_indirect tidx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.IndirectCallMismatch = refl in
+    key_fact
+
+-- Two-way form: a `Fail` outcome of `call_indirect` has exactly the
+-- input store and the `IndirectCallMismatch` reason, and conversely
+-- that outcome is always produced.
+pub call_indirect_trap_fail_iff :
+    (m : WasmModule) (tidx : Nat) (rest : InstrSeq) (s s' : Store)
+    (fr : Frame) (e : Trap)
+    → (exec_instr m (Instr.call_indirect tidx) rest s fr
+       ≡ InstrOutcome.Fail s' e)
+      ↔ ((s' ≡ s) × (e ≡ Trap.IndirectCallMismatch))
+unfolding exec_instr
+call_indirect_trap_fail_iff m tidx rest s s' fr e =
+    let key_fact :
+        (exec_instr m (Instr.call_indirect tidx) rest s fr
+         ≡ InstrOutcome.Fail s' e)
+        ↔ ((s' ≡ s) × (e ≡ Trap.IndirectCallMismatch)) = grind in
+    key_fact
+
+-- Never continues: no `Next` outcome exists for `call_indirect`.
+pub call_indirect_trap_never_next :
+    (m : WasmModule) (tidx : Nat) (rest : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.call_indirect tidx) rest s fr
+      ≢ InstrOutcome.Next s' fr' code'
+unfolding exec_instr
+call_indirect_trap_never_next m tidx rest s s' fr fr' code' =
+    let key_fact : exec_instr m (Instr.call_indirect tidx) rest s fr
+        ≢ InstrOutcome.Next s' fr' code' = grind in
+    key_fact
+
+-- Never finishes: no `Done` outcome exists for `call_indirect`.
+pub call_indirect_trap_never_done :
+    (m : WasmModule) (tidx : Nat) (rest : InstrSeq) (s s' : Store)
+    (fr : Frame) (vals : List WasmVal)
+    → exec_instr m (Instr.call_indirect tidx) rest s fr
+      ≢ InstrOutcome.Done s' vals
+unfolding exec_instr
+call_indirect_trap_never_done m tidx rest s s' fr vals =
+    let key_fact : exec_instr m (Instr.call_indirect tidx) rest s fr
+        ≢ InstrOutcome.Done s' vals = grind in
+    key_fact
+
+-- Through one funded step: `call_indirect` traps with
+-- `IndirectCallMismatch`, the input store, and exactly one fuel unit
+-- charged.
+pub call_indirect_trap_step_trapped_exact :
+    (m : WasmModule) (f tidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → step m (suc f) s fr
+        (InstrSeq.scons (Instr.call_indirect tidx) rest)
+      ≡ StepResult.Trapped f s Trap.IndirectCallMismatch
+unfolding step apply_fuel
+call_indirect_trap_step_trapped_exact m f tidx rest s fr =
+    let hexec = call_indirect_trap_always_fail_exact m tidx rest s fr in
+    rw hexec refl
+
+-- Step-level exclusions: a funded `call_indirect` step is never
+-- `Running` and never `Returned`, at any remaining fuel.
+pub call_indirect_trap_step_never_running_returned :
+    (m : WasmModule) (f rem tidx : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    (vals : List WasmVal)
+    → (step m (suc f) s fr
+         (InstrSeq.scons (Instr.call_indirect tidx) rest)
+       ≢ StepResult.Running rem s' fr' code')
+      × (step m (suc f) s fr
+           (InstrSeq.scons (Instr.call_indirect tidx) rest)
+         ≢ StepResult.Returned rem s' vals)
+unfolding step apply_fuel exec_instr
+call_indirect_trap_step_never_running_returned m f rem tidx rest s s' fr fr' code' vals =
+    let key_fact :
+        (step m (suc f) s fr
+           (InstrSeq.scons (Instr.call_indirect tidx) rest)
+         ≢ StepResult.Running rem s' fr' code')
+        × (step m (suc f) s fr
+             (InstrSeq.scons (Instr.call_indirect tidx) rest)
+           ≢ StepResult.Returned rem s' vals) = grind in
+    key_fact
+
+-- First-step trap of a budgeted run: `run_steps` reports the exact
+-- `IndirectCallMismatch` trap, the input store and the remaining fuel
+-- after the single charged unit, whatever budget remains.
+pub call_indirect_trap_run_steps_first_trap_exact :
+    (budget f tidx : Nat) (m : WasmModule) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → run_steps (suc budget) m (suc f) s fr
+        (InstrSeq.scons (Instr.call_indirect tidx) rest)
+      ≡ record { result = Result.trap Trap.IndirectCallMismatch;
+                 store = s; rem_fuel = f }
+unfolding run_steps
+call_indirect_trap_run_steps_first_trap_exact budget f tidx m rest s fr =
+    let hstep = call_indirect_trap_step_trapped_exact m f tidx rest s fr in
+    rw hstep refl
+
+-- Fuel-gate contrast: at zero fuel the step traps `OutOfFuel` before
+-- the instruction is even consulted, so the `IndirectCallMismatch`
+-- frontier above is exactly the funded case.
+pub call_indirect_trap_zero_fuel_out_of_fuel_exact :
+    (m : WasmModule) (tidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → step m zero s fr
+        (InstrSeq.scons (Instr.call_indirect tidx) rest)
+      ≡ StepResult.Trapped zero s Trap.OutOfFuel
+unfolding step
+call_indirect_trap_zero_fuel_out_of_fuel_exact m tidx rest s fr =
+    let key_fact : step m zero s fr
+        (InstrSeq.scons (Instr.call_indirect tidx) rest)
+        ≡ StepResult.Trapped zero s Trap.OutOfFuel = refl in
+    key_fact

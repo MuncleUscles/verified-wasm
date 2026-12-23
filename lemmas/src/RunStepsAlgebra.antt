@@ -1,0 +1,62 @@
+-- Shared run_steps/run_metered fuel algebra for interpreter sockets:
+-- zero-budget and invalid-module shapes, exact remaining-fuel bounds
+-- by induction on the step budget. Anchored on the frozen
+-- VerifiedWasmSpec.Semantics run_steps, run_metered and step.
+from VerifiedWasmSpec.Syntax use InstrSeq, WasmModule
+from VerifiedWasmSpec.Semantics use
+    ExecOutcome, Frame, Result, Store, Trap, WasmVal, run_metered,
+    run_steps, step, step_rem_fuel
+from X86.Init use
+    List, Nat, Option, [], addNat, mulNat, none, refl, some, suc, zero,
+    ◌*◌, ◌+◌, ◌≤◌, ◌≡◌
+use X86.Std.List
+
+pub run_steps_zero_budget_shape :
+    (m : WasmModule) (fuel : Nat) (store : Store) (frame : Frame)
+    (code : InstrSeq)
+    → ((run_steps zero m fuel store frame code).result
+        ≡ Result.trap Trap.OutOfFuel)
+      × ((run_steps zero m fuel store frame code).rem_fuel ≡ zero)
+      × ((run_steps zero m fuel store frame code).store ≡ store)
+unfolding run_steps
+run_steps_zero_budget_shape m fuel store frame code = (refl, refl, refl)
+
+pub run_metered_invalid_func :
+    (fuel : Nat) (m : WasmModule) (idx : Nat)
+    (args : List WasmVal) (store : Store)
+    → List.get? m.funcs idx ≡ none
+    → ((run_metered fuel m idx args store).result
+        ≡ Result.trap Trap.InvalidModule)
+      × ((run_metered fuel m idx args store).rem_fuel ≡ fuel)
+      × ((run_metered fuel m idx args store).store ≡ store)
+unfolding run_metered
+run_metered_invalid_func fuel m idx args store h = rw h (refl, refl, refl)
+
+pub step_rem_fuel_le_fuel :
+    (m : WasmModule) (fuel : Nat) (store : Store) (frame : Frame)
+    (code : InstrSeq)
+    → step_rem_fuel (step m fuel store frame code) ≤ fuel
+unfolding step step_rem_fuel VerifiedWasmSpec.Semantics.apply_fuel
+step_rem_fuel_le_fuel m zero store frame InstrSeq.snil = grind_qf
+step_rem_fuel_le_fuel m zero store frame (InstrSeq.scons ins rest) = omega
+step_rem_fuel_le_fuel m (suc f) store frame InstrSeq.snil = grind_qf
+step_rem_fuel_le_fuel m (suc f) store frame (InstrSeq.scons ins rest) =
+    grind_qf
+
+pub run_steps_rem_fuel_le_fuel :
+    (budget : Nat) (m : WasmModule) (fuel : Nat) (store : Store)
+    (frame : Frame) (code : InstrSeq)
+    → (run_steps budget m fuel store frame code).rem_fuel ≤ fuel
+unfolding run_steps step step_rem_fuel
+run_steps_rem_fuel_le_fuel zero m fuel store frame code = omega
+run_steps_rem_fuel_le_fuel (suc budget) m fuel store frame code =
+    grind (run_steps_rem_fuel_le_fuel budget,
+              step_rem_fuel_le_fuel m fuel store frame code)
+
+pub run_metered_invalid_rem_le_fuel :
+    (fuel : Nat) (m : WasmModule) (idx : Nat)
+    (args : List WasmVal) (store : Store)
+    → List.get? m.funcs idx ≡ none
+    → (run_metered fuel m idx args store).rem_fuel ≤ fuel
+run_metered_invalid_rem_le_fuel fuel m idx args store h =
+    grind_qf (run_metered_invalid_func fuel m idx args store h)

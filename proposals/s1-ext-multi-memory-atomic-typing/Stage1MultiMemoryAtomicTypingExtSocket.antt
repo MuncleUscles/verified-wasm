@@ -1,0 +1,116 @@
+from X86.Init use Bool, List, Nat, Option, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.List use reverse-cons
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, empty_stack, max_align_log2, poly_stack, pop_list,
+    pop_one, push_list, step_sig, width_valid_for
+
+-- Stage-1 multi-memory atomic typing: atomic load and store with
+-- an explicit memory index. The index resolves in ctx.mems, the
+-- alignment argument must not exceed the natural alignment of
+-- the access width (atomic accesses are naturally aligned, so
+-- the frozen max_align_log2 bound is exact), and the stack shape
+-- is the frozen step_sig form with i32 addresses.
+
+pub mm_atomic_load_step : ValCtx → Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+mm_atomic_load_step ctx memidx ty w arg st =
+    elim (List.get? ctx.mems memidx) [
+      | none ↦ none
+      | some _ ↦ if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+        then elim (pop_one ValType.i32 st) [
+          | none ↦ none
+          | some st1 ↦ some (push_list [ ty ] st1)
+        ]
+        else none
+    ]
+
+pub mm_atomic_store_step : ValCtx → Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+mm_atomic_store_step ctx memidx ty w arg st =
+    elim (List.get? ctx.mems memidx) [
+      | none ↦ none
+      | some _ ↦ if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+        then elim (pop_one ty st) [
+          | none ↦ none
+          | some st1 ↦ elim (pop_one ValType.i32 st1) [
+            | none ↦ none
+            | some st2 ↦ some st2
+          ]
+        ]
+        else none
+    ]
+
+pub record Stage1MultiMemoryAtomicTypingExtSocket : Type 0 where
+  pub atomic_load : ValCtx → Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+  pub atomic_store : ValCtx → Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+  pub exact_atomic_load : (ctx : ValCtx) → (memidx : Nat) →
+    (ty : ValType) → (w : MemWidth) → (arg : MemArg) →
+    (st : StackState) →
+    atomic_load ctx memidx ty w arg st ≡
+      (elim (List.get? ctx.mems memidx) [
+        | none ↦ none
+        | some _ ↦ if width_valid_for ty w
+            && arg.align ≤ᵇ max_align_log2 w
+          then step_sig [ ValType.i32 ] [ ty ] st
+          else none
+      ])
+  pub exact_atomic_store : (ctx : ValCtx) → (memidx : Nat) →
+    (ty : ValType) → (w : MemWidth) → (arg : MemArg) →
+    (st : StackState) →
+    atomic_store ctx memidx ty w arg st ≡
+      (elim (List.get? ctx.mems memidx) [
+        | none ↦ none
+        | some _ ↦ if width_valid_for ty w
+            && arg.align ≤ᵇ max_align_log2 w
+          then step_sig [ ValType.i32, ty ] [] st
+          else none
+      ])
+
+pub socket_witness : Stage1MultiMemoryAtomicTypingExtSocket
+unfolding mm_atomic_load_step mm_atomic_store_step step_sig pop_list
+    pop_one push_list
+socket_witness = record {
+  atomic_load = mm_atomic_load_step;
+  atomic_store = mm_atomic_store_step;
+  exact_atomic_load = λ ctx memidx ty w arg st.
+    grind_qf only (reverse-cons ValType.i32 []);
+  exact_atomic_store = λ ctx memidx ty w arg st.
+    grind_qf only (reverse-cons ValType.i32 [ ty ],
+                   reverse-cons ty [])
+}
+
+pub mm_atomic_ctx : ValCtx
+mm_atomic_ctx = record {
+  types = []; funcs = []; tables = [];
+  mems = [ record { limits = record { min = 1; max = some 1 } },
+           record { limits = record { min = 1; max = some 1 } } ];
+  globals = []; locals = []; labels = []; return_ty = none
+}
+
+pub mm_atomic_load_second_memory :
+    mm_atomic_load_step mm_atomic_ctx 1 ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (record { poly = false; stack = [ ValType.i32 ] }) ≡
+      some (record { poly = false; stack = [ ValType.i64 ] })
+unfolding mm_atomic_load_step mm_atomic_ctx pop_one push_list
+    width_valid_for max_align_log2
+mm_atomic_load_second_memory = refl
+
+pub mm_atomic_load_unknown_rejected :
+    mm_atomic_load_step mm_atomic_ctx 2 ValType.i64 MemWidth.w64
+        (record { align = 0; offset = 0 }) poly_stack ≡ none
+unfolding mm_atomic_load_step mm_atomic_ctx
+mm_atomic_load_unknown_rejected = refl
+
+pub mm_atomic_store_overaligned_rejected :
+    mm_atomic_store_step mm_atomic_ctx 0 ValType.i32 MemWidth.w32
+        (record { align = 3; offset = 0 }) poly_stack ≡ none
+unfolding mm_atomic_store_step mm_atomic_ctx width_valid_for
+    max_align_log2
+mm_atomic_store_overaligned_rejected = refl

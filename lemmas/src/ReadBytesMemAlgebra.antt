@@ -1,0 +1,235 @@
+-- Shared memory-read algebra for the JIT entry/exit
+-- convention: `read_bytes_mem` reads a byte range out of the
+-- machine `Contents`, `read_u64_mem` reads one 64-bit slot,
+-- `HasSlotVals` says consecutive slots hold given values, and
+-- `read_globals_mem` decodes the globals region.  This
+-- module pins their length and splitting structure -- a read
+-- of `len` bytes has length `len`, a read splits at any
+-- interior point into the two sub-reads, slot lists split
+-- head/tail, and the globals read has one value per global,
+-- each of the global's type.  Downstream entry-state and
+-- exit-decoding socket proofs can cite these laws instead of
+-- re-inducting over `List.range'` and `List.map` at each use
+-- site.  Slot-address shifting is deliberately excluded;
+-- the focus is read length, split and head/tail structure.
+from VerifiedWasmSpec.Semantics use WasmVal
+from VerifiedWasmSpec.Syntax use GlobalType
+from VerifiedWasmSpec.X86JitSpec use
+    HasSlotVals, decode_wasm_val64, encode_wasm_val64,
+    read_bytes_mem, read_globals_mem, read_u64_mem,
+    val_has_type, vals_match_types
+from X86.Base.Address use Contents, Contents-read
+use X86.Base.Table
+from X86.Init use
+    List, Nat, [], addNat, mulNat, refl, suc, true, zero,
+    ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from native.Nat use suc-add
+from std.Path use ap, sym, ◌∙◌
+
+-- Mapping preserves length.
+map_length :
+    {A B : Type 0} (f : A → B) (xs : List A)
+    → List.length (List.map f xs) ≡ List.length xs
+map_length f [] = refl
+map_length f (_ ∷ xs) = ap suc (map_length f xs)
+
+-- Mapping distributes over append.
+map_append :
+    {A B : Type 0} (f : A → B) (xs ys : List A)
+    → List.map f (xs ++ ys)
+      ≡ List.map f xs ++ List.map f ys
+map_append f [] ys = refl
+map_append f (x ∷ xs) ys =
+    ap (λ zs. f x ∷ zs) (map_append f xs ys)
+
+-- Length of an append.
+length_append :
+    {A : Type 0} (xs ys : List A)
+    → List.length (xs ++ ys)
+      ≡ List.length xs + List.length ys
+length_append [] ys = sym omega
+length_append (_ ∷ xs) ys =
+    ap suc (length_append xs ys) ∙ omega
+
+-- A shifted range has exactly the requested length.
+range'_length :
+    (start len : Nat)
+    → List.length (List.range' start len) ≡ len
+range'_length start zero = refl
+range'_length start (suc len) =
+    omega only (range'_length (suc start) len)
+
+-- A shifted range splits at any interior point.
+range'_append :
+    (start n m : Nat)
+    → List.range' start (n + m)
+      ≡ List.range' start n
+        ++ List.range' (start + n) m
+range'_append start zero m = grind
+range'_append start (suc n) m =
+    simp suc-add
+      (ap (λ xs. start ∷ xs)
+        (range'_append (suc start) n m
+         ∙ ap (λ k. List.range' (suc start) n
+                      ++ List.range' k m)
+              omega))
+
+-- A byte read has exactly the requested length, is the map
+-- of `Table.get` over the address range, and reading zero
+-- bytes is the empty list at any address.
+pub read_bytes_mem_length :
+    (mem : Contents) (addr len : Nat)
+    → (List.length (read_bytes_mem mem addr len) ≡ len)
+      × (read_bytes_mem mem addr len
+         ≡ List.map (Table.get mem)
+             (List.range' addr len))
+      × (read_bytes_mem mem addr zero ≡ [])
+      × (List.length (read_bytes_mem mem addr zero)
+         ≡ zero)
+unfolding read_bytes_mem
+read_bytes_mem_length mem addr len =
+    (map_length _ _ ∙ range'_length addr len,
+     refl, refl, refl)
+
+-- Successor face: reading `suc len` bytes is the byte at the
+-- start address followed by the read of the remaining bytes
+-- from the next address, with length `suc len`.
+pub read_bytes_mem_suc :
+    (mem : Contents) (addr len : Nat)
+    → (read_bytes_mem mem addr (suc len)
+       ≡ Table.get mem addr
+         ∷ read_bytes_mem mem (suc addr) len)
+      × (List.length (read_bytes_mem mem addr (suc len))
+         ≡ suc len)
+      × (List.length (read_bytes_mem mem (suc addr) len)
+         ≡ len)
+unfolding read_bytes_mem
+read_bytes_mem_suc mem addr len =
+    (refl,
+     (read_bytes_mem_length mem addr (suc len)).0,
+     (read_bytes_mem_length mem (suc addr) len).0)
+
+-- Split law: reading `n + m` bytes from `addr` is the read
+-- of the first `n` bytes followed by the read of the next
+-- `m` bytes from `addr + n`, and the joined length is the
+-- sum.  This is what lets a whole-region read be checked
+-- piecewise against a store memory image.
+pub read_bytes_mem_split :
+    (mem : Contents) (addr n m : Nat)
+    → (read_bytes_mem mem addr (n + m)
+       ≡ read_bytes_mem mem addr n
+         ++ read_bytes_mem mem (addr + n) m)
+      × (List.length
+           (read_bytes_mem mem addr n
+            ++ read_bytes_mem mem (addr + n) m)
+         ≡ n + m)
+unfolding read_bytes_mem
+read_bytes_mem_split mem addr n m =
+    (ap (List.map (Table.get mem))
+        (range'_append addr n m)
+       ∙ map_append _ _ _,
+     length_append _ _
+       ∙ ap (λ k. k + List.length
+                        (read_bytes_mem mem
+                           (addr + n) m))
+            ((read_bytes_mem_length mem addr n).0)
+       ∙ ap (λ k. n + k)
+            ((read_bytes_mem_length mem (addr + n) m).0))
+
+-- A slot read is the 64-bit contents read over the eight
+-- addresses from the slot base, and the corresponding byte
+-- read has length eight over that same address range.
+pub read_u64_mem_faces :
+    (mem : Contents) (addr : Nat)
+    → (read_u64_mem mem addr
+       ≡ Contents-read mem 64 (List.range' addr 8))
+      × (List.length (List.range' addr 8) ≡ 8)
+      × (read_bytes_mem mem addr 8
+         ≡ List.map (Table.get mem)
+             (List.range' addr 8))
+      × (List.length (read_bytes_mem mem addr 8) ≡ 8)
+unfolding read_u64_mem read_bytes_mem
+read_u64_mem_faces mem addr =
+    (refl, range'_length addr 8, refl,
+     (read_bytes_mem_length mem addr 8).0)
+
+-- Slot-list head/tail faces, both directions: consecutive
+-- slots hold `v ∷ rest` exactly when the first slot holds
+-- `v`'s encoding and the following slots hold `rest`; the
+-- empty slot list imposes nothing.
+pub has_slot_vals_cons_faces :
+    (mem : Contents) (base : Nat)
+    (v : WasmVal) (rest : List WasmVal)
+    → (HasSlotVals mem base (v ∷ rest)
+       → (read_u64_mem mem base
+            ≡ encode_wasm_val64 v)
+         × HasSlotVals mem (base + 8) rest)
+      × ((read_u64_mem mem base
+            ≡ encode_wasm_val64 v)
+         → HasSlotVals mem (base + 8) rest
+         → HasSlotVals mem base (v ∷ rest))
+      × HasSlotVals mem base []
+has_slot_vals_cons_faces mem base v rest =
+    (λ h. h, λ hv hrest. (hv, hrest), tt)
+
+-- Two-slot face: slots holding `[v, w]` pin the first two
+-- slot reads to the two encodings, and conversely those two
+-- reads plus nothing else build the two-slot statement.
+pub has_slot_vals_two_faces :
+    (mem : Contents) (base : Nat)
+    (v w : WasmVal)
+    → (HasSlotVals mem base [ v, w ]
+       → (read_u64_mem mem base
+            ≡ encode_wasm_val64 v)
+         × (read_u64_mem mem (base + 8)
+              ≡ encode_wasm_val64 w))
+      × ((read_u64_mem mem base
+            ≡ encode_wasm_val64 v)
+         → (read_u64_mem mem (base + 8)
+              ≡ encode_wasm_val64 w)
+         → HasSlotVals mem base [ v, w ])
+has_slot_vals_two_faces mem base v w =
+    (λ h. (h.0, h.1.0),
+     λ hv hw. (hv, (hw, tt)))
+
+-- The globals read has exactly one value per global, is
+-- empty for no globals, and its head is the first global's
+-- slot decoded at that global's type over the tail read.
+pub read_globals_mem_length :
+    (mem : Contents) (base : Nat)
+    (gs : List GlobalType) (g : GlobalType)
+    (rest : List GlobalType)
+    → (List.length (read_globals_mem mem base gs)
+       ≡ List.length gs)
+      × (read_globals_mem mem base [] ≡ [])
+      × (read_globals_mem mem base (g ∷ rest)
+         ≡ decode_wasm_val64 g.val_type
+             (read_u64_mem mem base)
+           ∷ read_globals_mem mem (base + 8) rest)
+unfolding read_globals_mem
+read_globals_mem_length mem base [] g rest =
+    (refl, refl, refl)
+read_globals_mem_length mem base (_ ∷ gs) g rest =
+    (ap suc
+       ((read_globals_mem_length mem (base + 8) gs
+           g rest).0),
+     refl, refl)
+
+-- The globals read is pointwise well-typed: the values read
+-- match the globals' declared types in order, with matching
+-- length, so exit decoding can install them as the store's
+-- globals without a further typing pass.
+pub read_globals_mem_typed :
+    (mem : Contents) (base : Nat) (gs : List GlobalType)
+    → (vals_match_types (read_globals_mem mem base gs)
+         (List.map (λ g. g.val_type) gs) ≡ true)
+      × (List.length (read_globals_mem mem base gs)
+         ≡ List.length
+             (List.map (λ g. g.val_type) gs))
+unfolding read_globals_mem vals_match_types
+    decode_wasm_val64 val_has_type
+read_globals_mem_typed mem base [] = (refl, refl)
+read_globals_mem_typed mem base (g ∷ gs) =
+    let ih = read_globals_mem_typed mem (base + 8) gs in
+    (grind ih.0, ap suc ih.1)

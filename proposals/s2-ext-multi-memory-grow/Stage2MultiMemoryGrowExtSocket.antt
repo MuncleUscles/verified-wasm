@@ -1,0 +1,284 @@
+from X86.Init use Bool, List, Nat, Option, [], addNat, mulNat, none, refl,
+    some, suc, true, zero,
+    if◌then◌else◌, ◌&&◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Proofs.Basics use by_cases
+use X86.Std.List
+from std.Path use ap
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+
+-- One slot per declared memory: its frozen MemType (whose Limits carry
+-- the optional declared maximum) and its current size in 65536-byte
+-- pages. Growing memory idx touches only that slot. The result is
+-- some old_pages on success and none for the -1 failure return.
+
+unfoldable pub update_slot : List (MemType × Nat) → Nat → (MemType × Nat) → List (MemType × Nat)
+update_slot = elim [
+  | [] ↦ λ i v. []
+  | m ∷ (ms → recUpdate) ↦ elim [
+      | zero ↦ λ v. v ∷ ms
+      | suc i ↦ λ v. m ∷ recUpdate i v
+    ]
+  ]
+
+pub get_update_other : (slots : List (MemType × Nat)) (i j : Nat) (v : (MemType × Nat)) →
+    (i ≡ j → Prim.⊥) →
+    List.get? (update_slot slots i v) j ≡ List.get? slots j
+unfolding update_slot
+get_update_other [] _ _ _ _ = cc
+get_update_other (_ ∷ _) zero zero _ ne = absurd (ne omega)
+get_update_other (_ ∷ _) zero (suc _) _ _ = cc
+get_update_other (_ ∷ _) (suc _) zero _ _ = cc
+get_update_other (_ ∷ ms) (suc i) (suc j) v ne =
+    get_update_other ms i j v (λ eq. ne (ap suc eq))
+
+pub get_update_same : (slots : List (MemType × Nat)) (i : Nat) (v : (MemType × Nat)) →
+    i < List.length slots → List.get? (update_slot slots i v) i ≡ some v
+unfolding update_slot List.length
+get_update_same [] _ _ h = absurd (omega only h)
+get_update_same (_ ∷ _) zero _ _ = cc
+get_update_same (_ ∷ ms) (suc i) v h = get_update_same ms i v (omega only h)
+
+-- The page cap of a memory32 memory: its declared maximum when the
+-- Limits carry one, otherwise the whole 65536-page address space.
+pub cap_of : MemType → Nat
+cap_of mt = elim mt.limits.max [ none ↦ 65536 | some hi ↦ hi ]
+
+pub grow_cond : (MemType × Nat) → Nat → Bool
+grow_cond slot delta =
+    limits_valid 65536 slot.0.limits
+    && ((slot.1 + delta) ≤ᵇ cap_of slot.0)
+
+pub grow_result_of : List (MemType × Nat) → Nat → Nat → Option Nat
+grow_result_of slots idx delta =
+    elim (List.get? slots idx) [
+      | none ↦ none
+      | some slot ↦
+          if grow_cond slot delta then some slot.1 else none
+    ]
+
+pub grow_state_of : List (MemType × Nat) → Nat → Nat → List (MemType × Nat)
+grow_state_of slots idx delta =
+    elim (List.get? slots idx) [
+      | none ↦ slots
+      | some slot ↦
+          if grow_cond slot delta then
+            update_slot slots idx
+              (slot.0, slot.1 + delta)
+          else slots
+    ]
+
+pub record Stage2MultiMemoryGrowExtSocket : Type 0 where
+  pub grow_result : List (MemType × Nat) → Nat → Nat → Option Nat
+  pub grow_state : List (MemType × Nat) → Nat → Nat → List (MemType × Nat)
+  pub exact_grow_result : (slots : List (MemType × Nat)) → (idx : Nat) →
+      (delta : Nat) →
+      grow_result slots idx delta ≡
+        (elim (List.get? slots idx) [
+          | none ↦ none
+          | some slot ↦
+              if limits_valid 65536 slot.0.limits
+                  && ((slot.1 + delta) ≤ᵇ
+                      elim slot.0.limits.max
+                        [ none ↦ 65536 | some hi ↦ hi ])
+              then some slot.1 else none
+        ])
+  pub exact_grow_state : (slots : List (MemType × Nat)) → (idx : Nat) →
+      (delta : Nat) →
+      grow_state slots idx delta ≡
+        (elim (List.get? slots idx) [
+          | none ↦ slots
+          | some slot ↦
+              if limits_valid 65536 slot.0.limits
+                  && ((slot.1 + delta) ≤ᵇ
+                      elim slot.0.limits.max
+                        [ none ↦ 65536 | some hi ↦ hi ])
+              then update_slot slots idx
+                     (slot.0, slot.1 + delta)
+              else slots
+        ])
+
+pub socket_witness : Stage2MultiMemoryGrowExtSocket
+unfolding grow_result_of grow_state_of grow_cond cap_of
+socket_witness = record {
+  grow_result = grow_result_of;
+  grow_state = grow_state_of;
+  exact_grow_result = λ slots idx delta. refl;
+  exact_grow_state = λ slots idx delta. refl
+}
+
+-- Success: a resolved slot with valid limits whose grown size fits
+-- its cap returns the old page count.
+pub grow_success : (s : Stage2MultiMemoryGrowExtSocket)
+    (slots : List (MemType × Nat)) (idx delta : Nat) (slot : (MemType × Nat)) →
+    List.get? slots idx ≡ some slot →
+    limits_valid 65536 slot.0.limits ≡ true →
+    slot.1 + delta ≤ cap_of slot.0 →
+    s.grow_result slots idx delta ≡ some slot.1
+unfolding cap_of
+grow_success s slots idx delta slot hget hvalid hle =
+    rw (s.exact_grow_result slots idx delta, hget)
+      (grind_qf only (hvalid, hle))
+
+-- Growing past a declared maximum fails with -1 and leaves every
+-- slot untouched.
+pub grow_over_max : (s : Stage2MultiMemoryGrowExtSocket)
+    (slots : List (MemType × Nat)) (idx delta hi : Nat) (slot : (MemType × Nat)) →
+    List.get? slots idx ≡ some slot →
+    slot.0.limits.max ≡ some hi →
+    hi < slot.1 + delta →
+    (s.grow_result slots idx delta ≡ none)
+    × (s.grow_state slots idx delta ≡ slots)
+grow_over_max s slots idx delta hi slot hget hmax hlt =
+    (rw (s.exact_grow_result slots idx delta, hget, hmax)
+       (grind_qf only hlt),
+     rw (s.exact_grow_state slots idx delta, hget, hmax)
+       (grind_qf only hlt))
+
+-- An unresolved index fails and changes nothing.
+pub grow_unknown : (s : Stage2MultiMemoryGrowExtSocket)
+    (slots : List (MemType × Nat)) (idx delta : Nat) →
+    List.get? slots idx ≡ none →
+    (s.grow_result slots idx delta ≡ none)
+    × (s.grow_state slots idx delta ≡ slots)
+grow_unknown s slots idx delta hget =
+    (rw (s.exact_grow_result slots idx delta, hget),
+     rw (s.exact_grow_state slots idx delta, hget))
+
+-- A zero delta always succeeds on a slot already within its cap,
+-- returning the current size.
+pub grow_zero : (s : Stage2MultiMemoryGrowExtSocket)
+    (slots : List (MemType × Nat)) (idx : Nat) (slot : (MemType × Nat)) →
+    List.get? slots idx ≡ some slot →
+    limits_valid 65536 slot.0.limits ≡ true →
+    slot.1 ≤ cap_of slot.0 →
+    s.grow_result slots idx 0 ≡ some slot.1
+unfolding cap_of
+grow_zero s slots idx slot hget hvalid hle =
+    rw (s.exact_grow_result slots idx 0, hget)
+      (grind_qf only (hvalid, hle))
+
+-- With no declared maximum the cap is the full 65536 pages.
+pub grow_no_max_success : (s : Stage2MultiMemoryGrowExtSocket)
+    (slots : List (MemType × Nat)) (idx delta : Nat) (slot : (MemType × Nat)) →
+    List.get? slots idx ≡ some slot →
+    slot.0.limits.max ≡ none →
+    limits_valid 65536 slot.0.limits ≡ true →
+    slot.1 + delta ≤ 65536 →
+    s.grow_result slots idx delta ≡ some slot.1
+unfolding limits_valid
+grow_no_max_success s slots idx delta slot hget hmax hvalid hle =
+    rw (s.exact_grow_result slots idx delta, hget, hmax)
+      (grind_qf only (hvalid, hle))
+
+pub grow_no_max_over : (s : Stage2MultiMemoryGrowExtSocket)
+    (slots : List (MemType × Nat)) (idx delta : Nat) (slot : (MemType × Nat)) →
+    List.get? slots idx ≡ some slot →
+    slot.0.limits.max ≡ none →
+    65536 < slot.1 + delta →
+    s.grow_result slots idx delta ≡ none
+grow_no_max_over s slots idx delta slot hget hmax hgt =
+    rw (s.exact_grow_result slots idx delta, hget, hmax)
+      (grind_qf only hgt)
+
+-- Any failure past the cap, declared or not, is atomic.
+pub grow_failed_unchanged : (s : Stage2MultiMemoryGrowExtSocket)
+    (slots : List (MemType × Nat)) (idx delta : Nat) (slot : (MemType × Nat)) →
+    List.get? slots idx ≡ some slot →
+    cap_of slot.0 < slot.1 + delta →
+    (s.grow_result slots idx delta ≡ none)
+    × (s.grow_state slots idx delta ≡ slots)
+unfolding cap_of
+grow_failed_unchanged s slots idx delta slot hget hgt =
+    (rw (s.exact_grow_result slots idx delta, hget)
+       (grind_qf only hgt),
+     rw (s.exact_grow_state slots idx delta, hget)
+       (grind_qf only hgt))
+
+-- Frame law: every other memory keeps its slot, grown or not.
+pub grow_state_other_aux : (slots : List (MemType × Nat)) (idx j delta : Nat) →
+    (idx ≡ j → Prim.⊥) → (x : Option (MemType × Nat)) →
+    List.get?
+      (elim x [
+        | none ↦ slots
+        | some slot ↦
+            if limits_valid 65536 slot.0.limits
+                && ((slot.1 + delta) ≤ᵇ
+                    elim slot.0.limits.max
+                      [ none ↦ 65536 | some hi ↦ hi ])
+            then update_slot slots idx
+                   (slot.0, slot.1 + delta)
+            else slots
+      ]) j ≡ List.get? slots j
+grow_state_other_aux slots idx j delta ne none = refl
+grow_state_other_aux slots idx j delta ne (some slot) =
+    by_cases
+      (limits_valid 65536 slot.0.limits
+       && ((slot.1 + delta) ≤ᵇ
+           elim slot.0.limits.max [ none ↦ 65536 | some hi ↦ hi ]))
+      (λ h. rw h (get_update_other slots idx j
+                    (slot.0, slot.1 + delta) ne))
+      (λ h. rw h)
+
+pub grow_other_unchanged : (s : Stage2MultiMemoryGrowExtSocket)
+    (slots : List (MemType × Nat)) (idx j delta : Nat) →
+    (idx ≡ j → Prim.⊥) →
+    List.get? (s.grow_state slots idx delta) j ≡ List.get? slots j
+grow_other_unchanged s slots idx j delta ne =
+    rw (s.exact_grow_state slots idx delta)
+      (grow_state_other_aux slots idx j delta ne
+         (List.get? slots idx))
+
+-- After a successful grow the slot itself carries the new page
+-- count under its original MemType.
+pub grow_new_pages : (s : Stage2MultiMemoryGrowExtSocket)
+    (slots : List (MemType × Nat)) (idx delta : Nat) (slot : (MemType × Nat)) →
+    List.get? slots idx ≡ some slot →
+    limits_valid 65536 slot.0.limits ≡ true →
+    slot.1 + delta ≤ cap_of slot.0 →
+    idx < List.length slots →
+    List.get? (s.grow_state slots idx delta) idx ≡
+      some (slot.0, slot.1 + delta)
+unfolding cap_of
+grow_new_pages s slots idx delta slot hget hvalid hle hlen =
+    let hcond :
+        (limits_valid 65536 slot.0.limits
+         && ((slot.1 + delta) ≤ᵇ
+             elim slot.0.limits.max
+               [ none ↦ 65536 | some hi ↦ hi ])) ≡ true =
+        grind_qf only (hvalid, hle) in
+    rw (s.exact_grow_state slots idx delta, hget, hcond)
+      (get_update_same slots idx
+         (slot.0, slot.1 + delta) hlen)
+
+-- A positive successful grow strictly extends the byte range, and
+-- the new byte limit stays within the cap's byte limit, so the
+-- first newly added byte is reachable.
+pub grow_byte_reach : (s : Stage2MultiMemoryGrowExtSocket)
+    (slots : List (MemType × Nat)) (idx delta : Nat) (slot : (MemType × Nat)) →
+    List.get? slots idx ≡ some slot →
+    limits_valid 65536 slot.0.limits ≡ true →
+    slot.1 + delta ≤ cap_of slot.0 →
+    0 < delta →
+    (slot.1 * 65536 < (slot.1 + delta) * 65536)
+    × ((slot.1 + delta) * 65536 ≤ cap_of slot.0 * 65536)
+    × (s.grow_result slots idx delta ≡ some slot.1)
+grow_byte_reach s slots idx delta slot hget hvalid hle hpos =
+    (omega only hpos, omega only hle,
+     grow_success s slots idx delta slot hget hvalid hle)
+
+-- Two memories: growing the second leaves the first slot in place
+-- and reports the second memory's old size.
+pub grow_second_of_two : (s : Stage2MultiMemoryGrowExtSocket)
+    (a b : (MemType × Nat)) (delta : Nat) →
+    limits_valid 65536 b.0.limits ≡ true →
+    b.1 + delta ≤ cap_of b.0 →
+    (s.grow_result [ a, b ] 1 delta ≡ some b.1)
+    × (List.get? (s.grow_state [ a, b ] 1 delta) 0 ≡ some a)
+    × (List.get? (s.grow_state [ a, b ] 1 delta) 1 ≡
+         some (b.0, b.1 + delta))
+grow_second_of_two s a b delta hvalid hle =
+    (grow_success s [ a, b ] 1 delta b refl hvalid hle,
+     grow_other_unchanged s [ a, b ] 1 0 delta (λ eq. omega only eq),
+     grow_new_pages s [ a, b ] 1 delta b refl hvalid hle omega)

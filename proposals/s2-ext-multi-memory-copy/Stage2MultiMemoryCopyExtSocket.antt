@@ -1,0 +1,213 @@
+-- Multi-memory `memory.copy $dst $src`: copy `n` bytes from the
+-- source memory at `src_off` into the destination memory at
+-- `dst_off`, where the two memories are distinct memories of the
+-- module (the multi-memory proposal's reason for the two explicit
+-- memory indices; Core 2.0 bulk memory only ever copies within the
+-- one memory). The copy is all-or-nothing: if either range
+-- `[dst_off, dst_off + n)` in the destination or
+-- `[src_off, src_off + n)` in the source leaves its memory, the
+-- instruction traps with `OutOfBoundsMemory` and neither memory
+-- changes; otherwise the destination receives exactly the source
+-- snapshot bytes and the source memory is returned unchanged. The
+-- reference below states that judgment directly against the frozen
+-- vocabulary (`write_bytes_at`, `Result`, `Trap.OutOfBoundsMemory`).
+-- The witness reaches the same result by a different route, through
+-- the frozen single-memory primitives: `mem_load_bytes` snapshots
+-- the source range (trapping exactly when the source range is out
+-- of bounds) and `mem_store_bytes` writes the snapshot into the
+-- destination (trapping exactly when the destination range is out
+-- of bounds), so the two bounds checks of the reference are the
+-- bounds checks the frozen semantics already performs. The extra
+-- theorems pin the observable behaviour of every inhabitant: the
+-- in-bounds result, trapping on either side's overflow, the
+-- zero-length copy at the very end of both memories, preservation
+-- of both memories' lengths, and a concrete two-byte copy.
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, effective_addr, mem_load_bytes, mem_store_bytes,
+    write_bytes_at
+from VerifiedWasmSpec.Syntax use MemArg
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Init use
+    Bool, List, Nat, [], addNat, false, refl, suc, true, zero,
+    if◌then◌else◌, ◌#◌, ◌&&◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.List use length-drop, length-set, length-take
+from std.Path use ap, sym, ◌∙◌
+
+-- The reference judgment: both ranges in bounds, or trap. The
+-- source bytes are snapshotted with `List.take` / `List.drop`
+-- before the write, so the result is the memmove result even when
+-- the same underlying bytes are passed as both memories.
+abbrev reference :
+    List Byte → List Byte → Nat → Nat → Nat
+    → Result (List Byte × List Byte)
+reference dst src dst_off src_off n =
+    (if leb (dst_off + n) (List.length dst)
+    then if leb (src_off + n) (List.length src)
+      then Result.ok
+        (write_bytes_at dst dst_off
+          (List.take n (List.drop src_off src)), src)
+      else Result.trap Trap.OutOfBoundsMemory
+    else Result.trap Trap.OutOfBoundsMemory)
+
+pub record Stage2MultiMemoryCopyExtSocket : Type 0 where
+  pub copy_mem :
+    List Byte → List Byte → Nat → Nat → Nat
+    → Result (List Byte × List Byte)
+  pub exact_copy :
+    (dst src : List Byte) (dst_off src_off n : Nat)
+    → copy_mem dst src dst_off src_off n
+      ≡ (if leb (dst_off + n) (List.length dst)
+        then if leb (src_off + n) (List.length src)
+          then Result.ok
+            (write_bytes_at dst dst_off
+              (List.take n (List.drop src_off src)), src)
+          else Result.trap Trap.OutOfBoundsMemory
+        else Result.trap Trap.OutOfBoundsMemory)
+
+-- The witness route: snapshot through the frozen `mem_load_bytes`
+-- at base 0 with the offset carried in the `MemArg`, then store
+-- the snapshot through the frozen `mem_store_bytes`. A trap from
+-- either primitive is the copy's trap, unchanged.
+abbrev witness_copy :
+    List Byte → List Byte → Nat → Nat → Nat
+    → Result (List Byte × List Byte)
+witness_copy dst src dst_off src_off n =
+    elim (mem_load_bytes src (0 # 32)
+            (record { align = 0; offset = src_off }) n) [
+      | Result.trap err ↦ Result.trap err
+      | Result.ok payload ↦
+          elim (mem_store_bytes dst (0 # 32)
+                  (record { align = 0; offset = dst_off }) payload) [
+            | Result.trap err ↦ Result.trap err
+            | Result.ok dst_after ↦ Result.ok (dst_after, src)
+          ]
+    ]
+
+-- The two routes agree: the load traps exactly on source overflow,
+-- the store traps exactly on destination overflow (the snapshot
+-- has length `n` whenever the load succeeded), and the stored
+-- bytes are the reference's `write_bytes_at` payload.
+witness_correct :
+    (dst src : List Byte) (dst_off src_off n : Nat)
+    → witness_copy dst src dst_off src_off n
+      ≡ (if leb (dst_off + n) (List.length dst)
+        then if leb (src_off + n) (List.length src)
+          then Result.ok
+            (write_bytes_at dst dst_off
+              (List.take n (List.drop src_off src)), src)
+          else Result.trap Trap.OutOfBoundsMemory
+        else Result.trap Trap.OutOfBoundsMemory)
+unfolding mem_load_bytes mem_store_bytes effective_addr
+    BitVec.toNat BitVec.ofNat
+witness_correct dst src dst_off src_off n =
+    grind_qf (length-take n (List.drop src_off src),
+      length-drop src_off src)
+
+pub socket_witness : Stage2MultiMemoryCopyExtSocket
+socket_witness = record {
+    copy_mem = witness_copy;
+    exact_copy = witness_correct
+}
+
+-- Writing bytes into a memory never changes its length: each
+-- `List.set` preserves length, and the recursion writes one byte
+-- at a time.
+pub write_bytes_at_length :
+    (mem : List Byte) (idx : Nat) (bs : List Byte)
+    → List.length (write_bytes_at mem idx bs) ≡ List.length mem
+unfolding write_bytes_at
+write_bytes_at_length mem idx [] = cc
+write_bytes_at_length mem idx (b ∷ bs) =
+    write_bytes_at_length (List.set mem idx b) (suc idx) bs
+      ∙ length-set mem idx b
+
+-- In-bounds copy, for every inhabitant: the destination becomes
+-- the reference write and the source is returned unchanged.
+pub copy_ok :
+    (s : Stage2MultiMemoryCopyExtSocket)
+    (dst src : List Byte) (dst_off src_off n : Nat)
+    → dst_off + n ≤ List.length dst
+    → src_off + n ≤ List.length src
+    → s.copy_mem dst src dst_off src_off n
+      ≡ Result.ok
+          (write_bytes_at dst dst_off
+            (List.take n (List.drop src_off src)), src)
+copy_ok s dst src dst_off src_off n hdst hsrc =
+    s.exact_copy dst src dst_off src_off n
+      ∙ rw ((leb-eq-true_iff (dst_off + n) (List.length dst)).1
+              (omega only hdst),
+            (leb-eq-true_iff (src_off + n) (List.length src)).1
+              (omega only hsrc))
+          refl
+
+-- Destination overflow traps, however well-formed the source
+-- range is: the copy is all-or-nothing.
+pub copy_trap_dst :
+    (s : Stage2MultiMemoryCopyExtSocket)
+    (dst src : List Byte) (dst_off src_off n : Nat)
+    → List.length dst < dst_off + n
+    → s.copy_mem dst src dst_off src_off n
+      ≡ Result.trap Trap.OutOfBoundsMemory
+copy_trap_dst s dst src dst_off src_off n hdst =
+    s.exact_copy dst src dst_off src_off n
+      ∙ rw ((leb-eq-false_iff (dst_off + n) (List.length dst)).1
+              (omega only hdst))
+          refl
+
+-- Source overflow traps likewise, even when the destination range
+-- would have fitted.
+pub copy_trap_src :
+    (s : Stage2MultiMemoryCopyExtSocket)
+    (dst src : List Byte) (dst_off src_off n : Nat)
+    → List.length src < src_off + n
+    → s.copy_mem dst src dst_off src_off n
+      ≡ Result.trap Trap.OutOfBoundsMemory
+copy_trap_src s dst src dst_off src_off n hsrc =
+    s.exact_copy dst src dst_off src_off n
+      ∙ rw ((leb-eq-false_iff (src_off + n) (List.length src)).1
+              (omega only hsrc))
+          (grind_qf)
+
+-- A zero-length copy at the very end of both memories succeeds
+-- and changes neither memory: the empty range at offset `length`
+-- is in bounds.
+pub copy_zero_at_end :
+    (s : Stage2MultiMemoryCopyExtSocket) (dst src : List Byte)
+    → s.copy_mem dst src (List.length dst) (List.length src) 0
+      ≡ Result.ok (dst, src)
+unfolding write_bytes_at
+copy_zero_at_end s dst src =
+    copy_ok s dst src (List.length dst) (List.length src) 0
+      omega omega ∙ cc
+
+-- The destination length after an in-bounds copy is the length
+-- before it, and the source in the result pair is the source
+-- itself: copying grows neither memory and disturbs no source
+-- byte. Stated through the reference write that `copy_ok`
+-- identifies as the result.
+pub copy_preserves_lengths :
+    (dst src : List Byte) (dst_off src_off n : Nat)
+    → List.length
+        (write_bytes_at dst dst_off
+          (List.take n (List.drop src_off src)))
+      ≡ List.length dst
+copy_preserves_lengths dst src dst_off src_off n =
+    write_bytes_at_length dst dst_off
+      (List.take n (List.drop src_off src))
+
+-- A concrete copy: two bytes from the head of the source land at
+-- offset 1 of the destination, overwriting its last two bytes,
+-- and the source comes back byte-for-byte unchanged.
+pub copy_concrete :
+    (s : Stage2MultiMemoryCopyExtSocket)
+    → s.copy_mem [ 1 # 8, 2 # 8, 3 # 8 ] [ 9 # 8, 8 # 8 ] 1 0 2
+      ≡ Result.ok ([ 1 # 8, 9 # 8, 8 # 8 ], [ 9 # 8, 8 # 8 ])
+unfolding write_bytes_at
+copy_concrete s =
+    copy_ok s [ 1 # 8, 2 # 8, 3 # 8 ] [ 9 # 8, 8 # 8 ] 1 0 2
+      omega omega ∙ cc

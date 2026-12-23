@@ -1,0 +1,303 @@
+-- Shared structured-control unwinding algebra for the frozen fuel-metered
+-- semantics: exact branch/return frame selection, the function-frame
+-- barrier for relative branches, depth exhaustion, and residual-frame
+-- bounds. Downstream br / br_if / return / block / loop socket proofs can
+-- cite these laws instead of re-inducting over control-frame lists.
+from VerifiedWasmSpec.Syntax use InstrSeq
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, WasmVal, unwind_branch, unwind_return
+from X86.Init use
+    List, Nat, [], inl, inr, none, refl, some, suc, zero, ◌++◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌
+use X86.Std.List
+
+-- A relative branch whose depth reaches past every enclosing frame finds
+-- no target: the frame list is exhausted before the depth counter is.
+pub unwind_branch_depth_exhausted :
+    (l : Nat) (stack : List WasmVal) (ctrls : List CtrlFrame)
+    (locals : List WasmVal)
+    → List.length ctrls ≤ l
+    → unwind_branch l stack ctrls locals ≡ none
+unfolding unwind_branch
+unwind_branch_depth_exhausted _ _ [] _ _ = refl
+unwind_branch_depth_exhausted zero _ (_ ∷ _) _ h = absurd omega
+unwind_branch_depth_exhausted (suc l) stack (cf ∷ rest) locals h =
+    branch_suc_exhausted l stack cf rest locals cf.kind refl (omega only h)
+      (unwind_branch_depth_exhausted l stack rest locals (omega only h))
+  where
+    branch_suc_exhausted :
+        (l : Nat) (stack : List WasmVal) (cf : CtrlFrame)
+        (rest : List CtrlFrame) (locals : List WasmVal) (k : CtrlKind)
+        → cf.kind ≡ k → List.length rest ≤ l
+        → unwind_branch l stack rest locals ≡ none
+        → unwind_branch (suc l) stack (cf ∷ rest) locals ≡ none
+    branch_suc_exhausted _ _ _ _ _ (CtrlKind.func_k _ _) e _ _ =
+        rw e refl
+    branch_suc_exhausted _ _ _ _ _ (CtrlKind.block_k _) e _ ih =
+        rw e ih
+    branch_suc_exhausted _ _ _ _ _ (CtrlKind.loop_k _ _ _) e _ ih =
+        rw e ih
+
+-- Crossing a block or loop frame consumes exactly one branch depth and
+-- leaves stack and locals untouched for the inner target search.
+pub unwind_branch_suc_skip_nonfunc :
+    (l : Nat) (stack : List WasmVal) (cf : CtrlFrame)
+    (rest : List CtrlFrame) (locals : List WasmVal)
+    → ((arity : Nat) × cf.kind ≡ CtrlKind.block_k arity)
+      ⊎ ((p r : Nat) × (body : InstrSeq) × cf.kind ≡ CtrlKind.loop_k p r body)
+    → unwind_branch (suc l) stack (cf ∷ rest) locals
+      ≡ unwind_branch l stack rest locals
+unfolding unwind_branch
+unwind_branch_suc_skip_nonfunc _ _ _ _ _ h =
+    elim h [
+      | inl hb ↦ let (a, e) = hb in rw e refl
+      | inr hl ↦ let (p, r, body, e) = hl in rw e refl
+    ]
+
+-- A function frame is a hard barrier: a branch addressed strictly beyond
+-- it can never escape into the caller, whatever the remaining depth and
+-- whatever frames sit below it.
+pub unwind_branch_func_barrier :
+    (l : Nat) (stack : List WasmVal) (cf : CtrlFrame)
+    (rest : List CtrlFrame) (locals : List WasmVal)
+    → ((arity : Nat) × (saved_locals : List WasmVal)
+        × cf.kind ≡ CtrlKind.func_k arity saved_locals)
+    → unwind_branch (suc l) stack (cf ∷ rest) locals ≡ none
+unfolding unwind_branch
+unwind_branch_func_barrier _ _ _ _ _ h =
+    let (arity, saved_locals, e) = h in rw e refl
+
+-- Return skips block and loop frames without touching the operand stack;
+-- only the first enclosing function frame can absorb a return.
+pub unwind_return_skip_nonfunc :
+    (stack : List WasmVal) (cf : CtrlFrame) (rest : List CtrlFrame)
+    → ((arity : Nat) × cf.kind ≡ CtrlKind.block_k arity)
+      ⊎ ((p r : Nat) × (body : InstrSeq) × cf.kind ≡ CtrlKind.loop_k p r body)
+    → unwind_return stack (cf ∷ rest) ≡ unwind_return stack rest
+unfolding unwind_return
+unwind_return_skip_nonfunc _ _ _ h =
+    elim h [
+      | inl hb ↦ let (a, e) = hb in rw e refl
+      | inr hl ↦ let (p, r, body, e) = hl in rw e refl
+    ]
+
+-- Return absorption after an arbitrary skipped prefix: if no frame in
+-- `pre` absorbs a return, appending a function frame below the prefix
+-- makes that frame the absorber, with its exact saved locals, result
+-- stack, caller frames, and continuation.
+pub unwind_return_append_func :
+    (stack : List WasmVal) (pre : List CtrlFrame) (arity : Nat)
+    (saved_locals saved_stack : List WasmVal) (rest_code : InstrSeq)
+    (rest : List CtrlFrame)
+    → unwind_return stack pre ≡ none
+    → unwind_return stack
+        (pre ++ record { kind = CtrlKind.func_k arity saved_locals;
+                         saved_stack = saved_stack;
+                         rest_code = rest_code } ∷ rest)
+      ≡ some (saved_locals, List.take arity stack ++ saved_stack,
+              rest, rest_code)
+unfolding unwind_return
+unwind_return_append_func _ [] _ _ _ _ _ _ = refl
+unwind_return_append_func stack (cf ∷ pre) arity saved_locals saved_stack
+    rest_code rest h =
+    append_func_kind stack cf pre arity saved_locals saved_stack rest_code
+      rest cf.kind refl h
+      (λ h' . unwind_return_append_func stack pre arity saved_locals
+        saved_stack rest_code rest h')
+  where
+    append_func_kind :
+        (stack : List WasmVal) (cf : CtrlFrame) (pre : List CtrlFrame)
+        (arity : Nat) (saved_locals saved_stack : List WasmVal)
+        (rest_code : InstrSeq) (rest : List CtrlFrame) (k : CtrlKind)
+        → cf.kind ≡ k
+        → unwind_return stack (cf ∷ pre) ≡ none
+        → (unwind_return stack pre ≡ none
+           → unwind_return stack
+               (pre ++ record { kind = CtrlKind.func_k arity saved_locals;
+                                saved_stack = saved_stack;
+                                rest_code = rest_code } ∷ rest)
+             ≡ some (saved_locals, List.take arity stack ++ saved_stack,
+                     rest, rest_code))
+        → unwind_return stack
+            ((cf ∷ pre) ++ record { kind = CtrlKind.func_k arity saved_locals;
+                                    saved_stack = saved_stack;
+                                    rest_code = rest_code } ∷ rest)
+          ≡ some (saved_locals, List.take arity stack ++ saved_stack,
+                  rest, rest_code)
+    append_func_kind _ _ _ _ _ _ _ _ (CtrlKind.func_k _ _) e h _ =
+        absurd (cc (e, h))
+    append_func_kind _ _ _ _ _ _ _ _ (CtrlKind.block_k _) e h ihf =
+        rw e (ihf (grind (e, h)))
+    append_func_kind _ _ _ _ _ _ _ _ (CtrlKind.loop_k _ _ _) e h ihf =
+        rw e (ihf (grind (e, h)))
+
+-- Branching to the function frame itself agrees with return absorption on
+-- restored locals, result stack, residual frames, and continuation; the
+-- branch additionally charges exactly one call depth.
+pub unwind_branch_return_func_agree :
+    (stack : List WasmVal) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (locals : List WasmVal)
+    → ((arity : Nat) × (saved_locals : List WasmVal)
+        × cf.kind ≡ CtrlKind.func_k arity saved_locals)
+    → (out_locals out_stack : List WasmVal) × (out_ctrls : List CtrlFrame)
+      × (code : InstrSeq)
+      × (unwind_branch zero stack (cf ∷ rest) locals
+         ≡ some (out_locals, out_stack, out_ctrls, code, 1))
+      × (unwind_return stack (cf ∷ rest)
+         ≡ some (out_locals, out_stack, out_ctrls, code))
+unfolding unwind_branch unwind_return
+unwind_branch_return_func_agree stack cf rest locals h =
+    let (arity, saved_locals, e) = h in
+    (saved_locals, List.take arity stack ++ cf.saved_stack, rest,
+     cf.rest_code, grind (e), grind (e))
+
+-- Depth-zero selection charge classification: the selected frame charges
+-- one call depth exactly when it is a function frame, and zero exactly
+-- when it is a block or loop frame; no other charge is possible.
+pub unwind_branch_zero_charge_classify :
+    (stack : List WasmVal) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (locals out_locals out_stack : List WasmVal)
+    (out_ctrls : List CtrlFrame) (code : InstrSeq) (charge : Nat)
+    → unwind_branch zero stack (cf ∷ rest) locals
+      ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+    → ((charge ≡ 1)
+        × ((arity : Nat) × (saved_locals : List WasmVal)
+            × cf.kind ≡ CtrlKind.func_k arity saved_locals))
+      ⊎ ((charge ≡ zero)
+        × (((arity : Nat) × cf.kind ≡ CtrlKind.block_k arity)
+           ⊎ ((p r : Nat) × (body : InstrSeq)
+               × cf.kind ≡ CtrlKind.loop_k p r body)))
+unfolding unwind_branch
+unwind_branch_zero_charge_classify stack cf rest locals out_locals out_stack out_ctrls code charge h =
+    charge_kind stack cf rest locals out_locals out_stack out_ctrls code
+      charge cf.kind refl h
+  where
+    charge_kind :
+        (stack : List WasmVal) (cf : CtrlFrame) (rest : List CtrlFrame)
+        (locals out_locals out_stack : List WasmVal)
+        (out_ctrls : List CtrlFrame) (code : InstrSeq) (charge : Nat)
+        (k : CtrlKind) → cf.kind ≡ k
+        → unwind_branch zero stack (cf ∷ rest) locals
+          ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+        → ((charge ≡ 1)
+            × ((arity : Nat) × (saved_locals : List WasmVal)
+                × cf.kind ≡ CtrlKind.func_k arity saved_locals))
+          ⊎ ((charge ≡ zero)
+            × (((arity : Nat) × cf.kind ≡ CtrlKind.block_k arity)
+               ⊎ ((p r : Nat) × (body : InstrSeq)
+                   × cf.kind ≡ CtrlKind.loop_k p r body)))
+    charge_kind _ _ _ _ _ _ _ _ _ (CtrlKind.block_k arity) e h =
+        inr (grind (e, h), inl (arity, e))
+    charge_kind _ _ _ _ _ _ _ _ _ (CtrlKind.loop_k p r body) e h =
+        inr (grind (e, h), inr (p, r, body, e))
+    charge_kind _ _ _ _ _ _ _ _ _ (CtrlKind.func_k arity saved_locals) e h =
+        inl (grind (e, h), (arity, saved_locals, e))
+
+-- Depth-zero branch to a loop retains the loop frame: the residual frame
+-- list is the original list and control re-enters the loop body, unlike a
+-- block branch which pops its frame.
+pub unwind_branch_zero_loop_retained :
+    (stack : List WasmVal) (cf : CtrlFrame) (rest : List CtrlFrame)
+    (locals out_locals out_stack : List WasmVal)
+    (out_ctrls : List CtrlFrame) (code : InstrSeq) (charge : Nat)
+    → ((p r : Nat) × (body : InstrSeq)
+        × cf.kind ≡ CtrlKind.loop_k p r body)
+    → unwind_branch zero stack (cf ∷ rest) locals
+      ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+    → (out_ctrls ≡ cf ∷ rest) × (charge ≡ zero)
+      × ((body : InstrSeq) × code ≡ body)
+unfolding unwind_branch
+unwind_branch_zero_loop_retained _ _ _ _ _ _ _ _ _ hkind h =
+    let (p, r, body, e) = hkind in
+    (grind (e, h), grind (e, h), (body, grind (e, h)))
+
+-- Any successful relative branch pops at most the frames it addressed:
+-- the residual frame list is never longer than the original, and the
+-- call-depth charge is at most one (only a function frame charges).
+pub unwind_branch_residual_bound :
+    (l : Nat) (stack : List WasmVal) (ctrls : List CtrlFrame)
+    (locals out_locals out_stack : List WasmVal)
+    (out_ctrls : List CtrlFrame) (code : InstrSeq) (charge : Nat)
+    → unwind_branch l stack ctrls locals
+      ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+    → (List.length out_ctrls ≤ List.length ctrls) × (charge ≤ 1)
+unfolding unwind_branch
+unwind_branch_residual_bound _ _ [] _ _ _ _ _ _ h = absurd (cc h)
+unwind_branch_residual_bound zero stack (cf ∷ rest) locals
+    out_locals out_stack out_ctrls code charge h =
+    branch_zero_bound stack cf rest locals out_locals out_stack out_ctrls
+      code charge cf.kind refl h
+  where
+    branch_zero_bound :
+        (stack : List WasmVal) (cf : CtrlFrame) (rest : List CtrlFrame)
+        (locals out_locals out_stack : List WasmVal)
+        (out_ctrls : List CtrlFrame) (code : InstrSeq) (charge : Nat)
+        (k : CtrlKind) → cf.kind ≡ k
+        → unwind_branch zero stack (cf ∷ rest) locals
+          ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+        → (List.length out_ctrls ≤ List.length (cf ∷ rest)) × (charge ≤ 1)
+    branch_zero_bound _ _ _ _ _ _ _ _ _ (CtrlKind.block_k _) e h =
+        grind (e, h)
+    branch_zero_bound _ _ _ _ _ _ _ _ _ (CtrlKind.loop_k _ _ _) e h =
+        grind (e, h)
+    branch_zero_bound _ _ _ _ _ _ _ _ _ (CtrlKind.func_k _ _) e h =
+        grind (e, h)
+unwind_branch_residual_bound (suc l) stack (cf ∷ rest) locals
+    out_locals out_stack out_ctrls code charge h =
+    branch_suc_bound l stack cf rest locals out_locals out_stack out_ctrls
+      code charge cf.kind refl h
+      (λ h' . unwind_branch_residual_bound l stack rest locals
+        out_locals out_stack out_ctrls code charge h')
+  where
+    branch_suc_bound :
+        (l : Nat) (stack : List WasmVal) (cf : CtrlFrame)
+        (rest : List CtrlFrame) (locals out_locals out_stack : List WasmVal)
+        (out_ctrls : List CtrlFrame) (code : InstrSeq) (charge : Nat)
+        (k : CtrlKind) → cf.kind ≡ k
+        → unwind_branch (suc l) stack (cf ∷ rest) locals
+          ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+        → (unwind_branch l stack rest locals
+            ≡ some (out_locals, out_stack, out_ctrls, code, charge)
+           → (List.length out_ctrls ≤ List.length rest) × (charge ≤ 1))
+        → (List.length out_ctrls ≤ List.length (cf ∷ rest)) × (charge ≤ 1)
+    branch_suc_bound _ _ _ _ _ _ _ _ _ _ (CtrlKind.func_k _ _) e h _ =
+        absurd (cc (e, h))
+    branch_suc_bound _ _ _ _ _ _ _ _ _ _ (CtrlKind.block_k _) e h ihf =
+        let ih = ihf (grind (e, h)) in (omega only ih.0, ih.1)
+    branch_suc_bound _ _ _ _ _ _ _ _ _ _ (CtrlKind.loop_k _ _ _) e h ihf =
+        let ih = ihf (grind (e, h)) in (omega only ih.0, ih.1)
+
+-- Any successful return strictly shrinks the frame list: the absorbing
+-- function frame and every skipped block/loop frame above it are gone.
+pub unwind_return_residual_shrinks :
+    (stack : List WasmVal) (ctrls : List CtrlFrame)
+    (out_locals out_stack : List WasmVal)
+    (out_ctrls : List CtrlFrame) (code : InstrSeq)
+    → unwind_return stack ctrls
+      ≡ some (out_locals, out_stack, out_ctrls, code)
+    → List.length out_ctrls < List.length ctrls
+unfolding unwind_return
+unwind_return_residual_shrinks _ [] _ _ _ _ h = absurd (cc h)
+unwind_return_residual_shrinks stack (cf ∷ rest)
+    out_locals out_stack out_ctrls code h =
+    return_bound stack cf rest out_locals out_stack out_ctrls code
+      cf.kind refl h
+      (λ h' . unwind_return_residual_shrinks stack rest
+        out_locals out_stack out_ctrls code h')
+  where
+    return_bound :
+        (stack : List WasmVal) (cf : CtrlFrame) (rest : List CtrlFrame)
+        (out_locals out_stack : List WasmVal)
+        (out_ctrls : List CtrlFrame) (code : InstrSeq) (k : CtrlKind)
+        → cf.kind ≡ k
+        → unwind_return stack (cf ∷ rest)
+          ≡ some (out_locals, out_stack, out_ctrls, code)
+        → (unwind_return stack rest
+            ≡ some (out_locals, out_stack, out_ctrls, code)
+           → List.length out_ctrls < List.length rest)
+        → List.length out_ctrls < List.length (cf ∷ rest)
+    return_bound _ _ _ _ _ _ _ (CtrlKind.func_k _ _) e h _ =
+        grind (e, h)
+    return_bound _ _ _ _ _ _ _ (CtrlKind.block_k _) e h ihf =
+        omega only (ihf (grind (e, h)))
+    return_bound _ _ _ _ _ _ _ (CtrlKind.loop_k _ _ _) e h ihf =
+        omega only (ihf (grind (e, h)))

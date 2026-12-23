@@ -1,0 +1,55 @@
+-- StepSigComposeExactAlgebra: signature-step composition invariant.
+-- Two successful signature steps through a shared middle signature
+-- compose to the exact height equation from inputs to outputs, and
+-- preserve the polymorphism flag. Validator sequence composition
+-- consumes the composed equation without re-deriving heights.
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use StackState, pop_list, push_list, step_sig
+from VerifiedWasmLemmas.PushListReverseInvariantAlgebra use push_list_poly_exact
+from VerifiedWasmLemmas.ExactStackHeightInvariantAlgebra use
+    pop_list_exact_height, step_sig_exact_height
+use X86.Std.List
+from X86.Init use
+    Add, Bool, List, Nat, Option, addNat, false, none, refl, some, [],
+    ◌+◌, ◌∷◌, ◌≡◌
+from std.List use reverse
+from std.Path use ap
+
+pub step_sig_compose_height :
+    (ins mid outs : List ValType) (st s1 s2 : StackState)
+    → st.poly ≡ false
+    → step_sig ins mid st ≡ some s1
+    → step_sig mid outs s1 ≡ some s2
+    → List.length s2.stack + List.length ins
+      ≡ List.length st.stack + List.length outs
+unfolding step_sig pop_list
+step_sig_compose_height ins mid outs st s1 s2 hp h1 h2 =
+    let first : List.length s1.stack + List.length ins
+        ≡ List.length st.stack + List.length mid =
+      step_sig_exact_height ins mid st s1 hp h1 in
+    let second : List.length s2.stack + List.length mid
+        ≡ List.length s1.stack + List.length outs =
+      step_sig_exact_height mid outs s1 s2
+        (let poly1 : s1.poly ≡ false =
+           step_sig_poly ins mid st s1 hp h1 in poly1) h2 in
+    omega only (first, second)
+  where
+    step_sig_poly :
+        (a b : List ValType) (x y : StackState)
+        → x.poly ≡ false → step_sig a b x ≡ some y → y.poly ≡ false
+    step_sig_poly a b x y hp h =
+        split (pop_list (reverse a) x) refl h
+      where
+        split : (r : Option StackState) → pop_list (reverse a) x ≡ r
+            → (elim r [ none ↦ none
+                      | some s ↦ some (push_list b s) ]) ≡ some y
+            → y.poly ≡ false
+        split none e bad = absurd (cc only bad)
+        split (some mid) e rest =
+            let popped : (mid.poly ≡ false)
+                  × (List.length mid.stack + List.length (reverse a)
+                      ≡ List.length x.stack) =
+              pop_list_exact_height (reverse a) x mid hp e in
+            let pushed_poly : (push_list b mid).poly ≡ mid.poly =
+              push_list_poly_exact b mid in
+            grind_qf

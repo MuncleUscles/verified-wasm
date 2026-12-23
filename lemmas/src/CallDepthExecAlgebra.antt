@@ -1,0 +1,37 @@
+-- Call-depth and indirect-call execution gates: at or beyond
+-- MAX_CALL_DEPTH every direct call traps CallStackExhausted, and
+-- call_indirect always traps IndirectCallMismatch in the frozen
+-- semantics, whatever the module, store or frame.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, MAX_CALL_DEPTH, Store, Trap, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use Nat, refl, true, ◌≤◌, ◌≡◌
+
+pub exec_call_at_depth_64_traps :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → fr.call_depth ≡ 64
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.CallStackExhausted
+unfolding exec_instr MAX_CALL_DEPTH
+exec_call_at_depth_64_traps m fidx rest s fr h = grind only (h, fr.call_depth)
+
+pub exec_call_at_max_depth_traps :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → MAX_CALL_DEPTH ≤ fr.call_depth
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.CallStackExhausted
+unfolding exec_instr
+exec_call_at_max_depth_traps m fidx rest s fr h = grind only (h, MAX_CALL_DEPTH)
+
+pub exec_call_indirect_always_traps :
+    (m : WasmModule) (tidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → (exec_instr m (Instr.call_indirect tidx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.IndirectCallMismatch)
+      × (exec_instr m Instr.unreachable rest s fr
+        ≡ InstrOutcome.Fail s Trap.Unreachable)
+unfolding exec_instr
+exec_call_indirect_always_traps m tidx rest s fr = (refl, refl)

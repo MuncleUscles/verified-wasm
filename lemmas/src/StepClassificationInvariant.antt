@@ -1,0 +1,257 @@
+-- Exact step-result classification invariant for the frozen small-step
+-- semantics.
+--
+-- Consumer: the Stage-2 dispatch loop and the JIT step-simulation proof
+-- both case-analyse the outcome of one `step` and must know that their
+-- case split is complete -- that no fourth source of a trap, return, or
+-- continuation exists -- without re-opening the definition of `step`
+-- (and, through it, of `exec_instr`) at every use site. This module is
+-- that completeness certificate: for each of the three `StepResult`
+-- constructors it gives a two-way (iff) frontier listing every source
+-- with the exact remaining fuel, store, frame, code, and payload each
+-- source produces.
+--
+-- Distinction from the nearest carried predecessors: TrapUnwindAlgebra
+-- `step_fail_exact` / `step_done_exact` are one-way pass-throughs (a
+-- known `Fail`/`Done` outcome crosses the step boundary), and
+-- RunMeteredAlgebra `step_snil_no_ctrls` is a single point (empty code,
+-- no control frames). Neither can be run backwards: from an observed
+-- `Trapped`/`Returned`/`Running` they do not exclude the other sources.
+-- The classifications below are biconditionals over all fuel and code
+-- shapes, so an observed result determines its source up to the listed
+-- alternatives, including the zero-fuel `OutOfFuel` source that the
+-- pass-throughs never mention and the three control-frame kinds that
+-- produce a continuation from empty code.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, Trap,
+    WasmVal, apply_fuel, eval_i32_binop, eval_i64_binop, exec_instr,
+    mem_load_bytes, mem_store_bytes, step, unwind_branch, unwind_return,
+    wasm_sdiv, wasm_srem
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use
+    List, Nat, [], subNat, suc, zero,
+    ◌++◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from std.Logic use ◌↔◌
+use X86.Std.List
+
+-- Trapped frontier: a step traps exactly when it is asked to execute an
+-- instruction with no fuel (the `OutOfFuel` source, store untouched,
+-- remaining fuel zero) or when it executes one instruction whose
+-- outcome is `Fail` (one fuel unit charged). Empty code never traps,
+-- at any fuel, and no other trap source exists.
+pub step_trapped_iff :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (code : InstrSeq) (rem : Nat) (s' : Store) (e : Trap)
+    → (step m fuel s fr code ≡ StepResult.Trapped rem s' e)
+      ↔ (((ins : Instr) × (rest : InstrSeq)
+           × (fuel ≡ zero) × (code ≡ InstrSeq.scons ins rest)
+           × (rem ≡ zero) × (s' ≡ s) × (e ≡ Trap.OutOfFuel))
+         ⊎ ((f : Nat) × (ins : Instr) × (rest : InstrSeq)
+             × (fuel ≡ suc f) × (code ≡ InstrSeq.scons ins rest)
+             × (rem ≡ f)
+             × (exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e)))
+unfolding step apply_fuel
+step_trapped_iff m zero s fr InstrSeq.snil rem s' e = grind
+step_trapped_iff m zero s fr (InstrSeq.scons ins rest) rem s' e = grind
+step_trapped_iff m (suc f) s fr InstrSeq.snil rem s' e = grind
+step_trapped_iff m (suc f) s fr (InstrSeq.scons ins rest) rem s' e = grind
+
+-- Returned frontier: a step returns exactly when the code is empty and
+-- no control frame remains (fuel and store untouched, operand stack
+-- reversed into result order) or when one executed instruction finishes
+-- with `Done` (one fuel unit charged). In particular a return at zero
+-- fuel can only come from the empty-code source.
+pub step_returned_iff :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (code : InstrSeq) (rem : Nat) (s' : Store) (vals : List WasmVal)
+    → (step m fuel s fr code ≡ StepResult.Returned rem s' vals)
+      ↔ (((code ≡ InstrSeq.snil) × (fr.ctrls ≡ [])
+           × (rem ≡ fuel) × (s' ≡ s)
+           × (vals ≡ List.reverse fr.stack))
+         ⊎ ((f : Nat) × (ins : Instr) × (rest : InstrSeq)
+             × (fuel ≡ suc f) × (code ≡ InstrSeq.scons ins rest)
+             × (rem ≡ f)
+             × (exec_instr m ins rest s fr
+                ≡ InstrOutcome.Done s' vals)))
+unfolding step apply_fuel
+step_returned_iff m zero s fr InstrSeq.snil rem s' vals = grind
+step_returned_iff m zero s fr (InstrSeq.scons ins rest) rem s' vals = grind
+step_returned_iff m (suc f) s fr InstrSeq.snil rem s' vals = grind
+step_returned_iff m (suc f) s fr (InstrSeq.scons ins rest) rem s' vals = grind
+
+-- Running frontier: a step continues exactly when empty code pops one
+-- control frame -- block, loop, and function frames each restoring
+-- their exact saved stack (and, for a function frame, the caller's
+-- locals and one less call depth) at the frame's continuation, with
+-- fuel and store untouched -- or when one executed instruction yields
+-- `Next`, charging one fuel unit. The kind of the popped frame is
+-- determined by the continuation state, so a simulation proof can
+-- dispatch on it without re-opening `step`.
+pub step_running_sources :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (code : InstrSeq) (rem : Nat) (s' : Store) (fr' : Frame)
+    (code' : InstrSeq)
+    → (step m fuel s fr code ≡ StepResult.Running rem s' fr' code')
+      ↔ (((cf : CtrlFrame) × (rest_cfs : List CtrlFrame)
+           × (arity : Nat)
+           × (code ≡ InstrSeq.snil) × (fr.ctrls ≡ cf ∷ rest_cfs)
+           × (cf.kind ≡ CtrlKind.block_k arity)
+           × (rem ≡ fuel) × (s' ≡ s)
+           × (fr' ≡ record fr
+                { stack = List.take arity fr.stack ++ cf.saved_stack;
+                  ctrls = rest_cfs })
+           × (code' ≡ cf.rest_code))
+         ⊎ ((cf : CtrlFrame) × (rest_cfs : List CtrlFrame)
+             × (param_arity res_arity : Nat) × (body : InstrSeq)
+             × (code ≡ InstrSeq.snil) × (fr.ctrls ≡ cf ∷ rest_cfs)
+             × (cf.kind ≡ CtrlKind.loop_k param_arity res_arity body)
+             × (rem ≡ fuel) × (s' ≡ s)
+             × (fr' ≡ record fr
+                  { stack = List.take res_arity fr.stack
+                            ++ cf.saved_stack;
+                    ctrls = rest_cfs })
+             × (code' ≡ cf.rest_code))
+         ⊎ ((cf : CtrlFrame) × (rest_cfs : List CtrlFrame)
+             × (arity : Nat) × (saved_locals : List WasmVal)
+             × (code ≡ InstrSeq.snil) × (fr.ctrls ≡ cf ∷ rest_cfs)
+             × (cf.kind ≡ CtrlKind.func_k arity saved_locals)
+             × (rem ≡ fuel) × (s' ≡ s)
+             × (fr' ≡ record fr
+                  { locals = saved_locals;
+                    stack = List.take arity fr.stack ++ cf.saved_stack;
+                    ctrls = rest_cfs;
+                    call_depth = fr.call_depth - 1 })
+             × (code' ≡ cf.rest_code))
+         ⊎ ((f : Nat) × (ins : Instr) × (rest : InstrSeq)
+             × (fuel ≡ suc f) × (code ≡ InstrSeq.scons ins rest)
+             × (rem ≡ f)
+             × (exec_instr m ins rest s fr
+                ≡ InstrOutcome.Next s' fr' code')))
+unfolding step apply_fuel
+step_running_sources m zero s fr InstrSeq.snil rem s' fr' code' = grind
+step_running_sources m zero s fr (InstrSeq.scons ins rest) rem s' fr' code' =
+    grind
+step_running_sources m (suc f) s fr InstrSeq.snil rem s' fr' code' = grind
+step_running_sources m (suc f) s fr (InstrSeq.scons ins rest) rem s' fr' code' =
+    grind
+
+-- Empty code never traps, at any fuel: frame exit is free, so a
+-- dispatch loop that has reached `snil` always either returns or pops
+-- a control frame, even with the fuel budget exhausted.
+pub step_never_traps_snil :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (rem : Nat) (s' : Store) (e : Trap)
+    → step m fuel s fr InstrSeq.snil ≢ StepResult.Trapped rem s' e
+unfolding step
+step_never_traps_snil m zero s fr rem s' e = grind (exec_instr)
+step_never_traps_snil m (suc f) s fr rem s' e = grind (exec_instr)
+
+-- Zero-fuel classification: with no fuel, the outcome is decided by the
+-- code shape alone. Empty code returns or pops the head control frame
+-- (block, loop, or function kind, each with its exact restored frame);
+-- nonempty code traps `OutOfFuel` with the store untouched. No
+-- instruction is executed, so no other trap reason can arise.
+pub step_fuel_zero_classification :
+    (m : WasmModule) (s : Store) (fr : Frame) (code : InstrSeq)
+    → ((code ≡ InstrSeq.snil) × (fr.ctrls ≡ [])
+        × (step m zero s fr code
+           ≡ StepResult.Returned zero s (List.reverse fr.stack)))
+      ⊎ ((cf : CtrlFrame) × (rest_cfs : List CtrlFrame)
+          × (arity : Nat)
+          × (code ≡ InstrSeq.snil) × (fr.ctrls ≡ cf ∷ rest_cfs)
+          × (cf.kind ≡ CtrlKind.block_k arity)
+          × (step m zero s fr code
+             ≡ StepResult.Running zero s
+                 (record fr
+                   { stack = List.take arity fr.stack ++ cf.saved_stack;
+                     ctrls = rest_cfs })
+                 cf.rest_code))
+      ⊎ ((cf : CtrlFrame) × (rest_cfs : List CtrlFrame)
+          × (param_arity res_arity : Nat) × (body : InstrSeq)
+          × (code ≡ InstrSeq.snil) × (fr.ctrls ≡ cf ∷ rest_cfs)
+          × (cf.kind ≡ CtrlKind.loop_k param_arity res_arity body)
+          × (step m zero s fr code
+             ≡ StepResult.Running zero s
+                 (record fr
+                   { stack = List.take res_arity fr.stack
+                             ++ cf.saved_stack;
+                     ctrls = rest_cfs })
+                 cf.rest_code))
+      ⊎ ((cf : CtrlFrame) × (rest_cfs : List CtrlFrame)
+          × (arity : Nat) × (saved_locals : List WasmVal)
+          × (code ≡ InstrSeq.snil) × (fr.ctrls ≡ cf ∷ rest_cfs)
+          × (cf.kind ≡ CtrlKind.func_k arity saved_locals)
+          × (step m zero s fr code
+             ≡ StepResult.Running zero s
+                 (record fr
+                   { locals = saved_locals;
+                     stack = List.take arity fr.stack ++ cf.saved_stack;
+                     ctrls = rest_cfs;
+                     call_depth = fr.call_depth - 1 })
+                 cf.rest_code))
+      ⊎ ((ins : Instr) × (rest : InstrSeq)
+          × (code ≡ InstrSeq.scons ins rest)
+          × (step m zero s fr code
+             ≡ StepResult.Trapped zero s Trap.OutOfFuel))
+unfolding step
+step_fuel_zero_classification m s fr InstrSeq.snil = grind
+step_fuel_zero_classification m s fr (InstrSeq.scons ins rest) = grind
+
+-- `OutOfFuel` has a unique source: no executed instruction ever fails
+-- with it, so an `OutOfFuel` trap certifies that the step was asked to
+-- execute nonempty code with zero fuel and left the store untouched.
+-- A fuel-accounting consumer can therefore blame the budget, never the
+-- instruction, for this reason.
+pub step_out_of_fuel_iff :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (code : InstrSeq) (rem : Nat) (s' : Store)
+    → (step m fuel s fr code ≡ StepResult.Trapped rem s' Trap.OutOfFuel)
+      ↔ ((ins : Instr) × (rest : InstrSeq)
+          × (fuel ≡ zero) × (code ≡ InstrSeq.scons ins rest)
+          × (rem ≡ zero) × (s' ≡ s))
+unfolding step apply_fuel exec_instr eval_i32_binop eval_i64_binop
+    wasm_sdiv wasm_srem mem_load_bytes mem_store_bytes
+    unwind_branch unwind_return
+step_out_of_fuel_iff m zero s fr InstrSeq.snil rem s' = grind
+step_out_of_fuel_iff m zero s fr (InstrSeq.scons ins rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr InstrSeq.snil rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.nop rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.unreachable rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.drop rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.select rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.i32_const _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.i64_const _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.f32_const _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.f64_const _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.v128_const _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.i32_eqz rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.i32_unop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.i32_binop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.i32_relop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.i64_eqz rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.i64_unop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.i64_binop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.i64_relop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.i32_wrap_i64 rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.i64_extend_i32_s rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.i64_extend_i32_u rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.f32_binop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.f64_binop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.simd_binop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.local_get _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.local_set _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.local_tee _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.global_get _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.global_set _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.mem_load _ _ _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.mem_store _ _ _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.memory_size rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.memory_grow rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.block _ _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.loop _ _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.if_else _ _ _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.br _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.br_if _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.return_instr rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.call _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.call_indirect _) rest) rem s' = grind

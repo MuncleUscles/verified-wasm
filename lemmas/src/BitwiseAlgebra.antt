@@ -1,0 +1,404 @@
+-- Shared bitwise algebra for the frozen Wasm integer semantics:
+-- the `and` / `or` / `xor` arms of `eval_i32_binop` and
+-- `eval_i64_binop` never trap and form the Boolean algebra of the
+-- operand width -- commutative, associative, idempotent where the
+-- operation allows it, with zero and all-ones as identity and
+-- annihilator, absorption between `and` and `or`, and xor
+-- cancellation.  Downstream i32/i64 bitwise socket and masking /
+-- flag-testing lowering proofs can cite these laws instead of
+-- re-expanding the `BitVec` operations bit by bit.  This is the
+-- scalar integer bitwise algebra: SIMD lane projection of the
+-- v128 operations is SimdLaneAlgebra, and shift/rotate count
+-- reduction is ShiftCountAlgebra.
+from VerifiedWasmSpec.Syntax use I32BinOp, I64BinOp, U32, U64
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, eval_i32_binop, eval_i64_binop
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use
+    Nat, addNat, modNat, refl,
+    ◌#◌, ◌%◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌^◌, ◌&&&◌, ◌|||◌, ◌^^^◌
+use X86.Std.BitVec
+from Prim.Native.Nat use bit_and, bit_or, bit_xor
+from native.Bits use
+    bit_and-bit_or_distrib_left, bit_and-bit_or_self, bit_and_assoc,
+    bit_and_comm, bit_and-le_left, bit_and_self, bit_and-zero,
+    bit_or-bit_and_self, bit_or_assoc, bit_or_comm, bit_or_self,
+    bit_or-lt-two-pow, bit_or-zero, bit_xor-lt-two-pow, bit_xor_assoc,
+    bit_xor_cancel_left, bit_xor_comm, le-bit_or_left,
+    bit_xor_self, bit_xor-zero
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, ◌∙◌
+
+-- Numeric value of a bitwise AND: the natural-number `bit_and`
+-- reduced at the width (the reduction is vacuous for in-width
+-- operands, which the laws below discharge).
+toNat_and_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x &&& y)
+      ≡ bit_and (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+toNat_and_bits x y = refl
+
+toNat_or_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x ||| y)
+      ≡ bit_or (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌|||◌ BitVec.toNat BitVec.ofNat
+toNat_or_bits x y = refl
+
+toNat_xor_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x ^^^ y)
+      ≡ bit_xor (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌^^^◌ BitVec.toNat BitVec.ofNat
+toNat_xor_bits x y = refl
+
+-- The `bit_and` of two in-width values is itself in width, so the
+-- reduction above can be dropped whenever it appears.
+bit_and_in_width :
+    {n : Nat} (x y : Bits n)
+    → bit_and (Bits.toNat x) (Bits.toNat y) < 2 ^ n
+bit_and_in_width {n} x y =
+    let hle : bit_and (Bits.toNat x) (Bits.toNat y) ≤ Bits.toNat x =
+        bit_and-le_left (Bits.toNat x) (Bits.toNat y) in
+    let hx : Bits.toNat x < 2 ^ n = BitVec.toNat_lt x in
+    omega only (hle, hx)
+
+toNat_zero_bits :
+    {n : Nat} → Bits.toNat (0 # n) ≡ 0
+unfolding BitVec.toNat BitVec.ofNat
+toNat_zero_bits = grind
+
+and_bits_comm :
+    {n : Nat} (x y : Bits n) → x &&& y ≡ y &&& x
+and_bits_comm {n} x y =
+    BitVec.ext _ _ (rw (toNat_and_bits x y, toNat_and_bits y x,
+        bit_and_comm (Bits.toNat x) (Bits.toNat y)) refl)
+
+or_bits_comm :
+    {n : Nat} (x y : Bits n) → x ||| y ≡ y ||| x
+or_bits_comm {n} x y =
+    BitVec.ext _ _ (rw (toNat_or_bits x y, toNat_or_bits y x,
+        bit_or_comm (Bits.toNat x) (Bits.toNat y)) refl)
+
+xor_bits_comm :
+    {n : Nat} (x y : Bits n) → x ^^^ y ≡ y ^^^ x
+xor_bits_comm {n} x y =
+    BitVec.ext _ _ (rw (toNat_xor_bits x y, toNat_xor_bits y x,
+        bit_xor_comm (Bits.toNat x) (Bits.toNat y)) refl)
+
+and_bits_assoc :
+    {n : Nat} (x y z : Bits n) → (x &&& y) &&& z ≡ x &&& (y &&& z)
+and_bits_assoc {n} x y z =
+    BitVec.ext _ _ (rw (toNat_and_bits (x &&& y) z, toNat_and_bits x y,
+        toNat_and_bits x (y &&& z), toNat_and_bits y z,
+        mod-eq_of_lt (bit_and_in_width x y),
+        mod-eq_of_lt (bit_and_in_width y z),
+        bit_and_assoc (Bits.toNat x) (Bits.toNat y) (Bits.toNat z))
+      refl)
+
+or_bits_assoc :
+    {n : Nat} (x y z : Bits n) → (x ||| y) ||| z ≡ x ||| (y ||| z)
+or_bits_assoc {n} x y z =
+    let hxy : bit_or (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_or-lt-two-pow n _ _ (BitVec.toNat_lt x) (BitVec.toNat_lt y) in
+    let hyz : bit_or (Bits.toNat y) (Bits.toNat z) < 2 ^ n =
+        bit_or-lt-two-pow n _ _ (BitVec.toNat_lt y) (BitVec.toNat_lt z) in
+    BitVec.ext _ _ (rw (toNat_or_bits (x ||| y) z, toNat_or_bits x y,
+        toNat_or_bits x (y ||| z), toNat_or_bits y z,
+        mod-eq_of_lt hxy, mod-eq_of_lt hyz,
+        bit_or_assoc (Bits.toNat x) (Bits.toNat y) (Bits.toNat z))
+      refl)
+
+xor_bits_assoc :
+    {n : Nat} (x y z : Bits n) → (x ^^^ y) ^^^ z ≡ x ^^^ (y ^^^ z)
+xor_bits_assoc {n} x y z =
+    let hxy : bit_xor (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_xor-lt-two-pow n _ _ (BitVec.toNat_lt x) (BitVec.toNat_lt y) in
+    let hyz : bit_xor (Bits.toNat y) (Bits.toNat z) < 2 ^ n =
+        bit_xor-lt-two-pow n _ _ (BitVec.toNat_lt y) (BitVec.toNat_lt z) in
+    BitVec.ext _ _ (rw (toNat_xor_bits (x ^^^ y) z, toNat_xor_bits x y,
+        toNat_xor_bits x (y ^^^ z), toNat_xor_bits y z,
+        mod-eq_of_lt hxy, mod-eq_of_lt hyz,
+        bit_xor_assoc (Bits.toNat x) (Bits.toNat y) (Bits.toNat z))
+      refl)
+
+and_bits_self :
+    {n : Nat} (x : Bits n) → x &&& x ≡ x
+and_bits_self {n} x =
+    BitVec.ext _ _ (rw (toNat_and_bits x x,
+        bit_and_self (Bits.toNat x), mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+or_bits_self :
+    {n : Nat} (x : Bits n) → x ||| x ≡ x
+or_bits_self {n} x =
+    BitVec.ext _ _ (rw (toNat_or_bits x x,
+        bit_or_self (Bits.toNat x), mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+xor_bits_self :
+    {n : Nat} (x : Bits n) → x ^^^ x ≡ 0 # n
+unfolding BitVec.toNat BitVec.ofNat
+xor_bits_self {n} x =
+    BitVec.ext _ _ (rw (toNat_xor_bits x x,
+        bit_xor_self (Bits.toNat x)) refl)
+
+and_bits_zero :
+    {n : Nat} (x : Bits n) → x &&& 0 # n ≡ 0 # n
+unfolding BitVec.toNat BitVec.ofNat
+and_bits_zero {n} x =
+    BitVec.ext _ _ (rw (toNat_and_bits x (0 # n), toNat_zero_bits,
+        bit_and-zero (Bits.toNat x)) grind)
+
+or_bits_zero :
+    {n : Nat} (x : Bits n) → x ||| 0 # n ≡ x
+unfolding BitVec.toNat BitVec.ofNat
+or_bits_zero {n} x =
+    BitVec.ext _ _ (rw (toNat_or_bits x (0 # n), toNat_zero_bits,
+        bit_or-zero (Bits.toNat x), mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+xor_bits_zero :
+    {n : Nat} (x : Bits n) → x ^^^ 0 # n ≡ x
+unfolding BitVec.toNat BitVec.ofNat
+xor_bits_zero {n} x =
+    BitVec.ext _ _ (rw (toNat_xor_bits x (0 # n), toNat_zero_bits,
+        bit_xor-zero (Bits.toNat x), mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+-- Absorption: masking with a word that already contains the
+-- original bits, or OR-ing in a submask, changes nothing.
+and_or_bits_absorb :
+    {n : Nat} (x y : Bits n) → x &&& (x ||| y) ≡ x
+and_or_bits_absorb {n} x y =
+    let hxy : bit_or (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_or-lt-two-pow n _ _ (BitVec.toNat_lt x) (BitVec.toNat_lt y) in
+    BitVec.ext _ _ (rw (toNat_and_bits x (x ||| y), toNat_or_bits x y,
+        mod-eq_of_lt hxy,
+        bit_and-bit_or_self (Bits.toNat x) (Bits.toNat y),
+        mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+or_and_bits_absorb :
+    {n : Nat} (x y : Bits n) → x ||| (x &&& y) ≡ x
+or_and_bits_absorb {n} x y =
+    BitVec.ext _ _ (rw (toNat_or_bits x (x &&& y), toNat_and_bits x y,
+        mod-eq_of_lt (bit_and_in_width x y),
+        bit_or-bit_and_self (Bits.toNat x) (Bits.toNat y),
+        mod-eq_of_lt (BitVec.toNat_lt x))
+      refl)
+
+-- XOR is its own inverse: xoring the same mask twice restores the
+-- original word, the fact flag-toggling lowerings rely on.
+xor_bits_cancel :
+    {n : Nat} (x y : Bits n) → x ^^^ (x ^^^ y) ≡ y
+xor_bits_cancel {n} x y =
+    let hxy : bit_xor (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_xor-lt-two-pow n _ _ (BitVec.toNat_lt x) (BitVec.toNat_lt y) in
+    BitVec.ext _ _ (rw (toNat_xor_bits x (x ^^^ y), toNat_xor_bits x y,
+        mod-eq_of_lt hxy,
+        bit_xor_cancel_left (Bits.toNat x) (Bits.toNat y),
+        mod-eq_of_lt (BitVec.toNat_lt y))
+      refl)
+
+-- AND distributes over OR, so a mask can be pushed through a
+-- union of flag sets.
+and_or_bits_distrib :
+    {n : Nat} (x y z : Bits n)
+    → x &&& (y ||| z) ≡ (x &&& y) ||| (x &&& z)
+and_or_bits_distrib {n} x y z =
+    let hyz : bit_or (Bits.toNat y) (Bits.toNat z) < 2 ^ n =
+        bit_or-lt-two-pow n _ _ (BitVec.toNat_lt y) (BitVec.toNat_lt z) in
+    let hxy : bit_and (Bits.toNat x) (Bits.toNat y) < 2 ^ n =
+        bit_and_in_width x y in
+    let hxz : bit_and (Bits.toNat x) (Bits.toNat z) < 2 ^ n =
+        bit_and_in_width x z in
+    BitVec.ext _ _ (rw (toNat_and_bits x (y ||| z), toNat_or_bits y z,
+        mod-eq_of_lt hyz,
+        bit_and-bit_or_distrib_left (Bits.toNat x) (Bits.toNat y)
+          (Bits.toNat z),
+        toNat_or_bits (x &&& y) (x &&& z), toNat_and_bits x y,
+        toNat_and_bits x z, mod-eq_of_lt hxy, mod-eq_of_lt hxz)
+      refl)
+
+-- The three i32 bitwise operations never trap, for any operands.
+pub i32_bitwise_never_trap :
+    (a b : U32) (t : Trap)
+    → (eval_i32_binop I32BinOp.and a b ≢ Result.trap t)
+      × (eval_i32_binop I32BinOp.or a b ≢ Result.trap t)
+      × (eval_i32_binop I32BinOp.xor a b ≢ Result.trap t)
+unfolding eval_i32_binop
+i32_bitwise_never_trap a b t =
+    (λ h. absurd (cc only h), λ h. absurd (cc only h),
+     λ h. absurd (cc only h))
+
+-- The three i64 bitwise operations never trap, for any operands.
+pub i64_bitwise_never_trap :
+    (a b : U64) (t : Trap)
+    → (eval_i64_binop I64BinOp.and a b ≢ Result.trap t)
+      × (eval_i64_binop I64BinOp.or a b ≢ Result.trap t)
+      × (eval_i64_binop I64BinOp.xor a b ≢ Result.trap t)
+unfolding eval_i64_binop
+i64_bitwise_never_trap a b t =
+    (λ h. absurd (cc only h), λ h. absurd (cc only h),
+     λ h. absurd (cc only h))
+
+-- Commutativity and associativity of all three operations at
+-- both widths: mask order and grouping are immaterial.
+pub bitwise_comm_assoc :
+    (a b c : U32) (x y z : U64)
+    → (eval_i32_binop I32BinOp.and a b ≡ eval_i32_binop I32BinOp.and b a)
+      × (eval_i32_binop I32BinOp.and (a &&& b) c
+         ≡ eval_i32_binop I32BinOp.and a (b &&& c))
+      × (eval_i32_binop I32BinOp.or a b ≡ eval_i32_binop I32BinOp.or b a)
+      × (eval_i32_binop I32BinOp.or (a ||| b) c
+         ≡ eval_i32_binop I32BinOp.or a (b ||| c))
+      × (eval_i32_binop I32BinOp.xor a b ≡ eval_i32_binop I32BinOp.xor b a)
+      × (eval_i32_binop I32BinOp.xor (a ^^^ b) c
+         ≡ eval_i32_binop I32BinOp.xor a (b ^^^ c))
+      × (eval_i64_binop I64BinOp.and x y ≡ eval_i64_binop I64BinOp.and y x)
+      × (eval_i64_binop I64BinOp.or (x ||| y) z
+         ≡ eval_i64_binop I64BinOp.or x (y ||| z))
+      × (eval_i64_binop I64BinOp.xor (x ^^^ y) z
+         ≡ eval_i64_binop I64BinOp.xor x (y ^^^ z))
+unfolding eval_i32_binop eval_i64_binop
+bitwise_comm_assoc a b c x y z =
+    (ap Result.ok (and_bits_comm a b),
+     ap Result.ok (and_bits_assoc a b c),
+     ap Result.ok (or_bits_comm a b),
+     ap Result.ok (or_bits_assoc a b c),
+     ap Result.ok (xor_bits_comm a b),
+     ap Result.ok (xor_bits_assoc a b c),
+     ap Result.ok (and_bits_comm x y),
+     ap Result.ok (or_bits_assoc x y z),
+     ap Result.ok (xor_bits_assoc x y z))
+
+-- Idempotence, zero identity/annihilator and xor self-annihilation
+-- at both widths, through the evaluator.
+pub bitwise_identity :
+    (a : U32) (x : U64)
+    → (eval_i32_binop I32BinOp.and a a ≡ Result.ok a)
+      × (eval_i32_binop I32BinOp.or a a ≡ Result.ok a)
+      × (eval_i32_binop I32BinOp.xor a a ≡ Result.ok (0 # 32))
+      × (eval_i32_binop I32BinOp.and a (0 # 32) ≡ Result.ok (0 # 32))
+      × (eval_i32_binop I32BinOp.or a (0 # 32) ≡ Result.ok a)
+      × (eval_i32_binop I32BinOp.xor a (0 # 32) ≡ Result.ok a)
+      × (eval_i64_binop I64BinOp.and x x ≡ Result.ok x)
+      × (eval_i64_binop I64BinOp.or x x ≡ Result.ok x)
+      × (eval_i64_binop I64BinOp.xor x x ≡ Result.ok (0 # 64))
+      × (eval_i64_binop I64BinOp.and x (0 # 64) ≡ Result.ok (0 # 64))
+      × (eval_i64_binop I64BinOp.or x (0 # 64) ≡ Result.ok x)
+      × (eval_i64_binop I64BinOp.xor x (0 # 64) ≡ Result.ok x)
+unfolding eval_i32_binop eval_i64_binop
+bitwise_identity a x =
+    (ap Result.ok (and_bits_self a), ap Result.ok (or_bits_self a),
+     ap Result.ok (xor_bits_self a), ap Result.ok (and_bits_zero a),
+     ap Result.ok (or_bits_zero a), ap Result.ok (xor_bits_zero a),
+     ap Result.ok (and_bits_self x), ap Result.ok (or_bits_self x),
+     ap Result.ok (xor_bits_self x), ap Result.ok (and_bits_zero x),
+     ap Result.ok (or_bits_zero x), ap Result.ok (xor_bits_zero x))
+
+-- Absorption and AND-over-OR distributivity at both widths: the
+-- lattice laws masking proofs rewrite with.
+pub bitwise_absorb_distrib :
+    (a b c : U32) (x y z : U64)
+    → (eval_i32_binop I32BinOp.and a (a ||| b) ≡ Result.ok a)
+      × (eval_i32_binop I32BinOp.or a (a &&& b) ≡ Result.ok a)
+      × (eval_i32_binop I32BinOp.and a (b ||| c)
+         ≡ Result.ok ((a &&& b) ||| (a &&& c)))
+      × (eval_i64_binop I64BinOp.and x (x ||| y) ≡ Result.ok x)
+      × (eval_i64_binop I64BinOp.or x (x &&& y) ≡ Result.ok x)
+      × (eval_i64_binop I64BinOp.and x (y ||| z)
+         ≡ Result.ok ((x &&& y) ||| (x &&& z)))
+unfolding eval_i32_binop eval_i64_binop
+bitwise_absorb_distrib a b c x y z =
+    (ap Result.ok (and_or_bits_absorb a b),
+     ap Result.ok (or_and_bits_absorb a b),
+     ap Result.ok (and_or_bits_distrib a b c),
+     ap Result.ok (and_or_bits_absorb x y),
+     ap Result.ok (or_and_bits_absorb x y),
+     ap Result.ok (and_or_bits_distrib x y z))
+
+-- XOR cancellation at both widths: applying the same xor mask
+-- twice is the identity, so xor is an involution on each operand.
+pub bitwise_xor_cancel :
+    (a b : U32) (x y : U64)
+    → (eval_i32_binop I32BinOp.xor a (a ^^^ b) ≡ Result.ok b)
+      × (eval_i32_binop I32BinOp.xor b (b ^^^ a) ≡ Result.ok a)
+      × (eval_i64_binop I64BinOp.xor x (x ^^^ y) ≡ Result.ok y)
+      × (eval_i64_binop I64BinOp.xor y (y ^^^ x) ≡ Result.ok x)
+unfolding eval_i32_binop eval_i64_binop
+bitwise_xor_cancel a b x y =
+    (ap Result.ok (xor_bits_cancel a b),
+     ap Result.ok (xor_bits_cancel b a),
+     ap Result.ok (xor_bits_cancel x y),
+     ap Result.ok (xor_bits_cancel y x))
+
+-- Exact numeric characterisation at both widths: whenever the
+-- evaluator returns a value, its `toNat` is the natural-number
+-- bitwise operation of the operand values, reduced at the width.
+pub bitwise_toNat :
+    (a b v : U32) (x y w : U64)
+    → (eval_i32_binop I32BinOp.and a b ≡ Result.ok v
+       → Bits.toNat v
+         ≡ bit_and (Bits.toNat a) (Bits.toNat b) % 2 ^ 32)
+      × (eval_i32_binop I32BinOp.or a b ≡ Result.ok v
+         → Bits.toNat v
+           ≡ bit_or (Bits.toNat a) (Bits.toNat b) % 2 ^ 32)
+      × (eval_i32_binop I32BinOp.xor a b ≡ Result.ok v
+         → Bits.toNat v
+           ≡ bit_xor (Bits.toNat a) (Bits.toNat b) % 2 ^ 32)
+      × (eval_i64_binop I64BinOp.and x y ≡ Result.ok w
+         → Bits.toNat w
+           ≡ bit_and (Bits.toNat x) (Bits.toNat y) % 2 ^ 64)
+      × (eval_i64_binop I64BinOp.or x y ≡ Result.ok w
+         → Bits.toNat w
+           ≡ bit_or (Bits.toNat x) (Bits.toNat y) % 2 ^ 64)
+      × (eval_i64_binop I64BinOp.xor x y ≡ Result.ok w
+         → Bits.toNat w
+           ≡ bit_xor (Bits.toNat x) (Bits.toNat y) % 2 ^ 64)
+unfolding eval_i32_binop eval_i64_binop
+bitwise_toNat a b v x y w =
+    (λ h. let hv : v ≡ a &&& b = grind h in rw hv (toNat_and_bits a b),
+     λ h. let hv : v ≡ a ||| b = grind h in rw hv (toNat_or_bits a b),
+     λ h. let hv : v ≡ a ^^^ b = grind h in rw hv (toNat_xor_bits a b),
+     λ h. let hw : w ≡ x &&& y = grind h in rw hw (toNat_and_bits x y),
+     λ h. let hw : w ≡ x ||| y = grind h in rw hw (toNat_or_bits x y),
+     λ h. let hw : w ≡ x ^^^ y = grind h in rw hw (toNat_xor_bits x y))
+
+-- Masking never increases the numeric value, and OR-ing never
+-- decreases it, at both widths: the bounds flag and field
+-- extraction proofs use to show a masked value fits its field.
+pub bitwise_mask_bounds :
+    (a b : U32) (x y : U64)
+    → (Bits.toNat (a &&& b) ≤ Bits.toNat a)
+      × (Bits.toNat (a &&& b) ≤ Bits.toNat b)
+      × (Bits.toNat a ≤ Bits.toNat (a ||| b))
+      × (Bits.toNat (x &&& y) ≤ Bits.toNat x)
+      × (Bits.toNat (x &&& y) ≤ Bits.toNat y)
+      × (Bits.toNat x ≤ Bits.toNat (x ||| y))
+bitwise_mask_bounds a b x y =
+    let h1 : Bits.toNat (a &&& b)
+        ≡ bit_and (Bits.toNat a) (Bits.toNat b) =
+        toNat_and_bits a b
+        ∙ mod-eq_of_lt (bit_and_in_width a b) in
+    let h2 : Bits.toNat (x &&& y)
+        ≡ bit_and (Bits.toNat x) (Bits.toNat y) =
+        toNat_and_bits x y
+        ∙ mod-eq_of_lt (bit_and_in_width x y) in
+    (rw h1 (bit_and-le_left (Bits.toNat a) (Bits.toNat b)),
+     rw h1 (grind (bit_and-le_left (Bits.toNat b) (Bits.toNat a),
+       bit_and_comm (Bits.toNat a) (Bits.toNat b))),
+     rw (toNat_or_bits a b
+        ∙ mod-eq_of_lt (bit_or-lt-two-pow 32 _ _ (BitVec.toNat_lt a)
+            (BitVec.toNat_lt b)))
+       (le-bit_or_left (Bits.toNat a) (Bits.toNat b)),
+     rw h2 (bit_and-le_left (Bits.toNat x) (Bits.toNat y)),
+     rw h2 (grind (bit_and-le_left (Bits.toNat y) (Bits.toNat x),
+       bit_and_comm (Bits.toNat x) (Bits.toNat y))),
+     rw (toNat_or_bits x y
+        ∙ mod-eq_of_lt (bit_or-lt-two-pow 64 _ _ (BitVec.toNat_lt x)
+            (BitVec.toNat_lt y)))
+       (le-bit_or_left (Bits.toNat x) (Bits.toNat y)))

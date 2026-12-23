@@ -1,0 +1,398 @@
+-- x86-64 lowering of the four wide-arithmetic instructions. Each emitted
+-- chunk is executed on the machine model from the W3C operand registers to
+-- the two result registers. A 128-bit value is a pair of limbs, low first.
+from VerifiedWasmJitProofs.LoweringProofs use model_wp_exists_exec, prove_chunk_sim_via_wp
+from VerifiedWasmJitProofs.X86EncoderProofs use as_bytes, x86_alu64
+from VerifiedWasmSpec.Semantics use Result, eval_i64_binop
+from VerifiedWasmSpec.Syntax use I64BinOp, U64, V128
+from VerifiedWasmSpec.X86JitSpec use
+    ExecutesOnModel, IsUserState64, MemoryAccess, ModelWp, ProgWp, RegTable, SandboxRegions, SandboxRegions as Sandbox, SimulatesChunkOnModel,
+    SysVCalleeSavedPreserved, ValidSandbox, X86MachineState as State, fetch_decode_at_rip, x86_64_user_dialect
+use X86.Base.Bits
+from X86.Base.Address use Contents
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Base.Size use Size
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel, Vendor
+from X86.Decode.Decoder use decode
+from X86.Init use
+    Bool, List, Nat, Option, [], addBits, addNat, eqBits, false, modNat, mulBits, mulNat, refl, some, subBits,
+    subNat, true, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌&&&◌, ◌|||◌, ◌||◌, !◌, ~~~◌
+from X86.Arith.Scalar use Sign-extend, Sign-product, addFlags, resultFlags, subFlags
+from X86.State.Control use Flags
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Encode.Address use zext_self
+from X86.Proofs.Encode.Feed use Parser-feed, bits
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Regs, eqGpr
+use X86.Std.BitVec
+from X86.Std.BitVec use ext, toNat_lt
+use X86.Std.List
+from X86.Syntax.General use AluOp, Arithmetic, CarryOp, FlagEffect, Sign
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Ndd, Reg, RegMem, RegMemImm, RmwOperands
+from Prim.Native.Nat use bit_and, suc
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, test_bit, test_bit-bit_and, test_bit-bit_or
+from native.Bool use leb
+from native.Nat use mul-mod, mod-eq_of_lt as reduce_bounded
+from std.Path use ap, sym, ◌∙◌
+
+unfoldable pub wide : U64 → U64 → V128
+wide low high = Bits.ofNat 128 (toNat low + 2 ^ 64 * toNat high)
+
+abbrev ax : RegTable → U64
+ax g = get g Gpr.rax
+abbrev dx : RegTable → U64
+dx g = get g Gpr.rdx
+abbrev cx : RegTable → U64
+cx g = get g Gpr.rcx
+abbrev si : RegTable → U64
+si g = get g Gpr.rsi
+
+abbrev Limbs : SandboxRegions → RegTable → U64 → U64 → U64 → U64 → State → Type 0
+Limbs sb g0 a b c d = λ st. (st.regs.rip ≡ Bits.ofNat 64 sb.code_base) × (st.regs.gpr ≡ g0)
+    × (ax st.regs.gpr ≡ a) × (dx st.regs.gpr ≡ b)
+    × (cx st.regs.gpr ≡ c) × (si st.regs.gpr ≡ d)
+abbrev Factors : SandboxRegions → RegTable → U64 → U64 → State → Type 0
+Factors sb g0 a b = λ st. (st.regs.rip ≡ Bits.ofNat 64 sb.code_base) × (st.regs.gpr ≡ g0)
+    × (ax st.regs.gpr ≡ a) × (cx st.regs.gpr ≡ b)
+abbrev Joined : RegTable → V128 → State → Type 0
+Joined g0 value st =
+    (wide (ax st.regs.gpr) (dx st.regs.gpr) ≡ value) × SysVCalleeSavedPreserved g0 st.regs.gpr
+abbrev stop : SandboxRegions → List Byte → U64
+stop sb code = Bits.ofNat 64 (sb.code_base + List.length code)
+
+-- Operands: RAX, RDX hold the first value (or RAX the first factor); RCX,
+-- RSI hold the second (or RCX the second factor). Results: RAX low, RDX high.
+-- On every run: no fault, contained memory accesses, exact 128-bit result, SysV
+-- callee-saved registers kept.
+pub record Stage3WideArithmeticLoweringExtSocket : Type 0 where
+  pub add128_code : List Byte
+  pub sub128_code : List Byte
+  pub mul_wide_u_code : List Byte
+  pub mul_wide_s_code : List Byte
+  pub add128_on_model : (sb : SandboxRegions) (g0 : RegTable) (a b c d : U64) →
+    SimulatesChunkOnModel sb add128_code (Limbs sb g0 a b c d) (stop sb add128_code) (Joined g0 (wide a b + wide c d))
+  pub sub128_on_model : (sb : SandboxRegions) (g0 : RegTable) (a b c d : U64) →
+    SimulatesChunkOnModel sb sub128_code (Limbs sb g0 a b c d) (stop sb sub128_code) (Joined g0 (wide a b - wide c d))
+  pub mul_wide_u_on_model : (sb : SandboxRegions) (g0 : RegTable) (a b : U64) →
+    SimulatesChunkOnModel sb mul_wide_u_code (Factors sb g0 a b) (stop sb mul_wide_u_code) (Joined g0 (Bits.zext 128 a * Bits.zext 128 b))
+  pub mul_wide_s_on_model : (sb : SandboxRegions) (g0 : RegTable) (a b : U64) →
+    SimulatesChunkOnModel sb mul_wide_s_code (Factors sb g0 a b) (stop sb mul_wide_s_code) (Joined g0 (Bits.sext 128 a * Bits.sext 128 b))
+
+abbrev Trace : Type 0
+Trace = List MemoryAccess
+abbrev len : List Byte → Nat
+len code = List.length code
+abbrev Code : Type 0
+Code = List Byte
+
+-- ## Machine code, decoded with the following chunk still in the buffer
+abbrev alu : AluOp → Instr
+alu op = x86_alu64 op Gpr.rax Gpr.rcx
+
+abbrev carry : CarryOp → Instr
+carry op = Instr.arithmetic (Arithmetic.withCarry op Size.b64
+    (Ndd.inPlace (RmwOperands.reg (Reg.low Gpr.rdx) (RegMemImm.reg (Reg.low Gpr.rsi)))))
+abbrev widening : Sign → Instr
+widening sign = Instr.arithmetic (Arithmetic.mul sign Size.b64 (RegMem.reg (Reg.low Gpr.rcx)) FlagEffect.set)
+
+abbrev Decoded : Code → Instr → Code → Type 0
+Decoded code ins tail =
+    ◌≡◌ {A = CpuModel → Bool → Option (Instr × Code) × Option (Instr × Code)} (λ cpu apx.
+      (Parser-feed (decode (x86_64_user_dialect (record cpu { vendor = Vendor.intel }) apx)) (code ++ tail),
+       Parser-feed (decode (x86_64_user_dialect (record cpu { vendor = Vendor.amd }) apx)) (code ++ tail)))
+      (λ _ _. (some (ins, tail), some (ins, tail)))
+
+every_cpu : (code : Code) (ins : Instr) (tail : Code) → Decoded code ins tail → (cpu : CpuModel) (apx : Bool)
+    → Parser-feed (decode (x86_64_user_dialect cpu apx)) (code ++ tail) ≡ some (ins, tail)
+every_cpu code ins tail both cpu apx =
+    elim cpu.vendor as (λ v. Parser-feed (decode (x86_64_user_dialect (record cpu { vendor = v }) apx)) (code ++ tail) ≡ some (ins, tail)) [
+      | Vendor.intel ↦ ap (λ it. (it cpu apx).0) both
+      | Vendor.amd ↦ ap (λ it. (it cpu apx).1) both
+    ]
+
+abbrev add_bytes : Code
+add_bytes = as_bytes [ 0x48, 0x01, 0xC8 ]
+abbrev adc_bytes : Code
+adc_bytes = as_bytes [ 0x48, 0x11, 0xF2 ]
+abbrev sub_bytes : Code
+sub_bytes = as_bytes [ 0x48, 0x29, 0xC8 ]
+abbrev sbb_bytes : Code
+sbb_bytes = as_bytes [ 0x48, 0x19, 0xF2 ]
+abbrev mul_bytes : Code
+mul_bytes = as_bytes [ 0x48, 0xF7, 0xE1 ]
+abbrev imul_bytes : Code
+imul_bytes = as_bytes [ 0x48, 0xF7, 0xE9 ]
+
+decode_low : Decoded add_bytes (alu AluOp.add) adc_bytes × Decoded sub_bytes (alu AluOp.sub) sbb_bytes
+unfolding Unfold.all Parser-feed
+decode_low = (refl, refl)
+decode_high : Decoded adc_bytes (carry CarryOp.adc) [] × Decoded sbb_bytes (carry CarryOp.sbb) []
+unfolding Unfold.all Parser-feed
+decode_high = (refl, refl)
+decode_wide : Decoded mul_bytes (widening Sign.unsigned) [] × Decoded imul_bytes (widening Sign.signed) []
+unfolding Unfold.all Parser-feed
+decode_wide = (refl, refl)
+
+-- ## The carry between the limbs
+abbrev digit : U64 → Bool
+digit x = test_bit (toNat x) 63
+
+digit_top : (x : U64) → digit x ≡ leb (2 ^ 63) (toNat x)
+unfolding test_bit
+digit_top x = grind_qf only (toNat_lt x)
+msb_digit : (x : U64) → Bits.msb x ≡ digit x
+unfolding Unfold.all test_bit
+msb_digit x = grind_qf only (toNat_lt x)
+and_digit : (x y : U64) → digit (x &&& y) ≡ (digit x && digit y)
+unfolding Unfold.all
+and_digit x y =
+    let small : bit_and (toNat x) (toNat y) < 2 ^ 64 = omega only (bit_and-le_left (toNat x) (toNat y), toNat_lt x) in
+    ap (λ n. test_bit n 63) (reduce_bounded small) ∙ test_bit-bit_and (toNat x) (toNat y) 63
+or_digit : (x y : U64) → digit (x ||| y) ≡ (digit x || digit y)
+unfolding Unfold.all
+or_digit x y =
+    ap (λ n. test_bit n 63) (reduce_bounded (bit_or-lt-two-pow 64 _ _ (toNat_lt x) (toNat_lt y)))
+    ∙ test_bit-bit_or (toNat x) (toNat y) 63
+not_digit : (x : U64) → digit (~~~ x) ≡ ! (digit x)
+unfolding Unfold.all test_bit
+not_digit x = grind_qf only (toNat_lt x)
+
+-- The model's CF, read from top bits, is the carry or the borrow.
+abbrev carries : U64 → U64 → Bool
+carries x y = 2 ^ 64 ≤ᵇ toNat x + toNat y
+abbrev borrows : U64 → U64 → Bool
+borrows x y = toNat x <ᵇ toNat y
+
+carry_out : (x y : U64) (f : Flags) → (addFlags x y (x + y) f).cf ≡ carries x y
+unfolding addFlags resultFlags BitVec.add BitVec.toNat BitVec.ofNat
+carry_out x y f =
+    msb_digit _ ∙ simp (or_digit, and_digit, not_digit, digit_top) (grind_qf only (toNat_lt x, toNat_lt y))
+borrow_out : (x y : U64) (f : Flags) → (subFlags x y (x - y) f).cf ≡ borrows x y
+unfolding subFlags resultFlags BitVec.sub BitVec.toNat BitVec.ofNat
+borrow_out x y f =
+    msb_digit _ ∙ simp (or_digit, and_digit, not_digit, digit_top) (grind_qf only (toNat_lt x, toNat_lt y))
+
+-- ## Two limbs with their carry are one 128-bit operation
+add_limbs : (a b c d : U64) → wide (a + c) (b + d + Bits.ofBool 64 (carries a c)) ≡ wide a b + wide c d
+unfolding Unfold.all wide
+add_limbs a b c d = ext _ _ (grind_qf only (toNat_lt a, toNat_lt b, toNat_lt c, toNat_lt d))
+sub_limbs : (a b c d : U64) → wide (a - c) (b - d - Bits.ofBool 64 (borrows a c)) ≡ wide a b - wide c d
+unfolding Unfold.all wide
+sub_limbs a b c d = ext _ _ (grind_qf only (toNat_lt a, toNat_lt b, toNat_lt c, toNat_lt d))
+halves : (p : V128) → wide (Bits.slice p 0 64) (Bits.slice p 64 64) ≡ p
+unfolding Unfold.all wide
+halves p = ext _ _ (grind_qf only (toNat_lt p))
+
+-- ## Fetching one instruction of a longer chunk
+size : (p rest : Code) → len (p ++ rest) ≡ len p + len rest
+size [] rest = omega
+size (_ ∷ p) rest = omega only (size p rest)
+skip : (p rest : Code) → List.drop (len p) (p ++ rest) ≡ rest
+skip [] _ = refl
+skip (_ ∷ p) rest = skip p rest
+
+-- One machine step at offset `len p`; the rest runs from what it leaves.
+abbrev offset : Sandbox → Nat → U64
+offset sb n = Bits.ofNat 64 (sb.code_base + n)
+
+step_at :
+    (cpu : CpuModel) (sb : Sandbox) (p code tail : Code) (ins : Instr) (n : Nat) (st : State) (Post : State → Trace → Type 0)
+    → ValidSandbox sb → len (p ++ (code ++ tail)) ≤ sb.code_len → 0 < len code
+    → st.regs.rip ≡ offset sb (len p) → Decoded code ins tail
+    → ProgWp sb (p ++ (code ++ tail)) (dispatch ins (record { cpu = cpu; start = st.regs })
+        (record st.regs { rip = offset sb (len p + len code) })) st.mem
+        (λ t m acc. ModelWp n cpu sb (p ++ (code ++ tail)) (stop sb (p ++ (code ++ tail))) (record { regs = t; mem = m }) (λ final rest. Post final (acc ++ rest)))
+    → ModelWp (suc n) cpu sb (p ++ (code ++ tail)) (stop sb (p ++ (code ++ tail))) st Post
+unfolding ModelWp fetch_decode_at_rip
+step_at cpu sb p code tail ins n st Post valid fits filled here decoded run =
+    let all = p ++ (code ++ tail) in
+    let whole = size p (code ++ tail) in let part = size code tail in
+    let addr : toNat st.regs.rip ≡ sb.code_base + len p = ap toNat here ∙ unfold bits in omega only (valid.code_canonical, fits, whole) in
+    let stop_nat : toNat (stop sb all) ≡ sb.code_base + len all = unfold bits in omega only (valid.code_canonical, fits) in
+    let going : (st.regs.rip == stop sb all) ≡ false = grind_qf only (addr, stop_nat, whole, part, filled) in
+    let inside : ((sb.code_base ≤ᵇ toNat st.regs.rip) && (toNat st.regs.rip <ᵇ sb.code_base + len all)) ≡ true = grind_qf only (addr, whole, part, filled) in
+    let off : toNat st.regs.rip - sb.code_base ≡ len p = omega only addr in
+    let used : len (code ++ tail) - len tail ≡ len code = omega only part in
+    let next : st.regs.rip + Bits.ofNat 64 (len code) ≡ offset sb (len p + len code) = rw here (unfold bits BitVec.add in ext _ _ (omega only (valid.code_canonical, fits, whole, part))) in
+    rw (going, inside, off, skip p (code ++ tail), every_cpu code ins tail decoded cpu (st.regs.cr4.osxsave && st.regs.xcr0.apx), used, next) run
+arrived :
+    {cpu : CpuModel} {sb : Sandbox} {code : Code} {stop : U64} (st : State) {Post : State → Trace → Type 0}
+    → st.regs.rip ≡ stop → Post st [] → ModelWp 0 cpu sb code stop st Post
+unfolding ModelWp
+arrived _ here post = (here, post)
+
+-- ## What each instruction leaves behind
+abbrev Effect : Instr → (Regs → RegTable) → (Regs → Bool → Type 0) → Type 1
+Effect ins table flag =
+    (cpu : CpuModel) (r : Regs) (next : U64) (sb : Sandbox) (bytes : Code) (mem : Contents)
+    (Post : Regs → Contents → Trace → Type 0)
+    → ((t : Regs) → t.rip ≡ next → t.gpr ≡ table r → flag r t.flags.cf → Post t mem [])
+    → ProgWp sb bytes (dispatch ins (record { cpu = cpu; start = r }) (record r { rip = next })) mem Post
+abbrev LowStep : Instr → (U64 → U64 → U64) → (U64 → U64 → Bool) → Type 1
+LowStep ins f out =
+    Effect ins (λ r. set r.gpr Gpr.rax (f (ax r.gpr) (cx r.gpr))) (λ r cf. cf ≡ out (ax r.gpr) (cx r.gpr))
+abbrev HighStep : Instr → (U64 → U64 → U64) → Type 1
+HighStep ins f =
+    Effect ins (λ r. set r.gpr Gpr.rdx (f (f (dx r.gpr) (si r.gpr)) (Bits.ofBool 64 r.flags.cf))) (λ _ _. Unit {0})
+
+add_effect : LowStep (alu AluOp.add) (λ x y. x + y) carries
+unfolding ProgWp Unfold.all
+add_effect cpu r next sb bytes mem Post done =
+    let x = zext_self 64 (ax r.gpr) in let y = zext_self 64 (cx r.gpr) in
+    done _ refl (λ i. set r.gpr Gpr.rax (zext_self 64 (x i + y i) i))
+      ((λ i. (addFlags (x i) (y i) (x i + y i) r.flags).cf) ∙ carry_out (ax r.gpr) (cx r.gpr) r.flags)
+sub_effect : LowStep (alu AluOp.sub) (λ x y. x - y) borrows
+unfolding ProgWp Unfold.all
+sub_effect cpu r next sb bytes mem Post done =
+    let x = zext_self 64 (ax r.gpr) in let y = zext_self 64 (cx r.gpr) in
+    done _ refl (λ i. set r.gpr Gpr.rax (zext_self 64 (x i - y i) i))
+      ((λ i. (subFlags (x i) (y i) (x i - y i) r.flags).cf) ∙ borrow_out (ax r.gpr) (cx r.gpr) r.flags)
+adc_effect : HighStep (carry CarryOp.adc) (λ x y. x + y)
+unfolding ProgWp Unfold.all
+adc_effect cpu r next sb bytes mem Post done =
+    done _ refl (λ i. set r.gpr Gpr.rdx (zext_self 64 (zext_self 64 (dx r.gpr) i + zext_self 64 (si r.gpr) i
+      + Bits.ofBool 64 r.flags.cf) i)) tt
+sbb_effect : HighStep (carry CarryOp.sbb) (λ x y. x - y)
+unfolding ProgWp Unfold.all
+sbb_effect cpu r next sb bytes mem Post done =
+    done _ refl (λ i. set r.gpr Gpr.rdx (zext_self 64 (zext_self 64 (dx r.gpr) i - zext_self 64 (si r.gpr) i
+      - Bits.ofBool 64 r.flags.cf) i)) tt
+
+-- The model uses the chip's own flags or picks arbitrary bits.
+flag_cases : {P : Bool → Type 0} → P false → P true → (free : Bool) → P free
+flag_cases own _ false = own
+flag_cases _ any true = any
+abbrev split : RegTable → V128 → RegTable
+split g p = set (set g Gpr.rax (Bits.slice p 0 64)) Gpr.rdx (Bits.slice p 64 64)
+
+mul_effect : (sign : Sign) → Effect (widening sign)
+    (λ r. split r.gpr (Sign-product sign (ax r.gpr) (cx r.gpr))) (λ _ _. Unit {0})
+unfolding ProgWp Unfold.all
+mul_effect sign cpu r next sb bytes mem Post done =
+    let x = zext_self 64 (ax r.gpr) in let y = zext_self 64 (cx r.gpr) in
+    let p = Sign-product sign (Bits.zext 64 (ax r.gpr)) (Bits.zext 64 (cx r.gpr)) in
+    let halved : set (set r.gpr Gpr.rax (Bits.zext 64 (Bits.slice p 0 64))) Gpr.rdx (Bits.zext 64 (Bits.slice p 64 64))
+        ≡ split r.gpr (Sign-product sign (ax r.gpr) (cx r.gpr)) =
+      (λ i. set (set r.gpr Gpr.rax (zext_self 64 (Bits.slice p 0 64) i)) Gpr.rdx (zext_self 64 (Bits.slice p 64 64) i))
+      ∙ λ i. split r.gpr (Sign-product sign (x i) (y i)) in
+    elim sign [
+      | Sign.unsigned ↦ flag_cases (done _ refl halved tt) (λ _ _ _ _ _ _ _ _. done _ refl halved tt)
+      | Sign.signed ↦ flag_cases (done _ refl halved tt) (λ _ _ _ _ _ _ _ _. done _ refl halved tt) ]
+
+-- ## Whole chunks
+saved : (g : RegTable) (x y : U64) → SysVCalleeSavedPreserved g (set (set g Gpr.rax x) Gpr.rdx y)
+unfolding get set
+saved g x y = record { rbx_eq = refl; rbp_eq = refl; r12_eq = refl; r13_eq = refl; r14_eq = refl; r15_eq = refl;
+  rsp_eq = refl; }
+-- An instruction on the low limbs, then one on the high limbs that reads CF.
+two_limbs :
+    (first second : Code) (low high : Instr) (f : U64 → U64 → U64) (out : U64 → U64 → Bool) (op : V128 → V128 → V128)
+    → 0 < len first → 0 < len second → Decoded first low (second ++ []) → Decoded second high []
+    → LowStep low f out → HighStep high f
+    → ((a b c d : U64) → wide (f a c) (f (f b d) (Bits.ofBool 64 (out a c))) ≡ op (wide a b) (wide c d))
+    → (sb : Sandbox) (g0 : RegTable) (a b c d : U64)
+    → SimulatesChunkOnModel sb (first ++ (second ++ [])) (Limbs sb g0 a b c d) (stop sb (first ++ (second ++ [])))
+        (Joined g0 (op (wide a b) (wide c d)))
+unfolding get set
+two_limbs first second low high f out op some_first some_second dec_low dec_high run_low run_high joined sb g0 a b c d =
+    prove_chunk_sim_via_wp λ cpu st valid fits _ (rip, same, ha, hb, hc, hd).
+      let g = st.regs.gpr in
+      let code = first ++ (second ++ []) in
+      (2, step_at cpu sb [] first (second ++ []) low 1 st _ valid fits some_first (rip ∙ ap (Bits.ofNat 64) omega) dec_low
+        (run_low cpu st.regs (offset sb (0 + len first)) sb code st.mem _ λ t at table flag.
+          step_at cpu sb first second [] high 0 (record { regs = t; mem = st.mem }) _ valid fits some_second
+            (at ∙ ap (Bits.ofNat 64) omega) dec_high
+            (run_high cpu t _ sb code st.mem _ λ u halt after _.
+              let end : u.gpr ≡ set (set g Gpr.rax (f (ax g) (cx g))) Gpr.rdx
+                  (f (f (dx g) (si g)) (Bits.ofBool 64 (out (ax g) (cx g)))) =
+                after ∙ λ i. set (table i) Gpr.rdx (f (f (dx (table i)) (si (table i))) (Bits.ofBool 64 (flag i))) in
+              arrived (record { regs = u; mem = st.mem }) (halt ∙ ap (Bits.ofNat 64) (omega only (size first (second ++ []), size second [])))
+                (tt, ((λ i. wide (ax (end i)) (dx (end i)))
+                    ∙ (λ i. wide (f (ha i) (hc i)) (f (f (hb i) (hd i)) (Bits.ofBool 64 (out (ha i) (hc i))))) ∙ joined a b c d,
+                  rw (← same, end) (saved _ _ _))))))
+one_product :
+    (code : Code) (sign : Sign) → 0 < len code → Decoded code (widening sign) []
+    → (sb : Sandbox) (g0 : RegTable) (a b : U64)
+    → SimulatesChunkOnModel sb (code ++ []) (Factors sb g0 a b) (stop sb (code ++ [])) (Joined g0 (Sign-product sign a b))
+unfolding get set
+one_product code sign some_code decoded sb g0 a b =
+    prove_chunk_sim_via_wp λ cpu st valid fits _ (rip, same, ha, hb).
+      (1, step_at cpu sb [] code [] (widening sign) 0 st _ valid fits some_code (rip ∙ ap (Bits.ofNat 64) omega) decoded
+        (mul_effect sign cpu st.regs _ sb (code ++ []) st.mem _ λ t at table _.
+          arrived (record { regs = t; mem = st.mem }) (at ∙ ap (Bits.ofNat 64) (omega only (size code [])))
+            (tt, ((λ i. wide (ax (table i)) (dx (table i))) ∙ halves _ ∙ λ i. Sign-product sign (ha i) (hb i),
+              rw (← same, table) (saved _ _ _)))))
+
+pub socket_witness : Stage3WideArithmeticLoweringExtSocket
+unfolding Sign-product Sign-extend bits
+socket_witness = record {
+  add128_code = add_bytes ++ adc_bytes;
+  sub128_code = sub_bytes ++ sbb_bytes;
+  mul_wide_u_code = mul_bytes;
+  mul_wide_s_code = imul_bytes;
+  add128_on_model = two_limbs add_bytes adc_bytes _ _ (λ x y. x + y) carries (λ p q. p + q)
+      omega omega decode_low.0 decode_high.0 add_effect adc_effect add_limbs;
+  sub128_on_model = two_limbs sub_bytes sbb_bytes _ _ (λ x y. x - y) borrows (λ p q. p - q)
+      omega omega decode_low.1 decode_high.1 sub_effect sbb_effect sub_limbs;
+  mul_wide_u_on_model = one_product mul_bytes Sign.unsigned omega decode_wide.0;
+  mul_wide_s_on_model = one_product imul_bytes Sign.signed omega decode_wide.1;
+}
+
+-- ## Consequences for every implementation
+limbs_unique : (a b c d : U64) → wide a b ≡ wide c d → (a ≡ c) × (b ≡ d)
+unfolding Unfold.all wide
+limbs_unique a b c d same =
+    let eq = ap BitVec.toNat same in
+    (ext _ _ (omega only (eq, toNat_lt a, toNat_lt b, toNat_lt c, toNat_lt d)),
+      ext _ _ (omega only (eq, toNat_lt a, toNat_lt b, toNat_lt c, toNat_lt d)))
+-- Total and deterministic: a run exists, and every run ends with these registers.
+abbrev Computes : Sandbox → Code → (State → Type 0) → U64 → U64 → Type 0
+Computes sb code Before low high = (cpu : CpuModel) (st : State) → ValidSandbox sb → len code ≤ sb.code_len → IsUserState64 st.regs → Before st
+    → ((final : State) × (accesses : Trace) × ExecutesOnModel cpu sb code (stop sb code) st final accesses)
+      × ((final : State) (accesses : Trace) → ExecutesOnModel cpu sb code (stop sb code) st final accesses
+          → (ax final.regs.gpr ≡ low) × (dx final.regs.gpr ≡ high))
+
+registers :
+    {sb : Sandbox} {code : Code} {Before : State → Type 0} {g0 : RegTable} {value : V128} (low high : U64)
+    → SimulatesChunkOnModel sb code Before (stop sb code) (Joined g0 value)
+    → wide low high ≡ value → Computes sb code Before low high
+registers low high runs eq cpu st valid fits user before =
+    let ((steps, total), every) = runs cpu st valid fits user before in
+    let (final, accesses, run, _) = model_wp_exists_exec steps total in
+    ((final, accesses, run), λ last trace exec. limbs_unique _ _ low high ((every last trace exec).1.0 ∙ sym eq))
+
+pub add128_registers : (s : Stage3WideArithmeticLoweringExtSocket) (sb : Sandbox) (g0 : RegTable) (a b c d : U64)
+    → Computes sb s.add128_code (Limbs sb g0 a b c d) (a + c) (b + d + Bits.ofBool 64 (carries a c))
+add128_registers s sb g0 a b c d = registers _ _ (s.add128_on_model sb g0 a b c d) (add_limbs a b c d)
+pub sub128_registers : (s : Stage3WideArithmeticLoweringExtSocket) (sb : Sandbox) (g0 : RegTable) (a b c d : U64)
+    → Computes sb s.sub128_code (Limbs sb g0 a b c d) (a - c) (b - d - Bits.ofBool 64 (borrows a c))
+sub128_registers s sb g0 a b c d = registers _ _ (s.sub128_on_model sb g0 a b c d) (sub_limbs a b c d)
+extended : (sign : Sign) (x : U64) → toNat (Sign-extend 128 x sign) % 2 ^ 64 ≡ toNat x
+unfolding Sign-extend Unfold.all
+extended Sign.unsigned x = omega (toNat_lt x)
+extended Sign.signed x = grind_qf only (toNat_lt x)
+low_mul : (x y : V128) → toNat (Bits.slice (x * y) 0 64) ≡ (toNat x % 2 ^ 64) * (toNat y % 2 ^ 64) % 2 ^ 64
+unfolding Unfold.all
+low_mul x y = narrow (toNat x * toNat y) ∙ mul-mod (toNat x) (toNat y) (2 ^ 64)
+  where
+    narrow : (n : Nat) → toNat (Bits.slice (Bits.ofNat 128 n) 0 64) ≡ n % 2 ^ 64
+    narrow n = omega
+low_product : (sign : Sign) (a b : U64) → Bits.slice (Sign-product sign a b) 0 64 ≡ a * b
+unfolding Unfold.all
+low_product sign a b = ext _ _
+    (low_mul (Sign-extend 128 a sign) (Sign-extend 128 b sign) ∙ λ i. extended sign a i * extended sign b i % 2 ^ 64)
+
+-- The low limb of either product is the frozen i64.mul.
+pub mul_wide_registers : (s : Stage3WideArithmeticLoweringExtSocket) (sb : Sandbox) (g0 : RegTable) (a b low : U64)
+    → eval_i64_binop I64BinOp.mul a b ≡ Result.ok low
+    → Computes sb s.mul_wide_u_code (Factors sb g0 a b) low (Bits.slice (Bits.zext 128 a * Bits.zext 128 b) 64 64)
+      × Computes sb s.mul_wide_s_code (Factors sb g0 a b) low (Bits.slice (Bits.sext 128 a * Bits.sext 128 b) 64 64)
+unfolding eval_i64_binop Sign-product Sign-extend
+mul_wide_registers s sb g0 a b low frozen =
+    let whole : (sign : Sign) → wide low (Bits.slice (Sign-product sign a b) 64 64) ≡ Sign-product sign a b =
+      λ sign. ap (λ l. wide l (Bits.slice (Sign-product sign a b) 64 64)) (sym (low_product sign a b ∙ cc only frozen)) ∙ halves (Sign-product sign a b) in
+    (registers _ _ (s.mul_wide_u_on_model sb g0 a b) (whole Sign.unsigned),
+      registers _ _ (s.mul_wide_s_on_model sb g0 a b) (whole Sign.signed))

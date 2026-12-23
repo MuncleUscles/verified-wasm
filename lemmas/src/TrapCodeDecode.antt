@@ -1,0 +1,62 @@
+-- TrapCodeDecode: exact frontier of the frozen JIT exit trap-code
+-- decoder `decode_trap_code`. Downstream DecodeJitExit proofs need
+-- code 0 to mean success, codes 1..7 to name seven distinct traps,
+-- and every larger code to collapse to InvalidModule -- no code is
+-- left unclassified and no nonzero code decodes to success.
+from VerifiedWasmSpec.Semantics use Trap
+from VerifiedWasmSpec.X86JitSpec use decode_trap_code
+from X86.Init use Nat, Option, none, refl, some, ◌≤◌, ◌≡◌
+from std.Logic use ◌⊎◌
+
+-- Code 0 is the unique success code.
+pub decode_trap_code_zero : decode_trap_code 0 ≡ none
+unfolding decode_trap_code
+decode_trap_code_zero =
+    let step = refl in
+    step
+
+-- Codes 1..7 name exactly these seven traps, in order.
+pub decode_trap_code_low_table :
+    (decode_trap_code 1 ≡ some Trap.Unreachable)
+    × (decode_trap_code 2 ≡ some Trap.OutOfFuel)
+    × (decode_trap_code 3 ≡ some Trap.OutOfBoundsMemory)
+    × (decode_trap_code 4 ≡ some Trap.DivByZero)
+    × (decode_trap_code 5 ≡ some Trap.IntegerOverflow)
+    × (decode_trap_code 6 ≡ some Trap.CallStackExhausted)
+    × (decode_trap_code 7 ≡ some Trap.IndirectCallMismatch)
+unfolding decode_trap_code
+decode_trap_code_low_table = (refl, refl, refl, refl, refl, refl, refl)
+
+-- Every code from 8 up collapses to InvalidModule: the decoder is
+-- total above the named range, never stuck and never success.
+pub decode_trap_code_ge_eight :
+    (n : Nat) → 8 ≤ n → decode_trap_code n ≡ some Trap.InvalidModule
+unfolding decode_trap_code
+decode_trap_code_ge_eight n h =
+    let key_fact = h in
+    grind_qf key_fact
+
+-- Success decoding happens only at code 0.
+pub decode_trap_code_none_exact :
+    (n : Nat) → decode_trap_code n ≡ none → n ≡ 0
+unfolding decode_trap_code
+decode_trap_code_none_exact n h =
+    let key_fact = h in
+    grind_qf key_fact
+
+-- Every positive code decodes to some trap.
+pub decode_trap_code_some_of_pos :
+    (n : Nat) → 1 ≤ n → (t : Trap) × (decode_trap_code n ≡ some t)
+decode_trap_code_some_of_pos n h = go (decode_trap_code n) refl
+  where
+    go : (r : Option Trap) → decode_trap_code n ≡ r
+        → (t : Trap) × (decode_trap_code n ≡ some t)
+    go none hn = absurd (grind (decode_trap_code_none_exact n hn, h))
+    go (some t) hn = (t, hn)
+
+-- The full dichotomy: a code is either the success code or a trap.
+pub decode_trap_code_dichotomy :
+    (n : Nat) → (n ≡ 0) ⊎ ((t : Trap) × (decode_trap_code n ≡ some t))
+decode_trap_code_dichotomy n =
+    let pos_case = decode_trap_code_some_of_pos n in
+    grind pos_case

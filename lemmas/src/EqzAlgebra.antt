@@ -1,0 +1,243 @@
+-- Shared eqz algebra for the frozen Wasm semantics: the
+-- `i32_eqz` / `i64_eqz` instructions of `exec_instr` test their
+-- operand against zero and push the exact i32 boolean encoding
+-- (1 for zero, 0 otherwise), preserving the rest of the stack,
+-- locals, control frames, call depth, store and continuation.
+-- A missing or wrongly-typed operand fails with
+-- `Trap.InvalidModule` instead of trapping arithmetically.
+-- Downstream eqz socket, branch-condition and boolean-lowering
+-- proofs can cite the value characterisation (result is 1 iff
+-- the operand is zero, 0 iff it is not, and double eqz is the
+-- nonzero test) instead of re-expanding `exec_instr` and
+-- `Bits.ofBool` at each use site.  The relational operators are
+-- deliberately excluded: eqz is a unary zero test with its own
+-- instruction form, not a comparison of two operands.
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, U64, WasmModule
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, InstrOutcome, Store, Trap, WasmVal, exec_instr
+use X86.Base.Bits
+from X86.Init use
+    List, Nat, [], eqBits, false, refl, true,
+    ◌#◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌==◌
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Proofs.Basics use by_cases, eq_of_beq
+from std.Path use ap, ◌∙◌
+
+ofBool32_true : Bits.ofBool 32 true ≡ 1 # 32
+unfolding Bits.ofBool BitVec.ofNat
+ofBool32_true = refl
+
+ofBool32_false : Bits.ofBool 32 false ≡ 0 # 32
+unfolding Bits.ofBool BitVec.ofNat
+ofBool32_false = refl
+
+-- The i32 zero test is exactly the boolean encoding of
+-- `a = 0`: 1 on zero, 0 on every nonzero word, nothing else.
+pub i32_eqz_value :
+    (a : U32)
+    → ((a ≡ 0 # 32 → Bits.ofBool 32 (a == 0 # 32) ≡ 1 # 32)
+       × (a ≢ 0 # 32 → Bits.ofBool 32 (a == 0 # 32) ≡ 0 # 32))
+      × ((Bits.ofBool 32 (a == 0 # 32) ≡ 1 # 32 → a ≡ 0 # 32)
+         × (Bits.ofBool 32 (a == 0 # 32) ≡ 0 # 32 → a ≢ 0 # 32))
+unfolding Bits.ofBool BitVec.ofNat BitVec.toNat
+i32_eqz_value a =
+    by_cases (a == 0 # 32)
+      (λ c. let ha : a ≡ 0 # 32 = eq_of_beq a (0 # 32) c in
+        ((λ _. rw c ofBool32_true,
+          λ h. absurd (h ha)),
+         (λ _. ha,
+          λ h. absurd (grind (rw c at h, ofBool32_true)))))
+      (λ c. let ha : a ≢ 0 # 32 =
+            λ h. absurd (grind (rw h at c)) in
+        ((λ h. absurd (ha h),
+          λ _. rw c ofBool32_false),
+         (λ h. absurd (grind (rw c at h, ofBool32_false)),
+          λ _. ha)))
+
+-- The i64 zero test, whose result is still an i32 boolean, is
+-- exactly the encoding of `a = 0` at width 64.
+pub i64_eqz_value :
+    (a : U64)
+    → ((a ≡ 0 # 64 → Bits.ofBool 32 (a == 0 # 64) ≡ 1 # 32)
+       × (a ≢ 0 # 64 → Bits.ofBool 32 (a == 0 # 64) ≡ 0 # 32))
+      × ((Bits.ofBool 32 (a == 0 # 64) ≡ 1 # 32 → a ≡ 0 # 64)
+         × (Bits.ofBool 32 (a == 0 # 64) ≡ 0 # 32 → a ≢ 0 # 64))
+unfolding Bits.ofBool BitVec.ofNat BitVec.toNat
+i64_eqz_value a =
+    by_cases (a == 0 # 64)
+      (λ c. let ha : a ≡ 0 # 64 = eq_of_beq a (0 # 64) c in
+        ((λ _. rw c ofBool32_true,
+          λ h. absurd (h ha)),
+         (λ _. ha,
+          λ h. absurd (grind (rw c at h, ofBool32_true)))))
+      (λ c. let ha : a ≢ 0 # 64 =
+            λ h. absurd (grind (rw h at c)) in
+        ((λ h. absurd (ha h),
+          λ _. rw c ofBool32_false),
+         (λ h. absurd (grind (rw c at h, ofBool32_false)),
+          λ _. ha)))
+
+-- Double eqz is the nonzero test: applying the i32 zero test to
+-- its own boolean result gives 0 exactly on zero input and 1
+-- exactly on nonzero input.
+pub i32_eqz_eqz_value :
+    (a : U32)
+    → (a ≡ 0 # 32
+       → Bits.ofBool 32 (Bits.ofBool 32 (a == 0 # 32) == 0 # 32)
+         ≡ 0 # 32)
+      × (a ≢ 0 # 32
+         → Bits.ofBool 32 (Bits.ofBool 32 (a == 0 # 32) == 0 # 32)
+           ≡ 1 # 32)
+unfolding Bits.ofBool BitVec.ofNat BitVec.toNat
+i32_eqz_eqz_value a =
+    (λ h. ap (λ v. Bits.ofBool 32 (v == 0 # 32))
+            ((i32_eqz_value a).0.0 h) ∙ refl,
+     λ h. ap (λ v. Bits.ofBool 32 (v == 0 # 32))
+            ((i32_eqz_value a).0.1 h) ∙ refl)
+
+-- Executing `i32_eqz` on a well-typed stack replaces the head
+-- with its boolean encoding and touches nothing else: same
+-- store, locals, control frames, call depth and continuation,
+-- and the stack length is preserved.
+pub i32_eqz_exec :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (a : U32) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → (exec_instr m Instr.i32_eqz rest s
+         (record { locals = loc; stack = WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32
+                       (Bits.ofBool 32 (a == 0 # 32)) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length
+           (WasmVal.v32 (Bits.ofBool 32 (a == 0 # 32)) ∷ tl)
+         ≡ List.length (WasmVal.v32 a ∷ tl))
+unfolding exec_instr
+i32_eqz_exec m rest s loc a tl ctrls depth = (refl, refl)
+
+-- Executing `i64_eqz` on a well-typed stack replaces the i64
+-- head with the i32 boolean encoding and touches nothing else.
+pub i64_eqz_exec :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (a : U64) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → (exec_instr m Instr.i64_eqz rest s
+         (record { locals = loc; stack = WasmVal.v64 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32
+                       (Bits.ofBool 32 (a == 0 # 64)) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (List.length
+           (WasmVal.v32 (Bits.ofBool 32 (a == 0 # 64)) ∷ tl)
+         ≡ List.length (WasmVal.v64 a ∷ tl))
+unfolding exec_instr
+i64_eqz_exec m rest s loc a tl ctrls depth = (refl, refl)
+
+-- The concrete pushed values: `i32_eqz` pushes 1 on a zero
+-- operand and 0 on a nonzero operand, with the tail of the
+-- stack, locals, control frames and depth unchanged.
+pub i32_eqz_exec_values :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (a : U32) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → (a ≡ 0 # 32
+       → exec_instr m Instr.i32_eqz rest s
+           (record { locals = loc; stack = WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32 (1 # 32) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (a ≢ 0 # 32
+         → exec_instr m Instr.i32_eqz rest s
+             (record { locals = loc; stack = WasmVal.v32 a ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+           ≡ InstrOutcome.Next s
+               (record { locals = loc;
+                         stack = WasmVal.v32 (0 # 32) ∷ tl;
+                         ctrls = ctrls; call_depth = depth })
+               rest)
+i32_eqz_exec_values m rest s loc a tl ctrls depth =
+    (λ h. (i32_eqz_exec m rest s loc a tl ctrls depth).0
+       ∙ ap (λ v. InstrOutcome.Next s
+             (record { locals = loc; stack = WasmVal.v32 v ∷ tl;
+                       ctrls = ctrls; call_depth = depth }) rest)
+           ((i32_eqz_value a).0.0 h),
+     λ h. (i32_eqz_exec m rest s loc a tl ctrls depth).0
+       ∙ ap (λ v. InstrOutcome.Next s
+             (record { locals = loc; stack = WasmVal.v32 v ∷ tl;
+                       ctrls = ctrls; call_depth = depth }) rest)
+           ((i32_eqz_value a).0.1 h))
+
+-- The concrete pushed values at width 64: `i64_eqz` pushes the
+-- i32 boolean 1 on a zero operand and 0 on a nonzero operand.
+pub i64_eqz_exec_values :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (a : U64) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    → (a ≡ 0 # 64
+       → exec_instr m Instr.i64_eqz rest s
+           (record { locals = loc; stack = WasmVal.v64 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32 (1 # 32) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (a ≢ 0 # 64
+         → exec_instr m Instr.i64_eqz rest s
+             (record { locals = loc; stack = WasmVal.v64 a ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+           ≡ InstrOutcome.Next s
+               (record { locals = loc;
+                         stack = WasmVal.v32 (0 # 32) ∷ tl;
+                         ctrls = ctrls; call_depth = depth })
+               rest)
+i64_eqz_exec_values m rest s loc a tl ctrls depth =
+    (λ h. (i64_eqz_exec m rest s loc a tl ctrls depth).0
+       ∙ ap (λ v. InstrOutcome.Next s
+             (record { locals = loc; stack = WasmVal.v32 v ∷ tl;
+                       ctrls = ctrls; call_depth = depth }) rest)
+           ((i64_eqz_value a).0.0 h),
+     λ h. (i64_eqz_exec m rest s loc a tl ctrls depth).0
+       ∙ ap (λ v. InstrOutcome.Next s
+             (record { locals = loc; stack = WasmVal.v32 v ∷ tl;
+                       ctrls = ctrls; call_depth = depth }) rest)
+           ((i64_eqz_value a).0.1 h))
+
+-- A missing or wrongly-typed operand is a validation failure,
+-- not an arithmetic trap: both eqz instructions fail with
+-- `Trap.InvalidModule` on an empty stack and on a head of the
+-- wrong value type, leaving the store unchanged.
+pub eqz_exec_invalid :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (tl : List WasmVal)
+    (ctrls : List CtrlFrame) (depth : Nat)
+    (x : U64) (y : U32)
+    → (exec_instr m Instr.i32_eqz rest s
+         (record { locals = loc; stack = [];
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i32_eqz rest s
+           (record { locals = loc; stack = WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i64_eqz rest s
+           (record { locals = loc; stack = [];
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m Instr.i64_eqz rest s
+           (record { locals = loc; stack = WasmVal.v32 y ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+unfolding exec_instr
+eqz_exec_invalid m rest s loc tl ctrls depth x y =
+    (refl, refl, refl, refl)

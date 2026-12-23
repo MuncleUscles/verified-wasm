@@ -1,0 +1,156 @@
+-- Tail-call frame reuse against the frozen call-depth cap and
+-- fuel metering. An ordinary call enters a fresh frame: it is
+-- refused once the depth reaches MAX_CALL_DEPTH (the frozen
+-- exec_instr traps CallStackExhausted there) and otherwise
+-- raises the depth by one. A return_call instead replaces the
+-- caller frame, so the depth is unchanged and the call stays
+-- legal at depth exactly MAX_CALL_DEPTH, where an ordinary
+-- call would trap; depths past the cap are unreachable and the
+-- total depth function clamps them to the cap. Fuel is charged
+-- exactly as the frozen step charges it: one unit per executed
+-- instruction, with the remaining fuel read back through the
+-- frozen apply_fuel / step_rem_fuel pair, so a tail call costs
+-- one fuel unit and no extra depth however often it repeats.
+from X86.Init use Bool, Nat, false, refl, subNat, suc, true,
+    if◌then◌else◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from std.Path use sym
+from VerifiedWasmSpec.Semantics use
+    InstrOutcome, MAX_CALL_DEPTH, apply_fuel, apply_fuel_rem,
+    step_rem_fuel
+
+-- Depth after a tail call reuses the current frame.
+pub tail_depth_after : Nat → Nat
+tail_depth_after d =
+    if d ≤ᵇ MAX_CALL_DEPTH then d else MAX_CALL_DEPTH
+
+-- Depth after an ordinary call enters a fresh frame; at the cap
+-- the call traps and no frame is entered, so depth is unchanged.
+pub call_depth_after : Nat → Nat
+call_depth_after d =
+    if MAX_CALL_DEPTH ≤ᵇ d then d else suc d
+
+-- A tail call is legal at every reachable depth, cap included.
+pub tail_call_allowed : Nat → Bool
+tail_call_allowed d = d ≤ᵇ MAX_CALL_DEPTH
+
+-- An ordinary call needs one depth slot below the cap.
+pub plain_call_allowed : Nat → Bool
+plain_call_allowed d = d <ᵇ MAX_CALL_DEPTH
+
+-- Remaining fuel after the single step that executes the tail
+-- call: the frozen apply_fuel stamps fuel - 1 onto the outcome
+-- and step_rem_fuel reads it back. Zero fuel stays zero (the
+-- frozen step traps OutOfFuel before executing anything).
+pub tail_rem_fuel : Nat → InstrOutcome → Nat
+tail_rem_fuel f _ = f - 1
+
+pub record Stage2TailCallFuelExtSocket : Type 0 where
+  pub tail_depth : Nat → Nat
+  pub call_depth : Nat → Nat
+  pub tail_allowed : Nat → Bool
+  pub call_allowed : Nat → Bool
+  pub rem_fuel : Nat → InstrOutcome → Nat
+  pub exact_tail_depth : (d : Nat) →
+    tail_depth d ≡
+      (if d ≤ᵇ MAX_CALL_DEPTH then d else MAX_CALL_DEPTH)
+  pub exact_call_depth : (d : Nat) →
+    call_depth d ≡
+      (if MAX_CALL_DEPTH ≤ᵇ d then d else suc d)
+  pub exact_tail_allowed : (d : Nat) →
+    tail_allowed d ≡ (d ≤ᵇ MAX_CALL_DEPTH)
+  pub exact_call_allowed : (d : Nat) →
+    call_allowed d ≡ (d <ᵇ MAX_CALL_DEPTH)
+  pub exact_rem_fuel : (f : Nat) → (o : InstrOutcome) →
+    rem_fuel f o ≡ step_rem_fuel (apply_fuel (f - 1) o)
+
+pub socket_witness : Stage2TailCallFuelExtSocket
+unfolding tail_depth_after call_depth_after tail_call_allowed
+  plain_call_allowed tail_rem_fuel
+socket_witness = record {
+  tail_depth = tail_depth_after;
+  call_depth = call_depth_after;
+  tail_allowed = tail_call_allowed;
+  call_allowed = plain_call_allowed;
+  rem_fuel = tail_rem_fuel;
+  exact_tail_depth = λ d. refl;
+  exact_call_depth = λ d. refl;
+  exact_tail_allowed = λ d. refl;
+  exact_call_allowed = λ d. refl;
+  exact_rem_fuel = λ f o. sym (apply_fuel_rem (f - 1) o)
+}
+
+-- Face theorems. MAX_CALL_DEPTH is the frozen 64.
+
+pub tail_depth_unchanged_below_cap : (d : Nat) →
+    d < MAX_CALL_DEPTH → tail_depth_after d ≡ d
+unfolding tail_depth_after
+tail_depth_unchanged_below_cap d h = grind_qf only h
+
+pub tail_depth_at_cap_unchanged :
+    tail_depth_after MAX_CALL_DEPTH ≡ MAX_CALL_DEPTH
+unfolding tail_depth_after
+tail_depth_at_cap_unchanged = refl
+
+pub tail_depth_never_exceeds_cap : (d : Nat) →
+    tail_depth_after d ≤ MAX_CALL_DEPTH
+unfolding tail_depth_after
+tail_depth_never_exceeds_cap d = grind_qf
+
+pub call_depth_increments_below_cap : (d : Nat) →
+    d < MAX_CALL_DEPTH → call_depth_after d ≡ suc d
+unfolding call_depth_after
+call_depth_increments_below_cap d h = grind_qf only h
+
+pub call_depth_at_cap_no_entry :
+    call_depth_after MAX_CALL_DEPTH ≡ MAX_CALL_DEPTH
+unfolding call_depth_after
+call_depth_at_cap_no_entry = refl
+
+-- At the cap a tail call is still legal while an ordinary call
+-- is not: this is the whole point of frame reuse.
+pub at_cap_tail_allowed_call_refused :
+    (tail_call_allowed MAX_CALL_DEPTH ≡ true) ×
+    (plain_call_allowed MAX_CALL_DEPTH ≡ false)
+unfolding tail_call_allowed plain_call_allowed
+at_cap_tail_allowed_call_refused = (refl, refl)
+
+pub below_cap_both_allowed : (d : Nat) →
+    d < MAX_CALL_DEPTH →
+    (tail_call_allowed d ≡ true) × (plain_call_allowed d ≡ true)
+unfolding tail_call_allowed plain_call_allowed
+below_cap_both_allowed d h = (grind_qf only h, grind_qf only h)
+
+-- One step below the cap, an ordinary call lands exactly on the
+-- cap while a tail call stays one below it.
+pub near_cap_contrast :
+    (tail_depth_after 63 ≡ 63) × (call_depth_after 63 ≡ 64)
+unfolding tail_depth_after call_depth_after
+near_cap_contrast = (refl, refl)
+
+-- Repeated tail calls never move the depth, from any start.
+pub repeated_tail_calls_depth_stable : (d : Nat) →
+    tail_depth_after (tail_depth_after (tail_depth_after d)) ≡
+      tail_depth_after d
+unfolding tail_depth_after
+repeated_tail_calls_depth_stable d = grind_qf
+
+pub tail_fuel_exactly_one : (o : InstrOutcome) →
+    tail_rem_fuel 1 o ≡ 0
+unfolding tail_rem_fuel
+tail_fuel_exactly_one o = refl
+
+pub tail_fuel_zero_stays_zero : (o : InstrOutcome) →
+    tail_rem_fuel 0 o ≡ 0
+unfolding tail_rem_fuel
+tail_fuel_zero_stays_zero o = refl
+
+pub tail_fuel_decrements : (f : Nat) → (o : InstrOutcome) →
+    0 < f → (tail_rem_fuel f o ≡ f - 1) × (tail_rem_fuel f o < f)
+unfolding tail_rem_fuel
+tail_fuel_decrements f o h = (refl, omega only h)
+
+pub tail_fuel_successor : (f : Nat) → (o : InstrOutcome) →
+    tail_rem_fuel (suc f) o ≡ f
+unfolding tail_rem_fuel
+tail_fuel_successor f o = omega

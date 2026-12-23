@@ -1,0 +1,314 @@
+-- Select/drop/nop/unreachable execution invariant for the frozen
+-- small-step semantics: the exact `VerifiedWasmSpec.Semantics`
+-- `exec_instr` outcome of the four stack/control basics for every
+-- stack shape, including the precise failure frontier of each.
+--
+-- Consumer: Stage-2 interpreter dispatch and Stage-3 JIT lowering
+-- of `select` (a conditional move), `drop` (a stack-slot release),
+-- `nop` (erased entirely) and `unreachable` (a trap landing). Those
+-- proofs need the whole outcome at once: the returned store is
+-- always the input store, locals/control-frames/call-depth never
+-- move, only the stack changes and in exactly the stated way, and
+-- failure happens on exactly the stated stack shapes -- never on a
+-- well-shaped stack, and for `unreachable` always, with the
+-- `Unreachable` reason rather than `InvalidModule`.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `TrapStoreInvariant` proves every `Fail` returns the input
+--     store for all opcodes; it does not say which stack shapes
+--     make `select`/`drop` fail, what a successful `select` picks,
+--     or that `unreachable`'s reason is specifically `Unreachable`.
+--   * `LocalGlobalCheckAlgebra`/`DefaultValAlgebra` are about
+--     validation-time access typing and initialised-local shapes;
+--     neither executes a stack instruction.
+--   * `MemGrowBounds`/`MemLoadStoreAlgebra` concern linear memory;
+--     these four instructions never touch it, which is part of what
+--     is proved here (the store comes back verbatim).
+-- Here the subject is the execution outcome itself, per instruction
+-- and per stack shape, in both directions where a frontier exists.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Store, Trap, WasmVal, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, U64, WasmModule
+from X86.Init use
+    List, [], eqBits, refl, true, if◌then◌else◌, ◌#◌, ◌!=◌, ◌∷◌,
+    ◌≡◌
+use X86.Std.BitVec
+
+-- `nop` is the identity step: same store, same frame (every field),
+-- continuation is `rest`, for every stack shape.
+pub nop_exact_identity :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → (exec_instr m Instr.nop rest s fr
+        ≡ InstrOutcome.Next s fr rest)
+      × (fr.locals ≡ fr.locals)
+      × (fr.stack ≡ fr.stack)
+      × (fr.ctrls ≡ fr.ctrls)
+      × (fr.call_depth ≡ fr.call_depth)
+unfolding exec_instr
+nop_exact_identity m rest s fr =
+    let key_fact :
+        exec_instr m Instr.nop rest s fr
+        ≡ InstrOutcome.Next s fr rest =
+        refl in
+    (key_fact, refl, refl, refl, refl)
+
+-- `unreachable` always fails, with the input store and the
+-- `Unreachable` reason, whatever the stack and frame look like.
+pub unreachable_always_fail_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → exec_instr m Instr.unreachable rest s fr
+      ≡ InstrOutcome.Fail s Trap.Unreachable
+unfolding exec_instr
+unreachable_always_fail_exact m rest s fr =
+    let key_fact :
+        exec_instr m Instr.unreachable rest s fr
+        ≡ InstrOutcome.Fail s Trap.Unreachable =
+        refl in
+    key_fact
+
+-- Backwards: every `unreachable` failure carries the input store
+-- and the `Unreachable` reason -- no other trap can come from it,
+-- and it never continues. (With the theorem above: exact frontier,
+-- the whole input space.)
+pub unreachable_fail_reason_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m Instr.unreachable rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (e ≡ Trap.Unreachable)
+unfolding exec_instr
+unreachable_fail_reason_exact m rest s s' fr e h =
+    let key_fact : (s' ≡ s) × (e ≡ Trap.Unreachable) = grind in
+    key_fact
+
+-- `drop` on a nonempty stack pops exactly the top value: store
+-- verbatim, locals/ctrls/call-depth untouched, code is `rest`.
+pub drop_cons_invariant :
+    (m : WasmModule) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → (s' : Store) × (fr' : Frame) × (code : InstrSeq)
+      × (exec_instr m Instr.drop rest s fr
+          ≡ InstrOutcome.Next s' fr' code)
+      × (s' ≡ s)
+      × (fr'.stack ≡ tl)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+drop_cons_invariant m rest s fr v tl h =
+    let key_fact :
+        exec_instr m Instr.drop rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = tl }) rest =
+        rw h refl in
+    (s, record fr { stack = tl }, rest, key_fact,
+     refl, refl, refl, refl, refl, refl)
+
+-- `drop` fails exactly on the empty stack, with the input store
+-- and `InvalidModule`; every failure comes from the empty stack.
+pub drop_fail_iff_empty :
+    (m : WasmModule) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m Instr.drop rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (e ≡ Trap.InvalidModule) × (fr.stack ≡ [])
+unfolding exec_instr
+drop_fail_iff_empty m rest s s' fr e h =
+    let key_fact :
+        (s' ≡ s) × (e ≡ Trap.InvalidModule) × (fr.stack ≡ []) =
+        grind in
+    key_fact
+
+pub drop_empty_fail_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → fr.stack ≡ []
+    → exec_instr m Instr.drop rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+drop_empty_fail_exact m rest s fr h =
+    let key_fact :
+        exec_instr m Instr.drop rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        rw h refl in
+    key_fact
+
+-- `select` on a well-shaped stack (i32 condition on top, then the
+-- two candidates) replaces all three with exactly the chosen one:
+-- `v1` (the deeper candidate) when the condition is nonzero, `v2`
+-- when it is zero. Store verbatim; frame fields except stack fixed.
+pub select_cons_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (c : U32)
+    (v2 v1 : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ v2 ∷ v1 ∷ tl
+    → (exec_instr m Instr.select rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr
+              { stack = (if c != 0 # 32 then v1 else v2) ∷ tl })
+            rest)
+      × ((record fr
+            { stack = (if c != 0 # 32 then v1 else v2) ∷ tl }).locals
+          ≡ fr.locals)
+      × ((record fr
+            { stack = (if c != 0 # 32 then v1 else v2) ∷ tl }).ctrls
+          ≡ fr.ctrls)
+      × ((record fr
+            { stack = (if c != 0 # 32 then v1 else v2) ∷ tl }).call_depth
+          ≡ fr.call_depth)
+unfolding exec_instr
+select_cons_exact m rest s fr c v2 v1 tl h =
+    let key_fact :
+        exec_instr m Instr.select rest s fr
+        ≡ InstrOutcome.Next s
+            (record fr
+              { stack = (if c != 0 # 32 then v1 else v2) ∷ tl })
+            rest =
+        rw h refl in
+    (key_fact, refl, refl, refl)
+
+-- Nonzero condition picks the deeper candidate `v1` exactly.
+pub select_nonzero_picks_first :
+    (m : WasmModule) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (c : U32)
+    (v2 v1 : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ v2 ∷ v1 ∷ tl
+    → (c != 0 # 32) ≡ true
+    → exec_instr m Instr.select rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = v1 ∷ tl }) rest
+unfolding exec_instr
+select_nonzero_picks_first m rest s fr c v2 v1 tl h hc =
+    let key_fact :
+        exec_instr m Instr.select rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = v1 ∷ tl }) rest =
+        rw (h, hc) refl in
+    key_fact
+
+-- Zero condition picks the shallower candidate `v2` exactly.
+pub select_zero_picks_second :
+    (m : WasmModule) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    (v2 v1 : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v32 (0 # 32) ∷ v2 ∷ v1 ∷ tl
+    → exec_instr m Instr.select rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = v2 ∷ tl }) rest
+unfolding exec_instr X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+select_zero_picks_second m rest s fr v2 v1 tl h =
+    let key_fact :
+        exec_instr m Instr.select rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = v2 ∷ tl }) rest =
+        grind in
+    key_fact
+
+-- The `select` failure frontier, backwards: any failure is the
+-- bad-stack-shape failure -- input store, `InvalidModule`. No
+-- well-shaped stack (condition plus two candidates) can fail, by
+-- `select_cons_exact`; the next theorem shows the bad shapes do.
+pub select_fail_reason_exact :
+    (m : WasmModule) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m Instr.select rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (e ≡ Trap.InvalidModule)
+unfolding exec_instr
+select_fail_reason_exact m rest s s' fr e h =
+    let key_fact : (s' ≡ s) × (e ≡ Trap.InvalidModule) = grind in
+    key_fact
+
+-- Every bad stack shape fails `select` with `InvalidModule` and
+-- the input store: too few values (0, 1 or 2 on the stack), or a
+-- non-i32 condition on top even with both candidates present.
+pub select_empty_stack_fail_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → fr.stack ≡ []
+    → exec_instr m Instr.select rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+select_empty_stack_fail_exact m rest s fr h =
+    let key_fact :
+        exec_instr m Instr.select rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        rw h refl in
+    key_fact
+
+pub select_one_value_fail_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (v2 : WasmVal)
+    → fr.stack ≡ v2 ∷ []
+    → exec_instr m Instr.select rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+select_one_value_fail_exact m rest s fr v2 h =
+    let key_fact :
+        exec_instr m Instr.select rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        grind in
+    key_fact
+
+pub select_two_values_fail_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (c : U32) (v2 : WasmVal)
+    → fr.stack ≡ WasmVal.v32 c ∷ v2 ∷ []
+    → exec_instr m Instr.select rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+select_two_values_fail_exact m rest s fr c v2 h =
+    let key_fact :
+        exec_instr m Instr.select rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        rw h refl in
+    key_fact
+
+pub select_non_i32_condition_fail_exact :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (a : U64) (v2 v1 : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ WasmVal.v64 a ∷ v2 ∷ v1 ∷ tl
+    → exec_instr m Instr.select rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+select_non_i32_condition_fail_exact m rest s fr a v2 v1 tl h =
+    let key_fact :
+        exec_instr m Instr.select rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        rw h refl in
+    key_fact
+
+-- A successful `select`/`drop`/`nop` never writes the store and
+-- never moves locals, control frames or call depth: the frame
+-- conditions a JIT register allocator carries across these
+-- instructions, stated backwards from an observed continuation.
+pub select_next_frame_invariant :
+    (m : WasmModule) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code : InstrSeq)
+    → exec_instr m Instr.select rest s fr
+      ≡ InstrOutcome.Next s' fr' code
+    → (s' ≡ s)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+select_next_frame_invariant m rest s s' fr fr' code h =
+    let key_fact :
+        (s' ≡ s) × (fr'.locals ≡ fr.locals)
+        × (fr'.ctrls ≡ fr.ctrls)
+        × (fr'.call_depth ≡ fr.call_depth) × (code ≡ rest) = grind in
+    key_fact
+
+pub drop_next_frame_invariant :
+    (m : WasmModule) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code : InstrSeq)
+    → exec_instr m Instr.drop rest s fr
+      ≡ InstrOutcome.Next s' fr' code
+    → (s' ≡ s)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+drop_next_frame_invariant m rest s s' fr fr' code h =
+    let key_fact :
+        (s' ≡ s) × (fr'.locals ≡ fr.locals)
+        × (fr'.ctrls ≡ fr.ctrls)
+        × (fr'.call_depth ≡ fr.call_depth) × (code ≡ rest) = grind in
+    key_fact

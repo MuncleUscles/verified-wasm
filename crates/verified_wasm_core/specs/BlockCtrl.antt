@@ -1,0 +1,22 @@
+-- Control labels in a flattened function refer to saved operands by
+-- absolute height and to continuations by PC. Read the newest label under
+-- any interpretation of those two indices. Keep the entire raw stack
+-- alongside it, including any suspended activations and loop labels.
+from Prim.Native.Nat use ℕ
+from Rattle.verified_wasm_core.types use callframe-RuntimeCtrl as Ctrl
+from VerifiedWasmSpec.Semantics use CtrlFrame, CtrlKind, WasmVal
+from VerifiedWasmSpec.Syntax use InstrSeq
+from X86.Init use List, Option, [], none, some, ◌++◌, ◌∷◌
+from std.List use reverse
+from std.Path use ◌≡◌
+
+abbrev pub PushesBlockCtrl : List Ctrl → ℕ → ℕ → ℕ → List Ctrl → Type 0
+PushesBlockCtrl before arity base target after =
+    let observed : (List Ctrl × ((ℕ → List WasmVal) → (ℕ → InstrSeq) → Option CtrlFrame)) =
+      (after, λ saved code. elim (reverse after) [
+        | Ctrl.Block count height pc ∷ _ ↦ some (record {
+            kind = CtrlKind.block_k count; saved_stack = saved height; rest_code = code pc })
+        | _ ↦ none
+      ]) in
+    observed ≡ (before ++ [ Ctrl.Block arity base target ], λ saved code.
+      some (record { kind = CtrlKind.block_k arity; saved_stack = saved base; rest_code = code target }))

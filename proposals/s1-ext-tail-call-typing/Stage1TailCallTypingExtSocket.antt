@@ -1,0 +1,211 @@
+-- Stage-1 tail-call stack typing: the operand-stack shape of
+-- `return_call` and `return_call_indirect`, as opposed to the
+-- carried validation socket, which resolves the callee in a
+-- ValCtx and answers a boolean. Here the callee signature and
+-- the caller return type are given, and each judgment returns
+-- the resulting stack: the callee parameters are consumed
+-- from the top of the stack (for the indirect form the i32
+-- table index sits above them and is consumed first, and a
+-- table must be declared), every extra caller value below the
+-- parameters is discarded with the caller frame, and the
+-- resulting stack is exactly the callee results, which must
+-- finish the caller frame at the caller return type. A result
+-- mismatch, a missing or mistyped parameter, a missing or
+-- mistyped i32 index, or an undeclared table has no typing.
+from X86.Init use
+    Bool, List, Option, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌∷◌, ◌≡◌
+from VerifiedWasmSpec.Syntax use FuncType, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, finish_frame, pop_list, pop_one,
+    poly_stack, push_list, step_sig
+
+pub tcty_direct_step :
+    FuncType → List ValType → StackState → Option StackState
+tcty_direct_step ft rtys st =
+    elim (step_sig ft.params [] st) [
+      | none ↦ none
+      | some _ ↦
+          if finish_frame rtys (push_list ft.results empty_stack)
+          then some (push_list ft.results empty_stack)
+          else none
+    ]
+
+pub tcty_indirect_step :
+    Bool → FuncType → List ValType → StackState
+    → Option StackState
+tcty_indirect_step has_table ft rtys st =
+    if has_table then
+      elim (pop_one ValType.i32 st) [
+        | none ↦ none
+        | some st1 ↦ elim (step_sig ft.params [] st1) [
+            | none ↦ none
+            | some _ ↦
+                if finish_frame rtys
+                     (push_list ft.results empty_stack)
+                then some (push_list ft.results empty_stack)
+                else none
+          ]
+      ]
+    else none
+
+pub record Stage1TailCallTypingExtSocket : Type 0 where
+  pub direct_step :
+    FuncType → List ValType → StackState → Option StackState
+  pub indirect_step :
+    Bool → FuncType → List ValType → StackState
+    → Option StackState
+  pub exact_direct :
+    (ft : FuncType) → (rtys : List ValType)
+    → (st : StackState)
+    → direct_step ft rtys st ≡
+        (elim (step_sig ft.params [] st) [
+          | none ↦ none
+          | some _ ↦
+              if finish_frame rtys
+                   (push_list ft.results empty_stack)
+              then some (push_list ft.results empty_stack)
+              else none
+        ])
+  pub exact_indirect :
+    (has_table : Bool) → (ft : FuncType)
+    → (rtys : List ValType) → (st : StackState)
+    → indirect_step has_table ft rtys st ≡
+        (if has_table then
+           elim (pop_one ValType.i32 st) [
+             | none ↦ none
+             | some st1 ↦ elim (step_sig ft.params [] st1) [
+                 | none ↦ none
+                 | some _ ↦
+                     if finish_frame rtys
+                          (push_list ft.results empty_stack)
+                     then some (push_list ft.results empty_stack)
+                     else none
+               ]
+           ]
+         else none)
+
+pub socket_witness : Stage1TailCallTypingExtSocket
+unfolding tcty_direct_step tcty_indirect_step
+socket_witness = record {
+  direct_step = tcty_direct_step;
+  indirect_step = tcty_indirect_step;
+  exact_direct = λ ft rtys st. refl;
+  exact_indirect = λ has_table ft rtys st. refl
+}
+
+pub tcty_sig_i32 :
+    FuncType
+tcty_sig_i32 =
+    record { params = [ ValType.i32 ]; results = [ ValType.i32 ] }
+
+pub tcty_sig_i64_result :
+    FuncType
+tcty_sig_i64_result =
+    record { params = [ ValType.i32 ]; results = [ ValType.i64 ] }
+
+pub tcty_direct_matching :
+    tcty_direct_step tcty_sig_i32 [ ValType.i32 ]
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding tcty_direct_step tcty_sig_i32 step_sig pop_list
+  pop_one push_list finish_frame
+tcty_direct_matching = refl
+
+-- Extra caller values below the parameters are discarded:
+-- the resulting stack is exactly the callee results.
+pub tcty_direct_extra_discarded :
+    tcty_direct_step tcty_sig_i32 [ ValType.i32 ]
+        (push_list [ ValType.f64, ValType.i32 ] empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding tcty_direct_step tcty_sig_i32 step_sig pop_list
+  pop_one push_list finish_frame
+tcty_direct_extra_discarded = refl
+
+pub tcty_direct_result_mismatch :
+    tcty_direct_step tcty_sig_i64_result [ ValType.i32 ]
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ none
+unfolding tcty_direct_step tcty_sig_i64_result step_sig
+  pop_list pop_one push_list finish_frame
+tcty_direct_result_mismatch = refl
+
+pub tcty_direct_missing_param :
+    tcty_direct_step tcty_sig_i32 [ ValType.i32 ] empty_stack
+      ≡ none
+unfolding tcty_direct_step tcty_sig_i32 step_sig pop_list
+  pop_one push_list
+tcty_direct_missing_param = refl
+
+pub tcty_direct_wrong_param :
+    tcty_direct_step tcty_sig_i32 [ ValType.i32 ]
+        (push_list [ ValType.i64 ] empty_stack)
+      ≡ none
+unfolding tcty_direct_step tcty_sig_i32 step_sig pop_list
+  pop_one push_list
+tcty_direct_wrong_param = refl
+
+pub tcty_direct_empty_sig :
+    tcty_direct_step
+        (record { params = []; results = [] }) [] empty_stack
+      ≡ some empty_stack
+unfolding tcty_direct_step step_sig pop_list push_list
+  finish_frame
+tcty_direct_empty_sig = refl
+
+pub tcty_direct_poly_stack :
+    tcty_direct_step tcty_sig_i32 [ ValType.i32 ] poly_stack
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding tcty_direct_step tcty_sig_i32 step_sig pop_list
+  pop_one push_list finish_frame
+tcty_direct_poly_stack = refl
+
+-- Indirect form: parameters below, i32 table index on top.
+pub tcty_indirect_matching :
+    tcty_indirect_step true tcty_sig_i32 [ ValType.i32 ]
+        (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding tcty_indirect_step tcty_sig_i32 step_sig pop_list
+  pop_one push_list finish_frame
+tcty_indirect_matching = refl
+
+pub tcty_indirect_extra_discarded :
+    tcty_indirect_step true tcty_sig_i32 [ ValType.i32 ]
+        (push_list [ ValType.f64, ValType.i32, ValType.i32 ]
+          empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding tcty_indirect_step tcty_sig_i32 step_sig pop_list
+  pop_one push_list finish_frame
+tcty_indirect_extra_discarded = refl
+
+pub tcty_indirect_no_table :
+    tcty_indirect_step false tcty_sig_i32 [ ValType.i32 ]
+        (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ none
+unfolding tcty_indirect_step
+tcty_indirect_no_table = refl
+
+-- One i32 alone is consumed as the index, leaving the
+-- parameter missing.
+pub tcty_indirect_missing_param :
+    tcty_indirect_step true tcty_sig_i32 [ ValType.i32 ]
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ none
+unfolding tcty_indirect_step tcty_sig_i32 step_sig pop_list
+  pop_one push_list
+tcty_indirect_missing_param = refl
+
+pub tcty_indirect_wrong_index_type :
+    tcty_indirect_step true tcty_sig_i32 [ ValType.i32 ]
+        (push_list [ ValType.i32, ValType.i64 ] empty_stack)
+      ≡ none
+unfolding tcty_indirect_step tcty_sig_i32 pop_one push_list
+tcty_indirect_wrong_index_type = refl
+
+pub tcty_indirect_result_mismatch :
+    tcty_indirect_step true tcty_sig_i64_result [ ValType.i32 ]
+        (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ none
+unfolding tcty_indirect_step tcty_sig_i64_result step_sig
+  pop_list pop_one push_list finish_frame
+tcty_indirect_result_mismatch = refl

@@ -1,0 +1,128 @@
+from X86.Init use Bool, List, Nat, Option, [], false, none, refl, some,
+    true, if◌then◌else◌, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, max_align_log2, pop_list, pop_one,
+    push_list, step_sig, width_valid_for
+
+-- Stage-1 custom-page-sizes atomic typing: atomic load and
+-- store on a memory whose page size is 1 byte or the Core
+-- 65536 bytes. The page size does not change the address
+-- type, which stays i32, nor the natural-alignment discipline
+-- of atomic accesses: the declared alignment log2 must not
+-- exceed max_align_log2 of the access width, and the width
+-- must be valid for the value type. The stack transition is
+-- exactly the frozen step_sig: atomic load pops [i32] and
+-- pushes the value type, atomic store pops [i32, ty]. A page
+-- size other than 1 or 65536, an over-aligned access, or a
+-- missing or mistyped operand rejects. Carried custom-page
+-- sockets type scalar and bulk accesses and bound atomic
+-- accesses at run time; the carried multi-memory and
+-- memory64 atomic-typing sockets have no page size to
+-- validate. None states this stack judgment.
+
+pub cps_atomic_ty_page_ok : Nat → Bool
+cps_atomic_ty_page_ok ps = (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+    || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+
+pub cps_atomic_load_step :
+    Nat → ValType → MemWidth → MemArg → StackState
+    → Option StackState
+cps_atomic_load_step ps ty w arg st =
+    if cps_atomic_ty_page_ok ps
+       && width_valid_for ty w
+       && arg.align ≤ᵇ max_align_log2 w
+    then step_sig [ ValType.i32 ] [ ty ] st
+    else none
+
+pub cps_atomic_store_step :
+    Nat → ValType → MemWidth → MemArg → StackState
+    → Option StackState
+cps_atomic_store_step ps ty w arg st =
+    if cps_atomic_ty_page_ok ps
+       && width_valid_for ty w
+       && arg.align ≤ᵇ max_align_log2 w
+    then step_sig [ ValType.i32, ty ] [] st
+    else none
+
+pub record Stage1CustomPageAtomicTypingExtSocket : Type 0 where
+  pub check_load : Nat → ValType → MemWidth → MemArg
+    → StackState → Option StackState
+  pub check_store : Nat → ValType → MemWidth → MemArg
+    → StackState → Option StackState
+  pub exact_load : (ps : Nat) → (ty : ValType) →
+    (w : MemWidth) → (arg : MemArg) → (st : StackState) →
+    check_load ps ty w arg st ≡
+      (if cps_atomic_ty_page_ok ps
+          && width_valid_for ty w
+          && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i32 ] [ ty ] st
+       else none)
+  pub exact_store : (ps : Nat) → (ty : ValType) →
+    (w : MemWidth) → (arg : MemArg) → (st : StackState) →
+    check_store ps ty w arg st ≡
+      (if cps_atomic_ty_page_ok ps
+          && width_valid_for ty w
+          && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i32, ty ] [] st
+       else none)
+
+pub socket_witness : Stage1CustomPageAtomicTypingExtSocket
+unfolding cps_atomic_load_step cps_atomic_store_step
+socket_witness = record {
+  check_load = cps_atomic_load_step;
+  check_store = cps_atomic_store_step;
+  exact_load = λ ps ty w arg st. refl;
+  exact_store = λ ps ty w arg st. refl
+}
+
+-- One-byte pages: an aligned i32 atomic load types, and a
+-- value below the address is preserved.
+pub cps_atomic_load_one_byte_page :
+    cps_atomic_load_step 1 ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (record { poly = false;
+                  stack = [ ValType.i32, ValType.f64 ] })
+      ≡ some (record { poly = false;
+                       stack = [ ValType.i32, ValType.f64 ] })
+unfolding cps_atomic_load_step cps_atomic_ty_page_ok step_sig
+  pop_list pop_one push_list width_valid_for max_align_log2
+cps_atomic_load_one_byte_page = refl
+
+-- Core pages: an i64 atomic store pops address and value.
+pub cps_atomic_store_core_page :
+    cps_atomic_store_step 65536 ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 })
+        (record { poly = false;
+                  stack = [ ValType.i64, ValType.i32 ] })
+      ≡ some empty_stack
+unfolding cps_atomic_store_step cps_atomic_ty_page_ok step_sig
+  pop_list pop_one push_list width_valid_for max_align_log2
+  empty_stack
+cps_atomic_store_core_page = refl
+
+-- A page size of 4096 is not a custom page size and rejects
+-- however well typed the access would otherwise be.
+pub cps_atomic_bad_page_size_rejected :
+    cps_atomic_load_step 4096 ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (record { poly = false; stack = [ ValType.i32 ] })
+      ≡ none
+unfolding cps_atomic_load_step cps_atomic_ty_page_ok
+cps_atomic_bad_page_size_rejected = refl
+
+-- Over-alignment past the natural alignment rejects, as
+-- does an i64 address where i32 is required.
+pub cps_atomic_overaligned_and_wrong_addr :
+    (cps_atomic_load_step 1 ValType.i32 MemWidth.w32
+        (record { align = 3; offset = 0 })
+        (record { poly = false; stack = [ ValType.i32 ] })
+      ≡ none)
+    × (cps_atomic_load_step 1 ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (record { poly = false; stack = [ ValType.i64 ] })
+      ≡ none)
+unfolding cps_atomic_load_step cps_atomic_ty_page_ok step_sig
+  pop_list pop_one push_list width_valid_for max_align_log2
+cps_atomic_overaligned_and_wrong_addr = (refl, refl)

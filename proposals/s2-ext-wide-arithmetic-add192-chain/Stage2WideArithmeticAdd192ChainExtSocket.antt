@@ -1,0 +1,330 @@
+-- Wide-arithmetic carry chaining past 128 bits: `i64.add128`
+-- and `i64.sub128` each consume two limbs per operand and
+-- produce two limbs, with no carry-out limb exposed. A
+-- 192-bit add/sub is therefore a chain: the low 128-bit
+-- operation's outgoing carry (resp. borrow) must be detected
+-- and fed into the high limb, or the result is wrong exactly
+-- when the low halves overflow. This socket states that
+-- three-limb chain as one exact judgment per operation:
+-- `plus192` is the sum of the two 192-bit values (low,
+-- middle, high limbs) reduced modulo 2^192, and `minus192`
+-- is their difference reduced modulo 2^192, both returned
+-- through the frozen `Result` vocabulary. The witness
+-- computes limb by limb, splitting each limb sum into its
+-- digit and its outgoing carry bit (and dually for borrow,
+-- by adding the complemented subtrahend), so the carry
+-- really is chained through the middle limb into the high
+-- limb. The extra theorems pin every inhabitant:
+-- commutativity of the chained sum, the zero identity on
+-- both operations, self-subtraction, the all-ones plus one
+-- wrap to zero, and a concrete carry that starts in the low
+-- limb and lands in the middle limb.
+from X86.Init use
+    List, Nat, Option, [], addNat, mulNat, subNat, none, some,
+    zero, suc, ◌#◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+use X86.Base.Bits
+use X86.Std.BitVec
+from std.Path use ap, sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.Semantics use Result
+
+abbrev pub limb_base : Nat
+limb_base = 18446744073709551616
+
+abbrev pub modulus128_chain : Nat
+modulus128_chain = 340282366920938463463374607431768211456
+
+abbrev pub modulus192 : Nat
+modulus192 =
+    6277101735386680763835789423207666416102355444464034512896
+
+-- Pack three limb digits into the 192-bit value they name.
+abbrev pub pack192_nat : Nat → Nat → Nat → Nat
+pack192_nat l m h = l + limb_base * m + modulus128_chain * h
+
+abbrev pub unsigned192 : U64 → U64 → U64 → Nat
+unsigned192 a b c =
+    pack192_nat (Bits.toNat a) (Bits.toNat b) (Bits.toNat c)
+
+-- Truncated differences give the threshold bit [n >= m];
+-- only one subtraction of m is needed below 2 * m.
+abbrev pub chain_threshold : Nat → Nat → Nat
+chain_threshold m n = (n - (m - 1)) - (n - m)
+
+abbrev pub reduce192 : Nat → Nat
+reduce192 n = n - modulus192 * chain_threshold modulus192 n
+
+-- One limb of the chain: its digit, its outgoing bit, and
+-- the conservation equation tying them to the limb sum.
+abbrev pub LimbSplit : Nat → Type 0
+LimbSplit n =
+    (d : Nat) × (k : Nat) × (d < limb_base) × (k ≤ 1)
+      × (d + limb_base * k ≡ n)
+
+pub limb_split : (n : Nat) → n < 2 * limb_base → LimbSplit n
+limb_split n bound =
+    let k = chain_threshold limb_base n in
+    (n - limb_base * k, k, omega, omega, omega)
+
+pub limb_carry :
+    (a b c : Nat) → a < limb_base → b < limb_base → c ≤ 1
+    → LimbSplit (a + b + c)
+limb_carry a b c ha hb hc =
+    limb_split (a + b + c) (omega only (ha, hb, hc))
+
+-- Borrow is carry on the complemented subtrahend with the
+-- incoming borrow inverted; the equation is stated without
+-- signed subtraction so it can be chained the same way.
+pub limb_borrow :
+    (a b c : Nat) → a < limb_base → b < limb_base → c ≤ 1
+    → (d : Nat) × (k : Nat) × (d < limb_base) × (k ≤ 1)
+        × (d + b + c ≡ a + limb_base * k)
+unfolding limb_carry limb_split
+limb_borrow a b c ha hb hc =
+    let p = limb_carry a (limb_base - 1 - b) (1 - c)
+        ha (omega) (omega) in
+    (p.0, 1 - p.1, p.2, omega, omega only (p.4, hb, hc))
+
+-- The chained result: three digits, the final outgoing
+-- bit, and conservation against the full 192-bit sum.
+abbrev pub Wide192 : Nat → Type 0
+Wide192 n =
+    (l : Nat) × (m : Nat) × (h : Nat) × (k : Nat)
+      × (l < limb_base) × (m < limb_base) × (h < limb_base)
+      × (k ≤ 1) × (pack192_nat l m h + modulus192 * k ≡ n)
+
+pub add192_chain :
+    (a b c x y z : U64)
+    → Wide192 (unsigned192 a b c + unsigned192 x y z)
+add192_chain a b c x y z =
+    let lo = limb_carry (Bits.toNat a) (Bits.toNat x) 0
+        (BitVec.toNat_lt a) (BitVec.toNat_lt x) (omega) in
+    let mid = limb_carry (Bits.toNat b) (Bits.toNat y) lo.1
+        (BitVec.toNat_lt b) (BitVec.toNat_lt y) lo.3 in
+    let hi = limb_carry (Bits.toNat c) (Bits.toNat z) mid.1
+        (BitVec.toNat_lt c) (BitVec.toNat_lt z) mid.3 in
+    (lo.0, mid.0, hi.0, hi.1, lo.2, mid.2, hi.2, hi.3,
+     omega only (lo.4, mid.4, hi.4))
+
+pub sub192_chain :
+    (a b c x y z : U64)
+    → (l : Nat) × (m : Nat) × (h : Nat) × (k : Nat)
+        × (l < limb_base) × (m < limb_base) × (h < limb_base)
+        × (k ≤ 1)
+        × (pack192_nat l m h + unsigned192 x y z
+            ≡ unsigned192 a b c + modulus192 * k)
+sub192_chain a b c x y z =
+    let lo = limb_borrow (Bits.toNat a) (Bits.toNat x) 0
+        (BitVec.toNat_lt a) (BitVec.toNat_lt x) (omega) in
+    let mid = limb_borrow (Bits.toNat b) (Bits.toNat y) lo.1
+        (BitVec.toNat_lt b) (BitVec.toNat_lt y) lo.3 in
+    let hi = limb_borrow (Bits.toNat c) (Bits.toNat z) mid.1
+        (BitVec.toNat_lt c) (BitVec.toNat_lt z) mid.3 in
+    (lo.0, mid.0, hi.0, hi.1, lo.2, mid.2, hi.2, hi.3,
+     omega only (lo.4, mid.4, hi.4))
+
+-- Split on the final outgoing bit: with three bounded
+-- digits the packed value is already the reduction.
+pub canonical192 :
+    (l m h k n : Nat)
+    → l < limb_base → m < limb_base → h < limb_base → k ≤ 1
+    → pack192_nat l m h + modulus192 * k ≡ n
+    → pack192_nat l m h ≡ reduce192 n
+canonical192 l m h zero n hl hm hh hk e =
+    omega only (hl, hm, hh, e)
+canonical192 l m h (suc k) n hl hm hh hk e =
+    omega only (hl, hm, hh, hk, e)
+
+pub sum192_exact :
+    (a b c x y z : U64)
+    → pack192_nat (add192_chain a b c x y z).0
+          (add192_chain a b c x y z).1
+          (add192_chain a b c x y z).2
+        ≡ reduce192 (unsigned192 a b c + unsigned192 x y z)
+sum192_exact a b c x y z =
+    let p = add192_chain a b c x y z in
+    canonical192 p.0 p.1 p.2 p.3
+        (unsigned192 a b c + unsigned192 x y z)
+        p.4 p.5 p.6 p.7 p.8
+
+pub difference192_exact :
+    (a b c x y z : U64)
+    → pack192_nat (sub192_chain a b c x y z).0
+          (sub192_chain a b c x y z).1
+          (sub192_chain a b c x y z).2
+        ≡ reduce192
+            (unsigned192 a b c + modulus192
+              - unsigned192 x y z)
+difference192_exact a b c x y z =
+    let p = sub192_chain a b c x y z in
+    canonical192 p.0 p.1 p.2 (1 - p.3)
+        (unsigned192 a b c + modulus192 - unsigned192 x y z)
+        p.4 p.5 p.6 (omega) (omega only (p.7, p.8))
+
+pub record Stage2WideArithmeticAdd192ChainExtSocket
+    : Type 0 where
+  pub plus192 :
+    U64 → U64 → U64 → U64 → U64 → U64 → Result Nat
+  pub minus192 :
+    U64 → U64 → U64 → U64 → U64 → U64 → Result Nat
+  pub exact_plus192 :
+    (a b c x y z : U64)
+    → plus192 a b c x y z
+        ≡ Result.ok
+            (reduce192 (unsigned192 a b c + unsigned192 x y z))
+  pub exact_minus192 :
+    (a b c x y z : U64)
+    → minus192 a b c x y z
+        ≡ Result.ok
+            (reduce192
+              (unsigned192 a b c + modulus192
+                - unsigned192 x y z))
+
+pub socket_witness : Stage2WideArithmeticAdd192ChainExtSocket
+socket_witness = record {
+    plus192 = λ a b c x y z.
+        let p = add192_chain a b c x y z in
+        Result.ok (pack192_nat p.0 p.1 p.2);
+    minus192 = λ a b c x y z.
+        let p = sub192_chain a b c x y z in
+        Result.ok (pack192_nat p.0 p.1 p.2);
+    exact_plus192 = λ a b c x y z.
+        ap Result.ok (sum192_exact a b c x y z);
+    exact_minus192 = λ a b c x y z.
+        ap Result.ok (difference192_exact a b c x y z)
+}
+
+-- Reduction helpers: below the modulus nothing is removed,
+-- and the modulus itself reduces to zero.
+pub reduce192_small :
+    (n : Nat) → n < modulus192 → reduce192 n ≡ n
+unfolding reduce192 chain_threshold
+reduce192_small n h = omega only h
+
+pub reduce192_at_modulus : reduce192 modulus192 ≡ 0
+unfolding reduce192 chain_threshold
+reduce192_at_modulus = omega
+
+pub unsigned192_lt :
+    (a b c : U64) → unsigned192 a b c < modulus192
+unsigned192_lt a b c =
+    omega only
+        (BitVec.toNat_lt a, BitVec.toNat_lt b,
+         BitVec.toNat_lt c)
+
+-- Every inhabitant commutes: chaining the limbs in either
+-- operand order gives the same reduced sum.
+pub plus192_commutes :
+    (s : Stage2WideArithmeticAdd192ChainExtSocket)
+    (a b c x y z : U64)
+    → s.plus192 a b c x y z ≡ s.plus192 x y z a b c
+plus192_commutes s a b c x y z =
+    let swap :
+        unsigned192 a b c + unsigned192 x y z
+          ≡ unsigned192 x y z + unsigned192 a b c = omega in
+    s.exact_plus192 a b c x y z
+      ∙ ap (λ n. Result.ok (reduce192 n)) swap
+      ∙ sym (s.exact_plus192 x y z a b c)
+
+-- Zero is the identity on the right of the chained sum:
+-- no limb carries and the value is returned unchanged.
+pub plus192_zero_identity :
+    (s : Stage2WideArithmeticAdd192ChainExtSocket)
+    (a b c : U64)
+    → s.plus192 a b c (0 # 64) (0 # 64) (0 # 64)
+        ≡ Result.ok (unsigned192 a b c)
+unfolding BitVec.toNat BitVec.ofNat
+plus192_zero_identity s a b c =
+    s.exact_plus192 a b c (0 # 64) (0 # 64) (0 # 64)
+      ∙ ap Result.ok
+          (reduce192_small
+              (unsigned192 a b c
+                + unsigned192 (0 # 64) (0 # 64) (0 # 64))
+              (omega only (unsigned192_lt a b c))
+            ∙ omega)
+
+-- Subtracting zero likewise returns the operand unchanged,
+-- with no borrow leaving any limb.
+pub minus192_zero_identity :
+    (s : Stage2WideArithmeticAdd192ChainExtSocket)
+    (a b c : U64)
+    → s.minus192 a b c (0 # 64) (0 # 64) (0 # 64)
+        ≡ Result.ok (unsigned192 a b c)
+unfolding BitVec.toNat BitVec.ofNat
+minus192_zero_identity s a b c =
+    s.exact_minus192 a b c (0 # 64) (0 # 64) (0 # 64)
+      ∙ ap Result.ok
+          (omega only
+              (reduce192_small
+                  (unsigned192 a b c + modulus192
+                    - unsigned192 (0 # 64) (0 # 64) (0 # 64)
+                    - modulus192)
+                  (omega only (unsigned192_lt a b c)),
+               unsigned192_lt a b c))
+
+-- A 192-bit value minus itself is zero: the borrow chain
+-- cancels limb by limb and the modulus term reduces away.
+pub minus192_self_zero :
+    (s : Stage2WideArithmeticAdd192ChainExtSocket)
+    (a b c : U64)
+    → s.minus192 a b c a b c ≡ Result.ok 0
+minus192_self_zero s a b c =
+    s.exact_minus192 a b c a b c
+      ∙ ap Result.ok
+          (omega only
+              (reduce192_at_modulus, unsigned192_lt a b c))
+
+-- All-ones plus one wraps the whole chain to zero: the
+-- carry propagates through low, middle and high limbs.
+pub plus192_all_ones_wrap :
+    (s : Stage2WideArithmeticAdd192ChainExtSocket)
+    → s.plus192 (0xFFFFFFFFFFFFFFFF # 64)
+          (0xFFFFFFFFFFFFFFFF # 64) (0xFFFFFFFFFFFFFFFF # 64)
+          (1 # 64) (0 # 64) (0 # 64)
+        ≡ Result.ok 0
+unfolding BitVec.toNat BitVec.ofNat
+plus192_all_ones_wrap s =
+    s.exact_plus192 (0xFFFFFFFFFFFFFFFF # 64)
+        (0xFFFFFFFFFFFFFFFF # 64) (0xFFFFFFFFFFFFFFFF # 64)
+        (1 # 64) (0 # 64) (0 # 64)
+      ∙ ap Result.ok
+          (omega only reduce192_at_modulus)
+
+-- Concrete carry: low limb all-ones plus one carries into
+-- the middle limb, giving exactly 2^64.
+pub plus192_low_carry_concrete :
+    (s : Stage2WideArithmeticAdd192ChainExtSocket)
+    → s.plus192 (0xFFFFFFFFFFFFFFFF # 64) (0 # 64) (0 # 64)
+          (1 # 64) (0 # 64) (0 # 64)
+        ≡ Result.ok 18446744073709551616
+unfolding BitVec.toNat BitVec.ofNat
+plus192_low_carry_concrete s =
+    s.exact_plus192 (0xFFFFFFFFFFFFFFFF # 64) (0 # 64)
+        (0 # 64) (1 # 64) (0 # 64) (0 # 64)
+      ∙ ap Result.ok
+          (reduce192_small
+              (unsigned192 (0xFFFFFFFFFFFFFFFF # 64)
+                  (0 # 64) (0 # 64)
+                + unsigned192 (1 # 64) (0 # 64) (0 # 64))
+              (omega)
+            ∙ omega)
+
+-- Concrete borrow: zero minus one borrows through every
+-- limb, giving 2^192 - 1.
+pub minus192_zero_minus_one_concrete :
+    (s : Stage2WideArithmeticAdd192ChainExtSocket)
+    → s.minus192 (0 # 64) (0 # 64) (0 # 64)
+          (1 # 64) (0 # 64) (0 # 64)
+        ≡ Result.ok
+            6277101735386680763835789423207666416102355444464034512895
+unfolding BitVec.toNat BitVec.ofNat
+minus192_zero_minus_one_concrete s =
+    s.exact_minus192 (0 # 64) (0 # 64) (0 # 64)
+        (1 # 64) (0 # 64) (0 # 64)
+      ∙ ap Result.ok
+          (reduce192_small
+              (unsigned192 (0 # 64) (0 # 64) (0 # 64)
+                + modulus192
+                - unsigned192 (1 # 64) (0 # 64) (0 # 64))
+              (omega)
+            ∙ omega)

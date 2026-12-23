@@ -1,0 +1,509 @@
+-- Shared relational-operator order algebra for the frozen
+-- Wasm semantics: the ten arms of `eval_i32_relop` and
+-- `eval_i64_relop` are dual pairs -- `lt_u a b` is `gt_u b a`,
+-- `le_u a b` is `ge_u b a`, and likewise for the signed
+-- comparisons -- `eq` and `ne` are complementary, the
+-- non-strict comparisons and `eq` are reflexive while the
+-- strict ones and `ne` are irreflexive, and every result is
+-- the exact i32 boolean encoding 0 or 1, never anything else.
+-- Downstream i32/i64 relop socket, branch-condition and
+-- comparison-lowering proofs can cite the duality to swap
+-- operands (matching whichever operand order a lowering
+-- prefers), the complementarity to flip a branch sense, and
+-- the order characterisations to move between the pushed
+-- boolean and the numeric order on `toNat` values.  This is
+-- deliberately distinct from competitor RelopBoolAlgebra /
+-- RelopBoolRange style modules, whose focus is the range /
+-- boolean face of a single comparison result: here the focus
+-- is the duality between paired operators and the order
+-- facts that duality transports.
+from VerifiedWasmSpec.Syntax use I32RelOp, I64RelOp, U32, U64
+from VerifiedWasmSpec.Semantics use
+    eval_i32_relop, eval_i64_relop
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Base.Prelude use compareNat, leb_iff, ltb_iff, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Init use
+    Bool, Nat, eqBits, false, inl, inr, refl, true,
+    ◌#◌, ◌!=◌, ◌<◌, ◌==◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+use X86.Std.BitVec
+use X86.Std.Int
+from X86.Std.Int use Int, negSucc, ofNat
+use X86.Std.Nat
+from X86.Proofs.Basics use
+    beq_false_of_ne, beq_self, by_cases, eq_of_beq, false_of_not
+from std.Path use ap, sym, ◌∙◌
+
+ofBool32_true : Bits.ofBool 32 true ≡ 1 # 32
+unfolding Bits.ofBool BitVec.ofNat
+ofBool32_true = refl
+
+ofBool32_false : Bits.ofBool 32 false ≡ 0 # 32
+unfolding Bits.ofBool BitVec.ofNat
+ofBool32_false = refl
+
+-- The boolean encoding takes only the two values 0 and 1,
+-- and its numeric value is at most 1.
+ofBool32_cases :
+    (b : Bool)
+    → (Bits.ofBool 32 b ≡ 0 # 32)
+      ⊎ (Bits.ofBool 32 b ≡ 1 # 32)
+ofBool32_cases true = inr ofBool32_true
+ofBool32_cases false = inl ofBool32_false
+
+toNat_ofBool32_le :
+    (b : Bool) → Bits.toNat (Bits.ofBool 32 b) ≤ 1
+unfolding BitVec.toNat Bits.ofBool BitVec.ofNat
+toNat_ofBool32_le true = grind (ofBool32_true)
+toNat_ofBool32_le false = grind (ofBool32_false)
+
+-- Reading the encoding back: result 1 means the tested
+-- boolean held, result 0 means it did not.
+bool_of_ofBool32_eq_one :
+    (b : Bool) → Bits.ofBool 32 b ≡ 1 # 32 → b ≡ true
+unfolding Bits.ofBool BitVec.ofNat
+bool_of_ofBool32_eq_one true _ = refl
+bool_of_ofBool32_eq_one false h =
+    absurd (grind (ofBool32_false, h))
+
+bool_of_ofBool32_eq_zero :
+    (b : Bool) → Bits.ofBool 32 b ≡ 0 # 32 → b ≡ false
+unfolding Bits.ofBool BitVec.ofNat
+bool_of_ofBool32_eq_zero true h =
+    absurd (grind (ofBool32_true, h))
+bool_of_ofBool32_eq_zero false _ = refl
+
+-- Word equality is symmetric as a boolean test.
+beq_comm_bits :
+    {n : Nat} (x y : Bits n) → (x == y) ≡ (y == x)
+beq_comm_bits {n} x y =
+    by_cases (x == y)
+      (λ c. let h : x ≡ y = eq_of_beq x y c in
+        rw (c, h) (sym (beq_self y)))
+      (λ c. rw (c, beq_false_of_ne y x
+        (λ h. absurd (grind (rw (sym h) at c,
+          beq_self x)))) refl)
+
+-- No word is unsigned-below itself; every word is
+-- unsigned-at-most itself.
+ult_self_false :
+    {n : Nat} (x : Bits n) → Bits.ult x x ≡ false
+unfolding Bits.ult
+ult_self_false {n} x =
+    false_of_not _ (λ h. omega only
+      ((ltb_iff (Bits.toNat x) (Bits.toNat x)).0 h))
+
+ule_self_true :
+    {n : Nat} (x : Bits n) → Bits.ule x x ≡ true
+unfolding Bits.ule
+ule_self_true {n} x =
+    (leb_iff (Bits.toNat x) (Bits.toNat x)).1 omega
+
+-- The signed order is likewise reflexive for `≤` and
+-- irreflexive for `<`, through the integer comparison.
+int_ble_self :
+    (x : Int) → Int.ble x x ≡ true
+int_ble_self (ofNat m) = Nat.ble_of_le m m omega
+int_ble_self (negSucc m) = Nat.ble_of_le m m omega
+
+int_blt_self :
+    (x : Int) → Int.blt x x ≡ false
+int_blt_self x = rw (int_ble_self x) refl
+
+slt_self_false :
+    {n : Nat} (x : Bits n) → Bits.slt x x ≡ false
+unfolding Bits.slt
+slt_self_false {n} x = int_blt_self (Bits.toInt x)
+
+sle_self_true :
+    {n : Nat} (x : Bits n) → Bits.sle x x ≡ true
+unfolding Bits.sle
+sle_self_true {n} x = int_ble_self (Bits.toInt x)
+
+-- Unsigned strict and non-strict tests are complementary
+-- across swapped operands: `x <u y` holds exactly when
+-- `y ≤u x` fails, in all four directions.
+ult_ule_complement :
+    {n : Nat} (x y : Bits n)
+    → (Bits.ult x y ≡ true → Bits.ule y x ≡ false)
+      × (Bits.ult x y ≡ false → Bits.ule y x ≡ true)
+      × (Bits.ule y x ≡ true → Bits.ult x y ≡ false)
+      × (Bits.ule y x ≡ false → Bits.ult x y ≡ true)
+unfolding Bits.ult Bits.ule
+ult_ule_complement {n} x y =
+    let hlt : (Bits.toNat x <ᵇ Bits.toNat y) ≡ true
+        → Bits.toNat x < Bits.toNat y =
+        (ltb_iff (Bits.toNat x) (Bits.toNat y)).0 in
+    let hle : (Bits.toNat y ≤ᵇ Bits.toNat x) ≡ true
+        → Bits.toNat y ≤ Bits.toNat x =
+        (leb_iff (Bits.toNat y) (Bits.toNat x)).0 in
+    (λ h. false_of_not _ (λ h2. omega only (hlt h, hle h2)),
+     λ h. let cases : (Bits.toNat y ≤ Bits.toNat x)
+            ⊎ (Bits.toNat x < Bits.toNat y) = omega only in
+          elim cases [
+            | inl hle2 ↦ (leb_iff (Bits.toNat y)
+                (Bits.toNat x)).1 hle2
+            | inr hlt2 ↦ absurd (grind
+                ((ltb_iff (Bits.toNat x)
+                  (Bits.toNat y)).1 hlt2, h))
+          ],
+     λ h. false_of_not _ (λ h2. omega only (hlt h2, hle h)),
+     λ h. let cases : (Bits.toNat x < Bits.toNat y)
+            ⊎ (Bits.toNat y ≤ Bits.toNat x) = omega only in
+          elim cases [
+            | inl hlt2 ↦ (ltb_iff (Bits.toNat x)
+                (Bits.toNat y)).1 hlt2
+            | inr hle2 ↦ absurd (grind
+                ((leb_iff (Bits.toNat y)
+                  (Bits.toNat x)).1 hle2, h))
+          ])
+
+-- Unsigned duality at both widths: swapping the operands
+-- exchanges `lt_u` with `gt_u` and `le_u` with `ge_u`, in
+-- both directions, so a lowering may test in either order.
+pub relop_unsigned_duality :
+    (a b : U32) (x y : U64)
+    → (eval_i32_relop I32RelOp.lt_u a b
+       ≡ eval_i32_relop I32RelOp.gt_u b a)
+      × (eval_i32_relop I32RelOp.gt_u a b
+         ≡ eval_i32_relop I32RelOp.lt_u b a)
+      × (eval_i32_relop I32RelOp.le_u a b
+         ≡ eval_i32_relop I32RelOp.ge_u b a)
+      × (eval_i32_relop I32RelOp.ge_u a b
+         ≡ eval_i32_relop I32RelOp.le_u b a)
+      × (eval_i64_relop I64RelOp.lt_u x y
+         ≡ eval_i64_relop I64RelOp.gt_u y x)
+      × (eval_i64_relop I64RelOp.gt_u x y
+         ≡ eval_i64_relop I64RelOp.lt_u y x)
+      × (eval_i64_relop I64RelOp.le_u x y
+         ≡ eval_i64_relop I64RelOp.ge_u y x)
+      × (eval_i64_relop I64RelOp.ge_u x y
+         ≡ eval_i64_relop I64RelOp.le_u y x)
+unfolding eval_i32_relop eval_i64_relop
+relop_unsigned_duality a b x y =
+    (refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Signed duality at both widths: swapping the operands
+-- exchanges `lt_s` with `gt_s` and `le_s` with `ge_s`, in
+-- both directions.
+pub relop_signed_duality :
+    (a b : U32) (x y : U64)
+    → (eval_i32_relop I32RelOp.lt_s a b
+       ≡ eval_i32_relop I32RelOp.gt_s b a)
+      × (eval_i32_relop I32RelOp.gt_s a b
+         ≡ eval_i32_relop I32RelOp.lt_s b a)
+      × (eval_i32_relop I32RelOp.le_s a b
+         ≡ eval_i32_relop I32RelOp.ge_s b a)
+      × (eval_i32_relop I32RelOp.ge_s a b
+         ≡ eval_i32_relop I32RelOp.le_s b a)
+      × (eval_i64_relop I64RelOp.lt_s x y
+         ≡ eval_i64_relop I64RelOp.gt_s y x)
+      × (eval_i64_relop I64RelOp.gt_s x y
+         ≡ eval_i64_relop I64RelOp.lt_s y x)
+      × (eval_i64_relop I64RelOp.le_s x y
+         ≡ eval_i64_relop I64RelOp.ge_s y x)
+      × (eval_i64_relop I64RelOp.ge_s x y
+         ≡ eval_i64_relop I64RelOp.le_s y x)
+unfolding eval_i32_relop eval_i64_relop
+relop_signed_duality a b x y =
+    (refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Equality symmetry and `eq`/`ne` complementarity: both
+-- tests are symmetric in the operands, and exactly one of
+-- them pushes 1 -- flipping between them flips the result.
+pub relop_eq_ne_symmetry_complement :
+    (a b : U32) (x y : U64)
+    → (eval_i32_relop I32RelOp.eq a b
+       ≡ eval_i32_relop I32RelOp.eq b a)
+      × (eval_i32_relop I32RelOp.ne a b
+         ≡ eval_i32_relop I32RelOp.ne b a)
+      × (eval_i64_relop I64RelOp.eq x y
+         ≡ eval_i64_relop I64RelOp.eq y x)
+      × (eval_i64_relop I64RelOp.ne x y
+         ≡ eval_i64_relop I64RelOp.ne y x)
+      × (eval_i32_relop I32RelOp.eq a b ≡ 1 # 32
+         → eval_i32_relop I32RelOp.ne a b ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.eq a b ≡ 0 # 32
+         → eval_i32_relop I32RelOp.ne a b ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.ne a b ≡ 1 # 32
+         → eval_i32_relop I32RelOp.eq a b ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.ne a b ≡ 0 # 32
+         → eval_i32_relop I32RelOp.eq a b ≡ 1 # 32)
+unfolding eval_i32_relop eval_i64_relop Bits.ofBool BitVec.ofNat
+relop_eq_ne_symmetry_complement a b x y =
+    (ap (Bits.ofBool 32) (beq_comm_bits a b),
+     ap (λ c. Bits.ofBool 32 (c != b)) refl
+       ∙ ap (Bits.ofBool 32)
+           (grind (beq_comm_bits a b)),
+     ap (Bits.ofBool 32) (beq_comm_bits x y),
+     ap (Bits.ofBool 32) (grind (beq_comm_bits x y)),
+     λ h. by_cases (a == b)
+       (λ c. rw c refl)
+       (λ c. absurd (grind (rw c at h, ofBool32_false))),
+     λ h. by_cases (a == b)
+       (λ c. absurd (grind (rw c at h, ofBool32_true)))
+       (λ c. rw c refl),
+     λ h. by_cases (a == b)
+       (λ c. absurd (grind (rw c at h)))
+       (λ c. rw c ofBool32_false),
+     λ h. by_cases (a == b)
+       (λ c. rw c ofBool32_true)
+       (λ c. absurd (grind (rw c at h))))
+
+-- Unsigned complementarity: `lt_u` is the exact negation of
+-- `ge_u` on the same operands, and `le_u` of `gt_u`, so a
+-- branch sense can be flipped by exchanging the operator.
+pub relop_unsigned_complementarity :
+    (a b : U32) (x y : U64)
+    → (eval_i32_relop I32RelOp.lt_u a b ≡ 1 # 32
+       → eval_i32_relop I32RelOp.ge_u a b ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.lt_u a b ≡ 0 # 32
+         → eval_i32_relop I32RelOp.ge_u a b ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.le_u a b ≡ 1 # 32
+         → eval_i32_relop I32RelOp.gt_u a b ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.le_u a b ≡ 0 # 32
+         → eval_i32_relop I32RelOp.gt_u a b ≡ 1 # 32)
+      × (eval_i64_relop I64RelOp.lt_u x y ≡ 1 # 32
+         → eval_i64_relop I64RelOp.ge_u x y ≡ 0 # 32)
+      × (eval_i64_relop I64RelOp.lt_u x y ≡ 0 # 32
+         → eval_i64_relop I64RelOp.ge_u x y ≡ 1 # 32)
+      × (eval_i64_relop I64RelOp.le_u x y ≡ 1 # 32
+         → eval_i64_relop I64RelOp.gt_u x y ≡ 0 # 32)
+      × (eval_i64_relop I64RelOp.le_u x y ≡ 0 # 32
+         → eval_i64_relop I64RelOp.gt_u x y ≡ 1 # 32)
+unfolding eval_i32_relop eval_i64_relop
+relop_unsigned_complementarity a b x y =
+    (λ h. rw ((ult_ule_complement a b).0
+        (bool_of_ofBool32_eq_one _ h)) ofBool32_false,
+     λ h. rw ((ult_ule_complement a b).1
+        (bool_of_ofBool32_eq_zero _ h)) ofBool32_true,
+     λ h. rw ((ult_ule_complement b a).2
+        (bool_of_ofBool32_eq_one _ h)) ofBool32_false,
+     λ h. rw ((ult_ule_complement b a).3
+        (bool_of_ofBool32_eq_zero _ h)) ofBool32_true,
+     λ h. rw ((ult_ule_complement x y).0
+        (bool_of_ofBool32_eq_one _ h)) ofBool32_false,
+     λ h. rw ((ult_ule_complement x y).1
+        (bool_of_ofBool32_eq_zero _ h)) ofBool32_true,
+     λ h. rw ((ult_ule_complement y x).2
+        (bool_of_ofBool32_eq_one _ h)) ofBool32_false,
+     λ h. rw ((ult_ule_complement y x).3
+        (bool_of_ofBool32_eq_zero _ h)) ofBool32_true)
+
+-- Reflexivity and irreflexivity at width 32: comparing a
+-- word with itself, `eq` and the non-strict comparisons
+-- push 1, while `ne` and the strict comparisons push 0.
+pub i32_relop_reflexive_irreflexive :
+    (a : U32)
+    → (eval_i32_relop I32RelOp.eq a a ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.le_s a a ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.le_u a a ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.ge_s a a ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.ge_u a a ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.ne a a ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.lt_s a a ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.lt_u a a ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.gt_s a a ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.gt_u a a ≡ 0 # 32)
+unfolding eval_i32_relop Bits.ofBool BitVec.ofNat
+i32_relop_reflexive_irreflexive a =
+    (rw (beq_self a) ofBool32_true,
+     rw (sle_self_true a) ofBool32_true,
+     rw (ule_self_true a) ofBool32_true,
+     rw (sle_self_true a) ofBool32_true,
+     rw (ule_self_true a) ofBool32_true,
+     rw (beq_self a) refl,
+     rw (slt_self_false a) ofBool32_false,
+     rw (ult_self_false a) ofBool32_false,
+     rw (slt_self_false a) ofBool32_false,
+     rw (ult_self_false a) ofBool32_false)
+
+-- Reflexivity and irreflexivity at width 64, with the
+-- result still the i32 boolean encoding.
+pub i64_relop_reflexive_irreflexive :
+    (a : U64)
+    → (eval_i64_relop I64RelOp.eq a a ≡ 1 # 32)
+      × (eval_i64_relop I64RelOp.le_s a a ≡ 1 # 32)
+      × (eval_i64_relop I64RelOp.le_u a a ≡ 1 # 32)
+      × (eval_i64_relop I64RelOp.ge_s a a ≡ 1 # 32)
+      × (eval_i64_relop I64RelOp.ge_u a a ≡ 1 # 32)
+      × (eval_i64_relop I64RelOp.ne a a ≡ 0 # 32)
+      × (eval_i64_relop I64RelOp.lt_s a a ≡ 0 # 32)
+      × (eval_i64_relop I64RelOp.lt_u a a ≡ 0 # 32)
+      × (eval_i64_relop I64RelOp.gt_s a a ≡ 0 # 32)
+      × (eval_i64_relop I64RelOp.gt_u a a ≡ 0 # 32)
+unfolding eval_i64_relop Bits.ofBool BitVec.ofNat
+i64_relop_reflexive_irreflexive a =
+    (rw (beq_self a) ofBool32_true,
+     rw (sle_self_true a) ofBool32_true,
+     rw (ule_self_true a) ofBool32_true,
+     rw (sle_self_true a) ofBool32_true,
+     rw (ule_self_true a) ofBool32_true,
+     rw (beq_self a) refl,
+     rw (slt_self_false a) ofBool32_false,
+     rw (ult_self_false a) ofBool32_false,
+     rw (slt_self_false a) ofBool32_false,
+     rw (ult_self_false a) ofBool32_false)
+
+i32_relop_encoding :
+    (op : I32RelOp) (a b : U32)
+    → ((eval_i32_relop op a b ≡ 0 # 32)
+       ⊎ (eval_i32_relop op a b ≡ 1 # 32))
+      × (Bits.toNat (eval_i32_relop op a b) ≤ 1)
+unfolding eval_i32_relop
+i32_relop_encoding I32RelOp.eq a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i32_relop_encoding I32RelOp.ne a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i32_relop_encoding I32RelOp.lt_s a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i32_relop_encoding I32RelOp.lt_u a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i32_relop_encoding I32RelOp.gt_s a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i32_relop_encoding I32RelOp.gt_u a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i32_relop_encoding I32RelOp.le_s a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i32_relop_encoding I32RelOp.le_u a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i32_relop_encoding I32RelOp.ge_s a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i32_relop_encoding I32RelOp.ge_u a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+
+i64_relop_encoding :
+    (op : I64RelOp) (a b : U64)
+    → ((eval_i64_relop op a b ≡ 0 # 32)
+       ⊎ (eval_i64_relop op a b ≡ 1 # 32))
+      × (Bits.toNat (eval_i64_relop op a b) ≤ 1)
+unfolding eval_i64_relop
+i64_relop_encoding I64RelOp.eq a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i64_relop_encoding I64RelOp.ne a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i64_relop_encoding I64RelOp.lt_s a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i64_relop_encoding I64RelOp.lt_u a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i64_relop_encoding I64RelOp.gt_s a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i64_relop_encoding I64RelOp.gt_u a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i64_relop_encoding I64RelOp.le_s a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i64_relop_encoding I64RelOp.le_u a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i64_relop_encoding I64RelOp.ge_s a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+i64_relop_encoding I64RelOp.ge_u a b =
+    (ofBool32_cases _, toNat_ofBool32_le _)
+
+-- Every relational result, at either width and for every
+-- operator, is exactly the boolean encoding 0 or 1, and its
+-- numeric value is at most 1: a comparison can be consumed
+-- as a 0/1 mask or branch condition without a range check.
+pub relop_bool_encoding :
+    (op32 : I32RelOp) (a b : U32)
+    (op64 : I64RelOp) (x y : U64)
+    → ((eval_i32_relop op32 a b ≡ 0 # 32)
+       ⊎ (eval_i32_relop op32 a b ≡ 1 # 32))
+      × (Bits.toNat (eval_i32_relop op32 a b) ≤ 1)
+      × ((eval_i64_relop op64 x y ≡ 0 # 32)
+         ⊎ (eval_i64_relop op64 x y ≡ 1 # 32))
+      × (Bits.toNat (eval_i64_relop op64 x y) ≤ 1)
+relop_bool_encoding op32 a b op64 x y =
+    ((i32_relop_encoding op32 a b).0,
+     (i32_relop_encoding op32 a b).1,
+     (i64_relop_encoding op64 x y).0,
+     (i64_relop_encoding op64 x y).1)
+
+-- Equality characterisation: `eq` pushes 1 exactly on equal
+-- operands and 0 exactly on unequal ones, and `ne` is the
+-- mirror image, at both widths.
+pub relop_eq_characterisation :
+    (a b : U32) (x y : U64)
+    → (eval_i32_relop I32RelOp.eq a b ≡ 1 # 32 → a ≡ b)
+      × (a ≡ b → eval_i32_relop I32RelOp.eq a b ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.eq a b ≡ 0 # 32 → a ≢ b)
+      × (a ≢ b → eval_i32_relop I32RelOp.eq a b ≡ 0 # 32)
+      × (eval_i32_relop I32RelOp.ne a b ≡ 1 # 32 → a ≢ b)
+      × (eval_i32_relop I32RelOp.ne a b ≡ 0 # 32 → a ≡ b)
+      × (eval_i64_relop I64RelOp.eq x y ≡ 1 # 32 → x ≡ y)
+      × (x ≢ y → eval_i64_relop I64RelOp.eq x y ≡ 0 # 32)
+      × (eval_i64_relop I64RelOp.ne x y ≡ 1 # 32 → x ≢ y)
+      × (y ≡ x → eval_i64_relop I64RelOp.ne x y ≡ 0 # 32)
+unfolding eval_i32_relop eval_i64_relop Bits.ofBool BitVec.ofNat
+relop_eq_characterisation a b x y =
+    (λ h. eq_of_beq a b (bool_of_ofBool32_eq_one _ h),
+     λ h. rw (h, beq_self b) ofBool32_true,
+     λ h. let hc : (a == b) ≡ false =
+            bool_of_ofBool32_eq_zero _ h in
+          λ hab. absurd (grind (rw hab at hc,
+            beq_self b)),
+     λ h. rw (beq_false_of_ne a b h) ofBool32_false,
+     λ h. let hc : (a != b) ≡ true =
+            bool_of_ofBool32_eq_one _ h in
+          λ hab. absurd (grind (rw hab at hc,
+            beq_self b)),
+     λ h. by_cases (a == b)
+       (λ c. eq_of_beq a b c)
+       (λ c. absurd (grind (rw c at h))),
+     λ h. eq_of_beq x y (bool_of_ofBool32_eq_one _ h),
+     λ h. rw (beq_false_of_ne x y h) ofBool32_false,
+     λ h. let hc : (x != y) ≡ true =
+            bool_of_ofBool32_eq_one _ h in
+          λ hxy. absurd (grind (rw hxy at hc,
+            beq_self y)),
+     λ h. rw (sym h, beq_self y) refl)
+
+-- Unsigned order characterisation: the pushed boolean is 1
+-- exactly when the numeric order on `toNat` values holds,
+-- for all four unsigned comparisons at width 32 and the
+-- strict/non-strict pair at width 64.  Together with the
+-- duality above this also characterises `gt_u` / `ge_u` at
+-- width 64 by swapping operands.
+pub relop_unsigned_order_characterisation :
+    (a b : U32) (x y : U64)
+    → (eval_i32_relop I32RelOp.lt_u a b ≡ 1 # 32
+       → Bits.toNat a < Bits.toNat b)
+      × (Bits.toNat a < Bits.toNat b
+         → eval_i32_relop I32RelOp.lt_u a b ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.le_u a b ≡ 1 # 32
+         → Bits.toNat a ≤ Bits.toNat b)
+      × (Bits.toNat a ≤ Bits.toNat b
+         → eval_i32_relop I32RelOp.le_u a b ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.gt_u a b ≡ 1 # 32
+         → Bits.toNat b < Bits.toNat a)
+      × (Bits.toNat b < Bits.toNat a
+         → eval_i32_relop I32RelOp.gt_u a b ≡ 1 # 32)
+      × (eval_i32_relop I32RelOp.ge_u a b ≡ 1 # 32
+         → Bits.toNat b ≤ Bits.toNat a)
+      × (Bits.toNat b ≤ Bits.toNat a
+         → eval_i32_relop I32RelOp.ge_u a b ≡ 1 # 32)
+      × (eval_i64_relop I64RelOp.lt_u x y ≡ 1 # 32
+         → Bits.toNat x < Bits.toNat y)
+      × (Bits.toNat x ≤ Bits.toNat y
+         → eval_i64_relop I64RelOp.le_u x y ≡ 1 # 32)
+unfolding eval_i32_relop eval_i64_relop Bits.ult Bits.ule
+relop_unsigned_order_characterisation a b x y =
+    (λ h. (ltb_iff (Bits.toNat a) (Bits.toNat b)).0
+       (bool_of_ofBool32_eq_one _ h),
+     λ h. rw ((ltb_iff (Bits.toNat a) (Bits.toNat b)).1 h)
+       ofBool32_true,
+     λ h. (leb_iff (Bits.toNat a) (Bits.toNat b)).0
+       (bool_of_ofBool32_eq_one _ h),
+     λ h. rw ((leb_iff (Bits.toNat a) (Bits.toNat b)).1 h)
+       ofBool32_true,
+     λ h. (ltb_iff (Bits.toNat b) (Bits.toNat a)).0
+       (bool_of_ofBool32_eq_one _ h),
+     λ h. rw ((ltb_iff (Bits.toNat b) (Bits.toNat a)).1 h)
+       ofBool32_true,
+     λ h. (leb_iff (Bits.toNat b) (Bits.toNat a)).0
+       (bool_of_ofBool32_eq_one _ h),
+     λ h. rw ((leb_iff (Bits.toNat b) (Bits.toNat a)).1 h)
+       ofBool32_true,
+     λ h. (ltb_iff (Bits.toNat x) (Bits.toNat y)).0
+       (bool_of_ofBool32_eq_one _ h),
+     λ h. rw ((leb_iff (Bits.toNat x) (Bits.toNat y)).1 h)
+       ofBool32_true)

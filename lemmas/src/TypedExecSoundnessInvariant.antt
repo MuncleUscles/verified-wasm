@@ -1,0 +1,483 @@
+-- Typed execution soundness invariant: the validator-to-interpreter bridge.
+--
+-- Consumer. Anyone who runs validated code on the frozen small-step
+-- semantics (the Stage-2 interpreter sockets, and the Stage-3 JIT
+-- lowering proofs that must show a compiled straight-line block cannot
+-- hit the interpreter's `InvalidModule` "impossible" arm) needs one
+-- fact that neither side gives alone: if `check_instr` accepted an
+-- instruction in a context whose locals/globals/stack types describe
+-- the actual frame and store, then `exec_instr` on that frame cannot
+-- fail with `Trap.InvalidModule`, and when it continues, the new
+-- frame/store are again described by the checker's output stack state
+-- (same locals/globals types, control stack and call depth untouched).
+-- The only traps that remain reachable are the genuine Wasm traps:
+-- `DivByZero` / `IntegerOverflow` from integer division and remainder,
+-- and `OutOfBoundsMemory` from loads/stores. This module proves that
+-- bridge for the whole straight-line instruction class (constants,
+-- drop/select, numeric eqz/unop/binop/relop, wrap/extend, float and
+-- SIMD binops, local/global get/set/tee, memory load/store/size/grow,
+-- nop) in one invariant, so consumers never re-derive it per opcode.
+--
+-- Distinction from the nearest predecessors. The check-algebra modules
+-- (e.g. the stack-polymorphism / signature-step characterisations)
+-- describe `check_instr` alone and never mention execution; the exec
+-- outcome modules classify `exec_instr` arms with no typing hypothesis
+-- at all, so their `InvalidModule` arms stay reachable. Neither can
+-- discharge the other's impossible cases. Here the typing hypothesis
+-- is the point: checker acceptance plus a typed frame/store is exactly
+-- what kills every `InvalidModule` arm and pins the successor state's
+-- types, which is the preservation half of type soundness for this
+-- fragment. Structured control (block/loop/if/br/return/call) is out
+-- of scope: those arms change the control stack and need label/return
+-- typing, a separate invariant.
+--
+-- Scope note. The input stack state must be concrete (`poly = false`):
+-- after `unreachable`/`br` the checker invents operands the frame does
+-- not hold, so no execution guarantee is possible there. Memory
+-- instructions additionally rely on the checker's own memory-presence
+-- test (`ctx.mems` nonempty is already implied by acceptance).
+from VerifiedWasmSpec.Syntax use
+    GlobalType, I32BinOp, I64BinOp, Instr, InstrSeq, MemArg,
+    MemWidth, ValType, WasmModule
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, check_select, check_seq, pop_any,
+    pop_list,
+    pop_one, push_list, step_sig
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Result, Store, Trap, WasmVal,
+    apply_fuel, decode_load_val, default_val, eval_i32_binop,
+    eval_i64_binop, exec_instr, mem_load_bytes, mem_store_bytes,
+    run_steps, step
+use X86.Std.List
+from std.List use reverse-cons
+from X86.Init use
+    Bool, List, Nat, Option, [], false, inl, inr, none, refl, some, suc,
+    true, zero, ◌&&◌, ◌++◌, ◌<◌, ◌≤◌, ◌∷◌, ◌≡◌, ◌⊎◌
+
+-- The value type of a runtime value: the typing discipline's view of
+-- `WasmVal`, constructor by constructor.
+unfoldable pub val_type_of : WasmVal → ValType
+val_type_of (WasmVal.v32 _) = ValType.i32
+val_type_of (WasmVal.v64 _) = ValType.i64
+val_type_of (WasmVal.vf32 _) = ValType.f32
+val_type_of (WasmVal.vf64 _) = ValType.f64
+val_type_of (WasmVal.vv128 _) = ValType.v128
+
+-- A list of runtime values (operand stack or locals, head = top / first
+-- local) is typed by a list of value types when the types line up
+-- position by position.
+abbrev pub stack_typed : List WasmVal → List ValType → Type 0
+stack_typed vs ts = List.map val_type_of vs ≡ ts
+
+-- Store globals are typed by the context's global declarations.
+abbrev pub globals_typed : List WasmVal → List GlobalType → Type 0
+globals_typed vs gts =
+    List.map val_type_of vs ≡ List.map (λ gt. gt.val_type) gts
+
+-- A frame/store pair is typed by a context and a concrete stack state:
+-- stack, locals and globals all match their declared types.
+abbrev pub frame_typed : ValCtx → Store → Frame → StackState → Type 0
+frame_typed ctx s fr st =
+    (st.poly ≡ false)
+    × stack_typed fr.stack st.stack
+    × stack_typed fr.locals ctx.locals
+    × globals_typed s.globals ctx.globals
+
+-- The straight-line instruction class: every instruction that neither
+-- touches the control stack nor calls, i.e. exactly the arms whose
+-- execution is a pure stack/locals/globals/memory update (or a genuine
+-- arithmetic/memory trap).
+unfoldable pub straight_line : Instr → Bool
+straight_line Instr.nop = true
+straight_line Instr.drop = true
+straight_line Instr.select = true
+straight_line (Instr.i32_const _) = true
+straight_line (Instr.i64_const _) = true
+straight_line (Instr.f32_const _) = true
+straight_line (Instr.f64_const _) = true
+straight_line (Instr.v128_const _) = true
+straight_line Instr.i32_eqz = true
+straight_line (Instr.i32_unop _) = true
+straight_line (Instr.i32_binop _) = true
+straight_line (Instr.i32_relop _) = true
+straight_line Instr.i64_eqz = true
+straight_line (Instr.i64_unop _) = true
+straight_line (Instr.i64_binop _) = true
+straight_line (Instr.i64_relop _) = true
+straight_line Instr.i32_wrap_i64 = true
+straight_line Instr.i64_extend_i32_s = true
+straight_line Instr.i64_extend_i32_u = true
+straight_line (Instr.f32_binop _) = true
+straight_line (Instr.f64_binop _) = true
+straight_line (Instr.simd_binop _) = true
+straight_line (Instr.local_get _) = true
+straight_line (Instr.local_set _) = true
+straight_line (Instr.local_tee _) = true
+straight_line (Instr.global_get _) = true
+straight_line (Instr.global_set _) = true
+straight_line (Instr.mem_load _ _ _) = true
+straight_line (Instr.mem_store _ _ _) = true
+straight_line Instr.memory_size = true
+straight_line Instr.memory_grow = true
+straight_line _ = false
+
+-- A load always decodes to a value of the loaded type, at every width:
+-- the memory arm's contribution to preservation.
+pub val_type_of_decode_load :
+    (ty : ValType) (w : MemWidth) (bs : List X86.Base.Bits.Byte)
+    → val_type_of (decode_load_val ty w bs) ≡ ty
+unfolding decode_load_val val_type_of
+val_type_of_decode_load ty w bs = grind
+
+-- The default value of a type has that type (function-entry locals).
+pub val_type_of_default_val :
+    (ty : ValType) → val_type_of (default_val ty) ≡ ty
+unfolding default_val val_type_of
+val_type_of_default_val ty = grind
+
+-- Reading a typed list at a declared index yields a value of the
+-- declared type: the local.get / global.get step.
+pub stack_typed_get :
+    (vs : List WasmVal) (ts : List ValType) (idx : Nat) (t : ValType)
+    → stack_typed vs ts
+    → List.get? ts idx ≡ some t
+    → (v : WasmVal) × (List.get? vs idx ≡ some v) × (val_type_of v ≡ t)
+unfolding val_type_of
+stack_typed_get [] ts idx t h hg = grind
+stack_typed_get (v ∷ vs) [] idx t h hg = grind
+stack_typed_get (v ∷ vs) (t' ∷ ts) zero t h hg = grind
+stack_typed_get (v ∷ vs) (t' ∷ ts) (suc idx) t h hg =
+    stack_typed_get vs ts idx t (grind) hg
+
+-- Writing a value of the declared type back into a typed list keeps it
+-- typed: the local.set / local.tee / global.set step. (The index is
+-- known in range from the checker's acceptance, via `List.get?`.)
+pub stack_typed_set :
+    (vs : List WasmVal) (ts : List ValType) (idx : Nat) (t : ValType)
+    (v : WasmVal)
+    → stack_typed vs ts
+    → List.get? ts idx ≡ some t
+    → val_type_of v ≡ t
+    → stack_typed (List.set vs idx v) ts
+unfolding val_type_of
+stack_typed_set [] ts idx t v h hg hv = grind
+stack_typed_set (x ∷ vs) [] idx t v h hg hv = grind
+stack_typed_set (x ∷ vs) (t' ∷ ts) zero t v h hg hv = grind
+stack_typed_set (x ∷ vs) (t' ∷ ts) (suc idx) t v h hg hv =
+    grind (stack_typed_set vs ts idx t v (grind) hg hv)
+
+-- Mapping commutes with indexing, so global declarations can be read
+-- through `globals_typed` with the generic list lemmas above.
+map_get_some :
+    {A B : Type 0} (f : A → B) (xs : List A) (idx : Nat) (x : A)
+    → List.get? xs idx ≡ some x
+    → List.get? (List.map f xs) idx ≡ some (f x)
+map_get_some f [] idx x h = grind
+map_get_some f (y ∷ xs) zero x h = grind
+map_get_some f (y ∷ xs) (suc idx) x h = map_get_some f xs idx x h
+
+-- Integer binops trap only for division reasons, never `InvalidModule`.
+eval_i32_binop_trap_class :
+    (op : I32BinOp) (a b : X86.Base.Bits.Bits 32) (t : Trap)
+    → eval_i32_binop op a b ≡ Result.trap t
+    → (t ≡ Trap.DivByZero) ⊎ (t ≡ Trap.IntegerOverflow)
+unfolding eval_i32_binop VerifiedWasmSpec.Semantics.wasm_sdiv
+    VerifiedWasmSpec.Semantics.wasm_srem
+eval_i32_binop_trap_class op a b t h = grind
+
+eval_i64_binop_trap_class :
+    (op : I64BinOp) (a b : X86.Base.Bits.Bits 64) (t : Trap)
+    → eval_i64_binop op a b ≡ Result.trap t
+    → (t ≡ Trap.DivByZero) ⊎ (t ≡ Trap.IntegerOverflow)
+unfolding eval_i64_binop VerifiedWasmSpec.Semantics.wasm_sdiv
+    VerifiedWasmSpec.Semantics.wasm_srem
+eval_i64_binop_trap_class op a b t h = grind
+
+-- Memory accesses trap only out of bounds, never `InvalidModule`.
+mem_load_bytes_trap_class :
+    (mem : List X86.Base.Bits.Byte) (base : X86.Base.Bits.Bits 32)
+    (arg : MemArg) (width : Nat) (t : Trap)
+    → mem_load_bytes mem base arg width ≡ Result.trap t
+    → t ≡ Trap.OutOfBoundsMemory
+unfolding mem_load_bytes
+mem_load_bytes_trap_class mem base arg width t h = grind
+
+mem_store_bytes_trap_class :
+    (mem : List X86.Base.Bits.Byte) (base : X86.Base.Bits.Bits 32)
+    (arg : MemArg) (payload : List X86.Base.Bits.Byte) (t : Trap)
+    → mem_store_bytes mem base arg payload ≡ Result.trap t
+    → t ≡ Trap.OutOfBoundsMemory
+unfolding mem_store_bytes
+mem_store_bytes_trap_class mem base arg payload t h = grind
+
+-- THE invariant. A straight-line instruction accepted by the checker
+-- in a context describing the actual frame/store:
+--   1. can only fail with a genuine Wasm trap (`DivByZero`,
+--      `IntegerOverflow`, `OutOfBoundsMemory`) -- never
+--      `InvalidModule`, so the interpreter's impossible arms are dead;
+--   2. never finishes the function (`Done` is control flow, excluded);
+--   3. when it continues, the successor frame/store are typed by the
+--      checker's output stack state, with control stack and call depth
+--      untouched -- so the invariant can be re-applied to the next
+--      instruction.
+pub typed_straight_line_sound :
+    (ctx : ValCtx) (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (st st' : StackState)
+    → straight_line ins ≡ true
+    → frame_typed ctx s fr st
+    → check_instr ctx ins st ≡ some st'
+    → ((s' : Store) (t : Trap)
+         → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' t
+         → (t ≡ Trap.DivByZero) ⊎ (t ≡ Trap.IntegerOverflow)
+           ⊎ (t ≡ Trap.OutOfBoundsMemory))
+      × ((s' : Store) (vals : List WasmVal)
+         → exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals
+         → Prim.⊥)
+      × ((s' : Store) (fr' : Frame) (code' : InstrSeq)
+         → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+         → frame_typed ctx s' fr' st'
+           × (fr'.ctrls ≡ fr.ctrls)
+           × (fr'.call_depth ≡ fr.call_depth)
+           × (code' ≡ rest))
+unfolding straight_line check_instr exec_instr step_sig pop_list pop_one
+    pop_any push_list check_select val_type_of
+typed_straight_line_sound ctx m Instr.nop rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m Instr.unreachable rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m Instr.drop rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m Instr.select rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.i32_const v) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.i64_const v) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.f32_const v) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.f64_const v) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.v128_const v) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m Instr.i32_eqz rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.i32_unop op) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.i32_binop op) rest s fr st st' hsl htyped hcheck =
+    grind (eval_i32_binop_trap_class op)
+typed_straight_line_sound ctx m (Instr.i32_relop op) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m Instr.i64_eqz rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.i64_unop op) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.i64_binop op) rest s fr st st' hsl htyped hcheck =
+    grind (eval_i64_binop_trap_class op)
+typed_straight_line_sound ctx m (Instr.i64_relop op) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m Instr.i32_wrap_i64 rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m Instr.i64_extend_i32_s rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m Instr.i64_extend_i32_u rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.f32_binop op) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.f64_binop op) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.simd_binop op) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.local_get idx) rest s fr st st' hsl htyped hcheck =
+    grind (stack_typed_get fr.locals ctx.locals idx)
+typed_straight_line_sound ctx m (Instr.local_set idx) rest s fr st st' hsl htyped hcheck =
+    grind (stack_typed_set fr.locals ctx.locals idx)
+typed_straight_line_sound ctx m (Instr.local_tee idx) rest s fr st st' hsl htyped hcheck =
+    grind (stack_typed_set fr.locals ctx.locals idx)
+typed_straight_line_sound ctx m (Instr.global_get idx) rest s fr st st' hsl htyped hcheck =
+    grind (stack_typed_get s.globals (List.map (λ gt. gt.val_type) ctx.globals) idx, map_get_some (λ gt. gt.val_type) ctx.globals idx)
+typed_straight_line_sound ctx m (Instr.global_set idx) rest s fr st st' hsl htyped hcheck =
+    grind (stack_typed_set s.globals (List.map (λ gt. gt.val_type) ctx.globals) idx, map_get_some (λ gt. gt.val_type) ctx.globals idx)
+typed_straight_line_sound ctx m (Instr.mem_load ty w arg) rest s fr st st' hsl htyped hcheck =
+    grind (val_type_of_decode_load ty w, mem_load_bytes_trap_class s.mem)
+typed_straight_line_sound ctx m (Instr.mem_store ty w arg) rest s fr st st' hsl htyped hcheck =
+    grind (mem_store_bytes_trap_class s.mem)
+typed_straight_line_sound ctx m Instr.memory_size rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m Instr.memory_grow rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.block bt body) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.loop bt body) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.if_else bt tb eb) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.br l) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.br_if l) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m Instr.return_instr rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.call f) rest s fr st st' hsl htyped hcheck =
+    grind
+typed_straight_line_sound ctx m (Instr.call_indirect t) rest s fr st st' hsl htyped hcheck =
+    grind
+
+-- Consumer corollary, stated the way interpreter/JIT proofs cite it:
+-- validated straight-line code never reaches `InvalidModule`.
+pub typed_straight_line_no_invalid :
+    (ctx : ValCtx) (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (st st' : StackState)
+    → straight_line ins ≡ true
+    → frame_typed ctx s fr st
+    → check_instr ctx ins st ≡ some st'
+    → (s' : Store)
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' Trap.InvalidModule
+    → Prim.⊥
+typed_straight_line_no_invalid ctx m ins rest s fr st st' hsl htyped hcheck s' hfail =
+    elim ((typed_straight_line_sound ctx m ins rest s fr st st' hsl htyped hcheck).0 s' Trap.InvalidModule hfail) [
+      | inl bad ↦ grind
+      | inr (inl bad) ↦ grind
+      | inr (inr bad) ↦ grind
+    ]
+
+-- A genuine Wasm trap: the only failures validated straight-line code
+-- can still produce. `InvalidModule` (and control/fuel traps) are not
+-- in this class.
+abbrev pub genuine_trap : Trap → Type 0
+genuine_trap t =
+    (t ≡ Trap.DivByZero) ⊎ (t ≡ Trap.IntegerOverflow)
+    ⊎ (t ≡ Trap.OutOfBoundsMemory)
+
+-- Every instruction in the sequence is straight-line.
+unfoldable pub seq_straight : InstrSeq → Bool
+seq_straight InstrSeq.snil = true
+seq_straight (InstrSeq.scons ins rest) =
+    straight_line ins && seq_straight rest
+
+-- Sequence length, for fuel/budget accounting.
+unfoldable pub seq_length : InstrSeq → Nat
+seq_length InstrSeq.snil = zero
+seq_length (InstrSeq.scons _ rest) = suc (seq_length rest)
+
+map_append :
+    {A B : Type 0} (f : A → B) (xs ys : List A)
+    → List.map f (xs ++ ys) ≡ List.map f xs ++ List.map f ys
+map_append f [] ys = grind
+map_append f (x ∷ xs) ys = grind (map_append f xs ys)
+
+map_reverse :
+    {A B : Type 0} (f : A → B) (xs : List A)
+    → List.map f (List.reverse xs) ≡ List.reverse (List.map f xs)
+map_reverse f [] = grind
+map_reverse f (x ∷ xs) =
+    grind (map_reverse f xs, reverse-cons x xs,
+           reverse-cons (f x) (List.map f xs),
+           map_append f (List.reverse xs) [ x ])
+
+-- The outcome of running a typed sequence: return typed values, or
+-- trap genuinely. Stated as an abbreviation so the induction below can
+-- name it.
+abbrev pub seq_outcome :
+    ValCtx → WasmModule → InstrSeq → Store → Frame → StackState
+    → Nat → Nat → Type 0
+seq_outcome ctx m seq s fr st' budget fuel =
+    ((rem : Nat) × (s' : Store) × (vals : List WasmVal)
+       × (run_steps budget m fuel s fr seq
+          ≡ record { result = Result.ok vals; store = s';
+                     rem_fuel = rem })
+       × stack_typed vals (List.reverse st'.stack)
+       × globals_typed s'.globals ctx.globals)
+    ⊎ ((rem : Nat) × (s' : Store) × (t : Trap)
+       × (run_steps budget m fuel s fr seq
+          ≡ record { result = Result.trap t; store = s';
+                     rem_fuel = rem })
+       × genuine_trap t)
+
+-- Sequence soundness: the invariant iterated. A straight-line sequence
+-- accepted by `check_seq` from a typed frame with an empty control
+-- stack, run with enough fuel and step budget, either returns values
+-- typed by the checker's output stack (in return order) with globals
+-- still typed, or traps with a genuine Wasm trap. In particular it
+-- never traps `InvalidModule` and never runs out of fuel.
+pub typed_seq_sound :
+    (ctx : ValCtx) (m : WasmModule) (seq : InstrSeq)
+    (s : Store) (fr : Frame) (st st' : StackState)
+    (budget fuel : Nat)
+    → seq_straight seq ≡ true
+    → frame_typed ctx s fr st
+    → fr.ctrls ≡ []
+    → check_seq ctx seq st ≡ some st'
+    → seq_length seq < budget
+    → seq_length seq ≤ fuel
+    → seq_outcome ctx m seq s fr st' budget fuel
+unfolding seq_straight seq_length check_seq run_steps step apply_fuel
+typed_seq_sound ctx m InstrSeq.snil s fr st st' zero fuel hsl htyped hctrls hcheck hb hf =
+    grind
+typed_seq_sound ctx m InstrSeq.snil s fr st st' (suc budget) fuel hsl htyped hctrls hcheck hb hf =
+    grind (map_reverse val_type_of fr.stack)
+typed_seq_sound ctx m (InstrSeq.scons ins rest) s fr st st' zero fuel hsl htyped hctrls hcheck hb hf =
+    grind
+typed_seq_sound ctx m (InstrSeq.scons ins rest) s fr st st' (suc budget) zero hsl htyped hctrls hcheck hb hf =
+    grind
+typed_seq_sound ctx m (InstrSeq.scons ins rest) s fr st st' (suc budget) (suc fuel) hsl htyped hctrls hcheck hb hf =
+    split_check (check_instr ctx ins st) refl hcheck
+      (λ s' fr' st1. typed_seq_sound ctx m rest s' fr' st1 st' budget fuel)
+  where
+    hsl_ins : straight_line ins ≡ true
+    hsl_ins = grind
+    hsl_rest : seq_straight rest ≡ true
+    hsl_rest = grind
+    hb' : seq_length rest < budget
+    hb' = omega
+    hf' : seq_length rest ≤ fuel
+    hf' = omega
+    split_check : (r : Option StackState)
+        → check_instr ctx ins st ≡ r
+        → (elim r [ none ↦ none
+                    | some st1 ↦ check_seq ctx rest st1 ]) ≡ some st'
+        → ((s' : Store) (fr' : Frame) (st1 : StackState)
+           → seq_straight rest ≡ true
+           → frame_typed ctx s' fr' st1
+           → fr'.ctrls ≡ []
+           → check_seq ctx rest st1 ≡ some st'
+           → seq_length rest < budget
+           → seq_length rest ≤ fuel
+           → seq_outcome ctx m rest s' fr' st' budget fuel)
+        → seq_outcome ctx m (InstrSeq.scons ins rest) s fr st'
+            (suc budget) (suc fuel)
+    split_check none _ bad _ = grind
+    split_check (some st1) hchk hrest ih =
+        split_exec (exec_instr m ins rest s fr) refl
+      where
+        sound : ((s' : Store) (t : Trap)
+                   → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' t
+                   → genuine_trap t)
+                × ((s' : Store) (vals : List WasmVal)
+                   → exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals
+                   → Prim.⊥)
+                × ((s' : Store) (fr' : Frame) (code' : InstrSeq)
+                   → exec_instr m ins rest s fr
+                     ≡ InstrOutcome.Next s' fr' code'
+                   → frame_typed ctx s' fr' st1
+                     × (fr'.ctrls ≡ fr.ctrls)
+                     × (fr'.call_depth ≡ fr.call_depth)
+                     × (code' ≡ rest))
+        sound = typed_straight_line_sound ctx m ins rest s fr st st1
+                  hsl_ins htyped hchk
+        split_exec : (o : InstrOutcome)
+            → exec_instr m ins rest s fr ≡ o
+            → seq_outcome ctx m (InstrSeq.scons ins rest) s fr st'
+                (suc budget) (suc fuel)
+        split_exec (InstrOutcome.Next s' fr' code') hexec =
+            elim (ih s' fr' st1
+                    hsl_rest (sound.2 s' fr' code' hexec).0
+                    (grind ((sound.2 s' fr' code' hexec).1)) hrest hb' hf') [
+              | inl (rem, s'', vals, heq, hvals, hglob) ↦
+                  inl (rem, s'', vals, grind (heq, hexec, (sound.2 s' fr' code' hexec).3), hvals, hglob)
+              | inr (rem, s'', t, heq, htrap) ↦
+                  inr (rem, s'', t, grind (heq, hexec, (sound.2 s' fr' code' hexec).3), htrap)
+            ]
+        split_exec (InstrOutcome.Done s' vals) hexec =
+            grind (sound.1 s' vals hexec)
+        split_exec (InstrOutcome.Fail s' t) hexec =
+            inr (fuel, s', t, grind (hexec), sound.0 s' t hexec)

@@ -1,0 +1,391 @@
+-- Exact algebra of canonical-NaN determinism (Semantics.antt): for
+-- arbitrary f32/f64 bit patterns, `is_nan` holds exactly when the
+-- exponent field is all ones and the mantissa field is nonzero, each
+-- clause can be extracted, assembled, or used alone to reject, and
+-- `canonicalize` is classified completely: a NaN input collapses to
+-- the canonical pattern, a non-NaN input is returned unchanged, the
+-- NaN-ness of the result matches the input, fixed points are exactly
+-- the non-NaNs together with the canonical pattern itself, and two
+-- NaN inputs canonicalize to the same bits.  Every statement is
+-- quantified over the input bits; no ground bit pattern is proved
+-- about except through a hypothesis naming it.
+from VerifiedWasmSpec.Syntax use U32, U64
+from VerifiedWasmSpec.Semantics use
+    CANON_F32_NAN, CANON_F64_NAN, canonicalize_f32, canonicalize_f64,
+    canon_f32_is_nan, canon_f64_is_nan, is_nan_f32, is_nan_f64
+from X86.Init use
+    Bool, eqNat, false, inl, inr, refl, true,
+    ◌!=◌, ◌&&◌, ◌==◌, ◌≡◌, ◌⊎◌
+use X86.Base.Bits
+from X86.Proofs.Basics use by_cases
+
+-- Boolean conjunction plumbing, stated once for both widths.
+and_true_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_true_left true _ _ = refl
+and_true_left false _ h = cc
+
+and_true_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_true_right true true _ = refl
+and_true_right true false h = cc
+and_true_right false _ h = cc
+
+and_intro : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and_intro true true _ _ = refl
+and_intro true false _ h = cc
+and_intro false _ h _ = cc
+
+and_false_of_left : (a b : Bool) → a ≡ false → (a && b) ≡ false
+and_false_of_left true _ h = cc
+and_false_of_left false _ _ = refl
+
+and_false_of_right : (a b : Bool) → b ≡ false → (a && b) ≡ false
+and_false_of_right true false _ = refl
+and_false_of_right true true h = cc
+and_false_of_right false _ _ = refl
+
+and_false_cases :
+    (a b : Bool) → (a && b) ≡ false → (a ≡ false) ⊎ (b ≡ false)
+and_false_cases true true h = cc
+and_false_cases true false _ = inr refl
+and_false_cases false _ _ = inl refl
+
+-- ---------------------------------------------------------------------
+-- f32: the defining equation and its exact decomposition.
+-- ---------------------------------------------------------------------
+
+-- `is_nan_f32` is exactly the conjunction of its two field tests:
+-- exponent bits 23..30 all ones, mantissa bits 0..22 not all zero.
+is_nan_f32_eq_fields_def : (x : U32) →
+    is_nan_f32 x
+      ≡ ((Bits.field x 23 8 == 0xFF) && (Bits.field x 0 23 != 0))
+unfolding is_nan_f32
+is_nan_f32_eq_fields_def x = refl
+
+pub is_nan_f32_eq_fields : (x : U32) →
+    is_nan_f32 x
+      ≡ ((Bits.field x 23 8 == 0xFF) && (Bits.field x 0 23 != 0))
+is_nan_f32_eq_fields x = rw (is_nan_f32_eq_fields_def x) refl
+
+-- Extraction: a NaN satisfies both field tests separately.
+pub is_nan_f32_components : (x : U32) → is_nan_f32 x ≡ true →
+    ((Bits.field x 23 8 == 0xFF) ≡ true)
+      × ((Bits.field x 0 23 != 0) ≡ true)
+is_nan_f32_components x h =
+    let h2 = rw (is_nan_f32_eq_fields x) at h in
+    (and_true_left _ _ h2, and_true_right _ _ h2)
+
+-- Assembly: the two field tests together make a NaN.
+pub is_nan_f32_intro : (x : U32) →
+    (Bits.field x 23 8 == 0xFF) ≡ true →
+    (Bits.field x 0 23 != 0) ≡ true →
+    is_nan_f32 x ≡ true
+is_nan_f32_intro x exp_ok mant_ok =
+    rw (is_nan_f32_eq_fields x) (and_intro _ _ exp_ok mant_ok)
+
+-- Rejection by the exponent alone: an exponent that is not all ones
+-- is never a NaN, whatever the mantissa holds (finite or zero).
+pub is_nan_f32_exp_rejected : (x : U32) →
+    (Bits.field x 23 8 == 0xFF) ≡ false → is_nan_f32 x ≡ false
+is_nan_f32_exp_rejected x bad =
+    rw (is_nan_f32_eq_fields x) (and_false_of_left _ _ bad)
+
+-- Rejection by the mantissa alone: a zero mantissa is never a NaN,
+-- whatever the exponent holds (this is the infinity shape).
+pub is_nan_f32_zero_mantissa_rejected : (x : U32) →
+    (Bits.field x 0 23 != 0) ≡ false → is_nan_f32 x ≡ false
+is_nan_f32_zero_mantissa_rejected x bad =
+    rw (is_nan_f32_eq_fields x) (and_false_of_right _ _ bad)
+
+-- A non-NaN fails at least one of the two field tests, and the
+-- failing test is named: the exact complement of the introduction.
+pub is_nan_f32_false_cases : (x : U32) → is_nan_f32 x ≡ false →
+    ((Bits.field x 23 8 == 0xFF) ≡ false)
+      ⊎ ((Bits.field x 0 23 != 0) ≡ false)
+is_nan_f32_false_cases x h =
+    and_false_cases _ _ (rw (is_nan_f32_eq_fields x) at h)
+
+-- ---------------------------------------------------------------------
+-- f32: canonicalize, classified for arbitrary input bits.
+-- ---------------------------------------------------------------------
+
+-- The two branches of the defining conditional, as private steps.
+canonicalize_f32_of_nan :
+    (x : U32) → is_nan_f32 x ≡ true → canonicalize_f32 x ≡ CANON_F32_NAN
+unfolding canonicalize_f32
+canonicalize_f32_of_nan x h = rw h
+
+canonicalize_f32_of_non_nan :
+    (x : U32) → is_nan_f32 x ≡ false → canonicalize_f32 x ≡ x
+unfolding canonicalize_f32
+canonicalize_f32_of_non_nan x h = rw h
+
+canonicalize_f32_canon : canonicalize_f32 CANON_F32_NAN ≡ CANON_F32_NAN
+canonicalize_f32_canon =
+    canonicalize_f32_of_nan CANON_F32_NAN canon_f32_is_nan
+
+-- Complete classification: either the input was a NaN and the result
+-- is the canonical pattern, or the input was not a NaN and the
+-- result is the input itself.  No third outcome exists.
+pub canonicalize_f32_cases : (x : U32) →
+    ((canonicalize_f32 x ≡ CANON_F32_NAN) × (is_nan_f32 x ≡ true))
+      ⊎ ((canonicalize_f32 x ≡ x) × (is_nan_f32 x ≡ false))
+canonicalize_f32_cases x =
+    by_cases (is_nan_f32 x)
+      (λ h. inl (canonicalize_f32_of_nan x h, h))
+      (λ h. inr (canonicalize_f32_of_non_nan x h, h))
+
+-- The non-NaN branch on its own: canonicalize is the identity there,
+-- so finite values, zeros, and infinities pass through bit-exactly.
+pub canonicalize_f32_identity_of_non_nan :
+    (x : U32) → is_nan_f32 x ≡ false → canonicalize_f32 x ≡ x
+canonicalize_f32_identity_of_non_nan x h =
+    canonicalize_f32_of_non_nan x h
+
+-- Canonicalize preserves NaN-ness exactly: the result is a NaN
+-- precisely when the input was, so no NaN is created or destroyed.
+pub canonicalize_f32_preserves_is_nan : (x : U32) →
+    is_nan_f32 (canonicalize_f32 x) ≡ is_nan_f32 x
+canonicalize_f32_preserves_is_nan x =
+    by_cases (is_nan_f32 x)
+      (λ h. rw (canonicalize_f32_of_nan x h, h) canon_f32_is_nan)
+      (λ h. rw (canonicalize_f32_of_non_nan x h, h) refl)
+
+-- If the result is the canonical pattern, the input really was a
+-- NaN: a non-NaN can only reach the canonical pattern by already
+-- being it, and that pattern is itself a NaN, contradiction.
+pub canonicalize_f32_eq_canon_imp_nan :
+    (x : U32) → canonicalize_f32 x ≡ CANON_F32_NAN →
+    is_nan_f32 x ≡ true
+canonicalize_f32_eq_canon_imp_nan x e =
+    by_cases (is_nan_f32 x)
+      (λ h. h)
+      (λ h.
+        let e2 : x ≡ CANON_F32_NAN =
+            rw (canonicalize_f32_of_non_nan x h) at e in
+        let nan_x : is_nan_f32 x ≡ true = rw e2 canon_f32_is_nan in
+        let bad : false ≡ true = rw h at nan_x in
+        cc)
+
+-- Fixed points, forward: an input canonicalize leaves alone is
+-- either a non-NaN or already the canonical pattern.
+pub canonicalize_f32_fixed_point_cases :
+    (x : U32) → canonicalize_f32 x ≡ x →
+    (is_nan_f32 x ≡ false) ⊎ (x ≡ CANON_F32_NAN)
+canonicalize_f32_fixed_point_cases x e =
+    by_cases (is_nan_f32 x)
+      (λ h.
+        let e2 : CANON_F32_NAN ≡ x =
+            rw (canonicalize_f32_of_nan x h) at e in
+        inr (rw e2 refl))
+      (λ h. inl h)
+
+-- Fixed points, backward: every non-NaN, and the canonical pattern
+-- itself, is left alone by canonicalize.
+pub canonicalize_f32_fixed_of_cases : (x : U32) →
+    (is_nan_f32 x ≡ false) ⊎ (x ≡ CANON_F32_NAN) →
+    canonicalize_f32 x ≡ x
+canonicalize_f32_fixed_of_cases x h =
+    elim h
+      [ inl h ↦ canonicalize_f32_of_non_nan x h
+      | inr e ↦ rw e canonicalize_f32_canon ]
+
+-- Any two NaN inputs, however their payloads differ, canonicalize
+-- to identical bits: payload and sign information is erased.
+pub canonicalize_f32_nan_eq_nan : (x y : U32) →
+    is_nan_f32 x ≡ true → is_nan_f32 y ≡ true →
+    canonicalize_f32 x ≡ canonicalize_f32 y
+canonicalize_f32_nan_eq_nan x y hx hy =
+    rw (canonicalize_f32_of_nan x hx, canonicalize_f32_of_nan y hy) refl
+
+-- A NaN and a non-NaN can only canonicalize alike when the non-NaN
+-- side already equals the canonical pattern (which the previous
+-- laws then rule out, since that pattern is a NaN).
+pub canonicalize_f32_nan_eq_non_nan_imp :
+    (x y : U32) → is_nan_f32 x ≡ true → is_nan_f32 y ≡ false →
+    canonicalize_f32 x ≡ canonicalize_f32 y → y ≡ CANON_F32_NAN
+canonicalize_f32_nan_eq_non_nan_imp x y hx hy e =
+    let e2 : CANON_F32_NAN ≡ y =
+        rw (canonicalize_f32_of_nan x hx,
+            canonicalize_f32_of_non_nan y hy) at e in
+    rw e2 refl
+
+-- Anything equal to the canonical pattern is a NaN and a fixed
+-- point, stated for an arbitrary pattern named by hypothesis.
+pub is_nan_f32_of_eq_canon : (x : U32) → x ≡ CANON_F32_NAN →
+    (is_nan_f32 x ≡ true) × (canonicalize_f32 x ≡ x)
+is_nan_f32_of_eq_canon x e =
+    (rw e canon_f32_is_nan, rw e canonicalize_f32_canon)
+
+-- Iterating canonicalize stabilizes immediately: the third
+-- application already agrees with the first, for arbitrary input.
+pub canonicalize_f32_triple : (x : U32) →
+    canonicalize_f32 (canonicalize_f32 (canonicalize_f32 x))
+      ≡ canonicalize_f32 x
+canonicalize_f32_triple x =
+    by_cases (is_nan_f32 x)
+      (λ h. rw (canonicalize_f32_of_nan x h, canonicalize_f32_canon,
+                canonicalize_f32_canon) refl)
+      (λ h. rw (canonicalize_f32_of_non_nan x h,
+                canonicalize_f32_of_non_nan x h,
+                canonicalize_f32_of_non_nan x h) refl)
+
+-- ---------------------------------------------------------------------
+-- f64: the same exact algebra at 64 bits (exponent bits 52..62,
+-- mantissa bits 0..51).
+-- ---------------------------------------------------------------------
+
+-- `is_nan_f64` is exactly the conjunction of its two field tests.
+is_nan_f64_eq_fields_def : (x : U64) →
+    is_nan_f64 x
+      ≡ ((Bits.field x 52 11 == 0x7FF) && (Bits.field x 0 52 != 0))
+unfolding is_nan_f64
+is_nan_f64_eq_fields_def x = refl
+
+pub is_nan_f64_eq_fields : (x : U64) →
+    is_nan_f64 x
+      ≡ ((Bits.field x 52 11 == 0x7FF) && (Bits.field x 0 52 != 0))
+is_nan_f64_eq_fields x = rw (is_nan_f64_eq_fields_def x) refl
+
+-- Extraction: a NaN satisfies both field tests separately.
+pub is_nan_f64_components : (x : U64) → is_nan_f64 x ≡ true →
+    ((Bits.field x 52 11 == 0x7FF) ≡ true)
+      × ((Bits.field x 0 52 != 0) ≡ true)
+is_nan_f64_components x h =
+    let h2 = rw (is_nan_f64_eq_fields x) at h in
+    (and_true_left _ _ h2, and_true_right _ _ h2)
+
+-- Assembly: the two field tests together make a NaN.
+pub is_nan_f64_intro : (x : U64) →
+    (Bits.field x 52 11 == 0x7FF) ≡ true →
+    (Bits.field x 0 52 != 0) ≡ true →
+    is_nan_f64 x ≡ true
+is_nan_f64_intro x exp_ok mant_ok =
+    rw (is_nan_f64_eq_fields x) (and_intro _ _ exp_ok mant_ok)
+
+-- Rejection by the exponent alone.
+pub is_nan_f64_exp_rejected : (x : U64) →
+    (Bits.field x 52 11 == 0x7FF) ≡ false → is_nan_f64 x ≡ false
+is_nan_f64_exp_rejected x bad =
+    rw (is_nan_f64_eq_fields x) (and_false_of_left _ _ bad)
+
+-- Rejection by the mantissa alone (the infinity shape).
+pub is_nan_f64_zero_mantissa_rejected : (x : U64) →
+    (Bits.field x 0 52 != 0) ≡ false → is_nan_f64 x ≡ false
+is_nan_f64_zero_mantissa_rejected x bad =
+    rw (is_nan_f64_eq_fields x) (and_false_of_right _ _ bad)
+
+-- A non-NaN fails at least one field test, and it is named.
+pub is_nan_f64_false_cases : (x : U64) → is_nan_f64 x ≡ false →
+    ((Bits.field x 52 11 == 0x7FF) ≡ false)
+      ⊎ ((Bits.field x 0 52 != 0) ≡ false)
+is_nan_f64_false_cases x h =
+    and_false_cases _ _ (rw (is_nan_f64_eq_fields x) at h)
+
+-- The two branches of the defining conditional, as private steps.
+canonicalize_f64_of_nan :
+    (x : U64) → is_nan_f64 x ≡ true → canonicalize_f64 x ≡ CANON_F64_NAN
+unfolding canonicalize_f64
+canonicalize_f64_of_nan x h = rw h
+
+canonicalize_f64_of_non_nan :
+    (x : U64) → is_nan_f64 x ≡ false → canonicalize_f64 x ≡ x
+unfolding canonicalize_f64
+canonicalize_f64_of_non_nan x h = rw h
+
+canonicalize_f64_canon : canonicalize_f64 CANON_F64_NAN ≡ CANON_F64_NAN
+canonicalize_f64_canon =
+    canonicalize_f64_of_nan CANON_F64_NAN canon_f64_is_nan
+
+-- Complete classification of the result for arbitrary input.
+pub canonicalize_f64_cases : (x : U64) →
+    ((canonicalize_f64 x ≡ CANON_F64_NAN) × (is_nan_f64 x ≡ true))
+      ⊎ ((canonicalize_f64 x ≡ x) × (is_nan_f64 x ≡ false))
+canonicalize_f64_cases x =
+    by_cases (is_nan_f64 x)
+      (λ h. inl (canonicalize_f64_of_nan x h, h))
+      (λ h. inr (canonicalize_f64_of_non_nan x h, h))
+
+-- The non-NaN branch: canonicalize is the identity there.
+pub canonicalize_f64_identity_of_non_nan :
+    (x : U64) → is_nan_f64 x ≡ false → canonicalize_f64 x ≡ x
+canonicalize_f64_identity_of_non_nan x h =
+    canonicalize_f64_of_non_nan x h
+
+-- Canonicalize preserves NaN-ness exactly at 64 bits too.
+pub canonicalize_f64_preserves_is_nan : (x : U64) →
+    is_nan_f64 (canonicalize_f64 x) ≡ is_nan_f64 x
+canonicalize_f64_preserves_is_nan x =
+    by_cases (is_nan_f64 x)
+      (λ h. rw (canonicalize_f64_of_nan x h, h) canon_f64_is_nan)
+      (λ h. rw (canonicalize_f64_of_non_nan x h, h) refl)
+
+-- A canonical-pattern result only comes from a NaN input.
+pub canonicalize_f64_eq_canon_imp_nan :
+    (x : U64) → canonicalize_f64 x ≡ CANON_F64_NAN →
+    is_nan_f64 x ≡ true
+canonicalize_f64_eq_canon_imp_nan x e =
+    by_cases (is_nan_f64 x)
+      (λ h. h)
+      (λ h.
+        let e2 : x ≡ CANON_F64_NAN =
+            rw (canonicalize_f64_of_non_nan x h) at e in
+        let nan_x : is_nan_f64 x ≡ true = rw e2 canon_f64_is_nan in
+        let bad : false ≡ true = rw h at nan_x in
+        cc)
+
+-- Fixed points, forward: non-NaN or already canonical.
+pub canonicalize_f64_fixed_point_cases :
+    (x : U64) → canonicalize_f64 x ≡ x →
+    (is_nan_f64 x ≡ false) ⊎ (x ≡ CANON_F64_NAN)
+canonicalize_f64_fixed_point_cases x e =
+    by_cases (is_nan_f64 x)
+      (λ h.
+        let e2 : CANON_F64_NAN ≡ x =
+            rw (canonicalize_f64_of_nan x h) at e in
+        inr (rw e2 refl))
+      (λ h. inl h)
+
+-- Fixed points, backward: non-NaNs and the canonical pattern.
+pub canonicalize_f64_fixed_of_cases : (x : U64) →
+    (is_nan_f64 x ≡ false) ⊎ (x ≡ CANON_F64_NAN) →
+    canonicalize_f64 x ≡ x
+canonicalize_f64_fixed_of_cases x h =
+    elim h
+      [ inl h ↦ canonicalize_f64_of_non_nan x h
+      | inr e ↦ rw e canonicalize_f64_canon ]
+
+-- Any two NaN inputs canonicalize to identical bits.
+pub canonicalize_f64_nan_eq_nan : (x y : U64) →
+    is_nan_f64 x ≡ true → is_nan_f64 y ≡ true →
+    canonicalize_f64 x ≡ canonicalize_f64 y
+canonicalize_f64_nan_eq_nan x y hx hy =
+    rw (canonicalize_f64_of_nan x hx, canonicalize_f64_of_nan y hy) refl
+
+-- A NaN and a non-NaN canonicalize alike only via the canonical
+-- pattern on the non-NaN side.
+pub canonicalize_f64_nan_eq_non_nan_imp :
+    (x y : U64) → is_nan_f64 x ≡ true → is_nan_f64 y ≡ false →
+    canonicalize_f64 x ≡ canonicalize_f64 y → y ≡ CANON_F64_NAN
+canonicalize_f64_nan_eq_non_nan_imp x y hx hy e =
+    let e2 : CANON_F64_NAN ≡ y =
+        rw (canonicalize_f64_of_nan x hx,
+            canonicalize_f64_of_non_nan y hy) at e in
+    rw e2 refl
+
+-- Anything equal to the canonical pattern is a NaN fixed point.
+pub is_nan_f64_of_eq_canon : (x : U64) → x ≡ CANON_F64_NAN →
+    (is_nan_f64 x ≡ true) × (canonicalize_f64 x ≡ x)
+is_nan_f64_of_eq_canon x e =
+    (rw e canon_f64_is_nan, rw e canonicalize_f64_canon)
+
+-- Iterating canonicalize stabilizes immediately at 64 bits.
+pub canonicalize_f64_triple : (x : U64) →
+    canonicalize_f64 (canonicalize_f64 (canonicalize_f64 x))
+      ≡ canonicalize_f64 x
+canonicalize_f64_triple x =
+    by_cases (is_nan_f64 x)
+      (λ h. rw (canonicalize_f64_of_nan x h, canonicalize_f64_canon,
+                canonicalize_f64_canon) refl)
+      (λ h. rw (canonicalize_f64_of_non_nan x h,
+                canonicalize_f64_of_non_nan x h,
+                canonicalize_f64_of_non_nan x h) refl)

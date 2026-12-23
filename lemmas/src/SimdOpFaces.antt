@@ -1,0 +1,67 @@
+-- SimdOpFaces: exact faces of the frozen SIMD binop evaluator and
+-- its typing step. The eight SimdOp constructors split into three
+-- whole-vector logic ops and five lane arithmetic ops (i32x4 and
+-- i64x2); SIMD lowering bricks need each constructor's exact
+-- definition and that every one types as [v128, v128] -> [v128].
+from VerifiedWasmSpec.Semantics use eval_simd_binop
+from VerifiedWasmSpec.Syntax use Instr, SimdOp, V128, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, pop_list, pop_one, push_list, step_sig
+from X86.Init use [], addBits, mulBits, refl, some, subBits, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌&&&◌, ◌|||◌, ◌^^^◌, ◌∷◌
+use X86.Base.Bits
+
+-- Whole-vector logic ops are exactly the bitwise ops on 128 bits.
+pub simd_logic_exact_faces :
+    (a b : V128)
+    → (eval_simd_binop SimdOp.v128_and a b ≡ a &&& b)
+      × (eval_simd_binop SimdOp.v128_or a b ≡ a ||| b)
+      × (eval_simd_binop SimdOp.v128_xor a b ≡ a ^^^ b)
+unfolding eval_simd_binop
+simd_logic_exact_faces a b = (refl, refl, refl)
+
+-- i32x4 lane arithmetic is lane-wise at 32-bit lanes.
+pub simd_i32x4_exact_faces :
+    (a b : V128)
+    → (eval_simd_binop SimdOp.i32x4_add a b
+       ≡ Bits.ofLanes 128 32 λ i. Bits.lane a 32 i + Bits.lane b 32 i)
+      × (eval_simd_binop SimdOp.i32x4_sub a b
+         ≡ Bits.ofLanes 128 32 λ i. Bits.lane a 32 i - Bits.lane b 32 i)
+      × (eval_simd_binop SimdOp.i32x4_mul a b
+         ≡ Bits.ofLanes 128 32 λ i. Bits.lane a 32 i * Bits.lane b 32 i)
+unfolding eval_simd_binop
+simd_i32x4_exact_faces a b = (refl, refl, refl)
+
+-- i64x2 lane arithmetic is lane-wise at 64-bit lanes.
+pub simd_i64x2_exact_faces :
+    (a b : V128)
+    → (eval_simd_binop SimdOp.i64x2_add a b
+       ≡ Bits.ofLanes 128 64 λ i. Bits.lane a 64 i + Bits.lane b 64 i)
+      × (eval_simd_binop SimdOp.i64x2_sub a b
+         ≡ Bits.ofLanes 128 64 λ i. Bits.lane a 64 i - Bits.lane b 64 i)
+unfolding eval_simd_binop
+simd_i64x2_exact_faces a b = (refl, refl)
+
+-- Every SIMD binop types as [v128, v128] -> [v128], whichever
+-- constructor: the typing step does not inspect the opcode.
+pub check_simd_binop_step :
+    (ctx : ValCtx) (op : SimdOp) (st : StackState)
+    → check_instr ctx (Instr.simd_binop op) st
+      ≡ step_sig [ ValType.v128, ValType.v128 ] [ ValType.v128 ] st
+unfolding check_instr
+check_simd_binop_step ctx op st =
+    let step = refl in
+    step
+
+-- A SIMD binop above exactly two v128 operands leaves exactly one
+-- v128: the concrete-stack form of the typing step.
+pub check_simd_binop_concrete :
+    (ctx : ValCtx) (op : SimdOp) (st : StackState)
+    → check_instr ctx (Instr.simd_binop op)
+        (push_list [ ValType.v128, ValType.v128 ] st)
+      ≡ some (push_list [ ValType.v128 ] st)
+unfolding check_instr step_sig pop_list push_list pop_one
+check_simd_binop_concrete ctx op st =
+    let step : check_instr ctx (Instr.simd_binop op)
+          (push_list [ ValType.v128, ValType.v128 ] st)
+        ≡ some (push_list [ ValType.v128 ] st) = grind_qf in
+    step

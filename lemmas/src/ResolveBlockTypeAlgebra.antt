@@ -1,0 +1,222 @@
+-- Exact classification of the frozen block-type resolver (empty/val/type_idx).
+from VerifiedWasmSpec.Syntax use BlockType, FuncType, ValType
+from VerifiedWasmSpec.Validation use resolve_block_type
+from X86.Init use
+    List, Nat, [], inl, inr, none, refl, some, suc, zero,
+    ◌++◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+use X86.Std.List
+from std.Path use sym
+
+-- Injectivity of `some` at `FuncType`.
+some_inj_ft : (a b : FuncType) → some a ≡ some b → a ≡ b
+some_inj_ft _ _ h = cc
+
+-- Computation rules of `List.get?` at `FuncType`.
+get?_nil_ft :
+    (idx : Nat) → List.get? {A = FuncType} [] idx ≡ none
+get?_nil_ft zero = refl
+get?_nil_ft (suc idx) = refl
+
+get?_cons_zero_ft :
+    (ft : FuncType) (types : List FuncType)
+    → List.get? (ft ∷ types) zero ≡ some ft
+get?_cons_zero_ft _ _ = refl
+
+get?_cons_suc_ft :
+    (ft : FuncType) (types : List FuncType) (idx : Nat)
+    → List.get? (ft ∷ types) (suc idx) ≡ List.get? types idx
+get?_cons_suc_ft _ _ _ = refl
+
+-- An index at or past the end of the type section looks up nothing.
+get?_none_of_length_le_ft :
+    (types : List FuncType) (idx : Nat)
+    → List.length types ≤ idx
+    → List.get? types idx ≡ none
+get?_none_of_length_le_ft [] idx _ = get?_nil_ft idx
+get?_none_of_length_le_ft (_ ∷ _) zero h = absurd (omega only h)
+get?_none_of_length_le_ft (ft ∷ types) (suc idx) h =
+    rw (get?_cons_suc_ft ft types idx)
+      (get?_none_of_length_le_ft types idx (omega only h))
+
+-- Conversely, a successful lookup certifies the index is in bounds.
+get?_some_length_lt_ft :
+    (types : List FuncType) (idx : Nat) (ft : FuncType)
+    → List.get? types idx ≡ some ft
+    → idx < List.length types
+get?_some_length_lt_ft [] _ _ h = cc
+get?_some_length_lt_ft (_ ∷ types) zero _ _ = omega
+get?_some_length_lt_ft (_ ∷ types) (suc idx) ft h =
+    omega only (get?_some_length_lt_ft types idx ft h)
+
+-- The entry sitting right after a prefix is found at the prefix length.
+get?_append_middle_ft :
+    (pre : List FuncType) (ft : FuncType) (post : List FuncType)
+    → List.get? (pre ++ ft ∷ post) (List.length pre) ≡ some ft
+get?_append_middle_ft [] _ _ = refl
+get?_append_middle_ft (_ ∷ pre) ft post =
+    get?_append_middle_ft pre ft post
+
+-- Unfolding equations: the resolver is exactly this three-way split.
+resolve_block_type_empty_eq :
+    (types : List FuncType)
+    → resolve_block_type types BlockType.empty
+        ≡ some (record { params = []; results = [] })
+unfolding resolve_block_type
+resolve_block_type_empty_eq _ = refl
+
+resolve_block_type_val_eq :
+    (types : List FuncType) (t : ValType)
+    → resolve_block_type types (BlockType.val t)
+        ≡ some (record { params = []; results = [ t ] })
+unfolding resolve_block_type
+resolve_block_type_val_eq _ _ = refl
+
+resolve_block_type_type_idx_eq :
+    (types : List FuncType) (idx : Nat)
+    → resolve_block_type types (BlockType.type_idx idx)
+        ≡ List.get? types idx
+unfolding resolve_block_type
+resolve_block_type_type_idx_eq _ _ = refl
+
+-- `empty`/`val` never consult the type section and never reject.
+resolve_block_type_empty_types_irrel :
+    (types types' : List FuncType)
+    → resolve_block_type types BlockType.empty
+        ≡ resolve_block_type types' BlockType.empty
+unfolding resolve_block_type
+resolve_block_type_empty_types_irrel _ _ = refl
+
+resolve_block_type_val_types_irrel :
+    (types types' : List FuncType) (t : ValType)
+    → resolve_block_type types (BlockType.val t)
+        ≡ resolve_block_type types' (BlockType.val t)
+unfolding resolve_block_type
+resolve_block_type_val_types_irrel _ _ _ = refl
+
+-- Shape of successful `empty`/`val` resolution: params/results pinned.
+pub resolve_block_type_empty_shape :
+    (types : List FuncType) (ft : FuncType)
+    → resolve_block_type types BlockType.empty ≡ some ft
+    → (ft.params ≡ []) × (ft.results ≡ [])
+unfolding resolve_block_type
+resolve_block_type_empty_shape _ ft h =
+    let e : ft ≡ record { params = []; results = [] } =
+        sym (some_inj_ft _ _ h) in
+    rw e (refl, refl)
+
+pub resolve_block_type_val_shape :
+    (types : List FuncType) (t : ValType) (ft : FuncType)
+    → resolve_block_type types (BlockType.val t) ≡ some ft
+    → (ft.params ≡ []) × (ft.results ≡ [ t ])
+unfolding resolve_block_type
+resolve_block_type_val_shape _ t ft h =
+    let e : ft ≡ record { params = []; results = [ t ] } =
+        sym (some_inj_ft _ _ h) in
+    rw e (refl, refl)
+
+-- `type_idx` both directions: resolution is exactly the lookup.
+pub resolve_block_type_type_idx_of_get_opt :
+    (types : List FuncType) (idx : Nat) (ft : FuncType)
+    → List.get? types idx ≡ some ft
+    → resolve_block_type types (BlockType.type_idx idx) ≡ some ft
+resolve_block_type_type_idx_of_get_opt types idx _ h =
+    rw (resolve_block_type_type_idx_eq types idx) h
+
+pub resolve_block_type_get_opt_of_type_idx :
+    (types : List FuncType) (idx : Nat) (ft : FuncType)
+    → resolve_block_type types (BlockType.type_idx idx) ≡ some ft
+    → List.get? types idx ≡ some ft
+resolve_block_type_get_opt_of_type_idx types idx _ h =
+    let h2 = rw (resolve_block_type_type_idx_eq types idx) at h in h2
+
+pub resolve_block_type_type_idx_none_of_get_opt :
+    (types : List FuncType) (idx : Nat)
+    → List.get? types idx ≡ none
+    → resolve_block_type types (BlockType.type_idx idx) ≡ none
+resolve_block_type_type_idx_none_of_get_opt types idx h =
+    rw (resolve_block_type_type_idx_eq types idx) h
+
+-- Out-of-bounds type indices reject.
+pub resolve_block_type_type_idx_nil_rejected :
+    (idx : Nat)
+    → resolve_block_type [] (BlockType.type_idx idx) ≡ none
+resolve_block_type_type_idx_nil_rejected idx =
+    resolve_block_type_type_idx_none_of_get_opt [] idx (get?_nil_ft idx)
+
+pub resolve_block_type_type_idx_out_of_bounds :
+    (types : List FuncType) (idx : Nat)
+    → List.length types ≤ idx
+    → resolve_block_type types (BlockType.type_idx idx) ≡ none
+resolve_block_type_type_idx_out_of_bounds types idx h =
+    resolve_block_type_type_idx_none_of_get_opt types idx
+      (get?_none_of_length_le_ft types idx h)
+
+-- Successful `type_idx` resolution certifies the index is in bounds.
+pub resolve_block_type_type_idx_some_in_bounds :
+    (types : List FuncType) (idx : Nat) (ft : FuncType)
+    → resolve_block_type types (BlockType.type_idx idx) ≡ some ft
+    → idx < List.length types
+resolve_block_type_type_idx_some_in_bounds types idx ft h =
+    get?_some_length_lt_ft types idx ft
+      (resolve_block_type_get_opt_of_type_idx types idx ft h)
+
+-- Head/tail of the type section: index zero, successor recursion.
+pub resolve_block_type_type_idx_zero_cons :
+    (ft : FuncType) (types : List FuncType)
+    → resolve_block_type (ft ∷ types) (BlockType.type_idx zero)
+        ≡ some ft
+resolve_block_type_type_idx_zero_cons ft types =
+    resolve_block_type_type_idx_of_get_opt (ft ∷ types) zero ft
+      (get?_cons_zero_ft ft types)
+
+pub resolve_block_type_type_idx_suc_cons :
+    (ft : FuncType) (types : List FuncType) (idx : Nat)
+    → resolve_block_type (ft ∷ types) (BlockType.type_idx (suc idx))
+        ≡ resolve_block_type types (BlockType.type_idx idx)
+resolve_block_type_type_idx_suc_cons ft types idx =
+    rw (resolve_block_type_type_idx_eq (ft ∷ types) (suc idx))
+      (rw (get?_cons_suc_ft ft types idx)
+        (sym (resolve_block_type_type_idx_eq types idx)))
+
+-- A type declared after a prefix resolves at the prefix length.
+pub resolve_block_type_type_idx_append_middle :
+    (pre : List FuncType) (ft : FuncType) (post : List FuncType)
+    → resolve_block_type (pre ++ ft ∷ post)
+        (BlockType.type_idx (List.length pre))
+        ≡ some ft
+resolve_block_type_type_idx_append_middle pre ft post =
+    resolve_block_type_type_idx_of_get_opt (pre ++ ft ∷ post)
+      (List.length pre) ft (get?_append_middle_ft pre ft post)
+
+-- Rejection classification: only `type_idx` can reject, via the lookup.
+pub resolve_block_type_none_cases :
+    (types : List FuncType) (bt : BlockType)
+    → resolve_block_type types bt ≡ none
+    → (idx : Nat)
+      × (bt ≡ BlockType.type_idx idx)
+      × (List.get? types idx ≡ none)
+unfolding resolve_block_type
+resolve_block_type_none_cases _ BlockType.empty h = cc
+resolve_block_type_none_cases _ (BlockType.val _) h = cc
+resolve_block_type_none_cases _ (BlockType.type_idx idx) h =
+    (idx, refl, h)
+
+-- Success classification: one of the three shapes, signature pinned.
+pub resolve_block_type_some_cases :
+    (types : List FuncType) (bt : BlockType) (ft : FuncType)
+    → resolve_block_type types bt ≡ some ft
+    → ((bt ≡ BlockType.empty)
+       × (ft ≡ record { params = []; results = [] }))
+      ⊎ ((t : ValType)
+         × (bt ≡ BlockType.val t)
+         × (ft ≡ record { params = []; results = [ t ] }))
+      ⊎ ((idx : Nat)
+         × (bt ≡ BlockType.type_idx idx)
+         × (List.get? types idx ≡ some ft))
+unfolding resolve_block_type
+resolve_block_type_some_cases _ BlockType.empty ft h =
+    inl (refl, sym (some_inj_ft _ _ h))
+resolve_block_type_some_cases _ (BlockType.val t) ft h =
+    inr (inl (t, refl, sym (some_inj_ft _ _ h)))
+resolve_block_type_some_cases _ (BlockType.type_idx idx) _ h =
+    inr (inr (idx, refl, h))

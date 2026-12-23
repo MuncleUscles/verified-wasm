@@ -1,0 +1,72 @@
+-- ExecConstOutcome: exact execution faces for the constant and
+-- parametric arms of the frozen exec_instr. Const execution never
+-- traps, never touches the store, and pushes exactly the tagged
+-- immediate; unreachable fails with exactly Trap.Unreachable and
+-- the store untouched. Interpreter/JIT simulation bricks consume
+-- these faces arm by arm.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Store, Trap, WasmVal, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, U64, V128, WasmModule
+from X86.Init use refl, ◌#◌, ◌∷◌, ◌≡◌
+
+-- nop resumes at the rest of the sequence, state untouched.
+pub exec_nop_next :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → exec_instr m Instr.nop rest s fr ≡ InstrOutcome.Next s fr rest
+unfolding exec_instr
+exec_nop_next m rest s fr =
+    let step = refl in
+    step
+
+-- unreachable traps with exactly Trap.Unreachable, store kept.
+pub exec_unreachable_trap :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    → exec_instr m Instr.unreachable rest s fr
+      ≡ InstrOutcome.Fail s Trap.Unreachable
+unfolding exec_instr
+exec_unreachable_trap m rest s fr =
+    let step = refl in
+    step
+
+-- Integer consts push exactly their tagged immediate above the
+-- existing stack, store and frame otherwise untouched.
+pub exec_int_const_faces :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (a : U32) (b : U64)
+    → (exec_instr m (Instr.i32_const a) rest s fr
+       ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 a ∷ fr.stack }) rest)
+      × (exec_instr m (Instr.i64_const b) rest s fr
+         ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v64 b ∷ fr.stack }) rest)
+unfolding exec_instr
+exec_int_const_faces m rest s fr a b = (refl, refl)
+
+-- Float consts push their exact bit patterns, no canonicalisation
+-- at push time (NaN canonicalisation happens in float binops).
+pub exec_float_const_faces :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame)
+    (a : U32) (b : U64)
+    → (exec_instr m (Instr.f32_const a) rest s fr
+       ≡ InstrOutcome.Next s (record fr { stack = WasmVal.vf32 a ∷ fr.stack }) rest)
+      × (exec_instr m (Instr.f64_const b) rest s fr
+         ≡ InstrOutcome.Next s (record fr { stack = WasmVal.vf64 b ∷ fr.stack }) rest)
+unfolding exec_instr
+exec_float_const_faces m rest s fr a b = (refl, refl)
+
+-- v128 const pushes the full 128-bit immediate as one value.
+pub exec_v128_const_face :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame) (c : V128)
+    → exec_instr m (Instr.v128_const c) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.vv128 c ∷ fr.stack }) rest
+unfolding exec_instr
+exec_v128_const_face m rest s fr c =
+    let step = refl in
+    step
+
+-- Const execution preserves the store exactly: the Next outcome
+-- carries the same store it was given, for every const arm.
+pub exec_const_store_preserved :
+    (m : WasmModule) (rest : InstrSeq) (s : Store) (fr : Frame) (a : U32)
+    → exec_instr m (Instr.i32_const a) rest s fr
+      ≡ InstrOutcome.Next s (record fr { stack = WasmVal.v32 a ∷ fr.stack }) rest
+exec_const_store_preserved m rest s fr a =
+    rw (exec_int_const_faces m rest s fr a (0 # 64)).0 refl

@@ -1,0 +1,33 @@
+-- RunStepsBaseAlgebra: base-case invariant of the fuel-metered
+-- runner. A zero budget traps OutOfFuel with the store untouched,
+-- and a one-step budget on an empty sequence returns the reversed
+-- stack with fuel preserved. Metering proofs anchor budget
+-- induction on these exact base outcomes.
+from VerifiedWasmSpec.Semantics use
+    ExecOutcome, Frame, Result, Store, Trap, run_steps, step
+from VerifiedWasmSpec.Syntax use InstrSeq, WasmModule
+use X86.Std.List
+from X86.Init use Nat, refl, suc, zero, [], ◌≡◌
+
+pub run_steps_zero_out_of_fuel :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (code : InstrSeq)
+    → (run_steps zero m fuel s fr code).result
+      ≡ Result.trap Trap.OutOfFuel
+unfolding run_steps
+run_steps_zero_out_of_fuel m fuel s fr code = refl
+
+pub run_steps_zero_store_untouched :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (code : InstrSeq)
+    → (run_steps zero m fuel s fr code).store ≡ s
+unfolding run_steps
+run_steps_zero_store_untouched m fuel s fr code = refl
+
+pub run_steps_one_snil_done :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    → fr.ctrls ≡ []
+    → (run_steps (suc zero) m fuel s fr InstrSeq.snil).result
+      ≡ Result.ok (List.reverse fr.stack)
+unfolding run_steps step
+run_steps_one_snil_done m fuel s fr h = rw h grind_qf

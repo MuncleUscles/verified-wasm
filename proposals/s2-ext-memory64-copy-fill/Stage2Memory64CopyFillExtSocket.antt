@@ -1,0 +1,214 @@
+from X86.Init use Bool, Nat, addNat, false, mulNat, refl, true, ◌&&◌, ◌*◌,
+    ◌+◌, ◌≤◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Proofs.Basics use and_left, and_right
+from std.Path use sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Nat inputs are the unsigned magnitudes of the i64 operands of
+-- memory.copy / memory.fill on a memory64 memory of the given page
+-- count. A range is in bounds exactly when its mathematical
+-- exclusive end does not pass pages * 65536; in particular a
+-- zero-length range may start flush at the end but not past it.
+-- The width_valid_for conjunct pins the i64 index width: a 64-bit
+-- access width (mem_byte_width MemWidth.w64 = 8) is valid for
+-- ValType.i64, the address type memory64 instructions take.
+pub range_ok64 : Nat → Nat → Nat → Bool
+range_ok64 limit pos n = (pos + n) ≤ᵇ limit
+
+pub copy_ok_of : Nat → Nat → Nat → Nat → Bool
+copy_ok_of pages dst src n =
+    width_valid_for ValType.i64 MemWidth.w64
+    && (range_ok64 (pages * 65536) dst n
+        && range_ok64 (pages * 65536) src n)
+
+pub fill_ok_of : Nat → Nat → Nat → Bool
+fill_ok_of pages dst n =
+    width_valid_for ValType.i64 MemWidth.w64
+    && range_ok64 (pages * 65536) dst n
+
+pub record Stage2Memory64CopyFillExtSocket : Type 0 where
+  pub copy_ok : Nat → Nat → Nat → Nat → Bool
+  pub fill_ok : Nat → Nat → Nat → Bool
+  pub exact_copy_ok : (pages : Nat) → (dst : Nat) → (src : Nat) →
+      (n : Nat) →
+      copy_ok pages dst src n ≡
+        (width_valid_for ValType.i64 MemWidth.w64
+         && (((dst + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64)))
+             && ((src + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64)))))
+  pub exact_fill_ok : (pages : Nat) → (dst : Nat) → (n : Nat) →
+      fill_ok pages dst n ≡
+        (width_valid_for ValType.i64 MemWidth.w64
+         && ((dst + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64))))
+
+pub socket_witness : Stage2Memory64CopyFillExtSocket
+unfolding copy_ok_of fill_ok_of range_ok64 mem_byte_width
+socket_witness = record {
+  copy_ok = copy_ok_of;
+  fill_ok = fill_ok_of;
+  exact_copy_ok = λ pages dst src n. refl;
+  exact_fill_ok = λ pages dst n. refl
+}
+
+-- The i64 index width itself: eight bytes, valid for i64.
+pub index_width64 :
+    (mem_byte_width MemWidth.w64 ≡ 8)
+    × (width_valid_for ValType.i64 MemWidth.w64 ≡ true)
+unfolding mem_byte_width width_valid_for
+index_width64 = (refl, refl)
+
+-- Containment: an accepted copy keeps both exclusive ends inside
+-- the current byte limit.
+pub copy_bounds : (s : Stage2Memory64CopyFillExtSocket)
+    (pages dst src n : Nat) →
+    s.copy_ok pages dst src n ≡ true →
+    (dst + n ≤ pages * 65536) × (src + n ≤ pages * 65536)
+unfolding mem_byte_width
+copy_bounds s pages dst src n h =
+    let checks = and_right (width_valid_for ValType.i64 MemWidth.w64)
+        (((dst + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64)))
+         && ((src + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64))))
+        (sym (s.exact_copy_ok pages dst src n) ∙ h) in
+    let fits = and_left ((dst + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64)))
+        ((src + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64))) checks in
+    let safe = and_right ((dst + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64)))
+        ((src + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64))) checks in
+    (grind_qf only fits, grind_qf only safe)
+
+pub fill_bounds : (s : Stage2Memory64CopyFillExtSocket)
+    (pages dst n : Nat) →
+    s.fill_ok pages dst n ≡ true → dst + n ≤ pages * 65536
+unfolding mem_byte_width
+fill_bounds s pages dst n h =
+    let fits = and_right (width_valid_for ValType.i64 MemWidth.w64)
+        ((dst + n) ≤ᵇ (pages * (8192 * mem_byte_width MemWidth.w64)))
+        (sym (s.exact_fill_ok pages dst n) ∙ h) in
+    grind_qf only fits
+
+-- A copy ending flush at the byte limit on both sides is accepted.
+pub copy_exact_end : (s : Stage2Memory64CopyFillExtSocket)
+    (pages dst src n : Nat) →
+    dst + n ≡ pages * 65536 → src + n ≤ pages * 65536 →
+    s.copy_ok pages dst src n ≡ true
+unfolding width_valid_for mem_byte_width
+copy_exact_end s pages dst src n hd hs =
+    rw (s.exact_copy_ok pages dst src n) (grind_qf only (hd, hs))
+
+pub fill_exact_end : (s : Stage2Memory64CopyFillExtSocket)
+    (pages dst n : Nat) →
+    dst + n ≡ pages * 65536 → s.fill_ok pages dst n ≡ true
+unfolding width_valid_for mem_byte_width
+fill_exact_end s pages dst n hd =
+    rw (s.exact_fill_ok pages dst n) (grind_qf only hd)
+
+-- One byte past the limit on either side traps, however small the
+-- other range is.
+pub copy_dst_oob_one : (s : Stage2Memory64CopyFillExtSocket)
+    (pages dst src n : Nat) →
+    dst + n ≡ pages * 65536 + 1 →
+    s.copy_ok pages dst src n ≡ false
+unfolding width_valid_for mem_byte_width
+copy_dst_oob_one s pages dst src n hd =
+    rw (s.exact_copy_ok pages dst src n) (grind_qf only hd)
+
+pub copy_src_oob_one : (s : Stage2Memory64CopyFillExtSocket)
+    (pages dst src n : Nat) →
+    src + n ≡ pages * 65536 + 1 →
+    s.copy_ok pages dst src n ≡ false
+unfolding width_valid_for mem_byte_width
+copy_src_oob_one s pages dst src n hs =
+    rw (s.exact_copy_ok pages dst src n) (grind_qf only hs)
+
+pub fill_oob_one : (s : Stage2Memory64CopyFillExtSocket)
+    (pages dst n : Nat) →
+    dst + n ≡ pages * 65536 + 1 → s.fill_ok pages dst n ≡ false
+unfolding width_valid_for mem_byte_width
+fill_oob_one s pages dst n hd =
+    rw (s.exact_fill_ok pages dst n) (grind_qf only hd)
+
+-- Zero-length ranges at the very end are accepted on both sides.
+pub copy_zero_at_end : (s : Stage2Memory64CopyFillExtSocket)
+    (pages : Nat) →
+    s.copy_ok pages (pages * 65536) (pages * 65536) 0 ≡ true
+unfolding width_valid_for mem_byte_width
+copy_zero_at_end s pages =
+    rw (s.exact_copy_ok pages (pages * 65536) (pages * 65536) 0)
+      grind_qf
+
+pub fill_zero_at_end : (s : Stage2Memory64CopyFillExtSocket)
+    (pages : Nat) →
+    s.fill_ok pages (pages * 65536) 0 ≡ true
+unfolding width_valid_for mem_byte_width
+fill_zero_at_end s pages =
+    rw (s.exact_fill_ok pages (pages * 65536) 0) grind_qf
+
+-- But a zero-length range starting one byte past the end traps.
+pub copy_zero_past_end : (s : Stage2Memory64CopyFillExtSocket)
+    (pages : Nat) →
+    (s.copy_ok pages (pages * 65536 + 1) 0 0 ≡ false)
+    × (s.copy_ok pages 0 (pages * 65536 + 1) 0 ≡ false)
+unfolding width_valid_for mem_byte_width
+copy_zero_past_end s pages =
+    (rw (s.exact_copy_ok pages (pages * 65536 + 1) 0 0) grind_qf,
+     rw (s.exact_copy_ok pages 0 (pages * 65536 + 1) 0) grind_qf)
+
+pub fill_zero_past_end : (s : Stage2Memory64CopyFillExtSocket)
+    (pages : Nat) →
+    s.fill_ok pages (pages * 65536 + 1) 0 ≡ false
+unfolding width_valid_for mem_byte_width
+fill_zero_past_end s pages =
+    rw (s.exact_fill_ok pages (pages * 65536 + 1) 0) grind_qf
+
+-- Growth only widens the limit: an accepted copy or fill stays
+-- accepted after growing by any number of pages.
+pub copy_grow_accepts : (s : Stage2Memory64CopyFillExtSocket)
+    (pages delta dst src n : Nat) →
+    s.copy_ok pages dst src n ≡ true →
+    s.copy_ok (pages + delta) dst src n ≡ true
+unfolding width_valid_for mem_byte_width
+copy_grow_accepts s pages delta dst src n h =
+    let (hd, hs) = copy_bounds s pages dst src n h in
+    rw (s.exact_copy_ok (pages + delta) dst src n)
+      (grind_qf only (hd, hs))
+
+pub fill_grow_accepts : (s : Stage2Memory64CopyFillExtSocket)
+    (pages delta dst n : Nat) →
+    s.fill_ok pages dst n ≡ true →
+    s.fill_ok (pages + delta) dst n ≡ true
+unfolding width_valid_for mem_byte_width
+fill_grow_accepts s pages delta dst n h =
+    let hd = fill_bounds s pages dst n h in
+    rw (s.exact_fill_ok (pages + delta) dst n) (grind_qf only hd)
+
+-- Shrinking the byte count keeps an accepted copy accepted.
+pub copy_shrink_n : (s : Stage2Memory64CopyFillExtSocket)
+    (pages dst src n m : Nat) →
+    s.copy_ok pages dst src n ≡ true → m ≤ n →
+    s.copy_ok pages dst src m ≡ true
+unfolding width_valid_for mem_byte_width
+copy_shrink_n s pages dst src n m h hm =
+    let (hd, hs) = copy_bounds s pages dst src n h in
+    rw (s.exact_copy_ok pages dst src m)
+      (grind_qf only (hd, hs, hm))
+
+-- Strictly more is reachable after one page of growth: the first
+-- byte of the new page cannot be filled before, and can after.
+pub fill_new_page : (s : Stage2Memory64CopyFillExtSocket)
+    (pages : Nat) →
+    (s.fill_ok pages (pages * 65536) 1 ≡ false)
+    × (s.fill_ok (pages + 1) (pages * 65536) 1 ≡ true)
+unfolding width_valid_for mem_byte_width
+fill_new_page s pages =
+    (rw (s.exact_fill_ok pages (pages * 65536) 1) grind_qf,
+     rw (s.exact_fill_ok (pages + 1) (pages * 65536) 1) grind_qf)
+
+pub copy_new_page : (s : Stage2Memory64CopyFillExtSocket)
+    (pages : Nat) →
+    (s.copy_ok pages (pages * 65536) 0 1 ≡ false)
+    × (s.copy_ok (pages + 1) (pages * 65536) 0 1 ≡ true)
+unfolding width_valid_for mem_byte_width
+copy_new_page s pages =
+    (rw (s.exact_copy_ok pages (pages * 65536) 0 1) grind_qf,
+     rw (s.exact_copy_ok (pages + 1) (pages * 65536) 0 1) grind_qf)

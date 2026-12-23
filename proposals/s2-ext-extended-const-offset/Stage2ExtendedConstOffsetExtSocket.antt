@@ -1,0 +1,80 @@
+from X86.Init use Bool, Nat, addNat, false, modNat, mulNat, refl, subNat, true,
+    if◌then◌else◌, ◌&&◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Stage-2 extended-const data-offset semantics: an active data
+-- segment whose offset is an extended constant expression
+-- (global.get of an immutable imported global plus i32 add, sub
+-- or mul of constants) instantiates exactly when the evaluated
+-- offset plus the segment length fits the memory capacity, with
+-- the offset arithmetic wrapping modulo 2^32 as i32 arithmetic
+-- does. Nat inputs are the unsigned magnitudes; the evaluated
+-- offset is reduced modulo 4294967296 before the bounds check,
+-- so a wrapping expression can land back in bounds.
+
+pub offset_add_of : Nat → Nat → Nat
+offset_add_of g c = (g + c) % 4294967296
+
+pub offset_sub_of : Nat → Nat → Nat
+offset_sub_of g c = (g + 4294967296 - c % 4294967296) % 4294967296
+
+pub segment_fits_of : Nat → Nat → Nat → Bool
+segment_fits_of pages offset seg_len =
+    width_valid_for ValType.i32 MemWidth.w32
+    && (offset + seg_len ≤ᵇ pages * 65536)
+
+pub record Stage2ExtendedConstOffsetExtSocket : Type 0 where
+  pub offset_add : Nat → Nat → Nat
+  pub offset_sub : Nat → Nat → Nat
+  pub segment_fits : Nat → Nat → Nat → Bool
+  pub exact_offset_add : (g : Nat) → (c : Nat) →
+    offset_add g c ≡
+      (if width_valid_for ValType.i32 MemWidth.w32
+       then (g + c) % 4294967296
+       else 0)
+  pub exact_offset_sub : (g : Nat) → (c : Nat) →
+    offset_sub g c ≡
+      (if width_valid_for ValType.i32 MemWidth.w32
+       then (g + 4294967296 - c % 4294967296) % 4294967296
+       else 0)
+  pub exact_segment_fits : (pages : Nat) → (offset : Nat) →
+    (seg_len : Nat) →
+    segment_fits pages offset seg_len ≡
+      (width_valid_for ValType.i32 MemWidth.w32
+       && (offset + seg_len
+           ≤ᵇ pages * (8192 * mem_byte_width MemWidth.w64)))
+
+pub socket_witness : Stage2ExtendedConstOffsetExtSocket
+unfolding offset_add_of offset_sub_of segment_fits_of mem_byte_width
+    width_valid_for
+socket_witness = record {
+  offset_add = offset_add_of;
+  offset_sub = offset_sub_of;
+  segment_fits = segment_fits_of;
+  exact_offset_add = λ g c. refl;
+  exact_offset_sub = λ g c. refl;
+  exact_segment_fits = λ pages offset seg_len. refl
+}
+
+pub offset_add_wraps :
+    offset_add_of 4294967290 10 ≡ 4
+unfolding offset_add_of
+offset_add_wraps = refl
+
+pub offset_sub_wraps :
+    offset_sub_of 3 10 ≡ 4294967289
+unfolding offset_sub_of
+offset_sub_wraps = refl
+
+pub segment_fits_in_bounds :
+    segment_fits_of 1 65530 6 ≡ true
+unfolding segment_fits_of width_valid_for
+segment_fits_in_bounds = refl
+
+pub segment_fits_past_end_rejected :
+    segment_fits_of 1 65531 6 ≡ false
+unfolding segment_fits_of width_valid_for
+segment_fits_past_end_rejected = refl

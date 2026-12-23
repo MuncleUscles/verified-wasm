@@ -1,0 +1,170 @@
+-- Signature-stepping algebra for the validator: composing instruction
+-- signatures, frame finishing, and stack-polymorphism preservation.
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, finish_frame, pop_list, pop_one, push_list, step_sig
+from VerifiedWasmLemmas.StackPolyAlgebra use
+    pop_list_preserves_poly, pop_list_reverse_push_list, pop_one_preserves_poly
+from X86.Init use List, Option, [], addNat, false, none, refl, some, suc, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.List use reverse-cons
+from std.Path use ap, ◌∙◌
+
+abbrev continue_sig : Option StackState → List ValType → List ValType → Option StackState
+continue_sig r ins outs = elim r [ none ↦ none | some mid ↦ step_sig ins outs mid ]
+
+-- Stepping [a] -> [b] then [b] -> [c] is exactly stepping [a] -> [c]:
+-- the intermediate push of b is consumed again with no residue, and a
+-- failed first step short-circuits the second.
+pub step_sig_compose :
+    (a b c : List ValType) (st : StackState)
+    → continue_sig (step_sig a b st) b c ≡ step_sig a c st
+unfolding step_sig
+step_sig_compose a b c st = split (pop_list (List.reverse a) st) refl
+  where
+    split : (r : Option StackState) → pop_list (List.reverse a) st ≡ r
+        → continue_sig
+            (elim r [ none ↦ none | some mid ↦ some (push_list b mid) ]) b c
+          ≡ elim r [ none ↦ none | some mid ↦ some (push_list c mid) ]
+    split none _ = refl
+    split (some mid) _ = rw (pop_list_reverse_push_list b mid) refl
+
+-- Pushing never changes the polymorphism flag.
+push_list_poly :
+    (ts : List ValType) (st : StackState) → (push_list ts st).poly ≡ st.poly
+unfolding push_list
+push_list_poly [] st = refl
+push_list_poly (t ∷ ts) st =
+    push_list_poly ts (record st { stack = t ∷ st.stack })
+
+-- A successful signature step preserves stack polymorphism exactly:
+-- unreachable code stays polymorphic, concrete code stays concrete.
+pub step_sig_preserves_poly :
+    (ins outs : List ValType) (st out : StackState)
+    → step_sig ins outs st ≡ some out → out.poly ≡ st.poly
+unfolding step_sig
+step_sig_preserves_poly ins outs st out h =
+    split (pop_list (List.reverse ins) st) refl h
+  where
+    split : (r : Option StackState) → pop_list (List.reverse ins) st ≡ r
+        → (elim r [ none ↦ none | some mid ↦ some (push_list outs mid) ])
+          ≡ some out
+        → out.poly ≡ st.poly
+    split none _ bad = cc
+    split (some mid) e rest =
+        let eq : push_list outs mid ≡ out = cc in
+        rw (← eq) (push_list_poly outs mid
+          ∙ pop_list_preserves_poly (List.reverse ins) st mid e)
+
+-- Finishing a frame whose results were just pushed succeeds exactly
+-- when nothing else remains below them.
+pub finish_frame_push :
+    (results : List ValType) (st : StackState)
+    → finish_frame results (push_list results st) ≡ List.isEmpty st.stack
+unfolding finish_frame
+finish_frame_push results st =
+    rw (pop_list_reverse_push_list results st) refl
+
+-- After a successful [ins] -> [outs] step, finishing the frame on
+-- [outs] decides exactly what finishing on [ins] would have decided
+-- before the step: the step neither creates nor destroys residue.
+pub step_sig_finish_frame :
+    (ins outs : List ValType) (st out : StackState)
+    → step_sig ins outs st ≡ some out
+    → finish_frame outs out ≡ finish_frame ins st
+unfolding step_sig finish_frame
+step_sig_finish_frame ins outs st out h =
+    split (pop_list (List.reverse ins) st) refl h
+  where
+    split : (r : Option StackState) → pop_list (List.reverse ins) st ≡ r
+        → (elim r [ none ↦ none | some mid ↦ some (push_list outs mid) ])
+          ≡ some out
+        → finish_frame outs out
+          ≡ elim r [ none ↦ false | some rem ↦ List.isEmpty rem.stack ]
+    split none _ bad = cc
+    split (some mid) _ rest =
+        let eq : push_list outs mid ≡ out = cc in
+        rw (← eq, pop_list_reverse_push_list outs mid) refl
+
+-- Exact stack-height accounting on a concrete (non-polymorphic) stack:
+-- pushing adds exactly the pushed height.
+pub push_list_length :
+    (ts : List ValType) (st : StackState)
+    → List.length (push_list ts st).stack
+      ≡ List.length ts + List.length st.stack
+unfolding push_list
+push_list_length [] st = omega
+push_list_length (t ∷ ts) st =
+    omega (push_list_length ts (record st { stack = t ∷ st.stack }))
+
+append_length :
+    (xs ys : List ValType)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+append_length [] ys = omega
+append_length (x ∷ xs) ys = omega (append_length xs ys)
+
+reverse_length :
+    (ts : List ValType) → List.length (List.reverse ts) ≡ List.length ts
+reverse_length [] = refl
+reverse_length (t ∷ ts) =
+    rw (reverse-cons t ts) (omega (append_length (List.reverse ts) [ t ],
+        reverse_length ts))
+
+-- Popping from a concrete stack removes exactly the popped height;
+-- the polymorphic base is the only place height can be invented.
+pop_one_length :
+    (t : ValType) (st out : StackState)
+    → st.poly ≡ false → pop_one t st ≡ some out
+    → suc (List.length out.stack) ≡ List.length st.stack
+unfolding pop_one
+pop_one_length t st out hp h = split st.stack refl
+  where
+    split : (xs : List ValType) → st.stack ≡ xs
+        → suc (List.length out.stack) ≡ List.length st.stack
+    split [] e = grind_qf
+    split (x ∷ xs) e = grind_qf
+
+pop_list_length :
+    (ts : List ValType) (st out : StackState)
+    → st.poly ≡ false → pop_list ts st ≡ some out
+    → List.length ts + List.length out.stack ≡ List.length st.stack
+unfolding pop_list
+pop_list_length [] st out _ h =
+    let eq : st ≡ out = cc in rw eq omega
+pop_list_length (t ∷ ts) st out hp h =
+    split (pop_one t st) refl (pop_list_length ts) h
+  where
+    split : (r : Option StackState) → pop_one t st ≡ r
+        → ((s u : StackState) → s.poly ≡ false
+            → pop_list ts s ≡ some u
+            → List.length ts + List.length u.stack ≡ List.length s.stack)
+        → (elim r [ none ↦ none | some mid ↦ pop_list ts mid ]) ≡ some out
+        → List.length (t ∷ ts) + List.length out.stack
+          ≡ List.length st.stack
+    split none _ _ bad = cc
+    split (some mid) e ih rest =
+        omega (pop_one_length t st mid hp e,
+            ih mid out (pop_one_preserves_poly t st mid e ∙ hp) rest)
+
+-- A successful signature step on a concrete stack changes the height
+-- by exactly outputs minus inputs: no hidden residue, no invention.
+pub step_sig_length :
+    (ins outs : List ValType) (st out : StackState)
+    → st.poly ≡ false → step_sig ins outs st ≡ some out
+    → List.length out.stack + List.length ins
+      ≡ List.length st.stack + List.length outs
+unfolding step_sig
+step_sig_length ins outs st out hp h =
+    split (pop_list (List.reverse ins) st) refl h
+  where
+    split : (r : Option StackState) → pop_list (List.reverse ins) st ≡ r
+        → (elim r [ none ↦ none | some mid ↦ some (push_list outs mid) ])
+          ≡ some out
+        → List.length out.stack + List.length ins
+          ≡ List.length st.stack + List.length outs
+    split none _ bad = cc
+    split (some mid) e rest =
+        let eq : push_list outs mid ≡ out = cc in
+        omega (push_list_length outs mid,
+            pop_list_length (List.reverse ins) st mid hp e,
+            reverse_length ins, ap (λ s. List.length s.stack) eq)

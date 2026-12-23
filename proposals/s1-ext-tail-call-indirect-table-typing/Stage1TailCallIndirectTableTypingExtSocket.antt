@@ -1,0 +1,145 @@
+from X86.Init use Bool, List, Nat, Option, [], false, none, refl,
+    some, true, if◌then◌else◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use FuncType, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, empty_stack, finish_frame, pop_list,
+    pop_one, push_list, step_sig
+
+-- Stage-1 tail-call indirect table typing: return_call_indirect
+-- names its table and its expected function type by index, and
+-- both indices must resolve in the validation context before
+-- the stack judgment applies. The i32 table index sits above
+-- the callee parameters and is consumed first, the parameters
+-- are consumed by the frozen step_sig, extra caller values
+-- below them are discarded with the caller frame, and the
+-- resulting stack is exactly the callee results, which must
+-- finish the caller frame at the caller return types. An
+-- unknown table index, an unknown type index, a missing or
+-- mistyped operand, or a result mismatch has no typing. The
+-- carried tail-call typing socket is given the signature and
+-- a boolean for table presence; none resolves both indices
+-- in the context.
+
+pub tctt_step : ValCtx → Nat → Nat → List ValType
+    → StackState → Option StackState
+tctt_step ctx tableidx typeidx rtys st =
+    elim (List.get? ctx.tables tableidx) [
+      | none ↦ none
+      | some _ ↦ elim (List.get? ctx.types typeidx) [
+          | none ↦ none
+          | some ft ↦ elim (pop_one ValType.i32 st) [
+              | none ↦ none
+              | some st1 ↦
+                  elim (step_sig ft.params [] st1) [
+                    | none ↦ none
+                    | some _ ↦
+                        if finish_frame rtys
+                             (push_list ft.results
+                                empty_stack)
+                        then some (push_list ft.results
+                                     empty_stack)
+                        else none
+                  ]
+            ]
+        ]
+    ]
+
+pub record Stage1TailCallIndirectTableTypingExtSocket
+    : Type 0 where
+  pub check_indirect : ValCtx → Nat → Nat → List ValType
+    → StackState → Option StackState
+  pub exact_indirect : (ctx : ValCtx) → (tableidx : Nat) →
+    (typeidx : Nat) → (rtys : List ValType) →
+    (st : StackState) →
+    check_indirect ctx tableidx typeidx rtys st ≡
+      (elim (List.get? ctx.tables tableidx) [
+         | none ↦ none
+         | some _ ↦ elim (List.get? ctx.types typeidx) [
+             | none ↦ none
+             | some ft ↦ elim (pop_one ValType.i32 st) [
+                 | none ↦ none
+                 | some st1 ↦
+                     elim (step_sig ft.params [] st1) [
+                       | none ↦ none
+                       | some _ ↦
+                           if finish_frame rtys
+                                (push_list ft.results
+                                   empty_stack)
+                           then some (push_list ft.results
+                                        empty_stack)
+                           else none
+                     ]
+               ]
+           ]
+       ])
+
+pub socket_witness :
+    Stage1TailCallIndirectTableTypingExtSocket
+unfolding tctt_step
+socket_witness = record {
+  check_indirect = tctt_step;
+  exact_indirect = λ ctx tableidx typeidx rtys st. refl
+}
+
+pub tctt_ctx : ValCtx
+tctt_ctx = record {
+  types = [
+    record { params = [ ValType.i32 ];
+             results = [ ValType.i32 ] },
+    record { params = [ ValType.i32 ];
+             results = [ ValType.i64 ] }
+  ];
+  funcs = [];
+  tables = [ record { limits =
+               record { min = 4; max = none } } ];
+  mems = []; globals = []; locals = []; labels = [];
+  return_ty = none
+}
+
+-- Table 0 and type 0 resolve: parameter below, i32 index on
+-- top, result stack is exactly the callee results.
+pub tctt_resolved_matching :
+    tctt_step tctt_ctx 0 0 [ ValType.i32 ]
+        (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ some (push_list [ ValType.i32 ] empty_stack)
+unfolding tctt_step tctt_ctx step_sig pop_list pop_one
+  push_list finish_frame
+tctt_resolved_matching = refl
+
+-- An unknown table index rejects however well typed the
+-- stack and type index are.
+pub tctt_unknown_table_rejected :
+    tctt_step tctt_ctx 1 0 [ ValType.i32 ]
+        (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ none
+unfolding tctt_step tctt_ctx
+tctt_unknown_table_rejected = refl
+
+-- An unknown type index rejects in a declared table.
+pub tctt_unknown_type_rejected :
+    tctt_step tctt_ctx 0 2 [ ValType.i32 ]
+        (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ none
+unfolding tctt_step tctt_ctx
+tctt_unknown_type_rejected = refl
+
+-- Type 1 resolves but its i64 result does not finish a
+-- caller frame returning i32.
+pub tctt_result_mismatch_rejected :
+    tctt_step tctt_ctx 0 1 [ ValType.i32 ]
+        (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ none
+unfolding tctt_step tctt_ctx step_sig pop_list pop_one
+  push_list finish_frame
+tctt_result_mismatch_rejected = refl
+
+-- One i32 alone is consumed as the table index, leaving
+-- the callee parameter missing.
+pub tctt_missing_param_rejected :
+    tctt_step tctt_ctx 0 0 [ ValType.i32 ]
+        (push_list [ ValType.i32 ] empty_stack)
+      ≡ none
+unfolding tctt_step tctt_ctx step_sig pop_list pop_one
+  push_list
+tctt_missing_param_rejected = refl

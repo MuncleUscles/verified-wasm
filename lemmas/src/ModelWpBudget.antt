@@ -1,0 +1,147 @@
+-- Step-budget algebra for the total weakest precondition `ModelWp`.
+--
+-- `ModelWp steps cpu sb bytes stop st Post` is the frozen no-fault WP over
+-- at most `steps` decoded x86 instructions.  Baseline lowering proofs give
+-- postcondition monotonicity (`model_wp_mono`) and the bridge to concrete
+-- runs (`model_wp_exists_exec`), but chunk proofs each arrive with their
+-- own exact step count: joining a prologue WP proved for `k` steps with a
+-- body WP proved for `n` steps, or padding a chunk to a uniform budget,
+-- needs budget weakening -- a WP proved for `k` steps holds for every
+-- larger budget, because the extra budget is only consulted after the stop
+-- rip is reached, where the postcondition already applies to the empty
+-- trace.  That weakening, its additive form, and the at-stop base case for
+-- arbitrary budgets are proved here.
+from VerifiedWasmSpec.X86JitSpec use
+    MemoryAccess, ModelWp, ProgWp, SandboxRegions, X86MachineState, fetch_decode_at_rip
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmJitProofs.LoweringProofs use prog_wp_mono
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use
+    List, Nat, Option, [], Sub, addBits, addNat, eqBits, subNat, none, some, suc, true, zero,
+    ◌+◌, ◌-◌, ◌++◌, ◌==◌, ◌≡◌, ◌≤◌
+from X86.Insn.Instr use dispatch
+from X86.Proofs.Basics use beq_self, by_cases
+from X86.State.Regs use Regs
+from X86.Syntax.Instr use Instr as X86Instr
+from native.Nat use add-suc, add-zero
+
+-- At the stop rip, any positive budget discharges the WP from the
+-- postcondition on the empty trace alone: no instruction is fetched.
+pub model_wp_suc_at_stop :
+    (k : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop : U64) (st : X86MachineState)
+    {Post : X86MachineState → List MemoryAccess → Type 0}
+    → st.regs.rip ≡ stop
+    → Post st []
+    → ModelWp (suc k) cpu sb bytes stop st Post
+unfolding ModelWp
+model_wp_suc_at_stop k cpu sb bytes stop st h_stop post =
+    let eq_b : (st.regs.rip == stop) ≡ true = rw h_stop (beq_self stop) in
+    rw eq_b post
+
+-- At the stop rip, every budget whatsoever -- including zero -- discharges
+-- the WP from the empty-trace postcondition.
+pub model_wp_at_stop_any_budget :
+    (k : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop : U64) (st : X86MachineState)
+    {Post : X86MachineState → List MemoryAccess → Type 0}
+    → st.regs.rip ≡ stop
+    → Post st []
+    → ModelWp k cpu sb bytes stop st Post
+unfolding ModelWp
+model_wp_at_stop_any_budget zero cpu sb bytes stop st h_stop post =
+    (h_stop, post)
+model_wp_at_stop_any_budget (suc k) cpu sb bytes stop st {Post = Post} h_stop post =
+    model_wp_suc_at_stop k cpu sb bytes stop st {Post = Post} h_stop post
+
+-- Flagship budget weakening, one step: a WP proved for `k` steps holds
+-- for `suc k` steps with the same postcondition.  Induction on `k`: at
+-- zero the state is already at the stop rip; at `suc k` both budgets fetch
+-- the same instruction and the induction hypothesis weakens the
+-- continuation WP inside `ProgWp` via baseline `prog_wp_mono`.
+pub model_wp_budget_suc :
+    (k : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop : U64) (st : X86MachineState)
+    {Post : X86MachineState → List MemoryAccess → Type 0}
+    → ModelWp k cpu sb bytes stop st Post
+    → ModelWp (suc k) cpu sb bytes stop st Post
+unfolding ModelWp
+model_wp_budget_suc zero cpu sb bytes stop st {Post = Post} (h_stop, post) =
+    model_wp_suc_at_stop zero cpu sb bytes stop st {Post = Post} h_stop post
+model_wp_budget_suc (suc k) cpu sb bytes stop st {Post} wp =
+    by_cases (st.regs.rip == stop)
+      (λ h_eq. rw h_eq (rw h_eq at wp))
+      (λ h_neq. rw h_neq
+        (go (λ nr nm a1 w_rest.
+              model_wp_budget_suc k cpu sb bytes stop
+                (record { regs = nr; mem = nm }) w_rest)
+          (fetch_decode_at_rip cpu sb bytes st.regs) (rw h_neq at wp)))
+  where
+    go : ((nr : Regs) (nm : Contents) (a1 : List MemoryAccess)
+            → ModelWp k cpu sb bytes stop (record { regs = nr; mem = nm })
+                (λ fin a2. Post fin (a1 ++ a2))
+            → ModelWp (suc k) cpu sb bytes stop (record { regs = nr; mem = nm })
+                (λ fin a2. Post fin (a1 ++ a2)))
+        → (opt : Option (X86Instr × Nat))
+        → elim opt [
+            | none ↦ ⊥
+            | some (ins, step_len) ↦
+                ProgWp sb bytes
+                  (dispatch ins (record { cpu = cpu; start = st.regs })
+                    (record st.regs { rip = st.regs.rip + Bits.ofNat 64 step_len }))
+                  st.mem
+                  (λ nr nm a1.
+                    ModelWp k cpu sb bytes stop (record { regs = nr; mem = nm })
+                      (λ fin a2. Post fin (a1 ++ a2)))
+          ]
+        → elim opt [
+            | none ↦ ⊥
+            | some (ins, step_len) ↦
+                ProgWp sb bytes
+                  (dispatch ins (record { cpu = cpu; start = st.regs })
+                    (record st.regs { rip = st.regs.rip + Bits.ofNat 64 step_len }))
+                  st.mem
+                  (λ nr nm a1.
+                    ModelWp (suc k) cpu sb bytes stop (record { regs = nr; mem = nm })
+                      (λ fin a2. Post fin (a1 ++ a2)))
+          ]
+    go _ none w = w
+    go rec (some (ins, step_len)) w =
+        prog_wp_mono
+          (dispatch ins (record { cpu = cpu; start = st.regs })
+            (record st.regs { rip = st.regs.rip + Bits.ofNat 64 step_len }))
+          st.mem
+          rec
+          w
+
+-- Additive budget weakening: a WP proved for `k` steps holds for
+-- `k + n` steps for every padding `n`, so chunk WPs with different exact
+-- step counts can be padded to a common budget before composition.
+pub model_wp_budget_add :
+    (k n : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop : U64) (st : X86MachineState)
+    {Post : X86MachineState → List MemoryAccess → Type 0}
+    → ModelWp k cpu sb bytes stop st Post
+    → ModelWp (k + n) cpu sb bytes stop st Post
+model_wp_budget_add k zero cpu sb bytes stop st wp =
+    rw (add-zero k) wp
+model_wp_budget_add k (suc n) cpu sb bytes stop st wp =
+    rw (add-suc k n)
+      (model_wp_budget_suc (k + n) cpu sb bytes stop st
+        (model_wp_budget_add k n cpu sb bytes stop st wp))
+
+-- Budget weakening along any inequality: `k ≤ m` and a `k`-step WP give
+-- an `m`-step WP, the form budget accounting in chunk composition uses.
+pub model_wp_budget_le :
+    (k m : Nat) (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (stop : U64) (st : X86MachineState)
+    {Post : X86MachineState → List MemoryAccess → Type 0}
+    → k ≤ m
+    → ModelWp k cpu sb bytes stop st Post
+    → ModelWp m cpu sb bytes stop st Post
+model_wp_budget_le k m cpu sb bytes stop st h_le wp =
+    let pad : m ≡ k + (m - k) = omega only h_le in
+    rw pad (model_wp_budget_add k (m - k) cpu sb bytes stop st wp)

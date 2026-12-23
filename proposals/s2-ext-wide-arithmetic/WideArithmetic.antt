@@ -1,0 +1,156 @@
+from X86.Init use
+    List, Nat, Option, [], addNat, mulNat, subNat, none, some, zero, suc,
+    ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+use X86.Base.Bits
+use X86.Std.BitVec
+from std.Path use ap, sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use U64, ValType
+from VerifiedWasmSpec.Validation use StackState, pop_list, push_list, step_sig
+from VerifiedWasmSpec.Semantics use Result
+
+abbrev pub base64 : Nat
+base64 = 18446744073709551616
+
+abbrev pub modulus128 : Nat
+modulus128 = 340282366920938463463374607431768211456
+
+abbrev pub pack : Nat → Nat → Nat
+pack l h = l + base64 * h
+
+abbrev pub unsignedPair : U64 → U64 → Nat
+unsignedPair l h = pack (Bits.toNat l) (Bits.toNat h)
+
+-- Truncated differences give the threshold bit [n >= m]. Only one
+-- subtraction of m is needed in the double-width interval [0,2m).
+abbrev pub threshold : Nat → Nat → Nat
+threshold m n = (n - (m - 1)) - (n - m)
+
+abbrev pub reduce128 : Nat → Nat
+reduce128 n = n - modulus128 * threshold modulus128 n
+
+-- Each limb returns its digit, its outgoing bit and a conservation proof.
+abbrev pub Split64 : Nat → Type 0
+Split64 n = (d : Nat) × (k : Nat) × (d < base64) × (k ≤ 1) × (d + base64 * k ≡ n)
+
+pub split64 : (n : Nat) → n < 2 * base64 → Split64 n
+split64 n bound =
+    let k = threshold base64 n in
+    (n - base64 * k, k, omega, omega, omega)
+
+pub carry64 : (a b c : Nat) → a < base64 → b < base64 → c ≤ 1 → Split64 (a + b + c)
+carry64 a b c ha hb hc = split64 (a + b + c) (omega only (ha, hb, hc))
+
+-- Adding the complemented subtrahend and inverted borrow converts
+-- carry-out to no-borrow. The equation avoids signed natural subtraction.
+pub borrow64 : (a b c : Nat) → a < base64 → b < base64 → c ≤ 1 →
+    (d : Nat) × (k : Nat) × (d < base64) × (k ≤ 1) × (d + b + c ≡ a + base64 * k)
+unfolding carry64 split64
+borrow64 a b c ha hb hc =
+    let p = carry64 a (base64 - 1 - b) (1 - c) ha (omega) (omega) in
+    (p.0, 1 - p.1, p.2, omega, omega only (p.4, hb, hc))
+
+abbrev pub Wide : Nat → Type 0
+Wide n = (l : Nat) × (h : Nat) × (k : Nat) ×
+    (l < base64) × (h < base64) × (k ≤ 1) × (pack l h + modulus128 * k ≡ n)
+
+pub add128 : (a b x y : U64) → Wide (unsignedPair a b + unsignedPair x y)
+add128 a b x y =
+    let lo = carry64 (Bits.toNat a) (Bits.toNat x) 0 (BitVec.toNat_lt a) (BitVec.toNat_lt x) (omega) in
+    let hi = carry64 (Bits.toNat b) (Bits.toNat y) lo.1 (BitVec.toNat_lt b) (BitVec.toNat_lt y) lo.3 in
+    (lo.0, hi.0, hi.1, lo.2, hi.2, hi.3, omega only (lo.4, hi.4))
+
+pub sub128 : (a b x y : U64) →
+    (l : Nat) × (h : Nat) × (k : Nat) × (l < base64) × (h < base64) × (k ≤ 1) ×
+    (pack l h + unsignedPair x y ≡ unsignedPair a b + modulus128 * k)
+sub128 a b x y =
+    let lo = borrow64 (Bits.toNat a) (Bits.toNat x) 0 (BitVec.toNat_lt a) (BitVec.toNat_lt x) (omega) in
+    let hi = borrow64 (Bits.toNat b) (Bits.toNat y) lo.1 (BitVec.toNat_lt b) (BitVec.toNat_lt y) lo.3 in
+    (lo.0, hi.0, hi.1, lo.2, hi.2, hi.3, omega only (lo.4, hi.4))
+
+-- Split on the outgoing bit. In the successor case its bound forces k=0.
+pub canonical : (l h k n : Nat) → l < base64 → h < base64 → k ≤ 1 →
+    pack l h + modulus128 * k ≡ n → pack l h ≡ reduce128 n
+canonical l h zero n hl hh hk e = omega only (hl, hh, e)
+canonical l h (suc k) n hl hh hk e = omega only (hl, hh, hk, e)
+
+pub sum_exact : (a b x y : U64) →
+    pack (add128 a b x y).0 (add128 a b x y).1 ≡ reduce128 (unsignedPair a b + unsignedPair x y)
+sum_exact a b x y =
+    let p = add128 a b x y in
+    canonical p.0 p.1 p.2 (unsignedPair a b + unsignedPair x y) p.3 p.4 p.5 p.6
+
+pub difference_exact : (a b x y : U64) →
+    pack (sub128 a b x y).0 (sub128 a b x y).1 ≡ reduce128 (unsignedPair a b + modulus128 - unsignedPair x y)
+difference_exact a b x y =
+    let p = sub128 a b x y in
+    canonical p.0 p.1 (1 - p.2) (unsignedPair a b + modulus128 - unsignedPair x y)
+      p.3 p.4 (omega) (omega only (p.5, p.6))
+
+pub sum_commutes : (a b x y : U64) →
+    pack (add128 a b x y).0 (add128 a b x y).1 ≡ pack (add128 x y a b).0 (add128 x y a b).1
+sum_commutes a b x y =
+    let swap : unsignedPair a b + unsignedPair x y ≡ unsignedPair x y + unsignedPair a b = omega in
+    sum_exact a b x y ∙ ap reduce128 swap ∙ sym (sum_exact x y a b)
+
+pub zero_identity : (l h k n : Nat) → n < modulus128 →
+    pack l h + modulus128 * k ≡ n + 0 → pack l h ≡ n
+zero_identity l h zero n hn e = omega only e
+zero_identity l h (suc k) n hn e = omega only (hn, e)
+
+pub sum_identity : (a b x y : U64) → unsignedPair x y ≡ 0 →
+    pack (add128 a b x y).0 (add128 a b x y).1 ≡ unsignedPair a b
+sum_identity a b x y z =
+    let p = add128 a b x y in
+    zero_identity p.0 p.1 p.2 (unsignedPair a b)
+      (omega only (BitVec.toNat_lt a, BitVec.toNat_lt b)) (omega only (p.6, z))
+
+pub difference_identity : (a b x y : U64) → unsignedPair x y ≡ 0 →
+    pack (sub128 a b x y).0 (sub128 a b x y).1 ≡ unsignedPair a b
+difference_identity a b x y z =
+    let p = sub128 a b x y in
+    omega only (p.3, p.4, p.6, z)
+
+-- Validate via two successive steps, first consuming and then producing.
+abbrev pub inputs128 : List ValType
+inputs128 = [ ValType.i64, ValType.i64, ValType.i64, ValType.i64 ]
+
+abbrev pub outputs128 : List ValType
+outputs128 = [ ValType.i64, ValType.i64 ]
+
+abbrev pub produce : Option StackState → Option StackState
+produce r = elim r [
+    | none ↦ none
+    | some rest ↦ step_sig [] outputs128 rest
+  ]
+
+pub check128 : StackState → Option StackState
+check128 st = produce (step_sig inputs128 [] st)
+
+pub fused : (r : Option StackState) →
+    produce (elim r [ none ↦ none | some t ↦ some (push_list [] t) ]) ≡
+      (elim r [ none ↦ none | some v ↦ some (push_list outputs128 v) ])
+unfolding step_sig pop_list push_list
+fused none = cc
+fused (some t) = cc
+
+pub check_exact : (st : StackState) → check128 st ≡ step_sig inputs128 outputs128 st
+unfolding check128 step_sig
+check_exact st = fused (pop_list inputs128 st)
+
+pub record Stage2WideArithmeticExtSocket : Type 0 where
+  pub validate : StackState → Option StackState
+  pub plus : U64 → U64 → U64 → U64 → Result Nat
+  pub minus : U64 → U64 → U64 → U64 → Result Nat
+  pub typing : (st : StackState) → validate st ≡ step_sig inputs128 outputs128 st
+  pub addition : (a b x y : U64) → plus a b x y ≡ Result.ok (reduce128 (unsignedPair a b + unsignedPair x y))
+  pub subtraction : (a b x y : U64) → minus a b x y ≡ Result.ok (reduce128 (unsignedPair a b + modulus128 - unsignedPair x y))
+
+pub socket_witness : Stage2WideArithmeticExtSocket
+socket_witness = record {
+  validate = check128;
+  plus = λ a b x y. let p = add128 a b x y in Result.ok (pack p.0 p.1);
+  minus = λ a b x y. let p = sub128 a b x y in Result.ok (pack p.0 p.1);
+  typing = check_exact;
+  addition = λ a b x y. ap Result.ok (sum_exact a b x y);
+  subtraction = λ a b x y. ap Result.ok (difference_exact a b x y)
+}

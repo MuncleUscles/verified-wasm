@@ -1,0 +1,77 @@
+-- Shared float-instruction gate algebra over the frozen
+-- validation rules: exact per-instruction characterization of
+-- `instr_floats_ok`, sequence append composition, and the
+-- floats-enabled totality law. Engine-config validator bricks
+-- import these instead of unfolding the mutual gate per socket
+-- (20% royalty attribution).
+from VerifiedWasmSpec.Syntax use
+    BlockType, FloatBinOp, Instr, InstrSeq, MemArg, MemWidth, U32,
+    U64, ValType
+from VerifiedWasmSpec.Validation use
+    bt_allowed, instr_floats_ok, seq_floats_ok, type_allowed
+from X86.Init use
+    Bool, false, refl, true, ◌&&◌, ◌≡◌
+
+-- Float constants and float binary operators pass exactly when
+-- floats are enabled; integer and control instructions are never
+-- float-gated.
+pub instr_floats_ok_exact :
+    (fl : Bool) (b32 : U32) (b64 : U64) (fop : FloatBinOp)
+    → (instr_floats_ok fl (Instr.f32_const b32) ≡ fl)
+      × (instr_floats_ok fl (Instr.f64_const b64) ≡ fl)
+      × (instr_floats_ok fl (Instr.f32_binop fop) ≡ fl)
+      × (instr_floats_ok fl (Instr.f64_binop fop) ≡ fl)
+      × (instr_floats_ok fl Instr.nop ≡ true)
+      × (instr_floats_ok fl Instr.drop ≡ true)
+      × (instr_floats_ok fl Instr.select ≡ true)
+      × (instr_floats_ok fl Instr.i32_eqz ≡ true)
+unfolding instr_floats_ok
+instr_floats_ok_exact fl b32 b64 fop =
+    (refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Memory accesses gate exactly on their value type, and structured
+-- instructions gate on the block type conjoined with every nested
+-- sequence.
+pub instr_floats_ok_structured :
+    (fl : Bool) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (bt : BlockType) (body then_body else_body : InstrSeq)
+    → (instr_floats_ok fl (Instr.mem_load ty w arg)
+        ≡ type_allowed fl ty)
+      × (instr_floats_ok fl (Instr.mem_store ty w arg)
+        ≡ type_allowed fl ty)
+      × (instr_floats_ok fl (Instr.block bt body)
+        ≡ (bt_allowed fl bt && seq_floats_ok fl body))
+      × (instr_floats_ok fl (Instr.loop bt body)
+        ≡ (bt_allowed fl bt && seq_floats_ok fl body))
+      × (instr_floats_ok fl (Instr.if_else bt then_body else_body)
+        ≡ (bt_allowed fl bt && seq_floats_ok fl then_body
+            && seq_floats_ok fl else_body))
+unfolding instr_floats_ok
+instr_floats_ok_structured fl ty w arg bt body then_body else_body =
+    (refl, refl, refl, refl, refl)
+
+-- Sequence append for the gate: a concatenated sequence is
+-- float-clean exactly when both halves are, by induction over the
+-- first sequence.
+abbrev seq_append : InstrSeq → InstrSeq → InstrSeq
+seq_append InstrSeq.snil ys = ys
+seq_append (InstrSeq.scons h t) ys = InstrSeq.scons h (seq_append t ys)
+
+pub seq_floats_ok_append :
+    (fl : Bool) (xs ys : InstrSeq)
+    → seq_floats_ok fl (seq_append xs ys)
+      ≡ (seq_floats_ok fl xs && seq_floats_ok fl ys)
+unfolding seq_floats_ok seq_append
+seq_floats_ok_append fl InstrSeq.snil ys = grind
+seq_floats_ok_append fl (InstrSeq.scons h t) ys =
+    grind (seq_floats_ok_append fl t ys)
+
+-- The empty sequence is float-clean under either switch setting,
+-- and a singleton sequence gates exactly on its instruction.
+pub seq_floats_ok_base :
+    (fl : Bool) (ins : Instr)
+    → (seq_floats_ok fl InstrSeq.snil ≡ true)
+      × (seq_floats_ok fl (InstrSeq.scons ins InstrSeq.snil)
+        ≡ instr_floats_ok fl ins)
+unfolding seq_floats_ok
+seq_floats_ok_base fl ins = (refl, grind)

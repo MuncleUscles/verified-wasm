@@ -1,0 +1,249 @@
+-- Exact decomposition of the frozen `select` validator, `check_select`:
+-- it pops an i32 condition, then the second operand, then the first, and
+-- pushes one result of the common operand type, resolving unknown
+-- (stack-polymorphic) operands against a known partner and pushing
+-- nothing when both are unknown. Downstream proofs can assemble a
+-- success from its three pops, extract them from a success, or reject
+-- a stack by shape, without unfolding the checker again.
+from VerifiedWasmSpec.Syntax use ValType, eqValType
+from VerifiedWasmSpec.Validation use StackState, check_select, empty_stack, poly_stack,
+    pop_any, pop_one, push_list
+from VerifiedWasmLemmas.StackPolyAlgebra use pop_one_preserves_poly
+from X86.Init use
+    Bool, List, Option, [], false, none, refl, some, true, if◌then◌else◌,
+    ◌==◌, ◌∷◌, ◌≡◌
+
+-- Resolving popped operand types, (second, first) order: an unknown
+-- adopts its partner's type; known operands must agree.
+abbrev resolve_select : Option ValType → Option ValType → StackState → Option StackState
+resolve_select t2_opt t1_opt st3 =
+    elim t2_opt [
+      | none ↦ elim t1_opt [ none ↦ some st3 | some t1 ↦ some (push_list [ t1 ] st3) ]
+      | some t2 ↦ elim t1_opt [
+          | none ↦ some (push_list [ t2 ] st3)
+          | some t1 ↦ if t1 == t2 then some (push_list [ t1 ] st3) else none
+        ]
+    ]
+
+-- Checker stages after the second-operand pop, then condition pop.
+abbrev after_second : Option ValType → StackState → Option StackState
+after_second t2_opt st2 =
+    elim (pop_any st2) [ none ↦ none
+                       | some (t1_opt, st3) ↦ resolve_select t2_opt t1_opt st3 ]
+abbrev after_condition : StackState → Option StackState
+after_condition st1 =
+    elim (pop_any st1) [ none ↦ none
+                       | some (t2_opt, st2) ↦ after_second t2_opt st2 ]
+
+-- The checker is exactly the three pops in order, then resolution.
+check_select_eq : (st : StackState) → check_select st ≡
+    (elim (pop_one ValType.i32 st) [ none ↦ none | some st1 ↦ after_condition st1 ])
+unfolding check_select
+check_select_eq st = refl
+
+-- Resolution, both operands unknown: succeeds, pushes nothing.
+resolve_select_both_unknown : (st3 : StackState) → resolve_select none none st3 ≡ some st3
+resolve_select_both_unknown st3 = refl
+
+-- Resolution, only the first operand known: pushes that type.
+resolve_select_first_known : (t1 : ValType) (st3 : StackState) →
+    resolve_select none (some t1) st3 ≡ some (push_list [ t1 ] st3)
+resolve_select_first_known t1 st3 = refl
+
+-- Resolution, only the second operand known: pushes that type.
+resolve_select_second_known : (t2 : ValType) (st3 : StackState) →
+    resolve_select (some t2) none st3 ≡ some (push_list [ t2 ] st3)
+resolve_select_second_known t2 st3 = refl
+
+-- Resolution, known operands of one common type: pushes that type.
+pub resolve_select_agree : (t : ValType) (st3 : StackState) →
+    resolve_select (some t) (some t) st3 ≡ some (push_list [ t ] st3)
+resolve_select_agree t st3 = rw (eqValType.beq_self t) refl
+
+-- Resolution, different known types: rejects (first against second).
+pub resolve_select_disagree : (t1 t2 : ValType) (st3 : StackState) →
+    (t1 == t2) ≡ false → resolve_select (some t2) (some t1) st3 ≡ none
+resolve_select_disagree t1 t2 st3 h = rw h refl
+
+-- Assembly, agreeing operands: common type pushed on third pop's state.
+pub check_select_intro_agree : (st st1 st2 st3 : StackState) (t : ValType)
+    → pop_one ValType.i32 st ≡ some st1 → pop_any st1 ≡ some (some t, st2)
+    → pop_any st2 ≡ some (some t, st3)
+    → check_select st ≡ some (push_list [ t ] st3)
+check_select_intro_agree st st1 st2 st3 t h1 h2 h3 =
+    rw (check_select_eq st, h1, h2, h3) (resolve_select_agree t st3)
+
+-- Assembly, mismatched operands: disagreeing pops reject.
+pub check_select_intro_disagree : (st st1 st2 st3 : StackState) (t1 t2 : ValType)
+    → pop_one ValType.i32 st ≡ some st1 → pop_any st1 ≡ some (some t2, st2)
+    → pop_any st2 ≡ some (some t1, st3)
+    → (t1 == t2) ≡ false → check_select st ≡ none
+check_select_intro_disagree st st1 st2 st3 t1 t2 h1 h2 h3 bad =
+    rw (check_select_eq st, h1, h2, h3) (resolve_select_disagree t1 t2 st3 bad)
+
+-- Assembly, both operands unknown: result is the third pop's state.
+pub check_select_intro_both_unknown : (st st1 st2 st3 : StackState)
+    → pop_one ValType.i32 st ≡ some st1 → pop_any st1 ≡ some (none, st2)
+    → pop_any st2 ≡ some (none, st3) → check_select st ≡ some st3
+check_select_intro_both_unknown st st1 st2 st3 h1 h2 h3 =
+    rw (check_select_eq st, h1, h2, h3) (resolve_select_both_unknown st3)
+
+-- Rejection propagates from the condition pop, operands uninspected.
+pub check_select_condition_pop_none : (st : StackState) →
+    pop_one ValType.i32 st ≡ none → check_select st ≡ none
+check_select_condition_pop_none st h = rw (check_select_eq st, h) refl
+
+-- Rejection propagates from the second-operand pop (general underflow).
+pub check_select_second_pop_none : (st st1 : StackState)
+    → pop_one ValType.i32 st ≡ some st1 → pop_any st1 ≡ none → check_select st ≡ none
+check_select_second_pop_none st st1 h1 h2 = rw (check_select_eq st, h1, h2) refl
+
+-- Rejection propagates from the first-operand pop (general underflow).
+pub check_select_first_pop_none : (st st1 st2 : StackState) (t2_opt : Option ValType)
+    → pop_one ValType.i32 st ≡ some st1 → pop_any st1 ≡ some (t2_opt, st2)
+    → pop_any st2 ≡ none → check_select st ≡ none
+check_select_first_pop_none st st1 st2 t2_opt h1 h2 h3 = rw (check_select_eq st, h1, h2, h3) refl
+
+-- Exact shape, success: i32 over two operands of a common type, any
+-- base and either flag, leaves that type over the base, flag untouched.
+pub check_select_exact_shape : (p : Bool) (t : ValType) (rest : List ValType)
+    → check_select (record { poly = p; stack = ValType.i32 ∷ t ∷ t ∷ rest; })
+      ≡ some (record { poly = p; stack = t ∷ rest; })
+unfolding check_select pop_one pop_any push_list
+check_select_exact_shape p t rest = rw (eqValType.beq_self t) refl
+
+-- Same law over a pushed signature: push `t`, `t`, condition, select = push `t`.
+pub check_select_exact_on_push : (t : ValType) (st : StackState) →
+    check_select (push_list [ t, t, ValType.i32 ] st) ≡ some (push_list [ t ] st)
+unfolding push_list
+check_select_exact_on_push t st = check_select_exact_shape st.poly t st.stack
+
+-- Exact shape, mismatch: known operands of different types reject.
+pub check_select_mismatch_shape : (p : Bool) (t1 t2 : ValType) (rest : List ValType)
+    → (t1 == t2) ≡ false
+    → check_select (record { poly = p; stack = ValType.i32 ∷ t2 ∷ t1 ∷ rest; }) ≡ none
+unfolding check_select pop_one pop_any
+check_select_mismatch_shape p t1 t2 rest bad = rw bad refl
+
+-- A known non-i32 condition rejects at once; operands uninspected.
+pub check_select_bad_condition_shape : (p : Bool) (c : ValType) (xs : List ValType)
+    → (c == ValType.i32) ≡ false
+    → check_select (record { poly = p; stack = c ∷ xs; }) ≡ none
+unfolding check_select pop_one
+check_select_bad_condition_shape p c xs bad = rw bad refl
+
+-- Non-polymorphic underflow, no condition: the empty stack rejects.
+check_select_empty_rejected : check_select empty_stack ≡ none
+unfolding check_select pop_one
+check_select_empty_rejected = refl
+
+
+-- Non-polymorphic underflow, one operand of any type: rejects.
+check_select_one_operand_rejected : (t : ValType) →
+    check_select (record { poly = false; stack = ValType.i32 ∷ [ t ]; }) ≡ none
+unfolding check_select pop_one pop_any
+check_select_one_operand_rejected t = refl
+
+-- Polymorphic underflow succeeds: both operands unknown, no push.
+check_select_poly_empty : check_select poly_stack ≡ some poly_stack
+unfolding check_select pop_one pop_any
+check_select_poly_empty = refl
+
+
+-- One concrete operand over a polymorphic base: its type is pushed back.
+pub check_select_poly_one_operand : (t : ValType) →
+    check_select (record { poly = true; stack = ValType.i32 ∷ [ t ]; })
+      ≡ some (record { poly = true; stack = [ t ]; })
+unfolding check_select pop_one pop_any push_list
+check_select_poly_one_operand t = rw (eqValType.beq_self ValType.i32) refl
+
+-- What a successful last stage exhibits: first-operand pop, resolution.
+abbrev first_decomp : Option ValType → StackState → StackState → Type 0
+first_decomp t2_opt st2 out =
+    (st3 : StackState) × (t1_opt : Option ValType)
+      × (pop_any st2 ≡ some (t1_opt, st3)) × (resolve_select t2_opt t1_opt st3 ≡ some out)
+decomp_first : (st2 : StackState) (t2_opt : Option ValType) (out : StackState)
+    → after_second t2_opt st2 ≡ some out → first_decomp t2_opt st2 out
+decomp_first st2 t2_opt out h = split (pop_any st2) refl h
+  where
+    split : (r : Option (Option ValType × StackState)) → pop_any st2 ≡ r
+        → (elim r [ none ↦ none | some (t1_opt, st3) ↦ resolve_select t2_opt t1_opt st3 ])
+          ≡ some out → first_decomp t2_opt st2 out
+    split none _ bad = cc
+    split (some (t1_opt, st3)) e h = (st3, t1_opt, e, h)
+
+-- What success after the condition pop exhibits: both operand pops.
+abbrev second_decomp : StackState → StackState → Type 0
+second_decomp st1 out =
+    (st2 st3 : StackState) × (t2_opt t1_opt : Option ValType)
+      × (pop_any st1 ≡ some (t2_opt, st2)) × (pop_any st2 ≡ some (t1_opt, st3))
+      × (resolve_select t2_opt t1_opt st3 ≡ some out)
+decomp_second : (st1 out : StackState) → after_condition st1 ≡ some out
+    → second_decomp st1 out
+decomp_second st1 out h = split (pop_any st1) refl h
+  where
+    split : (r : Option (Option ValType × StackState)) → pop_any st1 ≡ r
+        → (elim r [ none ↦ none | some (t2_opt, st2) ↦ after_second t2_opt st2 ])
+          ≡ some out → second_decomp st1 out
+    split none _ bad = cc
+    split (some (t2_opt, st2)) e h =
+        let (st3, t1_opt, e2, hres) = decomp_first st2 t2_opt out h in
+        (st2, st3, t2_opt, t1_opt, e, e2, hres)
+
+abbrev select_decomp : StackState → StackState → Type 0
+select_decomp st out =
+    (st1 st2 st3 : StackState) × (t2_opt t1_opt : Option ValType)
+      × (pop_one ValType.i32 st ≡ some st1) × (pop_any st1 ≡ some (t2_opt, st2))
+      × (pop_any st2 ≡ some (t1_opt, st3)) × (resolve_select t2_opt t1_opt st3 ≡ some out)
+
+-- Extraction: success decomposes into three pops and a resolution;
+-- with assembly this pins the success condition down exactly.
+pub check_select_success_decomp : (st out : StackState)
+    → check_select st ≡ some out → select_decomp st out
+check_select_success_decomp st out h =
+    split (pop_one ValType.i32 st) refl (rw (check_select_eq st) at h)
+  where
+    split : (r : Option StackState) → pop_one ValType.i32 st ≡ r
+        → (elim r [ none ↦ none | some st1 ↦ after_condition st1 ]) ≡ some out
+        → select_decomp st out
+    split none _ bad = cc
+    split (some st1) e h =
+        let (st2, st3, t2_opt, t1_opt, e2, e3, hres) = decomp_second st1 out h in
+        (st1, st2, st3, t2_opt, t1_opt, e, e2, e3, hres)
+
+-- Popping any type never changes the flag; empty case splits on it.
+pop_any_flag : (p : Bool) (xs : List ValType) (t_opt : Option ValType) (out : StackState)
+    → pop_any (record { poly = p; stack = xs; }) ≡ some (t_opt, out) → out.poly ≡ p
+unfolding pop_any
+pop_any_flag true [] t_opt out h = cc
+pop_any_flag false [] t_opt out h = cc
+pop_any_flag p (x ∷ xs) t_opt out h = cc
+
+pub pop_any_preserves_poly : (st out : StackState) (t_opt : Option ValType)
+    → pop_any st ≡ some (t_opt, out) → out.poly ≡ st.poly
+pop_any_preserves_poly st out t_opt h = pop_any_flag st.poly st.stack t_opt out h
+
+-- Resolution only pushes, so it preserves the flag in all four cases.
+pub resolve_select_preserves_poly : (t2_opt t1_opt : Option ValType) (st3 out : StackState)
+    → resolve_select t2_opt t1_opt st3 ≡ some out → out.poly ≡ st3.poly
+unfolding push_list
+resolve_select_preserves_poly none none st3 out h = cc
+resolve_select_preserves_poly none (some t1) st3 out h = cc
+resolve_select_preserves_poly (some t2) none st3 out h = cc
+resolve_select_preserves_poly (some t2) (some t1) st3 out h = split (t1 == t2) h
+  where
+    split : (b : Bool) → (if b then some (push_list [ t1 ] st3) else none)
+        ≡ some out → out.poly ≡ st3.poly
+    split true h = cc
+    split false h = cc
+
+-- Hence `select` neither enters nor leaves stack polymorphism.
+pub check_select_preserves_poly : (st out : StackState) → check_select st ≡ some out
+    → out.poly ≡ st.poly
+check_select_preserves_poly st out h =
+    let (st1, st2, st3, t2_opt, t1_opt, h1, h2, h3, hres) =
+        check_select_success_decomp st out h in
+    rw (resolve_select_preserves_poly t2_opt t1_opt st3 out hres,
+        pop_any_preserves_poly st2 st3 t1_opt h3,
+        pop_any_preserves_poly st1 st2 t2_opt h2,
+        pop_one_preserves_poly ValType.i32 st st1 h1) refl

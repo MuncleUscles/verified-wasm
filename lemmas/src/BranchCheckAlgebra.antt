@@ -1,0 +1,62 @@
+-- Exact typing rules for control transfers: `br`/`return` consume the
+-- label/result types and land on the polymorphic stack, `br_if`
+-- preserves the label types, and unknown labels or a missing return
+-- type reject. Structured-control sockets cite these directly.
+from VerifiedWasmSpec.Syntax use Instr, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, poly_stack, pop_list, pop_one, step_sig
+from X86.Init use List, Nat, none, refl, some, ◌≡◌
+use X86.Std.List
+
+
+pub check_unreachable_any :
+    (ctx : ValCtx) (st : StackState)
+    → (check_instr ctx Instr.unreachable st ≡ some poly_stack)
+      × (check_instr ctx Instr.nop poly_stack ≡ some poly_stack)
+unfolding check_instr
+check_unreachable_any ctx st = (refl, refl)
+
+pub check_nop_any :
+    (ctx : ValCtx) (st : StackState)
+    → (check_instr ctx Instr.nop st ≡ some st)
+      × (check_instr ctx Instr.nop poly_stack ≡ some poly_stack)
+unfolding check_instr
+check_nop_any ctx st = (refl, refl)
+
+pub check_br_none_label :
+    (ctx : ValCtx) (l : Nat) (st : StackState)
+    → List.get? ctx.labels l ≡ none
+    → check_instr ctx (Instr.br l) st ≡ none
+unfolding check_instr
+check_br_none_label ctx l st h = rw h refl
+
+pub check_br_some :
+    (ctx : ValCtx) (l : Nat) (ltys : List ValType) (st out : StackState)
+    → List.get? ctx.labels l ≡ some ltys
+    → pop_list (List.reverse ltys) st ≡ some out
+    → check_instr ctx (Instr.br l) st ≡ some poly_stack
+unfolding check_instr
+check_br_some ctx l ltys st out hl hp = rw (hl, hp) refl
+
+pub check_br_if_some :
+    (ctx : ValCtx) (l : Nat) (ltys : List ValType) (st st1 : StackState)
+    → pop_one ValType.i32 st ≡ some st1
+    → List.get? ctx.labels l ≡ some ltys
+    → check_instr ctx (Instr.br_if l) st ≡ step_sig ltys ltys st1
+unfolding check_instr
+check_br_if_some ctx l ltys st st1 hp hl = rw (hp, hl) refl
+
+pub check_return_none :
+    (ctx : ValCtx) (st : StackState)
+    → ctx.return_ty ≡ none
+    → check_instr ctx Instr.return_instr st ≡ none
+unfolding check_instr
+check_return_none ctx st h = rw h refl
+
+pub check_return_some :
+    (ctx : ValCtx) (rtys : List ValType) (st out : StackState)
+    → ctx.return_ty ≡ some rtys
+    → pop_list (List.reverse rtys) st ≡ some out
+    → check_instr ctx Instr.return_instr st ≡ some poly_stack
+unfolding check_instr
+check_return_some ctx rtys st out hr hp = rw (hr, hp) refl

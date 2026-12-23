@@ -1,0 +1,126 @@
+from X86.Init use Bool, List, [], false, none, refl, some, true, ◌&&◌, ◌∷◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use MemType, WasmModule
+from VerifiedWasmSpec.Validation use
+    export_valid, limits_valid, resolve_func_sigs, validate_func, validate_module
+
+-- Multi-memory module validation: the frozen Core-2.0 validate_module
+-- judgment with exactly one conjunct removed, the single-memory cap
+-- `List.length m.mems ≤ᵇ 1`. Every remaining check is the frozen one:
+-- each memory type's limits are valid for 65536-page memory32, each
+-- export index is in range for its kind (memory exports may now name
+-- any of several memories), function signatures resolve, and each
+-- function body validates against the resolved signatures.
+pub validate_multi_memory_module : WasmModule → Bool
+validate_multi_memory_module m =
+    List.all m.mems (λ mt. limits_valid 65536 mt.limits)
+    && List.all m.exports (export_valid m)
+    && elim (resolve_func_sigs m.types m.funcs) [
+      | none ↦ false
+      | some sigs ↦ List.all m.funcs (validate_func m sigs)
+    ]
+
+pub record Stage1MultiMemoryValidationExtSocket : Type 0 where
+  pub validate : WasmModule → Bool
+  pub exact_validation : (m : WasmModule) →
+    validate m ≡
+      (List.all m.mems (λ mt. limits_valid 65536 mt.limits)
+       && List.all m.exports (export_valid m)
+       && elim (resolve_func_sigs m.types m.funcs) [
+            | none ↦ false
+            | some sigs ↦ List.all m.funcs (validate_func m sigs)
+          ])
+
+pub socket_witness : Stage1MultiMemoryValidationExtSocket
+unfolding validate_multi_memory_module
+socket_witness = record {
+  validate = validate_multi_memory_module;
+  exact_validation = λ m. refl
+}
+
+-- On modules with at most one memory the extension judgment agrees
+-- with the frozen Core-2.0 validate_module: the removed cap conjunct
+-- is true there, and every other conjunct is shared verbatim.
+pub core_agreement : (m : WasmModule) →
+    (List.length m.mems ≤ᵇ 1) ≡ true →
+    validate_multi_memory_module m ≡ validate_module m
+unfolding validate_multi_memory_module validate_module
+core_agreement m h = rw h
+
+-- A module carrying only memories (no types, functions, tables,
+-- globals, exports or data) validates exactly when every memory
+-- type's limits are valid; the export and function checks are
+-- vacuous over empty lists and signature resolution succeeds.
+pub memories_only_module : List MemType → WasmModule
+memories_only_module mems = record {
+  types = []; funcs = []; tables = []; mems = mems;
+  globals = []; exports = []; datas = []
+}
+
+pub memories_only_accepted : (mems : List MemType) →
+    List.all mems (λ mt. limits_valid 65536 mt.limits) ≡ true →
+    validate_multi_memory_module (memories_only_module mems) ≡ true
+unfolding validate_multi_memory_module memories_only_module resolve_func_sigs
+memories_only_accepted mems h = rw h
+
+pub memories_only_rejected : (mt : MemType) →
+    limits_valid 65536 mt.limits ≡ false →
+    validate_multi_memory_module (memories_only_module [ mt ]) ≡ false
+unfolding validate_multi_memory_module memories_only_module resolve_func_sigs
+memories_only_rejected mt h = rw h
+
+-- Two memories are accepted together, which the frozen Core-2.0
+-- judgment rejects solely because of its single-memory cap.
+pub two_memory_module : WasmModule
+two_memory_module = memories_only_module [
+  record { limits = record { min = 1; max = some 2 } },
+  record { limits = record { min = 0; max = none } }
+]
+
+pub two_memories_accepted :
+    validate_multi_memory_module two_memory_module ≡ true
+unfolding two_memory_module limits_valid
+two_memories_accepted = memories_only_accepted _ refl
+
+-- Conversely, whenever the memory count breaks the Core-2.0 cap the
+-- frozen judgment rejects the module outright, whatever else holds.
+pub core_cap_rejects : (m : WasmModule) →
+    (List.length m.mems ≤ᵇ 1) ≡ false →
+    validate_module m ≡ false
+unfolding validate_module
+core_cap_rejects m h = rw h
+
+pub two_memories_core_rejected :
+    validate_module two_memory_module ≡ false
+unfolding two_memory_module memories_only_module
+two_memories_core_rejected = core_cap_rejects _ refl
+
+-- A memory whose minimum exceeds the 65536-page memory32 bound is
+-- rejected even though the memory count itself is now unrestricted.
+pub oversized_memory_rejected :
+    validate_multi_memory_module
+      (memories_only_module [
+        record { limits = record { min = 65537; max = none } }
+      ]) ≡ false
+unfolding limits_valid
+oversized_memory_rejected = memories_only_rejected _ refl
+
+-- One bad memory anywhere at the head of the memory list rejects
+-- the whole module, however many further memories follow it.
+pub memories_only_head_rejected : (mt : MemType) → (mems : List MemType) →
+    limits_valid 65536 mt.limits ≡ false →
+    validate_multi_memory_module (memories_only_module (mt ∷ mems)) ≡ false
+unfolding validate_multi_memory_module memories_only_module resolve_func_sigs
+memories_only_head_rejected mt mems h = rw h
+
+-- A declared maximum below the minimum is likewise rejected, here
+-- alongside a second, well-formed memory.
+pub inverted_limits_rejected :
+    validate_multi_memory_module
+      (memories_only_module [
+        record { limits = record { min = 3; max = some 2 } },
+        record { limits = record { min = 1; max = some 4 } }
+      ]) ≡ false
+unfolding limits_valid
+inverted_limits_rejected = memories_only_head_rejected _ _ refl

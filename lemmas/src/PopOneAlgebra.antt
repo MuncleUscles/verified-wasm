@@ -1,0 +1,57 @@
+-- Shared pop-one algebra over the frozen validation rules: exact
+-- outcomes of the typed consumer `pop_one` on empty and cons
+-- stacks, match and mismatch, and its stack-height law. Stage-1
+-- validator bricks import these instead of unfolding the stack
+-- state per typed-pop socket (20% royalty attribution).
+from VerifiedWasmSpec.Syntax use ValType, eqValType
+from VerifiedWasmSpec.Validation use StackState, pop_one
+from X86.Init use
+    Bool, List, addNat, false, none, refl, some, suc, true, [],
+    ◌+◌, ◌≤◌, ◌≡◌, ◌∷◌, ◌==◌
+use X86.Std.List
+
+-- Above the polymorphic base, a typed pop always succeeds and
+-- leaves the polymorphic stack untouched; on a concrete empty
+-- stack it underflows.
+pub pop_one_empty_exact :
+    (t : ValType)
+    → (pop_one t (record { poly = true; stack = [] })
+        ≡ some (record { poly = true; stack = [] }))
+      × (pop_one t (record { poly = false; stack = [] }) ≡ none)
+unfolding pop_one
+pop_one_empty_exact t = (refl, refl)
+
+-- On a concrete stack whose top matches, the typed pop removes
+-- exactly the top entry and keeps the polymorphism flag.
+pub pop_one_cons_match :
+    (p : Bool) (t : ValType) (ts : List ValType)
+    → pop_one t (record { poly = p; stack = t ∷ ts })
+      ≡ some (record { poly = p; stack = ts })
+unfolding pop_one
+pop_one_cons_match p t ts =
+    grind (eqValType,
+           pop_one_empty_exact t)
+
+-- On a concrete stack whose top mismatches, the typed pop
+-- rejects regardless of the polymorphism flag underneath.
+pub pop_one_cons_mismatch :
+    (p : Bool) (top expected : ValType) (ts : List ValType)
+    → (top == expected) ≡ false
+    → pop_one expected (record { poly = p; stack = top ∷ ts })
+      ≡ none
+unfolding pop_one
+pop_one_cons_mismatch p top expected ts h = rw h refl
+
+-- A successful typed pop never grows the stack height, by case
+-- split over the stack shape.
+pub pop_one_height_le :
+    (t : ValType) (st out : StackState)
+    → pop_one t st ≡ some out
+    → List.length out.stack ≤ List.length st.stack
+unfolding pop_one
+pop_one_height_le t (record { poly = true; stack = [] }) out h =
+    grind (h)
+pop_one_height_le t (record { poly = false; stack = [] }) out h =
+    grind (h)
+pop_one_height_le t (record { poly = p; stack = x ∷ xs }) out h =
+    grind (h)

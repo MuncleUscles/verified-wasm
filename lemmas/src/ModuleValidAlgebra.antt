@@ -1,0 +1,65 @@
+-- Exact decomposition algebra for validate_module (W3C Core 2.0 module
+-- validation as frozen in VerifiedWasmSpec.Validation): a valid module
+-- has at most one memory, every memory's limits are valid at the
+-- 65536-page bound, every export index is in range, and function
+-- signatures resolve with every function body validating. Downstream
+-- module-validation sockets can consume each component separately
+-- instead of re-unfolding the conjunction.
+from VerifiedWasmSpec.Syntax use Export, MemType, WasmModule
+from VerifiedWasmSpec.Validation use
+    export_valid, limits_valid, validate_module
+from X86.Base.Prelude use ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Init use
+    Bool, List, Nat, [], true,
+    ◌&&◌, ◌≤◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+
+-- A valid module declares at most one memory.
+pub validate_module_mems_le_one :
+    (m : WasmModule)
+    → validate_module m ≡ true
+    → List.length m.mems ≤ 1
+unfolding validate_module
+validate_module_mems_le_one m h = grind_qf h
+
+-- Every memory of a valid module has limits valid at 65536 pages.
+pub validate_module_mem_limits_all :
+    (m : WasmModule)
+    → validate_module m ≡ true
+    → List.all m.mems (λ mt. limits_valid 65536 mt.limits) ≡ true
+unfolding validate_module
+validate_module_mem_limits_all m h = grind_qf h
+
+-- Every export of a valid module is index-valid.
+pub validate_module_exports_all :
+    (m : WasmModule)
+    → validate_module m ≡ true
+    → List.all m.exports (export_valid m) ≡ true
+unfolding validate_module
+validate_module_exports_all m h = grind_qf h
+
+
+-- Single-memory specialization: the sole memory's limits are valid at
+-- the 65536-page bound and its minimum fits that bound.
+pub validate_module_single_mem :
+    (m : WasmModule) (mt : MemType)
+    → m.mems ≡ [ mt ]
+    → validate_module m ≡ true
+    → limits_valid 65536 mt.limits ≡ true
+validate_module_single_mem m mt hm h =
+    let all_h : List.all m.mems (λ x. limits_valid 65536 x.limits) ≡ true =
+        validate_module_mem_limits_all m h in
+    grind_qf (hm, all_h)
+
+-- Head-export specialization: the first export of a valid module is
+-- index-valid, by unfolding the all-exports component at the head.
+pub validate_module_head_export :
+    (m : WasmModule) (e : Export) (es : List Export)
+    → m.exports ≡ e ∷ es
+    → validate_module m ≡ true
+    → export_valid m e ≡ true
+validate_module_head_export m e es he h =
+    let all_h : List.all m.exports (export_valid m) ≡ true =
+        validate_module_exports_all m h in
+    grind_qf (he, all_h)

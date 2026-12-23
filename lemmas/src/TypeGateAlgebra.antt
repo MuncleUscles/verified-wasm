@@ -1,0 +1,87 @@
+-- Shared float-gate type algebra for validator sockets: the exact truth
+-- table of type_allowed/bt_allowed under the engine float gate, and
+-- counting gate-allowed types in a list by induction. Anchored on the
+-- frozen VerifiedWasmSpec.Validation bt_allowed and type_allowed.
+from VerifiedWasmSpec.Syntax use BlockType, ValType
+from VerifiedWasmSpec.Validation use bt_allowed, type_allowed
+from X86.Init use
+    Bool, List, Nat, [], addNat, false, refl, suc, true, zero,
+    inl, inr, if◌then◌else◌, ◌⊎◌, ◌+◌, ◌≤◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+pub type_allowed_gate_open :
+    (ty : ValType) → type_allowed true ty ≡ true
+unfolding type_allowed
+type_allowed_gate_open ValType.i32 = refl
+type_allowed_gate_open ValType.i64 = refl
+type_allowed_gate_open ValType.f32 = refl
+type_allowed_gate_open ValType.f64 = refl
+type_allowed_gate_open ValType.v128 = refl
+
+pub type_allowed_gate_closed_nonfloat :
+    (ty : ValType)
+    → type_allowed false ty ≡ true
+    → (ty ≡ ValType.i32) ⊎ (ty ≡ ValType.i64) ⊎ (ty ≡ ValType.v128)
+unfolding type_allowed
+type_allowed_gate_closed_nonfloat ValType.i32 h = inl refl
+type_allowed_gate_closed_nonfloat ValType.i64 h = inr (inl refl)
+type_allowed_gate_closed_nonfloat ValType.f32 h = cc
+type_allowed_gate_closed_nonfloat ValType.f64 h = cc
+type_allowed_gate_closed_nonfloat ValType.v128 h = inr (inr refl)
+
+pub bt_allowed_empty_and_index :
+    (fl : Bool) (idx : Nat)
+    → (bt_allowed fl BlockType.empty ≡ true)
+      × (bt_allowed fl (BlockType.type_idx idx) ≡ true)
+unfolding bt_allowed
+bt_allowed_empty_and_index fl idx = (refl, refl)
+
+pub bt_allowed_val_matches_type :
+    (fl : Bool) (ty : ValType)
+    → bt_allowed fl (BlockType.val ty) ≡ type_allowed fl ty
+unfolding bt_allowed type_allowed
+bt_allowed_val_matches_type fl ValType.i32 = refl
+bt_allowed_val_matches_type fl ValType.i64 = refl
+bt_allowed_val_matches_type fl ValType.f32 = refl
+bt_allowed_val_matches_type fl ValType.f64 = refl
+bt_allowed_val_matches_type fl ValType.v128 = refl
+
+abbrev pub count_allowed : Bool → List ValType → Nat
+count_allowed fl [] = zero
+count_allowed fl (ty ∷ tys) =
+    (if type_allowed fl ty then suc zero else zero) + count_allowed fl tys
+
+pub count_allowed_le_length :
+    (fl : Bool) (tys : List ValType)
+    → count_allowed fl tys ≤ List.length tys
+unfolding type_allowed
+count_allowed_le_length fl [] = omega
+count_allowed_le_length true (ValType.i32 ∷ tys) =
+    omega (count_allowed_le_length true tys)
+count_allowed_le_length true (ValType.i64 ∷ tys) =
+    omega (count_allowed_le_length true tys)
+count_allowed_le_length true (ValType.f32 ∷ tys) =
+    omega (count_allowed_le_length true tys)
+count_allowed_le_length true (ValType.f64 ∷ tys) =
+    omega (count_allowed_le_length true tys)
+count_allowed_le_length true (ValType.v128 ∷ tys) =
+    omega (count_allowed_le_length true tys)
+count_allowed_le_length false (ValType.i32 ∷ tys) =
+    omega (count_allowed_le_length false tys)
+count_allowed_le_length false (ValType.i64 ∷ tys) =
+    omega (count_allowed_le_length false tys)
+count_allowed_le_length false (ValType.f32 ∷ tys) =
+    omega (count_allowed_le_length false tys)
+count_allowed_le_length false (ValType.f64 ∷ tys) =
+    omega (count_allowed_le_length false tys)
+count_allowed_le_length false (ValType.v128 ∷ tys) =
+    omega (count_allowed_le_length false tys)
+
+pub count_allowed_gate_open_all :
+    (tys : List ValType)
+    → count_allowed true tys ≡ List.length tys
+count_allowed_gate_open_all [] = refl
+count_allowed_gate_open_all (ty ∷ tys) =
+    let ih : count_allowed true tys ≡ List.length tys =
+        count_allowed_gate_open_all tys in
+    grind_qf (ih, type_allowed_gate_open ty)

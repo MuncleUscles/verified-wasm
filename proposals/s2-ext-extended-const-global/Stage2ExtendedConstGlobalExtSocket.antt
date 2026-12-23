@@ -1,0 +1,340 @@
+-- Extended-const global initializers: under the proposal, a global
+-- initializer (and likewise an element or data offset) is no longer
+-- a single constant or a lone `global.get` of an imported
+-- immutable global; it is a constant expression built from
+-- `i32`/`i64` `add`, `sub` and `mul` over constants and such
+-- `global.get`s, evaluated once at instantiation. This socket
+-- defines that evaluation for the global-initializer context in
+-- two operations. `eval_global_binop` dispatches on the decoded
+-- opcode (0/1/2 are `i32.add`/`sub`/`mul`, 3/4/5 are
+-- `i64.add`/`sub`/`mul`, anything else is not an extended-const
+-- operator and rejects) and requires both operands to carry the
+-- operator's value type, computing through the frozen
+-- `eval_i32_binop` / `eval_i64_binop` semantics, whose add/sub/mul
+-- arms never trap. `global_get_const` reads an imported global in
+-- a constant expression: the index must name a declared global,
+-- that global must be immutable (a mutable global's value is not
+-- fixed at instantiation, so the proposal forbids reading it),
+-- and the stored value must carry the declared `GlobalType`'s
+-- value type. The witness computes the arithmetic directly on the
+-- operand bits and walks the type and value lists in lockstep,
+-- instead of the reference's frozen-evaluator and `List.get?`
+-- routes. The extra theorems pin the observable behaviour of
+-- every inhabitant: unknown-opcode and type-mismatch rejection,
+-- wraparound arithmetic identities, and the immutable / mutable /
+-- mismatched / out-of-range global reads.
+from VerifiedWasmSpec.Semantics use
+    Result, WasmVal, default_val, eval_i32_binop, eval_i64_binop
+from VerifiedWasmSpec.Syntax use
+    GlobalType, I32BinOp, I64BinOp, U32, U64, ValType, eqValType
+use X86.Base.Bits
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Init use
+    Bool, List, Nat, Option, [], addBits, eqBool, false, mulBits,
+    none, refl, some, subBits, suc, true, zero,
+    if◌then◌else◌, ◌#◌, ◌*◌, ◌+◌, ◌-◌, ◌==◌, ◌≡◌, ◌∷◌
+from std.Path use ap, sym, ◌∙◌
+
+-- The value type a stored value carries, in the frozen `ValType`
+-- vocabulary, for checking a constant-expression `global.get`
+-- against the global's declared type.
+abbrev val_type_of : WasmVal → ValType
+val_type_of v =
+    elim v [
+      | WasmVal.v32 _ ↦ ValType.i32
+      | WasmVal.v64 _ ↦ ValType.i64
+      | WasmVal.vf32 _ ↦ ValType.f32
+      | WasmVal.vf64 _ ↦ ValType.f64
+      | WasmVal.vv128 _ ↦ ValType.v128
+    ]
+
+-- The reference arithmetic judgment, opcode by opcode, through
+-- the frozen evaluators. Operands of the wrong value type reject:
+-- extended-const arithmetic is typed, and there is no coercion
+-- between i32 and i64 initializers.
+abbrev reference_eval : Nat → WasmVal → WasmVal → Option WasmVal
+reference_eval opcode a b =
+    elim opcode [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.add x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+      | suc k0 ↦
+    elim k0 [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.sub x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+      | suc k1 ↦
+    elim k1 [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.mul x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+      | suc k2 ↦
+    elim k2 [ zero ↦ elim a [ WasmVal.v64 x ↦ elim b [ WasmVal.v64 y ↦ elim (eval_i64_binop I64BinOp.add x y) [ Result.ok v ↦ some (WasmVal.v64 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+      | suc k3 ↦
+    elim k3 [ zero ↦ elim a [ WasmVal.v64 x ↦ elim b [ WasmVal.v64 y ↦ elim (eval_i64_binop I64BinOp.sub x y) [ Result.ok v ↦ some (WasmVal.v64 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+      | suc k4 ↦
+    elim k4 [ zero ↦ elim a [ WasmVal.v64 x ↦ elim b [ WasmVal.v64 y ↦ elim (eval_i64_binop I64BinOp.mul x y) [ Result.ok v ↦ some (WasmVal.v64 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+      | suc k5 ↦
+      none ] ] ] ] ] ]
+
+-- The reference `global.get` judgment for a constant expression:
+-- the declared type and the stored value are looked up at the
+-- same index in the imported-globals lists, the global must be
+-- immutable, and the value must carry the declared type.
+abbrev reference_get :
+    List GlobalType → List WasmVal → Nat → Option WasmVal
+reference_get tys vals idx =
+    elim (List.get? tys idx) [
+      | none ↦ none
+      | some gt ↦
+          if gt.mutable then none
+          else elim (List.get? vals idx) [
+            | none ↦ none
+            | some v ↦
+                if val_type_of v == val_type_of (default_val gt.val_type) then some v else none
+          ]
+    ]
+
+pub record Stage2ExtendedConstGlobalExtSocket : Type 0 where
+  pub eval_global_binop : Nat → WasmVal → WasmVal → Option WasmVal
+  pub exact_eval_global_binop :
+    (opcode : Nat) (a b : WasmVal)
+    → eval_global_binop opcode a b ≡
+      elim opcode [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.add x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+        | suc k0 ↦
+      elim k0 [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.sub x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+        | suc k1 ↦
+      elim k1 [ zero ↦ elim a [ WasmVal.v32 x ↦ elim b [ WasmVal.v32 y ↦ elim (eval_i32_binop I32BinOp.mul x y) [ Result.ok v ↦ some (WasmVal.v32 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+        | suc k2 ↦
+      elim k2 [ zero ↦ elim a [ WasmVal.v64 x ↦ elim b [ WasmVal.v64 y ↦ elim (eval_i64_binop I64BinOp.add x y) [ Result.ok v ↦ some (WasmVal.v64 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+        | suc k3 ↦
+      elim k3 [ zero ↦ elim a [ WasmVal.v64 x ↦ elim b [ WasmVal.v64 y ↦ elim (eval_i64_binop I64BinOp.sub x y) [ Result.ok v ↦ some (WasmVal.v64 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+        | suc k4 ↦
+      elim k4 [ zero ↦ elim a [ WasmVal.v64 x ↦ elim b [ WasmVal.v64 y ↦ elim (eval_i64_binop I64BinOp.mul x y) [ Result.ok v ↦ some (WasmVal.v64 v) | Result.trap err ↦ none ] | _ ↦ none ] | _ ↦ none ]
+        | suc k5 ↦
+        none ] ] ] ] ] ]
+  pub global_get_const :
+    List GlobalType → List WasmVal → Nat → Option WasmVal
+  pub exact_global_get_const :
+    (tys : List GlobalType) (vals : List WasmVal) (idx : Nat)
+    → global_get_const tys vals idx ≡
+      elim (List.get? tys idx) [
+        | none ↦ none
+        | some gt ↦
+            if gt.mutable then none
+            else elim (List.get? vals idx) [
+              | none ↦ none
+              | some v ↦
+                  if val_type_of v == val_type_of (default_val gt.val_type) then some v else none
+            ]
+      ]
+
+-- The witness arithmetic: the same dispatch, computed directly
+-- on the operand bits with the wrapping bit operations.
+abbrev witness_eval : Nat → WasmVal → WasmVal → Option WasmVal
+witness_eval zero (WasmVal.v32 x) (WasmVal.v32 y) =
+    some (WasmVal.v32 (x + y))
+witness_eval (suc zero) (WasmVal.v32 x) (WasmVal.v32 y) =
+    some (WasmVal.v32 (x - y))
+witness_eval (suc (suc zero)) (WasmVal.v32 x) (WasmVal.v32 y) =
+    some (WasmVal.v32 (x * y))
+witness_eval (suc (suc (suc zero))) (WasmVal.v64 x) (WasmVal.v64 y) =
+    some (WasmVal.v64 (x + y))
+witness_eval (suc (suc (suc (suc zero))))
+    (WasmVal.v64 x) (WasmVal.v64 y) =
+    some (WasmVal.v64 (x - y))
+witness_eval (suc (suc (suc (suc (suc zero)))))
+    (WasmVal.v64 x) (WasmVal.v64 y) =
+    some (WasmVal.v64 (x * y))
+witness_eval _ _ _ = none
+
+witness_eval_correct :
+    (opcode : Nat) (a b : WasmVal)
+    → witness_eval opcode a b ≡ reference_eval opcode a b
+unfolding eval_i32_binop eval_i64_binop
+witness_eval_correct zero (WasmVal.v32 x) (WasmVal.v32 y) = cc
+witness_eval_correct (suc zero) (WasmVal.v32 x) (WasmVal.v32 y) = cc
+witness_eval_correct (suc (suc zero)) (WasmVal.v32 x) (WasmVal.v32 y) =
+    refl
+witness_eval_correct (suc (suc (suc zero)))
+    (WasmVal.v64 x) (WasmVal.v64 y) = cc
+witness_eval_correct (suc (suc (suc (suc zero))))
+    (WasmVal.v64 x) (WasmVal.v64 y) = cc
+witness_eval_correct (suc (suc (suc (suc (suc zero)))))
+    (WasmVal.v64 x) (WasmVal.v64 y) = cc
+witness_eval_correct _ _ _ = cc
+
+-- The witness `global.get`: walk the declared types and the
+-- stored values in lockstep to the requested index, applying the
+-- same immutability and type checks at the landing global.
+abbrev witness_get :
+    List GlobalType → List WasmVal → Nat → Option WasmVal
+witness_get [] _ _ = none
+witness_get (_ ∷ _) [] _ = none
+witness_get (gt ∷ _) (v ∷ _) zero =
+    if gt.mutable then none
+    else if val_type_of v == val_type_of (default_val gt.val_type) then some v else none
+witness_get (_ ∷ tys) (_ ∷ vals) (suc idx) =
+    witness_get tys vals idx
+
+witness_get_correct :
+    (tys : List GlobalType) (vals : List WasmVal) (idx : Nat)
+    → witness_get tys vals idx ≡ reference_get tys vals idx
+witness_get_correct [] vals idx = cc
+witness_get_correct (gt ∷ tys) [] zero = grind_qf
+witness_get_correct (gt ∷ tys) [] (suc idx) = grind_qf
+witness_get_correct (gt ∷ tys) (v ∷ vals) zero = cc
+witness_get_correct (gt ∷ tys) (v ∷ vals) (suc idx) =
+    witness_get_correct tys vals idx
+
+pub socket_witness : Stage2ExtendedConstGlobalExtSocket
+socket_witness = record {
+    eval_global_binop = witness_eval;
+    exact_eval_global_binop = witness_eval_correct;
+    global_get_const = witness_get;
+    exact_global_get_const = witness_get_correct
+}
+
+-- Opcode numbers past the six extended-const operators reject on
+-- every operand pair, however well typed: division, remainder and
+-- the float operators are not constant-expression operators.
+pub unknown_opcode_6_rejected :
+    (s : Stage2ExtendedConstGlobalExtSocket) (a b : WasmVal)
+    → s.eval_global_binop 6 a b ≡ none
+unknown_opcode_6_rejected s a b =
+    s.exact_eval_global_binop 6 a b ∙ cc
+
+pub unknown_opcode_9_rejected :
+    (s : Stage2ExtendedConstGlobalExtSocket) (a b : WasmVal)
+    → s.eval_global_binop 9 a b ≡ none
+unknown_opcode_9_rejected s a b =
+    s.exact_eval_global_binop 9 a b ∙ cc
+
+-- Typed arithmetic: an i64 operand in an i32 initializer, and an
+-- f32 operand in an i64 initializer, both reject instead of
+-- coercing.
+pub i32_add_i64_operand_rejected :
+    (s : Stage2ExtendedConstGlobalExtSocket) (x : U64) (y : U32)
+    → s.eval_global_binop 0 (WasmVal.v64 x) (WasmVal.v32 y) ≡ none
+i32_add_i64_operand_rejected s x y =
+    s.exact_eval_global_binop 0 (WasmVal.v64 x) (WasmVal.v32 y) ∙ cc
+
+pub i64_mul_f32_operand_rejected :
+    (s : Stage2ExtendedConstGlobalExtSocket) (x y : U32)
+    → s.eval_global_binop 5 (WasmVal.vf32 x) (WasmVal.vf32 y) ≡ none
+i64_mul_f32_operand_rejected s x y =
+    s.exact_eval_global_binop 5 (WasmVal.vf32 x) (WasmVal.vf32 y) ∙ cc
+
+-- Wraparound is the semantics, at both widths: adding one to the
+-- largest i32 initializer wraps to zero, and the largest i64
+-- times two wraps to minus two. Constant expressions do not trap
+-- on overflow.
+pub i32_add_wraps :
+    (s : Stage2ExtendedConstGlobalExtSocket)
+    → s.eval_global_binop 0
+        (WasmVal.v32 (0xFFFFFFFF # 32)) (WasmVal.v32 (1 # 32))
+      ≡ some (WasmVal.v32 (0 # 32))
+unfolding eval_i32_binop X86.Std.BitVec.add X86.Std.BitVec.ofNat
+    X86.Std.BitVec.toNat
+i32_add_wraps s =
+    s.exact_eval_global_binop 0
+      (WasmVal.v32 (0xFFFFFFFF # 32)) (WasmVal.v32 (1 # 32)) ∙ cc
+
+pub i64_mul_wraps :
+    (s : Stage2ExtendedConstGlobalExtSocket)
+    → s.eval_global_binop 5
+        (WasmVal.v64 (0xFFFFFFFFFFFFFFFF # 64)) (WasmVal.v64 (2 # 64))
+      ≡ some (WasmVal.v64 (0xFFFFFFFFFFFFFFFE # 64))
+unfolding eval_i64_binop X86.Std.BitVec.mul X86.Std.BitVec.ofNat
+    X86.Std.BitVec.toNat
+i64_mul_wraps s =
+    s.exact_eval_global_binop 5
+      (WasmVal.v64 (0xFFFFFFFFFFFFFFFF # 64)) (WasmVal.v64 (2 # 64))
+      ∙ cc
+
+-- Subtracting an initializer from itself yields zero at i32, and
+-- adding zero is the identity at i64, for every operand value.
+pub i32_sub_self :
+    (s : Stage2ExtendedConstGlobalExtSocket) (x : U32)
+    → s.eval_global_binop 1 (WasmVal.v32 x) (WasmVal.v32 x)
+      ≡ some (WasmVal.v32 (0 # 32))
+unfolding eval_i32_binop X86.Std.BitVec.sub X86.Std.BitVec.ofNat
+    X86.Std.BitVec.toNat
+i32_sub_self s x =
+    s.exact_eval_global_binop 1 (WasmVal.v32 x) (WasmVal.v32 x)
+      ∙ ap (λ v. some (WasmVal.v32 v))
+          (BitVec.ext _ _ (omega (BitVec.toNat_lt x)))
+
+pub i64_add_zero :
+    (s : Stage2ExtendedConstGlobalExtSocket) (x : U64)
+    → s.eval_global_binop 3 (WasmVal.v64 x) (WasmVal.v64 (0 # 64))
+      ≡ some (WasmVal.v64 x)
+unfolding eval_i64_binop X86.Std.BitVec.add X86.Std.BitVec.ofNat
+    X86.Std.BitVec.toNat
+i64_add_zero s x =
+    s.exact_eval_global_binop 3 (WasmVal.v64 x) (WasmVal.v64 (0 # 64))
+      ∙ ap (λ v. some (WasmVal.v64 v))
+          (BitVec.ext _ _ (omega (BitVec.toNat_lt x)))
+
+-- An immutable imported global of matching type reads back its
+-- stored value in a constant expression.
+pub immutable_global_read :
+    (s : Stage2ExtendedConstGlobalExtSocket)
+    (tys : List GlobalType) (vals : List WasmVal) (x : U32)
+    → s.global_get_const
+        (record { val_type = ValType.i32; mutable = false } ∷ tys)
+        (WasmVal.v32 x ∷ vals) 0
+      ≡ some (WasmVal.v32 x)
+unfolding default_val
+immutable_global_read s tys vals x =
+    s.exact_global_get_const
+      (record { val_type = ValType.i32; mutable = false } ∷ tys)
+      (WasmVal.v32 x ∷ vals) 0 ∙ cc
+
+-- A mutable global never reads in a constant expression, even at
+-- a valid index with a matching type: its value is not fixed at
+-- instantiation time.
+pub mutable_global_rejected :
+    (s : Stage2ExtendedConstGlobalExtSocket)
+    (tys : List GlobalType) (vals : List WasmVal) (x : U32)
+    → s.global_get_const
+        (record { val_type = ValType.i32; mutable = true } ∷ tys)
+        (WasmVal.v32 x ∷ vals) 0
+      ≡ none
+mutable_global_rejected s tys vals x =
+    s.exact_global_get_const
+      (record { val_type = ValType.i32; mutable = true } ∷ tys)
+      (WasmVal.v32 x ∷ vals) 0 ∙ cc
+
+-- A stored value whose type disagrees with the declared global
+-- type rejects: the initializer would be ill-typed.
+pub mismatched_global_rejected :
+    (s : Stage2ExtendedConstGlobalExtSocket)
+    (tys : List GlobalType) (vals : List WasmVal) (x : U32)
+    → s.global_get_const
+        (record { val_type = ValType.i64; mutable = false } ∷ tys)
+        (WasmVal.v32 x ∷ vals) 0
+      ≡ none
+unfolding default_val
+mismatched_global_rejected s tys vals x =
+    s.exact_global_get_const
+      (record { val_type = ValType.i64; mutable = false } ∷ tys)
+      (WasmVal.v32 x ∷ vals) 0 ∙ cc
+
+-- With no imported globals declared, every index is out of range.
+pub no_globals_rejected :
+    (s : Stage2ExtendedConstGlobalExtSocket)
+    (vals : List WasmVal) (idx : Nat)
+    → s.global_get_const [] vals idx ≡ none
+no_globals_rejected s vals idx =
+    s.exact_global_get_const [] vals idx ∙ cc
+
+-- The index selects among the imported globals: a mutable first
+-- global does not block reading an immutable second one.
+pub second_global_read :
+    (s : Stage2ExtendedConstGlobalExtSocket)
+    (tys : List GlobalType) (vals : List WasmVal)
+    (x : U32) (y : U64)
+    → s.global_get_const
+        (record { val_type = ValType.i32; mutable = true }
+          ∷ record { val_type = ValType.i64; mutable = false } ∷ tys)
+        (WasmVal.v32 x ∷ WasmVal.v64 y ∷ vals) 1
+      ≡ some (WasmVal.v64 y)
+unfolding default_val
+second_global_read s tys vals x y =
+    s.exact_global_get_const
+      (record { val_type = ValType.i32; mutable = true }
+        ∷ record { val_type = ValType.i64; mutable = false } ∷ tys)
+      (WasmVal.v32 x ∷ WasmVal.v64 y ∷ vals) 1 ∙ cc

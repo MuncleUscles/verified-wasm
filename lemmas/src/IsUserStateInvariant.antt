@@ -1,0 +1,378 @@
+-- User-state invariant algebra for the JIT spec's `IsUserState64`:
+-- the sixteen-field predicate pinning a register state to 64-bit
+-- user mode with direction/trap/alignment-check flags clear, no
+-- breakpoints, shadow stack, ENDBR tracking or tag ignoring, SSE
+-- present, and the default MXCSR control state.
+--
+-- Consumer: Stage-3 simulation and dispatch bricks. Their
+-- preconditions are stated over `IsUserState64` (the chunk
+-- simulation relation `SimulatesChunkOnModel` requires it of the
+-- starting state, `JitEntryState` requires it of the entry state),
+-- but the states they actually dispatch on are record updates of
+-- such a state: `ModelStep` and `X86Dispatches` both dispatch the
+-- decoded instruction on `record r { rip = r.rip + step }`, and
+--
+-- Distinction from the nearest predecessors: the spec only records
+-- `IsUserState64` as a record of field equations and states no
+-- consequences; entry-layout results treat the scratch layout
+-- around the entry state, not the register invariant itself, and
+-- model-step results pin the fetched instruction, not the
+-- user-mode precondition of the dispatched state. This module is
+-- the invariant-preservation layer between the predicate and the
+-- record updates dispatch actually performs. The invariance is
+-- exact, not one-way: because none of the sixteen fields reads
+-- `rip` or `gpr`, an updated state is a user state if and only if
+-- the original was, so no user-mode fact can be smuggled in by
+-- rewriting the instruction pointer or the register table either.
+from VerifiedWasmSpec.Semantics use Store, WasmVal
+from VerifiedWasmSpec.Syntax use U64, WasmModule
+from VerifiedWasmSpec.X86JitSpec use
+    IsUserState64, JitEntryState, MemoryAccess, ModelStep,
+    SandboxRegions, X86MachineState, fetch_decode_at_rip
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use CpuModel
+from X86.Init use
+    List, Nat, addBits, false, refl, some, true, ◌#◌, ◌+◌, ◌≡◌
+from X86.State.Mode use
+    Mode, Regs-ignoresTags, Regs-in64BitMode, Regs-in8086Mode,
+    Regs-inUserMode, Regs-mode, Regs-shadowActive, Regs-tracking,
+    Regs-trapPending
+use X86.State.Mxcsr
+from X86.State.Regs use Gpr, Regs
+
+-- Recomposition: the sixteen field equations, taken at one
+-- register state, rebuild the invariant. Every update law below
+-- is this constructor fed with the original fields, which is
+-- sound exactly because no field equation mentions `rip`/`gpr`.
+mk_user_state64 :
+    (r : Regs)
+    → Regs-mode r ≡ Mode.long64
+    → Regs-inUserMode r ≡ true
+    → r.flags.df ≡ false
+    → r.systemFlags.tf ≡ false
+    → r.systemFlags.ac ≡ false
+    → r.debug.dr7.enables ≡ 0 # 8
+    → Regs-trapPending r ≡ false
+    → Regs-shadowActive r ≡ false
+    → Regs-tracking r ≡ false
+    → r.efer.uaie ≡ false
+    → Regs-ignoresTags r ≡ false
+    → r.cr4.pvi ≡ false
+    → r.cr4.osfxsr ≡ true
+    → r.cr0.em ≡ false
+    → r.cr0.ts ≡ false
+    → record r.mxcsr { raised = Table.const false } ≡ Mxcsr.initial
+    → IsUserState64 r
+mk_user_state64 _ a b c d e f g h i j k l m n o p = record {
+  long_mode = a;
+  user_mode = b;
+  df_clear = c;
+  no_tf = d;
+  no_ac = e;
+  no_breakpoints = f;
+  no_trap_pending = g;
+  no_shadow = h;
+  no_tracking = i;
+  no_uaie = j;
+  no_ignores_tags = k;
+  no_pvi = l;
+  has_sse = m;
+  no_em = n;
+  no_ts = o;
+  default_mxcsr = p;
+}
+
+-- Decomposition and recomposition are inverse: the invariant is
+-- exactly the conjunction of its sixteen field equations, grouped
+-- as mode/privilege/flags, trap/shadow/tracking, control-register
+-- configuration, and the MXCSR default. A consumer that needs one
+-- group (say, no pending trap and no shadow stack before a chunk)
+-- projects it; a consumer that establishes the groups separately
+-- (mode from the loader, control state from the sandbox setup)
+-- recomposes them, with neither direction losing information.
+pub is_user_state64_iff_fields :
+    (r : Regs)
+    → (IsUserState64 r
+       → (Regs-mode r ≡ Mode.long64)
+         × (Regs-inUserMode r ≡ true)
+         × (r.flags.df ≡ false)
+         × (r.systemFlags.tf ≡ false)
+         × (r.systemFlags.ac ≡ false)
+         × (r.debug.dr7.enables ≡ 0 # 8)
+         × (Regs-trapPending r ≡ false)
+         × (Regs-shadowActive r ≡ false)
+         × (Regs-tracking r ≡ false)
+         × (r.efer.uaie ≡ false)
+         × (Regs-ignoresTags r ≡ false)
+         × (r.cr4.pvi ≡ false)
+         × (r.cr4.osfxsr ≡ true)
+         × (r.cr0.em ≡ false)
+         × (r.cr0.ts ≡ false)
+         × (record r.mxcsr { raised = Table.const false }
+            ≡ Mxcsr.initial))
+      × ((Regs-mode r ≡ Mode.long64)
+         × (Regs-inUserMode r ≡ true)
+         × (r.flags.df ≡ false)
+         × (r.systemFlags.tf ≡ false)
+         × (r.systemFlags.ac ≡ false)
+         × (r.debug.dr7.enables ≡ 0 # 8)
+         × (Regs-trapPending r ≡ false)
+         × (Regs-shadowActive r ≡ false)
+         × (Regs-tracking r ≡ false)
+         × (r.efer.uaie ≡ false)
+         × (Regs-ignoresTags r ≡ false)
+         × (r.cr4.pvi ≡ false)
+         × (r.cr4.osfxsr ≡ true)
+         × (r.cr0.em ≡ false)
+         × (r.cr0.ts ≡ false)
+         × (record r.mxcsr { raised = Table.const false }
+            ≡ Mxcsr.initial)
+         → IsUserState64 r)
+is_user_state64_iff_fields r =
+    let split : IsUserState64 r
+                → (Regs-mode r ≡ Mode.long64)
+                  × (Regs-inUserMode r ≡ true)
+                  × (r.flags.df ≡ false)
+                  × (r.systemFlags.tf ≡ false)
+                  × (r.systemFlags.ac ≡ false)
+                  × (r.debug.dr7.enables ≡ 0 # 8)
+                  × (Regs-trapPending r ≡ false)
+                  × (Regs-shadowActive r ≡ false)
+                  × (Regs-tracking r ≡ false)
+                  × (r.efer.uaie ≡ false)
+                  × (Regs-ignoresTags r ≡ false)
+                  × (r.cr4.pvi ≡ false)
+                  × (r.cr4.osfxsr ≡ true)
+                  × (r.cr0.em ≡ false)
+                  × (r.cr0.ts ≡ false)
+                  × (record r.mxcsr { raised = Table.const false }
+                     ≡ Mxcsr.initial) =
+        λ h. (h.long_mode, h.user_mode, h.df_clear, h.no_tf, h.no_ac,
+              h.no_breakpoints, h.no_trap_pending, h.no_shadow,
+              h.no_tracking, h.no_uaie, h.no_ignores_tags, h.no_pvi,
+              h.has_sse, h.no_em, h.no_ts, h.default_mxcsr) in
+    let merge : (Regs-mode r ≡ Mode.long64)
+                × (Regs-inUserMode r ≡ true)
+                × (r.flags.df ≡ false)
+                × (r.systemFlags.tf ≡ false)
+                × (r.systemFlags.ac ≡ false)
+                × (r.debug.dr7.enables ≡ 0 # 8)
+                × (Regs-trapPending r ≡ false)
+                × (Regs-shadowActive r ≡ false)
+                × (Regs-tracking r ≡ false)
+                × (r.efer.uaie ≡ false)
+                × (Regs-ignoresTags r ≡ false)
+                × (r.cr4.pvi ≡ false)
+                × (r.cr4.osfxsr ≡ true)
+                × (r.cr0.em ≡ false)
+                × (r.cr0.ts ≡ false)
+                × (record r.mxcsr { raised = Table.const false }
+                   ≡ Mxcsr.initial)
+                → IsUserState64 r =
+        λ c. mk_user_state64 r c.0 c.1 c.2 c.3 c.4 c.5 c.6 c.7 c.8
+               c.9 c.10 c.11 c.12 c.13 c.14 c.15 in
+    (split, merge)
+
+-- The mode field alone already excludes every non-64-bit reading
+-- of the state: a user state is in 64-bit mode, is not in an
+-- 8086-style mode (real or virtual-8086), and is at user
+-- privilege. Consumers dispatching through the long64 dialect or
+-- the flat sandbox translation cite this rather than re-deriving
+-- mode exclusions from `Regs-mode`'s definition.
+pub is_user_state64_mode_consequences :
+    (r : Regs) → IsUserState64 r
+    → (Regs-mode r ≡ Mode.long64)
+      × (Regs-in64BitMode r ≡ true)
+      × (Regs-in8086Mode r ≡ false)
+      × (Regs-inUserMode r ≡ true)
+unfolding X86.State.Mode.Regs-in64BitMode X86.State.Mode.is64Bit
+  X86.State.Mode.Regs-in8086Mode X86.State.Mode.Regs-inRealMode
+  X86.State.Mode.Regs-inV86Mode X86.State.Mode.Regs-mode
+  X86.State.Mode.CodeSize-realMode X86.State.Mode.CodeSize-v86Mode
+  X86.State.Mode.CodeSize-mode
+is_user_state64_mode_consequences r h =
+    (h.long_mode, grind h.long_mode, grind h.long_mode, h.user_mode)
+
+-- Rewriting only the instruction pointer preserves the invariant
+-- in both directions, and the rewritten pointer is the new value.
+-- This is the exact update `ModelStep`/`X86Dispatches` perform
+-- before dispatch (`rip` advanced past the fetched instruction),
+-- so the dispatched state inherits the starting state's user-mode
+-- precondition -- and, conversely, a user-mode dispatched state
+-- certifies the state it was advanced from.
+pub is_user_state64_rip_update_iff :
+    (r : Regs) (x : U64)
+    → (IsUserState64 r → IsUserState64 (record r { rip = x }))
+      × (IsUserState64 (record r { rip = x }) → IsUserState64 r)
+      × ((record r { rip = x }).rip ≡ x)
+unfolding X86.State.Mode.Regs-mode X86.State.Mode.Regs-inUserMode
+  X86.State.Mode.Regs-trapPending X86.State.Mode.Regs-shadowActive
+  X86.State.Mode.Regs-shadowEnabled X86.State.Mode.Regs-in8086Mode
+  X86.State.Mode.Regs-cetControl X86.State.Mode.Regs-inRealMode
+  X86.State.Mode.Regs-inV86Mode X86.State.Mode.Regs-tracking
+  X86.State.Mode.Regs-ignoresTags
+is_user_state64_rip_update_iff r x =
+    let fwd : IsUserState64 r
+              → IsUserState64 (record r { rip = x }) =
+        λ h. mk_user_state64 _ h.long_mode h.user_mode h.df_clear
+               h.no_tf h.no_ac h.no_breakpoints h.no_trap_pending
+               h.no_shadow h.no_tracking h.no_uaie h.no_ignores_tags
+               h.no_pvi h.has_sse h.no_em h.no_ts h.default_mxcsr in
+    let bwd : IsUserState64 (record r { rip = x })
+              → IsUserState64 r =
+        λ h. mk_user_state64 _ h.long_mode h.user_mode h.df_clear
+               h.no_tf h.no_ac h.no_breakpoints h.no_trap_pending
+               h.no_shadow h.no_tracking h.no_uaie h.no_ignores_tags
+               h.no_pvi h.has_sse h.no_em h.no_ts h.default_mxcsr in
+    (fwd, bwd, refl)
+
+-- Replacing only the general-purpose register table likewise
+-- preserves the invariant in both directions, leaving `rip`
+-- untouched: instruction semantics that write registers (the
+-- whole point of dispatch) cannot by themselves leave user mode,
+-- and a user-mode post-state certifies its pre-state. Together
+-- with the `rip` law this covers the two record components a
+-- single dispatched instruction is allowed to move.
+pub is_user_state64_gpr_update_iff :
+    (r : Regs) (g : Table Gpr U64)
+    → (IsUserState64 r → IsUserState64 (record r { gpr = g }))
+      × (IsUserState64 (record r { gpr = g }) → IsUserState64 r)
+      × ((record r { gpr = g }).gpr ≡ g)
+      × ((record r { gpr = g }).rip ≡ r.rip)
+unfolding X86.State.Mode.Regs-mode X86.State.Mode.Regs-inUserMode
+  X86.State.Mode.Regs-trapPending X86.State.Mode.Regs-shadowActive
+  X86.State.Mode.Regs-shadowEnabled X86.State.Mode.Regs-in8086Mode
+  X86.State.Mode.Regs-cetControl X86.State.Mode.Regs-inRealMode
+  X86.State.Mode.Regs-inV86Mode X86.State.Mode.Regs-tracking
+  X86.State.Mode.Regs-ignoresTags
+is_user_state64_gpr_update_iff r g =
+    let fwd : IsUserState64 r
+              → IsUserState64 (record r { gpr = g }) =
+        λ h. mk_user_state64 _ h.long_mode h.user_mode h.df_clear
+               h.no_tf h.no_ac h.no_breakpoints h.no_trap_pending
+               h.no_shadow h.no_tracking h.no_uaie h.no_ignores_tags
+               h.no_pvi h.has_sse h.no_em h.no_ts h.default_mxcsr in
+    let bwd : IsUserState64 (record r { gpr = g })
+              → IsUserState64 r =
+        λ h. mk_user_state64 _ h.long_mode h.user_mode h.df_clear
+               h.no_tf h.no_ac h.no_breakpoints h.no_trap_pending
+               h.no_shadow h.no_tracking h.no_uaie h.no_ignores_tags
+               h.no_pvi h.has_sse h.no_em h.no_ts h.default_mxcsr in
+    (fwd, bwd, refl, refl)
+
+-- The two updates compose: advancing `rip` and replacing `gpr`
+-- together (the shape of a completed dispatch step, whose result
+-- state differs from its input in exactly these components before
+-- flags/memory effects are accounted) preserves the invariant in
+-- both directions, with both new components as stated. Proved by
+-- composing the single-update laws, not by re-unfolding fields.
+pub is_user_state64_rip_gpr_update_iff :
+    (r : Regs) (x : U64) (g : Table Gpr U64)
+    → (IsUserState64 r
+       → IsUserState64 (record r { rip = x; gpr = g }))
+      × (IsUserState64 (record r { rip = x; gpr = g })
+         → IsUserState64 r)
+      × ((record r { rip = x; gpr = g }).rip ≡ x)
+      × ((record r { rip = x; gpr = g }).gpr ≡ g)
+is_user_state64_rip_gpr_update_iff r x g =
+    let rip_law = is_user_state64_rip_update_iff r x in
+    let gpr_law = is_user_state64_gpr_update_iff
+                    (record r { rip = x }) g in
+    let fwd : IsUserState64 r
+              → IsUserState64 (record r { rip = x; gpr = g }) =
+        λ h. gpr_law.0 (rip_law.0 h) in
+    let bwd : IsUserState64 (record r { rip = x; gpr = g })
+              → IsUserState64 r =
+        λ h. rip_law.1 (gpr_law.1 h) in
+    (fwd, bwd, refl, refl)
+
+-- The dispatch-shaped specialisation: advancing `rip` by a step
+-- width (the `step_bytes` of `X86Dispatches`) keeps the state a
+-- user state, and the advanced pointer is the sum. This is the
+-- precondition transfer a dispatch brick needs between "the
+-- starting state is a user state" and "the state the instruction
+-- is dispatched on is a user state".
+pub is_user_state64_step_rip :
+    (r : Regs) (step_bytes : U64) → IsUserState64 r
+    → IsUserState64 (record r { rip = r.rip + step_bytes })
+      × ((record r { rip = r.rip + step_bytes }).rip
+         ≡ r.rip + step_bytes)
+is_user_state64_step_rip r step_bytes h =
+    let law = is_user_state64_rip_update_iff r (r.rip + step_bytes) in
+    (law.0 h, law.2)
+
+-- Transport along register-state equality, both directions: any
+-- two descriptions of one state (a fetched state and its
+-- reconstructed form, say) carry the invariant together. This is
+-- the congruence closure of the update laws -- where they rewrite
+-- named components, this rewrites the whole state.
+pub is_user_state64_eq_transport_iff :
+    (r s : Regs) → r ≡ s
+    → (IsUserState64 r → IsUserState64 s)
+      × (IsUserState64 s → IsUserState64 r)
+is_user_state64_eq_transport_iff r s h =
+    let fwd : IsUserState64 r → IsUserState64 s = λ hu. rw (← h) hu in
+    let bwd : IsUserState64 s → IsUserState64 r =
+        λ hu. rw h hu in
+    (fwd, bwd)
+
+-- Entry-shaped transfer: from a `JitEntryState`, the entry
+-- registers are a user state, the state advanced past an
+-- instruction of `step_len` bytes at the code base is still a
+-- user state, and its pointer is the code base plus the step --
+-- the entry `rip` equation composed with the `rip`-update law.
+-- A first-instruction brick therefore starts dispatch from a
+-- certified user state at a known address.
+pub jit_entry_user_state_step :
+    (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
+    (bytes : List Byte) (ret_rip : U64) (fuel : Nat)
+    (args : List WasmVal) (init_store : Store)
+    (entry : X86MachineState) (step_len : Nat)
+    (h : JitEntryState m func_idx sb bytes ret_rip fuel args
+           init_store entry)
+    → IsUserState64 entry.regs
+      × IsUserState64
+          (record entry.regs
+             { rip = entry.regs.rip + Bits.ofNat 64 step_len })
+      × ((record entry.regs
+            { rip = entry.regs.rip + Bits.ofNat 64 step_len }).rip
+         ≡ Bits.ofNat 64 sb.code_base + Bits.ofNat 64 step_len)
+jit_entry_user_state_step _ _ sb _ _ _ _ _ entry step_len h =
+    let stepped = is_user_state64_step_rip entry.regs
+                    (Bits.ofNat 64 step_len) h.user_mode64 in
+    let rip_eq : (record entry.regs
+                    { rip = entry.regs.rip
+                            + Bits.ofNat 64 step_len }).rip
+                 ≡ Bits.ofNat 64 sb.code_base
+                   + Bits.ofNat 64 step_len =
+        grind h.entry_rip in
+    (h.user_mode64, stepped.0, rip_eq)
+
+-- Model-step-shaped transfer: in a `ModelStep`, the fetched
+-- instruction is the one at the starting pointer, and the state
+-- the step dispatches on -- starting registers with `rip` advanced
+-- by the fetched step length, exactly the second argument of
+-- `dispatch` in the step's definition -- is a user state whenever
+-- the starting state is. Simulation bricks chaining model steps
+-- cite this to carry the user-mode precondition across the fetch
+-- without re-opening the step record.
+pub model_step_user_state_dispatch :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte)
+    (st next : X86MachineState) (acc : List MemoryAccess)
+    (h : ModelStep cpu sb bytes st next acc)
+    → IsUserState64 st.regs
+    → (fetch_decode_at_rip cpu sb bytes st.regs
+       ≡ some (h.ins, h.step_len))
+      × IsUserState64
+          (record st.regs
+             { rip = st.regs.rip + Bits.ofNat 64 h.step_len })
+      × ((record st.regs
+            { rip = st.regs.rip + Bits.ofNat 64 h.step_len }).rip
+         ≡ st.regs.rip + Bits.ofNat 64 h.step_len)
+model_step_user_state_dispatch _ _ _ st _ _ h hu =
+    let stepped = is_user_state64_step_rip st.regs
+                    (Bits.ofNat 64 h.step_len) hu in
+    (h.fetched, stepped.0, stepped.1)

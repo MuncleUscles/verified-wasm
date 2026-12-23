@@ -1,0 +1,539 @@
+-- Shared execution algebra for the `i32_binop` / `i64_binop`
+-- arms of `exec_instr`, generic over the operator: on a
+-- well-typed operand pair (right operand on top of the stack,
+-- left operand below it) the instruction pushes exactly the
+-- `eval_i32_binop` / `eval_i64_binop` result when evaluation
+-- succeeds, and when evaluation traps it fails with that very
+-- trap reason and the store unchanged -- trap propagation is
+-- exact, never reclassified.  A missing or wrongly-typed
+-- operand is `Trap.InvalidModule` instead.  This module is
+-- about the execution outcomes and trap propagation; the
+-- evaluation laws of the individual operators (wrapping
+-- arithmetic, bitwise algebra, shift counts, division) belong
+-- to their own algebras.  Downstream binop socket and
+-- trap-handling proofs can cite these faces instead of
+-- re-expanding `exec_instr` at each use site.
+from VerifiedWasmSpec.Syntax use
+    I32BinOp, I64BinOp, Instr, InstrSeq, U32, U64, WasmModule
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, InstrOutcome, Result, Store, Trap, WasmVal,
+    eval_i32_binop, eval_i64_binop, exec_instr, wasm_sdiv,
+    wasm_srem
+from X86.Init use
+    List, Nat, [], addBits, inl, inr, mulBits, refl, subBits,
+    suc, ◌#◌, ◌*◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌&&&◌, ◌|||◌, ◌^^^◌
+use X86.Std.BitVec
+use X86.Std.List
+from std.Logic use ◌⊎◌
+from std.Path use sym, ◌∙◌
+
+-- Executing `i32_binop` when evaluation succeeds pushes the
+-- exact result over the remaining stack, preserving the
+-- store, locals, control frames, call depth and continuation;
+-- two operands are consumed and one result pushed.
+pub i32_binop_exec_ok :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (op : I32BinOp) (a b r : U32)
+    (tl : List WasmVal) (ctrls : List CtrlFrame) (depth : Nat)
+    → eval_i32_binop op a b ≡ Result.ok r
+    → (exec_instr m (Instr.i32_binop op) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 b ∷ WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32 r ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (suc (List.length (WasmVal.v32 r ∷ tl))
+         ≡ List.length
+             (WasmVal.v32 b ∷ WasmVal.v32 a ∷ tl))
+unfolding exec_instr
+i32_binop_exec_ok m rest s loc op a b r tl ctrls depth h =
+    (rw h refl, refl)
+
+-- The i64 success face: exact result pushed, frame and store
+-- preserved, stack shrinks by one.
+pub i64_binop_exec_ok :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (op : I64BinOp) (a b r : U64)
+    (tl : List WasmVal) (ctrls : List CtrlFrame) (depth : Nat)
+    → eval_i64_binop op a b ≡ Result.ok r
+    → (exec_instr m (Instr.i64_binop op) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v64 b ∷ WasmVal.v64 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v64 r ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (suc (List.length (WasmVal.v64 r ∷ tl))
+         ≡ List.length
+             (WasmVal.v64 b ∷ WasmVal.v64 a ∷ tl))
+unfolding exec_instr
+i64_binop_exec_ok m rest s loc op a b r tl ctrls depth h =
+    (rw h refl, refl)
+
+-- Trap propagation at width 32: when evaluation traps, the
+-- instruction fails with exactly that trap reason and the
+-- store unchanged -- whatever the operator, operands, locals,
+-- control frames and continuation were.
+pub i32_binop_exec_trap :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (op : I32BinOp) (a b : U32)
+    (tl : List WasmVal) (ctrls : List CtrlFrame) (depth : Nat)
+    (t : Trap)
+    → eval_i32_binop op a b ≡ Result.trap t
+    → (exec_instr m (Instr.i32_binop op) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 b ∷ WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Fail s t)
+      × (exec_instr m (Instr.i32_binop op) InstrSeq.snil s
+           (record { locals = loc;
+                     stack = WasmVal.v32 b
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s t)
+unfolding exec_instr
+i32_binop_exec_trap m rest s loc op a b tl ctrls depth t h =
+    (rw h refl, rw h refl)
+
+-- Trap propagation at width 64, likewise exact: same reason,
+-- same store, independent of the continuation.
+pub i64_binop_exec_trap :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (op : I64BinOp) (a b : U64)
+    (tl : List WasmVal) (ctrls : List CtrlFrame) (depth : Nat)
+    (t : Trap)
+    → eval_i64_binop op a b ≡ Result.trap t
+    → (exec_instr m (Instr.i64_binop op) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v64 b ∷ WasmVal.v64 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Fail s t)
+      × (exec_instr m (Instr.i64_binop op) InstrSeq.snil s
+           (record { locals = loc;
+                     stack = WasmVal.v64 b
+                       ∷ WasmVal.v64 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s t)
+unfolding exec_instr
+i64_binop_exec_trap m rest s loc op a b tl ctrls depth t h =
+    (rw h refl, rw h refl)
+
+-- Outcome dichotomy at width 32: executing `i32_binop` on a
+-- well-typed pair either continues with the exact evaluated
+-- result pushed, or fails with the exact evaluation trap.
+-- There is no third outcome.
+pub i32_binop_exec_dichotomy :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (op : I32BinOp) (a b : U32)
+    (tl : List WasmVal) (ctrls : List CtrlFrame) (depth : Nat)
+    → ((r : U32) × (eval_i32_binop op a b ≡ Result.ok r)
+         × (exec_instr m (Instr.i32_binop op) rest s
+              (record { locals = loc;
+                        stack = WasmVal.v32 b
+                          ∷ WasmVal.v32 a ∷ tl;
+                        ctrls = ctrls; call_depth = depth })
+            ≡ InstrOutcome.Next s
+                (record { locals = loc;
+                          stack = WasmVal.v32 r ∷ tl;
+                          ctrls = ctrls; call_depth = depth })
+                rest))
+      ⊎ ((t : Trap) × (eval_i32_binop op a b ≡ Result.trap t)
+           × (exec_instr m (Instr.i32_binop op) rest s
+                (record { locals = loc;
+                          stack = WasmVal.v32 b
+                            ∷ WasmVal.v32 a ∷ tl;
+                          ctrls = ctrls; call_depth = depth })
+              ≡ InstrOutcome.Fail s t))
+i32_binop_exec_dichotomy m rest s loc op a b tl ctrls depth =
+    aux (eval_i32_binop op a b) refl
+  where
+    aux : (res : Result U32)
+        → eval_i32_binop op a b ≡ res
+        → ((r : U32) × (eval_i32_binop op a b ≡ Result.ok r)
+             × (exec_instr m (Instr.i32_binop op) rest s
+                  (record { locals = loc;
+                            stack = WasmVal.v32 b
+                              ∷ WasmVal.v32 a ∷ tl;
+                            ctrls = ctrls;
+                            call_depth = depth })
+                ≡ InstrOutcome.Next s
+                    (record { locals = loc;
+                              stack = WasmVal.v32 r ∷ tl;
+                              ctrls = ctrls;
+                              call_depth = depth })
+                    rest))
+          ⊎ ((t : Trap)
+               × (eval_i32_binop op a b ≡ Result.trap t)
+               × (exec_instr m (Instr.i32_binop op) rest s
+                    (record { locals = loc;
+                              stack = WasmVal.v32 b
+                                ∷ WasmVal.v32 a ∷ tl;
+                              ctrls = ctrls;
+                              call_depth = depth })
+                  ≡ InstrOutcome.Fail s t))
+    aux (Result.ok r) h =
+        inl (r, h, (i32_binop_exec_ok m rest s loc op a b r
+                      tl ctrls depth h).0)
+    aux (Result.trap t) h =
+        inr (t, h, (i32_binop_exec_trap m rest s loc op a b
+                      tl ctrls depth t h).0)
+
+-- Outcome dichotomy at width 64, likewise: exact result
+-- pushed, or exact trap propagated, nothing else.
+pub i64_binop_exec_dichotomy :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc : List WasmVal) (op : I64BinOp) (a b : U64)
+    (tl : List WasmVal) (ctrls : List CtrlFrame) (depth : Nat)
+    → ((r : U64) × (eval_i64_binop op a b ≡ Result.ok r)
+         × (exec_instr m (Instr.i64_binop op) rest s
+              (record { locals = loc;
+                        stack = WasmVal.v64 b
+                          ∷ WasmVal.v64 a ∷ tl;
+                        ctrls = ctrls; call_depth = depth })
+            ≡ InstrOutcome.Next s
+                (record { locals = loc;
+                          stack = WasmVal.v64 r ∷ tl;
+                          ctrls = ctrls; call_depth = depth })
+                rest))
+      ⊎ ((t : Trap) × (eval_i64_binop op a b ≡ Result.trap t)
+           × (exec_instr m (Instr.i64_binop op) rest s
+                (record { locals = loc;
+                          stack = WasmVal.v64 b
+                            ∷ WasmVal.v64 a ∷ tl;
+                          ctrls = ctrls; call_depth = depth })
+              ≡ InstrOutcome.Fail s t))
+i64_binop_exec_dichotomy m rest s loc op a b tl ctrls depth =
+    aux (eval_i64_binop op a b) refl
+  where
+    aux : (res : Result U64)
+        → eval_i64_binop op a b ≡ res
+        → ((r : U64) × (eval_i64_binop op a b ≡ Result.ok r)
+             × (exec_instr m (Instr.i64_binop op) rest s
+                  (record { locals = loc;
+                            stack = WasmVal.v64 b
+                              ∷ WasmVal.v64 a ∷ tl;
+                            ctrls = ctrls;
+                            call_depth = depth })
+                ≡ InstrOutcome.Next s
+                    (record { locals = loc;
+                              stack = WasmVal.v64 r ∷ tl;
+                              ctrls = ctrls;
+                              call_depth = depth })
+                    rest))
+          ⊎ ((t : Trap)
+               × (eval_i64_binop op a b ≡ Result.trap t)
+               × (exec_instr m (Instr.i64_binop op) rest s
+                    (record { locals = loc;
+                              stack = WasmVal.v64 b
+                                ∷ WasmVal.v64 a ∷ tl;
+                              ctrls = ctrls;
+                              call_depth = depth })
+                  ≡ InstrOutcome.Fail s t))
+    aux (Result.ok r) h =
+        inl (r, h, (i64_binop_exec_ok m rest s loc op a b r
+                      tl ctrls depth h).0)
+    aux (Result.trap t) h =
+        inr (t, h, (i64_binop_exec_trap m rest s loc op a b
+                      tl ctrls depth t h).0)
+
+-- Missing or wrongly-typed operands are validation failures,
+-- not arithmetic traps: empty stack, a single operand, and a
+-- wrongly-typed operand in either position all fail with
+-- `Trap.InvalidModule`, store unchanged, at both widths.
+pub binop_exec_invalid :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (op32 : I32BinOp) (op64 : I64BinOp)
+    (a b : U32) (x y : U64)
+    → (exec_instr m (Instr.i32_binop op32) rest s
+         (record { locals = loc; stack = [];
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i32_binop op32) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 a ∷ [];
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i32_binop op32) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 x
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i32_binop op32) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 b
+                       ∷ WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i64_binop op64) rest s
+           (record { locals = loc; stack = [];
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i64_binop op64) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 x ∷ [];
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i64_binop op64) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 a
+                       ∷ WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (exec_instr m (Instr.i64_binop op64) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 y
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.InvalidModule)
+unfolding exec_instr
+binop_exec_invalid m rest s loc tl ctrls depth op32 op64 a b x y =
+    (refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Division and remainder by zero trap through execution with
+-- exactly `Trap.DivByZero`, signed and unsigned, at both
+-- widths, whatever the dividend and the frame.
+pub binop_exec_div_zero_traps :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (a : U32) (x : U64)
+    → (exec_instr m (Instr.i32_binop I32BinOp.div_u) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 (0 # 32)
+                     ∷ WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Fail s Trap.DivByZero)
+      × (exec_instr m (Instr.i32_binop I32BinOp.rem_u) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (0 # 32)
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.DivByZero)
+      × (exec_instr m (Instr.i32_binop I32BinOp.div_s) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (0 # 32)
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.DivByZero)
+      × (exec_instr m (Instr.i32_binop I32BinOp.rem_s) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (0 # 32)
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.DivByZero)
+      × (exec_instr m (Instr.i64_binop I64BinOp.div_u) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 (0 # 64)
+                       ∷ WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.DivByZero)
+      × (exec_instr m (Instr.i64_binop I64BinOp.rem_s) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 (0 # 64)
+                       ∷ WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Fail s Trap.DivByZero)
+unfolding exec_instr eval_i32_binop eval_i64_binop
+  BitVec.toNat BitVec.ofNat wasm_sdiv wasm_srem
+binop_exec_div_zero_traps m rest s loc tl ctrls depth a x =
+    (refl, refl, refl, refl, refl, refl)
+
+-- The non-trapping i32 operators execute to their exact
+-- wrapping/bitwise results: add, sub, mul, and, or and xor
+-- always continue with the computed value pushed.
+pub i32_binop_exec_nontrapping :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (a b : U32)
+    → (exec_instr m (Instr.i32_binop I32BinOp.add) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 b ∷ WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v32 (a + b) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (exec_instr m (Instr.i32_binop I32BinOp.sub) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 b
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32 (a - b) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m (Instr.i32_binop I32BinOp.mul) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 b
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32 (a * b) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m (Instr.i32_binop I32BinOp.and) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 b
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32 (a &&& b) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m (Instr.i32_binop I32BinOp.or) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 b
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32 (a ||| b) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m (Instr.i32_binop I32BinOp.xor) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 b
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v32 (a ^^^ b) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+unfolding exec_instr eval_i32_binop
+i32_binop_exec_nontrapping m rest s loc tl ctrls depth a b =
+    (refl, refl, refl, refl, refl, refl)
+
+-- The non-trapping i64 operators likewise always continue
+-- with their exact wrapping/bitwise results pushed.
+pub i64_binop_exec_nontrapping :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (a b : U64)
+    → (exec_instr m (Instr.i64_binop I64BinOp.add) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v64 b ∷ WasmVal.v64 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ InstrOutcome.Next s
+           (record { locals = loc;
+                     stack = WasmVal.v64 (a + b) ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+           rest)
+      × (exec_instr m (Instr.i64_binop I64BinOp.sub) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 b
+                       ∷ WasmVal.v64 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64 (a - b) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m (Instr.i64_binop I64BinOp.mul) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 b
+                       ∷ WasmVal.v64 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64 (a * b) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m (Instr.i64_binop I64BinOp.and) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 b
+                       ∷ WasmVal.v64 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64 (a &&& b) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m (Instr.i64_binop I64BinOp.or) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 b
+                       ∷ WasmVal.v64 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64 (a ||| b) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+      × (exec_instr m (Instr.i64_binop I64BinOp.xor) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 b
+                       ∷ WasmVal.v64 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ InstrOutcome.Next s
+             (record { locals = loc;
+                       stack = WasmVal.v64 (a ^^^ b) ∷ tl;
+                       ctrls = ctrls; call_depth = depth })
+             rest)
+unfolding exec_instr eval_i64_binop
+i64_binop_exec_nontrapping m rest s loc tl ctrls depth a b =
+    (refl, refl, refl, refl, refl, refl)
+
+-- Binop execution does not consult the module: the same
+-- instruction, store and frame give the same outcome under
+-- any two modules, in both the success and trap cases; and a
+-- trapping outcome does not depend on the continuation either.
+pub binop_exec_module_irrelevant :
+    (m1 m2 : WasmModule) (rest rest2 : InstrSeq) (s : Store)
+    (loc tl : List WasmVal) (ctrls : List CtrlFrame)
+    (depth : Nat) (op32 op32t : I32BinOp) (op64 : I64BinOp)
+    (a b r a2 b2 : U32) (x y z : U64) (t : Trap)
+    → eval_i32_binop op32 a b ≡ Result.ok r
+    → eval_i64_binop op64 x y ≡ Result.ok z
+    → eval_i32_binop op32t a2 b2 ≡ Result.trap t
+    → (exec_instr m1 (Instr.i32_binop op32) rest s
+         (record { locals = loc;
+                   stack = WasmVal.v32 b ∷ WasmVal.v32 a ∷ tl;
+                   ctrls = ctrls; call_depth = depth })
+       ≡ exec_instr m2 (Instr.i32_binop op32) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 b
+                       ∷ WasmVal.v32 a ∷ tl;
+                     ctrls = ctrls; call_depth = depth }))
+      × (exec_instr m1 (Instr.i64_binop op64) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v64 y
+                       ∷ WasmVal.v64 x ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ exec_instr m2 (Instr.i64_binop op64) rest s
+             (record { locals = loc;
+                       stack = WasmVal.v64 y
+                         ∷ WasmVal.v64 x ∷ tl;
+                       ctrls = ctrls; call_depth = depth }))
+      × (exec_instr m1 (Instr.i32_binop op32t) rest s
+           (record { locals = loc;
+                     stack = WasmVal.v32 b2
+                       ∷ WasmVal.v32 a2 ∷ tl;
+                     ctrls = ctrls; call_depth = depth })
+         ≡ exec_instr m2 (Instr.i32_binop op32t) rest2 s
+             (record { locals = loc;
+                       stack = WasmVal.v32 b2
+                         ∷ WasmVal.v32 a2 ∷ tl;
+                       ctrls = ctrls; call_depth = depth }))
+binop_exec_module_irrelevant m1 m2 rest rest2 s loc tl ctrls depth op32 op32t op64 a b r a2 b2 x y z t hok32 hok64 htrap =
+    ((i32_binop_exec_ok m1 rest s loc op32 a b r tl ctrls
+        depth hok32).0
+       ∙ sym (i32_binop_exec_ok m2 rest s loc op32 a b r tl
+                ctrls depth hok32).0,
+     (i64_binop_exec_ok m1 rest s loc op64 x y z tl ctrls
+        depth hok64).0
+       ∙ sym (i64_binop_exec_ok m2 rest s loc op64 x y z tl
+                ctrls depth hok64).0,
+     (i32_binop_exec_trap m1 rest s loc op32t a2 b2 tl ctrls
+        depth t htrap).0
+       ∙ sym (i32_binop_exec_trap m2 rest2 s loc op32t a2 b2
+                tl ctrls depth t htrap).0)

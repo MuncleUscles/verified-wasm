@@ -1,0 +1,277 @@
+-- Iterated indirect tail calls: a chain of `n`
+-- `return_call_indirect` steps, each resolving its callee
+-- through the table and replacing the caller's frame. One
+-- indirect step and the direct `return_call` chain are
+-- already covered by carried sockets; this socket is the
+-- indirect iteration law. However long the chain runs,
+-- the call depth at the end is the starting depth
+-- (clamped to the frozen `MAX_CALL_DEPTH`), while the
+-- fuel budget drops by exactly one unit per dispatch,
+-- read back through the frozen `apply_fuel` /
+-- `step_rem_fuel` pair. The contrast is an ordinary
+-- indirect-call chain of the same length, climbing one
+-- frame per step until it saturates at the cap. A third
+-- judgment fixes table dispatch validity for every step:
+-- an index dispatches exactly when it names a declared
+-- slot, stated through the frozen `limits_valid`. The
+-- witness really iterates the one-step transitions and
+-- the closed forms are proved by induction on `n`.
+from X86.Init use
+    Bool, Nat, Option, addNat, false, refl, some, subNat, suc,
+    true, zero,
+    if◌then◌else◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from std.Path use ap, sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use Limits
+from VerifiedWasmSpec.Validation use limits_valid
+from VerifiedWasmSpec.Semantics use
+    InstrOutcome, MAX_CALL_DEPTH, apply_fuel, apply_fuel_rem,
+    step_rem_fuel
+
+-- Depth after one indirect tail call reuses the current frame;
+-- unreachable depths past the cap clamp to the cap.
+unfoldable pub clamp_indirect_depth : Nat → Nat
+clamp_indirect_depth d =
+    if d ≤ᵇ MAX_CALL_DEPTH then d else MAX_CALL_DEPTH
+
+-- Depth after one ordinary call enters a fresh frame; at
+-- or past the cap the call is refused and depth is fixed.
+unfoldable pub ordinary_step_depth : Nat → Nat
+ordinary_step_depth d =
+    if MAX_CALL_DEPTH ≤ᵇ d then d else suc d
+
+-- Iterate the indirect tail-call depth transition `n` times.
+unfoldable pub iter_indirect_depth : Nat → Nat → Nat
+iter_indirect_depth zero d = clamp_indirect_depth d
+iter_indirect_depth (suc k) d =
+    iter_indirect_depth k (clamp_indirect_depth d)
+
+-- Iterate the ordinary-call depth transition `n` times.
+unfoldable pub iter_ordinary_depth : Nat → Nat → Nat
+iter_ordinary_depth zero d = d
+iter_ordinary_depth (suc k) d =
+    iter_ordinary_depth k (ordinary_step_depth d)
+
+-- Fuel left after iterating the one-unit charge `n` times,
+-- saturating at zero.
+unfoldable pub iter_indirect_fuel : Nat → Nat → Nat
+iter_indirect_fuel zero f = f
+iter_indirect_fuel (suc k) f = iter_indirect_fuel k (f - 1)
+
+pub record Stage2TailCallIndirectChainExtSocket : Type 0 where
+  pub indirect_chain_state :
+    Nat → Nat → Nat → InstrOutcome → Nat × Nat
+  pub ordinary_indirect_chain : Nat → Nat → Nat
+  pub dispatch_ok : Nat → Nat → Bool
+  pub exact_dispatch_ok :
+    (size idx : Nat)
+    → dispatch_ok size idx
+        ≡ limits_valid size
+            (record { min = idx + 1; max = some (idx + 1) })
+  pub exact_indirect_chain_state :
+    (n d f : Nat) (o : InstrOutcome)
+    → indirect_chain_state n d f o
+        ≡ ((if d ≤ᵇ MAX_CALL_DEPTH
+              then d else MAX_CALL_DEPTH),
+           step_rem_fuel (apply_fuel (f - n) o))
+  pub exact_ordinary_indirect_chain :
+    (n d : Nat)
+    → ordinary_indirect_chain n d
+        ≡ (if MAX_CALL_DEPTH ≤ᵇ d then d
+           else if d + n ≤ᵇ MAX_CALL_DEPTH then d + n
+           else MAX_CALL_DEPTH)
+
+-- Clamping an already clamped depth changes nothing.
+pub clamp_indirect_depth_idempotent :
+    (d : Nat) → clamp_indirect_depth (clamp_indirect_depth d) ≡ clamp_indirect_depth d
+unfolding clamp_indirect_depth
+clamp_indirect_depth_idempotent d = grind_qf
+
+-- Induction: iterating the tail transition any number of
+-- times is just the clamp of the starting depth. The
+-- chain length does not appear in the result depth.
+pub iter_indirect_depth_eq :
+    (n d : Nat) → iter_indirect_depth n d ≡ clamp_indirect_depth d
+unfolding iter_indirect_depth
+iter_indirect_depth_eq zero d = cc
+iter_indirect_depth_eq (suc k) d =
+    iter_indirect_depth_eq k (clamp_indirect_depth d)
+      ∙ clamp_indirect_depth_idempotent d
+
+-- Induction: iterating the one-unit fuel charge `n` times
+-- leaves exactly `f - n`, saturating at zero.
+pub iter_indirect_fuel_eq :
+    (n f : Nat) → iter_indirect_fuel n f ≡ f - n
+unfolding iter_indirect_fuel
+iter_indirect_fuel_eq zero f = omega
+iter_indirect_fuel_eq (suc k) f =
+    let step_eq : f - 1 - k ≡ f - suc k = omega in
+    iter_indirect_fuel_eq k (f - 1) ∙ step_eq
+
+-- Induction: iterating the ordinary transition climbs by
+-- one per step until it saturates at the cap; a starting
+-- depth at or past the cap never moves.
+pub iter_ordinary_depth_eq :
+    (n d : Nat)
+    → iter_ordinary_depth n d
+        ≡ (if MAX_CALL_DEPTH ≤ᵇ d then d
+           else if d + n ≤ᵇ MAX_CALL_DEPTH then d + n
+           else MAX_CALL_DEPTH)
+unfolding iter_ordinary_depth ordinary_step_depth
+iter_ordinary_depth_eq zero d = grind_qf
+iter_ordinary_depth_eq (suc k) d =
+    iter_ordinary_depth_eq k (ordinary_step_depth d)
+      ∙ grind_qf
+
+-- The witness iterates the one-step transitions; the
+-- exact equations are the induction results above, with
+-- the fuel component routed through the frozen
+-- `apply_fuel` / `step_rem_fuel` pair.
+abbrev witness_indirect_chain_state :
+    Nat → Nat → Nat → InstrOutcome → Nat × Nat
+witness_indirect_chain_state n d f o =
+    (iter_indirect_depth n d,
+     step_rem_fuel (apply_fuel (iter_indirect_fuel n f) o))
+
+witness_indirect_chain_correct :
+    (n d f : Nat) (o : InstrOutcome)
+    → witness_indirect_chain_state n d f o
+        ≡ ((if d ≤ᵇ MAX_CALL_DEPTH
+              then d else MAX_CALL_DEPTH),
+           step_rem_fuel (apply_fuel (f - n) o))
+unfolding clamp_indirect_depth
+witness_indirect_chain_correct n d f o =
+    rw (iter_indirect_depth_eq n d, iter_indirect_fuel_eq n f) refl
+
+witness_ordinary_indirect_correct :
+    (n d : Nat)
+    → iter_ordinary_depth n d
+        ≡ (if MAX_CALL_DEPTH ≤ᵇ d then d
+           else if d + n ≤ᵇ MAX_CALL_DEPTH then d + n
+           else MAX_CALL_DEPTH)
+witness_ordinary_indirect_correct n d = iter_ordinary_depth_eq n d
+
+pub socket_witness : Stage2TailCallIndirectChainExtSocket
+socket_witness = record {
+    dispatch_ok = λ size idx.
+        limits_valid size
+          (record { min = idx + 1; max = some (idx + 1) });
+    exact_dispatch_ok = λ size idx. refl;
+    indirect_chain_state = witness_indirect_chain_state;
+    ordinary_indirect_chain = iter_ordinary_depth;
+    exact_indirect_chain_state = witness_indirect_chain_correct;
+    exact_ordinary_indirect_chain = witness_ordinary_indirect_correct
+}
+
+-- Depth invariance below the cap, for every inhabitant and
+-- every chain length: the end depth is the start depth.
+pub indirect_chain_depth_unchanged :
+    (s : Stage2TailCallIndirectChainExtSocket)
+    (n d f : Nat) (o : InstrOutcome)
+    → d ≤ MAX_CALL_DEPTH
+    → (s.indirect_chain_state n d f o).0 ≡ d
+indirect_chain_depth_unchanged s n d f o h =
+    ap (λ p. p.0) (s.exact_indirect_chain_state n d f o)
+      ∙ grind_qf only h
+
+-- At the cap the chain is still legal and the depth is
+-- still exactly the cap, however many steps it runs.
+pub indirect_chain_depth_at_cap :
+    (s : Stage2TailCallIndirectChainExtSocket)
+    (n f : Nat) (o : InstrOutcome)
+    → (s.indirect_chain_state n MAX_CALL_DEPTH f o).0
+        ≡ MAX_CALL_DEPTH
+indirect_chain_depth_at_cap s n f o =
+    ap (λ p. p.0) (s.exact_indirect_chain_state n MAX_CALL_DEPTH f o)
+      ∙ grind_qf
+
+-- Exact fuel after the chain: starting fuel minus one
+-- unit per step, for every inhabitant.
+pub indirect_chain_fuel_exact :
+    (s : Stage2TailCallIndirectChainExtSocket)
+    (n d f : Nat) (o : InstrOutcome)
+    → (s.indirect_chain_state n d f o).1 ≡ f - n
+indirect_chain_fuel_exact s n d f o =
+    ap (λ p. p.1) (s.exact_indirect_chain_state n d f o)
+      ∙ apply_fuel_rem (f - n) o
+
+-- A chain at least as long as the fuel budget exhausts
+-- it exactly to zero, never below.
+pub indirect_chain_fuel_exhausted :
+    (s : Stage2TailCallIndirectChainExtSocket)
+    (n d f : Nat) (o : InstrOutcome)
+    → f ≤ n
+    → (s.indirect_chain_state n d f o).1 ≡ 0
+indirect_chain_fuel_exhausted s n d f o h =
+    indirect_chain_fuel_exact s n d f o ∙ omega only h
+
+-- Zero steps burn no fuel and keep the depth.
+pub indirect_chain_zero_steps :
+    (s : Stage2TailCallIndirectChainExtSocket)
+    (d f : Nat) (o : InstrOutcome)
+    → d ≤ MAX_CALL_DEPTH
+    → s.indirect_chain_state 0 d f o ≡ (d, f)
+indirect_chain_zero_steps s d f o h =
+    s.exact_indirect_chain_state 0 d f o
+      ∙ rw (apply_fuel_rem (f - 0) o) (grind_qf only h)
+
+-- Ordinary chain below the cap climbs by exactly the
+-- number of steps: the contrast with frame reuse.
+pub ordinary_indirect_chain_climbs :
+    (s : Stage2TailCallIndirectChainExtSocket)
+    (n d : Nat)
+    → d + n ≤ MAX_CALL_DEPTH
+    → s.ordinary_indirect_chain n d ≡ d + n
+ordinary_indirect_chain_climbs s n d h =
+    s.exact_ordinary_indirect_chain n d ∙ grind_qf only h
+
+-- Ordinary chain that would pass the cap saturates at
+-- exactly the cap instead of exceeding it.
+pub ordinary_indirect_chain_saturates :
+    (s : Stage2TailCallIndirectChainExtSocket)
+    (n d : Nat)
+    → d ≤ MAX_CALL_DEPTH
+    → MAX_CALL_DEPTH ≤ d + n
+    → s.ordinary_indirect_chain n d ≡ MAX_CALL_DEPTH
+ordinary_indirect_chain_saturates s n d hd h =
+    s.exact_ordinary_indirect_chain n d ∙ grind_qf only (hd, h)
+
+-- At the cap an ordinary chain cannot move at all, while
+-- the tail chain above still runs: this is the whole
+-- point of frame reuse, iterated.
+pub ordinary_indirect_chain_at_cap_stuck :
+    (s : Stage2TailCallIndirectChainExtSocket) (n : Nat)
+    → s.ordinary_indirect_chain n MAX_CALL_DEPTH ≡ MAX_CALL_DEPTH
+ordinary_indirect_chain_at_cap_stuck s n =
+    s.exact_ordinary_indirect_chain n MAX_CALL_DEPTH ∙ grind_qf
+
+-- Dispatch validity: an in-range index names a declared
+-- table slot at every step of the chain.
+pub indirect_dispatch_in_range :
+    (s : Stage2TailCallIndirectChainExtSocket)
+    (size idx : Nat)
+    → idx < size
+    → s.dispatch_ok size idx ≡ true
+unfolding limits_valid
+indirect_dispatch_in_range s size idx h =
+    s.exact_dispatch_ok size idx ∙ grind_qf only h
+
+-- An index at or past the table size never dispatches,
+-- however long the chain would run.
+pub indirect_dispatch_out_of_range :
+    (s : Stage2TailCallIndirectChainExtSocket)
+    (size idx : Nat)
+    → size ≤ idx
+    → s.dispatch_ok size idx ≡ false
+unfolding limits_valid
+indirect_dispatch_out_of_range s size idx h =
+    s.exact_dispatch_ok size idx ∙ grind_qf only h
+
+-- An empty table dispatches nothing, not even index zero.
+pub indirect_dispatch_empty_table :
+    (s : Stage2TailCallIndirectChainExtSocket)
+    (idx : Nat)
+    → s.dispatch_ok 0 idx ≡ false
+unfolding limits_valid
+indirect_dispatch_empty_table s idx =
+    s.exact_dispatch_ok 0 idx ∙ grind_qf

@@ -1,0 +1,49 @@
+-- Shared exact algebra for block-type resolution
+-- (`VerifiedWasmSpec.Validation.resolve_block_type`, W3C Core 2.0
+-- section 3.3): empty and value block types resolve without consulting
+-- the type section, and a type-index block type resolves exactly to
+-- the indexed function type or fails exactly when out of range.
+from VerifiedWasmSpec.Syntax use BlockType, FuncType, ValType
+from VerifiedWasmSpec.Validation use resolve_block_type
+from X86.Init use List, Nat, [], none, refl, some, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- Empty and value block types resolve without consulting the type
+-- section: no params, and respectively no results / exactly the one
+-- result type, for every type section and value type.
+pub resolve_empty_val_exact :
+    (types : List FuncType) (t : ValType)
+    → (resolve_block_type types BlockType.empty
+       ≡ some (record { params = []; results = [] }))
+      × (resolve_block_type types (BlockType.val t)
+         ≡ some (record { params = []; results = t ∷ [] }))
+unfolding resolve_block_type
+resolve_empty_val_exact types t = (refl, refl)
+
+-- Type-index block type resolves to precisely the indexed entry:
+-- success carries that exact function type, unchanged.
+pub resolve_type_idx_some :
+    (types : List FuncType) (idx : Nat) (ft : FuncType)
+    → List.get? types idx ≡ some ft
+    → resolve_block_type types (BlockType.type_idx idx) ≡ some ft
+unfolding resolve_block_type
+resolve_type_idx_some types idx ft h = rw h refl
+
+-- Out-of-range type index is the only failure mode of resolution.
+pub resolve_type_idx_none :
+    (types : List FuncType) (idx : Nat)
+    → List.get? types idx ≡ none
+    → resolve_block_type types (BlockType.type_idx idx) ≡ none
+unfolding resolve_block_type
+resolve_type_idx_none types idx h = rw h refl
+
+-- Resolution of empty/value block types is independent of the type
+-- section: extending or replacing it cannot change the outcome.
+pub resolve_empty_val_types_irrelevant :
+    (types1 types2 : List FuncType) (t : ValType)
+    → (resolve_block_type types1 BlockType.empty
+       ≡ resolve_block_type types2 BlockType.empty)
+      × (resolve_block_type types1 (BlockType.val t)
+         ≡ resolve_block_type types2 (BlockType.val t))
+unfolding resolve_block_type
+resolve_empty_val_types_irrelevant types1 types2 t = (refl, refl)

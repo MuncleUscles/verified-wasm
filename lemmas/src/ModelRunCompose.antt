@@ -1,0 +1,96 @@
+-- Composition algebra for multi-step x86-model executions.
+--
+-- `ExecutesOnModel` is the frozen Stage-3 run relation: a run either is
+-- already at the stop rip (`at_exit`, no accesses) or takes one decoded
+-- `ModelStep` and continues.  Chunked JIT lowering proofs
+-- (Stage3ChunkSimulationSocket, Theorem1_SandboxContainment) produce runs
+-- for consecutive code chunks and must join them into one run whose access
+-- trace is the concatenation of the chunk traces, know that every run ends
+-- exactly at the stop rip, and know that a run starting at the stop rip
+-- cannot move or emit accesses.  None of these facts is in the frozen spec
+-- or the baseline lowering proofs; they are proved here by induction on
+-- the run derivation.
+from VerifiedWasmSpec.X86JitSpec use
+    ExecutesOnModel, MemoryAccess, ModelStep, SandboxRegions, X86MachineState
+from VerifiedWasmSpec.Syntax use U64
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Init use List, [], eqBits, false, ◌++◌, ◌==◌, ◌≡◌
+from X86.Proofs.Basics use beq_self
+from std.Bool use false≢true
+from std.List use append-nil, append_assoc
+from std.Path use refl, sym, ◌∙◌
+
+-- Flagship: runs compose.  A run from `a` to `b` emitting `xs` followed by
+-- a run from `b` to `c` emitting `ys` is a run from `a` to `c` emitting
+-- exactly `xs ++ ys`, for the same cpu, sandbox, code bytes and stop rip.
+-- Proved by induction on the first run: the `at_exit` case is the second
+-- run itself, and the `step` case reassociates the access trace.
+pub executes_on_model_trans :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop : U64)
+    {a b c : X86MachineState} {xs ys : List MemoryAccess}
+    → ExecutesOnModel cpu sb bytes stop a b xs
+    → ExecutesOnModel cpu sb bytes stop b c ys
+    → ExecutesOnModel cpu sb bytes stop a c (xs ++ ys)
+executes_on_model_trans cpu sb bytes stop (ExecutesOnModel.at_exit _) run2 = run2
+executes_on_model_trans cpu sb bytes stop
+    (ExecutesOnModel.step h_neq mstep rest) run2 =
+    rw (append_assoc _ _ _)
+      (ExecutesOnModel.step h_neq mstep
+        (executes_on_model_trans cpu sb bytes stop rest run2))
+
+-- Every run ends at the stop rip: the final state's rip is exactly the
+-- stop rip, however many decoded steps the run took.
+pub executes_on_model_final_rip :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop : U64)
+    {a b : X86MachineState} {xs : List MemoryAccess}
+    → ExecutesOnModel cpu sb bytes stop a b xs
+    → b.regs.rip ≡ stop
+executes_on_model_final_rip cpu sb bytes stop (ExecutesOnModel.at_exit h) = h
+executes_on_model_final_rip cpu sb bytes stop
+    (ExecutesOnModel.step _ _ rest) =
+    executes_on_model_final_rip cpu sb bytes stop rest
+
+-- A run that starts at the stop rip is frozen: it ends in the identical
+-- state and emits no accesses.  The `step` constructor is excluded because
+-- it requires the boolean rip test to be false.
+pub executes_on_model_at_stop_frozen :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop : U64)
+    {a b : X86MachineState} {xs : List MemoryAccess}
+    → a.regs.rip ≡ stop
+    → ExecutesOnModel cpu sb bytes stop a b xs
+    → (b ≡ a) × (xs ≡ [])
+executes_on_model_at_stop_frozen cpu sb bytes stop _ (ExecutesOnModel.at_exit _) =
+    (refl, refl)
+executes_on_model_at_stop_frozen cpu sb bytes stop h_stop
+    (ExecutesOnModel.step h_neq _ _) =
+    absurd (false≢true (sym h_neq ∙ rw h_stop (beq_self stop)))
+
+-- One decoded step landing exactly on the stop rip is a complete run
+-- emitting exactly that step's accesses: the single-instruction socket
+-- inhabitants compose with `at_exit` and the empty trace disappears.
+pub executes_on_model_single_step :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop : U64)
+    {a b : X86MachineState} {xs : List MemoryAccess}
+    → (a.regs.rip == stop) ≡ false
+    → ModelStep cpu sb bytes a b xs
+    → b.regs.rip ≡ stop
+    → ExecutesOnModel cpu sb bytes stop a b xs
+executes_on_model_single_step cpu sb bytes stop {xs = xs} h_neq mstep h_stop =
+    let run : ExecutesOnModel cpu sb bytes stop _ _ (xs ++ []) =
+        ExecutesOnModel.step h_neq mstep (ExecutesOnModel.at_exit h_stop) in
+    rw (append-nil xs) at run
+
+-- Three consecutive chunk runs compose with the left-associated trace:
+-- prologue, body and epilogue runs join into one run emitting
+-- `(xs ++ ys) ++ zs`, the shape Theorem1 containment accounting expects.
+pub executes_on_model_trans3 :
+    (cpu : CpuModel) (sb : SandboxRegions) (bytes : List Byte) (stop : U64)
+    {a b c d : X86MachineState} {xs ys zs : List MemoryAccess}
+    → ExecutesOnModel cpu sb bytes stop a b xs
+    → ExecutesOnModel cpu sb bytes stop b c ys
+    → ExecutesOnModel cpu sb bytes stop c d zs
+    → ExecutesOnModel cpu sb bytes stop a d ((xs ++ ys) ++ zs)
+executes_on_model_trans3 cpu sb bytes stop run1 run2 run3 =
+    executes_on_model_trans cpu sb bytes stop
+      (executes_on_model_trans cpu sb bytes stop run1 run2) run3

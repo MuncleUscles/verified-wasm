@@ -1,0 +1,69 @@
+from X86.Init use Bool, Nat, addNat, mulNat, false, true, ◌+◌, ◌*◌, ◌&&◌, ◌≤◌, ◌<◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Proofs.Basics use and_left, and_right
+from std.Path use ap, sym, ◌∙◌
+from VerifiedWasmSpec.Syntax use ValType, MemWidth
+from VerifiedWasmSpec.Validation use width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+
+-- Nat inputs are unsigned magnitudes. The second comparison reserves an
+-- exclusive end representable in u64 even for a full 2^48-page memory.
+pub record Stage2Memory64BoundsExtSocket : Type 0 where
+  pub ea_in_bounds64 : Nat → Nat → ValType → MemWidth → Nat → Bool
+  pub exact_bounds : (base : Nat) → (offset : Nat) → (ty : ValType) → (w : MemWidth) → (pages : Nat) →
+    ea_in_bounds64 base offset ty w pages ≡
+      (width_valid_for ty w && (((base + offset + mem_byte_width w) ≤ᵇ (pages * 65536)) &&
+        ((base + offset + mem_byte_width w) ≤ᵇ 18446744073709551615)))
+
+-- Compute the static displacement plus width first.
+pub regroup_end : (base offset width : Nat) →
+    base + (offset + width) ≡ base + offset + width
+regroup_end base offset width = omega
+
+pub socket_witness : Stage2Memory64BoundsExtSocket
+socket_witness = record {
+  ea_in_bounds64 = λ base offset ty w pages.
+    let n = base + (offset + mem_byte_width w) in
+    width_valid_for ty w && ((n ≤ᵇ (pages * 65536)) && (n ≤ᵇ 18446744073709551615));
+  exact_bounds = λ base offset ty w pages.
+    ap (λ n. width_valid_for ty w && ((n ≤ᵇ (pages * 65536)) && (n ≤ᵇ 18446744073709551615)))
+      (regroup_end base offset (mem_byte_width w))
+}
+
+pub containment64 : (s : Stage2Memory64BoundsExtSocket) (base offset : Nat)
+    (ty : ValType) (w : MemWidth) (pages : Nat) →
+    s.ea_in_bounds64 base offset ty w pages ≡ true →
+    (base + offset + mem_byte_width w ≤ pages * 65536) ×
+    (base + offset + mem_byte_width w < 18446744073709551616)
+containment64 s base offset ty w pages h =
+    let checks = and_right (width_valid_for ty w) (((base + offset + mem_byte_width w) ≤ᵇ (pages * 65536)) && ((base + offset + mem_byte_width w) ≤ᵇ 18446744073709551615)) (sym (s.exact_bounds base offset ty w pages) ∙ h) in
+    let fits = and_left ((base + offset + mem_byte_width w) ≤ᵇ (pages * 65536)) ((base + offset + mem_byte_width w) ≤ᵇ 18446744073709551615) checks in
+    let safe = and_right ((base + offset + mem_byte_width w) ≤ᵇ (pages * 65536)) ((base + offset + mem_byte_width w) ≤ᵇ 18446744073709551615) checks in
+    (grind_qf only fits, grind_qf only safe)
+
+-- A successful positive grow strictly increases the byte limit. In
+-- particular even an access flush with the old limit now has slack.
+pub grow_strict64 : (s : Stage2Memory64BoundsExtSocket) (base offset : Nat)
+    (ty : ValType) (w : MemWidth) (pages delta : Nat) →
+    0 < delta → s.ea_in_bounds64 base offset ty w pages ≡ true →
+    (pages * 65536 < (pages + delta) * 65536) ×
+    (base + offset + mem_byte_width w < (pages + delta) * 65536) ×
+    (s.ea_in_bounds64 base offset ty w (pages + delta) ≡ true)
+grow_strict64 s base offset ty w pages delta positive h =
+    let (fits, safe) = containment64 s base offset ty w pages h in
+    let valid = and_left (width_valid_for ty w) (((base + offset + mem_byte_width w) ≤ᵇ (pages * 65536)) && ((base + offset + mem_byte_width w) ≤ᵇ 18446744073709551615)) (sym (s.exact_bounds base offset ty w pages) ∙ h) in
+    let larger : pages * 65536 < (pages + delta) * 65536 = omega only positive in
+    let slack : base + offset + mem_byte_width w < (pages + delta) * 65536 = omega only (fits, larger) in
+    (larger, slack, s.exact_bounds base offset ty w (pages + delta) ∙ (grind_qf only (valid, slack, safe)))
+
+-- Strict inclusion, witnessed by an eight-byte load at the first new byte.
+pub newly_accessible64 : (s : Stage2Memory64BoundsExtSocket) (pages delta : Nat) →
+    0 < delta → pages + delta ≤ 281474976710656 →
+    (s.ea_in_bounds64 (pages * 65536) 0 ValType.i64 MemWidth.w64 pages ≡ false) ×
+    (s.ea_in_bounds64 (pages * 65536) 0 ValType.i64 MemWidth.w64 (pages + delta) ≡ true)
+unfolding width_valid_for mem_byte_width
+newly_accessible64 s pages delta positive limit =
+    let fits : pages * 65536 + 8 ≤ (pages + delta) * 65536 = omega only positive in
+    let safe : pages * 65536 + 8 ≤ 18446744073709551615 = omega only (positive, limit) in
+    (s.exact_bounds (pages * 65536) 0 ValType.i64 MemWidth.w64 pages ∙ (grind_qf only positive),
+     s.exact_bounds (pages * 65536) 0 ValType.i64 MemWidth.w64 (pages + delta) ∙ (grind_qf only (fits, safe)))

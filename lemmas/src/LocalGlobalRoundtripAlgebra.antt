@@ -1,0 +1,81 @@
+-- LocalGlobalRoundtripAlgebra: set/get roundtrip invariant for the
+-- frozen interpreter's locals and globals. Writing a slot and reading
+-- the same slot returns exactly the written value, writing one slot
+-- never disturbs another, and the slot count is preserved; proved by
+-- induction on the slot list and index. The exec-level corollaries
+-- give local_set/local_get and global_set/global_get roundtrips that
+-- interpreter and JIT local/global allocation proofs consume.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Store, WasmVal, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+use X86.Std.List
+from std.Path use ap
+from X86.Init use
+    List, Nat, none, refl, some, suc, zero, [], ◌<◌, ◌∷◌, ◌≡◌
+
+pub get_set_same :
+    (xs : List WasmVal) (i : Nat) (v : WasmVal)
+    → i < List.length xs
+    → List.get? (List.set xs i v) i ≡ some v
+get_set_same [] i v h = absurd omega
+get_set_same (x ∷ xs) zero v h = refl
+get_set_same (x ∷ xs) (suc i) v h = get_set_same xs i v (omega only h)
+
+pub get_set_other :
+    (xs : List WasmVal) (i j : Nat) (v : WasmVal)
+    → (i ≡ j → ⊥)
+    → List.get? (List.set xs i v) j ≡ List.get? xs j
+get_set_other [] i j v h = refl
+get_set_other (x ∷ xs) zero zero v h = absurd (h refl)
+get_set_other (x ∷ xs) zero (suc j) v h = refl
+get_set_other (x ∷ xs) (suc i) zero v h = refl
+get_set_other (x ∷ xs) (suc i) (suc j) v h =
+    get_set_other xs i j v (λ e. h (ap suc e))
+
+pub length_set :
+    (xs : List WasmVal) (i : Nat) (v : WasmVal)
+    → List.length (List.set xs i v) ≡ List.length xs
+
+length_set [] i v = refl
+length_set (x ∷ xs) zero v = refl
+length_set (x ∷ xs) (suc i) v = ap suc (length_set xs i v)
+
+pub exec_local_set_get_roundtrip :
+    (m : WasmModule) (idx : Nat) (rest rest2 : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → idx < List.length fr.locals
+    → exec_instr m (Instr.local_set idx) rest s fr
+      ≡ InstrOutcome.Next s
+          (record fr { locals = List.set fr.locals idx v; stack = tl })
+          rest
+      × exec_instr m (Instr.local_get idx) rest2 s
+          (record fr { locals = List.set fr.locals idx v; stack = tl })
+        ≡ InstrOutcome.Next s
+            (record fr {
+              locals = List.set fr.locals idx v;
+              stack = v ∷ tl
+            })
+            rest2
+unfolding exec_instr
+exec_local_set_get_roundtrip m idx rest rest2 s fr v tl h hlt =
+    (rw h refl, rw (get_set_same fr.locals idx v hlt) refl)
+
+pub exec_global_set_get_roundtrip :
+    (m : WasmModule) (idx : Nat) (rest rest2 : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → idx < List.length s.globals
+    → exec_instr m (Instr.global_set idx) rest s fr
+      ≡ InstrOutcome.Next
+          (record s { globals = List.set s.globals idx v })
+          (record fr { stack = tl }) rest
+      × exec_instr m (Instr.global_get idx) rest2
+          (record s { globals = List.set s.globals idx v })
+          (record fr { stack = tl })
+        ≡ InstrOutcome.Next
+            (record s { globals = List.set s.globals idx v })
+            (record fr { stack = v ∷ tl }) rest2
+unfolding exec_instr
+exec_global_set_get_roundtrip m idx rest rest2 s fr v tl h hlt =
+    (rw h refl, rw (get_set_same s.globals idx v hlt) refl)

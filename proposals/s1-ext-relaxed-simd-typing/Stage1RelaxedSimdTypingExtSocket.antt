@@ -1,0 +1,147 @@
+from X86.Init use Bool, List, Option, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from std.List use reverse-cons
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, max_align_log2, poly_stack, pop_list, pop_one,
+    push_list, step_sig, width_valid_for
+
+-- Stage-1 relaxed-SIMD instruction typing: the relaxed lane
+-- operations are v128 stack operations. Laneselect and the
+-- relaxed madd family take three v128 operands, relaxed min/max,
+-- swizzle, q15mulr and dot take two, relaxed trunc takes one,
+-- and the relaxed load/store lane forms take an i32 address plus
+-- a v128. Each step is built from pop_one / push_list and proved
+-- equal to the frozen step_sig form; the lane load/store forms
+-- keep the frozen width/align discipline at MemWidth.w64, the
+-- widest lane access the frozen vocabulary names.
+
+pub relaxed_ternary_step : StackState → Option StackState
+relaxed_ternary_step st =
+    elim (pop_one ValType.v128 st) [
+      | none ↦ none
+      | some st1 ↦ elim (pop_one ValType.v128 st1) [
+        | none ↦ none
+        | some st2 ↦ elim (pop_one ValType.v128 st2) [
+          | none ↦ none
+          | some st3 ↦ some (push_list [ ValType.v128 ] st3)
+        ]
+      ]
+    ]
+
+pub relaxed_binary_step : StackState → Option StackState
+relaxed_binary_step st =
+    elim (pop_one ValType.v128 st) [
+      | none ↦ none
+      | some st1 ↦ elim (pop_one ValType.v128 st1) [
+        | none ↦ none
+        | some st2 ↦ some (push_list [ ValType.v128 ] st2)
+      ]
+    ]
+
+pub relaxed_unary_step : StackState → Option StackState
+relaxed_unary_step st =
+    elim (pop_one ValType.v128 st) [
+      | none ↦ none
+      | some st1 ↦ some (push_list [ ValType.v128 ] st1)
+    ]
+
+pub relaxed_load_lane_step : MemArg → StackState → Option StackState
+relaxed_load_lane_step arg st =
+    if width_valid_for ValType.i64 MemWidth.w64
+       && arg.align ≤ᵇ max_align_log2 MemWidth.w64
+    then elim (pop_one ValType.v128 st) [
+      | none ↦ none
+      | some st1 ↦ elim (pop_one ValType.i32 st1) [
+        | none ↦ none
+        | some st2 ↦ some (push_list [ ValType.v128 ] st2)
+      ]
+    ]
+    else none
+
+pub record Stage1RelaxedSimdTypingExtSocket : Type 0 where
+  pub ternary : StackState → Option StackState
+  pub binary : StackState → Option StackState
+  pub unary : StackState → Option StackState
+  pub load_lane : MemArg → StackState → Option StackState
+  pub exact_ternary : (st : StackState) →
+    ternary st ≡ step_sig
+      [ ValType.v128, ValType.v128, ValType.v128 ]
+      [ ValType.v128 ] st
+  pub exact_binary : (st : StackState) →
+    binary st ≡ step_sig [ ValType.v128, ValType.v128 ]
+      [ ValType.v128 ] st
+  pub exact_unary : (st : StackState) →
+    unary st ≡ step_sig [ ValType.v128 ] [ ValType.v128 ] st
+  pub exact_load_lane : (arg : MemArg) → (st : StackState) →
+    load_lane arg st ≡
+      (if width_valid_for ValType.i64 MemWidth.w64
+          && arg.align ≤ᵇ max_align_log2 MemWidth.w64
+       then step_sig [ ValType.i32, ValType.v128 ]
+              [ ValType.v128 ] st
+       else none)
+
+pub socket_witness : Stage1RelaxedSimdTypingExtSocket
+unfolding relaxed_ternary_step relaxed_binary_step relaxed_unary_step
+    relaxed_load_lane_step step_sig pop_list pop_one push_list
+socket_witness = record {
+  ternary = relaxed_ternary_step;
+  binary = relaxed_binary_step;
+  unary = relaxed_unary_step;
+  load_lane = relaxed_load_lane_step;
+  exact_ternary = λ st. grind_qf only
+    (reverse-cons ValType.v128 [ ValType.v128, ValType.v128 ],
+     reverse-cons ValType.v128 [ ValType.v128 ],
+     reverse-cons ValType.v128 []);
+  exact_binary = λ st. grind_qf only
+    (reverse-cons ValType.v128 [ ValType.v128 ],
+     reverse-cons ValType.v128 []);
+  exact_unary = λ st. grind_qf only (reverse-cons ValType.v128 []);
+  exact_load_lane = λ arg st. grind_qf only
+    (reverse-cons ValType.i32 [ ValType.v128 ],
+     reverse-cons ValType.v128 [])
+}
+
+pub relaxed_ternary_accepted :
+    relaxed_ternary_step (record { poly = false;
+        stack = [ ValType.v128, ValType.v128, ValType.v128,
+                  ValType.i32 ] }) ≡
+      some (record { poly = false;
+                     stack = [ ValType.v128, ValType.i32 ] })
+unfolding relaxed_ternary_step pop_one push_list
+relaxed_ternary_accepted = refl
+
+pub relaxed_ternary_two_operands_rejected :
+    relaxed_ternary_step (record { poly = false;
+        stack = [ ValType.v128, ValType.v128 ] }) ≡ none
+unfolding relaxed_ternary_step pop_one
+relaxed_ternary_two_operands_rejected = refl
+
+pub relaxed_binary_poly_accepted :
+    relaxed_binary_step poly_stack ≡
+      some (record { poly = true; stack = [ ValType.v128 ] })
+unfolding relaxed_binary_step pop_one push_list
+relaxed_binary_poly_accepted = refl
+
+pub relaxed_unary_wrong_type_rejected :
+    relaxed_unary_step (record { poly = false;
+        stack = [ ValType.i64 ] }) ≡ none
+unfolding relaxed_unary_step pop_one
+relaxed_unary_wrong_type_rejected = refl
+
+pub relaxed_load_lane_accepted :
+    relaxed_load_lane_step (record { align = 3; offset = 0 })
+        (record { poly = false;
+                  stack = [ ValType.v128, ValType.i32 ] }) ≡
+      some (record { poly = false; stack = [ ValType.v128 ] })
+unfolding relaxed_load_lane_step pop_one push_list width_valid_for
+    max_align_log2
+relaxed_load_lane_accepted = refl
+
+pub relaxed_load_lane_overaligned_rejected :
+    relaxed_load_lane_step (record { align = 4; offset = 0 })
+        poly_stack ≡ none
+unfolding relaxed_load_lane_step width_valid_for max_align_log2
+relaxed_load_lane_overaligned_rejected = refl

@@ -1,0 +1,320 @@
+-- Access-accounting algebra for the JIT spec's `ProgStep`: one
+-- instruction's execution on the x86 model as a `Prog` computation
+-- whose requests (fetch, translate, load, store, rmw, fence, persist,
+-- and the two nondeterminism requests) are answered by the sandbox,
+-- recording exactly the memory accesses the instruction performs.
+--
+-- Consumer: the `ModelStep` / `ExecutesOnModel` simulation bricks and
+-- the access-containment and access-budget proofs built on them.
+-- Those proofs receive a `ProgStep` derivation for a dispatched
+-- instruction and must know, per request, exactly which accesses the
+-- request itself contributed before the continuation ran -- to split
+-- `AllAccessesContained` over the trace, to charge a trace-length
+-- budget, or to rebuild a step from a continuation derivation.  The
+-- laws below are therefore stated as two-way (iff) characterisations:
+-- a step of an `ask` computation exists exactly when the continuation
+-- step exists at the sandbox's answer, with the total trace equal to
+-- the request's own byte accesses prepended to the continuation's
+-- trace (no prefix for the pure requests).  Both directions are
+-- usable without unfolding `ProgStep`'s constructors at the use site.
+--
+-- Distinction from the nearest neighbours: `ModelStepAlgebra`
+-- characterises the fetch/decode half of one model step (which
+-- instruction and step length a state determines), not the request
+-- structure of the dispatched `Prog` computation.  The credited
+-- `ExecModelProps` / `JitSfiCompose` modules manipulate whole access
+-- traces (`AllAccessesContained` append/split/insert) but do not say
+-- which accesses a single request contributes.  `ProgWpAlgebra` is
+-- the all-executions weakest-precondition face of the same requests;
+-- this module is the single answered execution, with the trace
+-- decomposition made explicit as an equality.
+from VerifiedWasmSpec.X86JitSpec use
+    IsOrderedStore, MemoryAccess, ProgStep, SandboxRegions,
+    bytes_to_accesses, flat_translate, loc_to_accesses, read_code_loc
+from X86.Base.Address use Bytes, Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-place
+from X86.Base.Bits use Bits, Byte
+from X86.Config.Choice use Choice
+from X86.Init use Bool, List, Nat, Option, [], addNat, false, mulNat, refl, some, suc, true, ◌++◌, ◌*◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≤◌
+from X86.Machine.Memory use Fence, RmwKind, StoreKind
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.State.Regs use Regs
+from X86.State.Translation use Access, Translation
+use X86.Std.List
+from std.Logic use ◌↔◌
+from std.Path use ap, sym, ◌∙◌
+
+-- A location's access list has one entry per location byte, whether
+-- the accesses are reads or writes.
+pub loc_to_accesses_length :
+    (is_w : Bool) (loc : Loc)
+    → List.length (loc_to_accesses is_w loc) ≡ List.length loc
+unfolding loc_to_accesses
+loc_to_accesses_length _ [] = refl
+loc_to_accesses_length is_w (_ ∷ loc) = ap suc (loc_to_accesses_length is_w loc)
+
+-- A store payload's access list has one entry per payload byte.
+pub bytes_to_accesses_length :
+    (bs : Bytes) → List.length (bytes_to_accesses bs) ≡ List.length bs
+unfolding bytes_to_accesses
+bytes_to_accesses_length [] = refl
+bytes_to_accesses_length (_ ∷ bs) = ap suc (bytes_to_accesses_length bs)
+
+-- Length of a concatenated access trace (the accounting unit for
+-- the prepend laws below).
+length_append_accesses : (xs ys : List MemoryAccess)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_accesses [] ys = sym (omega)
+length_append_accesses (_ ∷ xs) ys =
+    ap suc (length_append_accesses xs ys) ∙ omega
+
+-- A returned computation performs no accesses and leaves memory
+-- untouched, and conversely any step of a return ends at the returned
+-- registers, the initial memory and the empty trace: the return
+-- frontier is exactly those three equalities.
+pub prog_step_ret :
+    (sb : SandboxRegions) (code_bytes : List Byte) (r : Regs) (mem : Contents)
+    (r' : Regs) (mem' : Contents) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes (Prog.ret (tt, r)) mem r' mem' acc
+      ↔ (r' ≡ r) × (mem' ≡ mem) × (acc ≡ [])
+prog_step_ret sb code_bytes r mem r' mem' acc =
+    (forth r' mem' acc, λ (hr, hm, ha). rw hr (rw hm (rw ha ProgStep.ret)))
+  where
+    forth : (r' : Regs) (mem' : Contents) (acc : List MemoryAccess)
+        → ProgStep sb code_bytes (Prog.ret (tt, r)) mem r' mem' acc
+        → (r' ≡ r) × (mem' ≡ mem) × (acc ≡ [])
+    forth r mem [] ProgStep.ret = (refl, refl, refl)
+    forth r' mem' (_ ∷ _) x3 = elim x3 [ ]
+
+-- Nondeterminism requests are pure: a step of an `any` request is
+-- exactly a step of the continuation at some in-bound answer, with
+-- the total trace equal to the continuation's trace (the request
+-- itself records no access and does not change memory).
+pub prog_step_ask_any :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (bound : Nat) (k : Nat → Prog (Unit {0} × Regs))
+    (mem mem' : Contents) (r' : Regs) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes (Prog.ask (Req.any bound) k) mem r' mem' acc
+      ↔ (n : Nat) × (n ≤ bound) × (acc0 : List MemoryAccess)
+        × (acc ≡ acc0)
+        × ProgStep sb code_bytes (k n) mem r' mem' acc0
+prog_step_ask_any sb code_bytes bound k mem mem' r' acc =
+    (forth, λ (n, hn, acc0, hacc, h). rw hacc (ProgStep.ask_any n hn h))
+  where
+    forth : ProgStep sb code_bytes (Prog.ask (Req.any bound) k) mem r' mem' acc
+        → (n : Nat) × (n ≤ bound) × (acc0 : List MemoryAccess)
+          × (acc ≡ acc0)
+          × ProgStep sb code_bytes (k n) mem r' mem' acc0
+    forth (ProgStep.ask_any n hn h) = (n, hn, acc, refl, h)
+
+-- Answering a `choice` request is likewise pure: a step exists
+-- exactly when one branch steps, with the trace unchanged.
+pub prog_step_ask_choice :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (d : Choice) (k : Bool → Prog (Unit {0} × Regs))
+    (mem mem' : Contents) (r' : Regs) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes (Prog.ask (Req.choice d) k) mem r' mem' acc
+      ↔ (b : Bool) × (acc0 : List MemoryAccess)
+        × (acc ≡ acc0)
+        × ProgStep sb code_bytes (k b) mem r' mem' acc0
+prog_step_ask_choice sb code_bytes d k mem mem' r' acc =
+    (forth, λ (b, acc0, hacc, h). rw hacc (ProgStep.ask_choice b h))
+  where
+    forth : ProgStep sb code_bytes (Prog.ask (Req.choice d) k) mem r' mem' acc
+        → (b : Bool) × (acc0 : List MemoryAccess)
+          × (acc ≡ acc0)
+          × ProgStep sb code_bytes (k b) mem r' mem' acc0
+    forth (ProgStep.ask_choice b h) = (b, acc, refl, h)
+
+-- Address translation is answered by the flat sandbox translation
+-- and is pure: it records no access of its own (the access it guards
+-- is recorded by the subsequent load/store request), so a translate
+-- step is exactly a continuation step at the flat translation, with
+-- the trace unchanged.
+pub prog_step_ask_translate :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (la : Bits 64) (a : Access) (k : Translation → Prog (Unit {0} × Regs))
+    (mem mem' : Contents) (r' : Regs) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes (Prog.ask (Req.translate la a) k) mem r' mem' acc
+      ↔ (acc0 : List MemoryAccess)
+        × (acc ≡ acc0)
+        × ProgStep sb code_bytes
+            (k (flat_translate sb (List.length code_bytes) la a))
+            mem r' mem' acc0
+prog_step_ask_translate sb code_bytes la a k mem mem' r' acc =
+    (forth, λ (acc0, hacc, h). rw hacc (ProgStep.ask_translate h))
+  where
+    forth : ProgStep sb code_bytes (Prog.ask (Req.translate la a) k) mem r' mem' acc
+        → (acc0 : List MemoryAccess)
+          × (acc ≡ acc0)
+          × ProgStep sb code_bytes
+              (k (flat_translate sb (List.length code_bytes) la a))
+              mem r' mem' acc0
+    forth (ProgStep.ask_translate h) = (acc, refl, h)
+
+-- Instruction fetch from the code region is pure: a fetch step
+-- exists exactly when `read_code_loc` returns some bytes for the
+-- location and the continuation steps at those bytes, with the trace
+-- unchanged.  In particular a fetch outside the code region has no
+-- step at all.
+pub prog_step_ask_fetch :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (loc : Loc) (k : Option (List Byte) → Prog (Unit {0} × Regs))
+    (mem mem' : Contents) (r' : Regs) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes (Prog.ask (Req.fetch loc) k) mem r' mem' acc
+      ↔ (fetched : List Byte)
+        × (read_code_loc sb code_bytes loc ≡ some fetched)
+        × (acc0 : List MemoryAccess)
+        × (acc ≡ acc0)
+        × ProgStep sb code_bytes (k (some fetched)) mem r' mem' acc0
+prog_step_ask_fetch sb code_bytes loc k mem mem' r' acc =
+    (forth,
+     λ (fetched, hfetch, acc0, hacc, h).
+       rw hacc (ProgStep.ask_fetch fetched hfetch h))
+  where
+    forth : ProgStep sb code_bytes (Prog.ask (Req.fetch loc) k) mem r' mem' acc
+        → (fetched : List Byte)
+          × (read_code_loc sb code_bytes loc ≡ some fetched)
+          × (acc0 : List MemoryAccess)
+          × (acc ≡ acc0)
+          × ProgStep sb code_bytes (k (some fetched)) mem r' mem' acc0
+    forth (ProgStep.ask_fetch fetched hfetch h) = (fetched, hfetch, acc, refl, h)
+
+-- A load prepends exactly one read access per location byte to the
+-- continuation's trace, and does not change memory: the total trace
+-- is the location's read accesses followed by the continuation's.
+pub prog_step_ask_load :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (loc : Loc)
+    (k : Loc-Value loc → Prog (Unit {0} × Regs))
+    (mem mem' : Contents) (r' : Regs) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes (Prog.ask (Req.load loc) k) mem r' mem' acc
+      ↔ (acc0 : List MemoryAccess)
+        × (acc ≡ loc_to_accesses false loc ++ acc0)
+        × ProgStep sb code_bytes
+            (k (Contents-read mem (8 * List.length loc) loc))
+            mem r' mem' acc0
+prog_step_ask_load sb code_bytes loc k mem mem' r' acc =
+    (forth acc, λ (acc0, hacc, h). rw hacc (ProgStep.ask_load h))
+  where
+    forth : (acc : List MemoryAccess)
+        → ProgStep sb code_bytes (Prog.ask (Req.load loc) k) mem r' mem' acc
+        → (acc0 : List MemoryAccess)
+          × (acc ≡ loc_to_accesses false loc ++ acc0)
+          × ProgStep sb code_bytes
+              (k (Contents-read mem (8 * List.length loc) loc))
+              mem r' mem' acc0
+    forth acc (ProgStep.ask_load h) = (_, refl, h)
+
+-- A store must be ordered (never non-temporal) and prepends exactly
+-- one write access per payload byte; the continuation runs on the
+-- written memory.  Both the orderedness side condition and the trace
+-- decomposition are recovered from any store step.
+pub prog_step_ask_store :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (kind : StoreKind) (bs : Bytes)
+    (k : Unit {0} → Prog (Unit {0} × Regs))
+    (mem mem' : Contents) (r' : Regs) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes (Prog.ask (Req.store kind bs) k) mem r' mem' acc
+      ↔ IsOrderedStore kind
+        × (acc0 : List MemoryAccess)
+        × (acc ≡ bytes_to_accesses bs ++ acc0)
+        × ProgStep sb code_bytes (k tt) (Contents-write mem bs) r' mem' acc0
+prog_step_ask_store sb code_bytes kind bs k mem mem' r' acc =
+    (forth acc, λ (hord, acc0, hacc, h). rw hacc (ProgStep.ask_store hord h))
+  where
+    forth : (acc : List MemoryAccess)
+        → ProgStep sb code_bytes (Prog.ask (Req.store kind bs) k) mem r' mem' acc
+        → IsOrderedStore kind
+          × (acc0 : List MemoryAccess)
+          × (acc ≡ bytes_to_accesses bs ++ acc0)
+          × ProgStep sb code_bytes (k tt) (Contents-write mem bs) r' mem' acc0
+    forth acc (ProgStep.ask_store hord h) = (hord, _, refl, h)
+
+-- A read-modify-write prepends both the read accesses and the write
+-- accesses for its location, and the continuation sees the updated
+-- memory at the old value.
+pub prog_step_ask_rmw :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (who : RmwKind) (loc : Loc)
+    (upd : Loc-Value loc → Loc-Value loc)
+    (k : Loc-Value loc → Prog (Unit {0} × Regs))
+    (mem mem' : Contents) (r' : Regs) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes (Prog.ask (Req.rmw who loc upd) k) mem r' mem' acc
+      ↔ (acc0 : List MemoryAccess)
+        × (acc ≡ (loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc0)
+        × ProgStep sb code_bytes
+            (k (Contents-read mem (8 * List.length loc) loc))
+            (Contents-write mem
+              (Loc-place loc (upd (Contents-read mem (8 * List.length loc) loc))))
+            r' mem' acc0
+prog_step_ask_rmw sb code_bytes who loc upd k mem mem' r' acc =
+    (forth acc, λ (acc0, hacc, h). rw hacc (ProgStep.ask_rmw h))
+  where
+    forth : (acc : List MemoryAccess)
+        → ProgStep sb code_bytes (Prog.ask (Req.rmw who loc upd) k) mem r' mem' acc
+        → (acc0 : List MemoryAccess)
+          × (acc ≡ (loc_to_accesses false loc ++ loc_to_accesses true loc) ++ acc0)
+          × ProgStep sb code_bytes
+              (k (Contents-read mem (8 * List.length loc) loc))
+              (Contents-write mem
+                (Loc-place loc (upd (Contents-read mem (8 * List.length loc) loc))))
+              r' mem' acc0
+    forth acc (ProgStep.ask_rmw h) = (_, refl, h)
+
+-- Fences are pure: a fence step is exactly a continuation step, with
+-- memory and trace unchanged by the fence itself.
+pub prog_step_ask_fence :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (f : Fence) (k : Unit {0} → Prog (Unit {0} × Regs))
+    (mem mem' : Contents) (r' : Regs) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes (Prog.ask (Req.fence f) k) mem r' mem' acc
+      ↔ (acc0 : List MemoryAccess)
+        × (acc ≡ acc0)
+        × ProgStep sb code_bytes (k tt) mem r' mem' acc0
+prog_step_ask_fence sb code_bytes f k mem mem' r' acc =
+    (forth, λ (acc0, hacc, h). rw hacc (ProgStep.ask_fence h))
+  where
+    forth : ProgStep sb code_bytes (Prog.ask (Req.fence f) k) mem r' mem' acc
+        → (acc0 : List MemoryAccess)
+          × (acc ≡ acc0)
+          × ProgStep sb code_bytes (k tt) mem r' mem' acc0
+    forth (ProgStep.ask_fence h) = (acc, refl, h)
+
+-- Persist requests are pure, with the same trace-preserving
+-- characterisation as fences.
+pub prog_step_ask_persist :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (fn : Regs → Regs) (k : Unit {0} → Prog (Unit {0} × Regs))
+    (mem mem' : Contents) (r' : Regs) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes (Prog.ask (Req.persist fn) k) mem r' mem' acc
+      ↔ (acc0 : List MemoryAccess)
+        × (acc ≡ acc0)
+        × ProgStep sb code_bytes (k tt) mem r' mem' acc0
+prog_step_ask_persist sb code_bytes fn k mem mem' r' acc =
+    (forth, λ (acc0, hacc, h). rw hacc (ProgStep.ask_persist h))
+  where
+    forth : ProgStep sb code_bytes (Prog.ask (Req.persist fn) k) mem r' mem' acc
+        → (acc0 : List MemoryAccess)
+          × (acc ≡ acc0)
+          × ProgStep sb code_bytes (k tt) mem r' mem' acc0
+    forth (ProgStep.ask_persist h) = (acc, refl, h)
+
+-- Load trace accounting in budget form: a load step's total trace
+-- length is the location size plus the continuation's trace length.
+pub prog_step_load_trace_length :
+    (sb : SandboxRegions) (code_bytes : List Byte)
+    (loc : Loc)
+    (k : Loc-Value loc → Prog (Unit {0} × Regs))
+    (mem mem' : Contents) (r' : Regs) (acc : List MemoryAccess)
+    → ProgStep sb code_bytes
+        (k (Contents-read mem (8 * List.length loc) loc)) mem r' mem' acc
+    → (acc' : List MemoryAccess)
+      × ProgStep sb code_bytes (Prog.ask (Req.load loc) k) mem r' mem' acc'
+      × (List.length acc' ≡ List.length loc + List.length acc)
+prog_step_load_trace_length sb code_bytes loc k mem mem' r' acc h =
+    (loc_to_accesses false loc ++ acc,
+     (prog_step_ask_load sb code_bytes loc k mem mem' r'
+        (loc_to_accesses false loc ++ acc)).1 (acc, refl, h),
+     grind (length_append_accesses (loc_to_accesses false loc) acc,
+            loc_to_accesses_length false loc))

@@ -1,0 +1,235 @@
+-- Stage-1 memory64 bulk-memory validation: the typing judgment
+-- for memory.copy, memory.fill and memory.init on a 64-bit
+-- memory. The named memory index must resolve in ctx.mems and
+-- the operand stack must then supply exactly the frozen
+-- step_sig transition with i64 memory addresses: copy pops
+-- [i64, i64, i64] (destination, source, byte count), fill pops
+-- [i64, i32, i64] (destination, byte value, byte count) and
+-- init pops [i64, i32, i32] (destination, segment offset, byte
+-- count). Values below the operands
+-- are preserved untouched and any missing or mistyped operand
+-- -- in particular an i32 address, which a memory32 bulk
+-- instruction would take -- or an index naming no declared
+-- memory rejects. The s1-ext-memory64-validation socket fixes
+-- module-level validation and the size/grow/load/store steps,
+-- and the s2 memory64 copy-fill/init sockets fix run-time
+-- range bounds; this socket fixes the Stage-1 instruction-
+-- level stack judgment for the bulk forms.
+from X86.Init use Bool, Nat, [], false, none, refl, some, true,
+    ◌∷◌, ◌≡◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, empty_stack, pop_list, pop_one, push_list,
+    step_sig
+
+pub check_memory64_copy_at : ValCtx → Nat → Nat → StackState → Bool
+check_memory64_copy_at ctx dst_idx src_idx st =
+    elim (List.get? ctx.mems dst_idx) [
+      | none ↦ false
+      | some _ ↦ elim (List.get? ctx.mems src_idx) [
+          | none ↦ false
+          | some _ ↦ elim (step_sig
+              [ ValType.i64, ValType.i64, ValType.i64 ] [] st) [
+              | none ↦ false
+              | some _ ↦ true
+            ]
+        ]
+    ]
+
+pub check_memory64_fill_at : ValCtx → Nat → StackState → Bool
+check_memory64_fill_at ctx idx st =
+    elim (List.get? ctx.mems idx) [
+      | none ↦ false
+      | some _ ↦ elim (step_sig
+          [ ValType.i64, ValType.i32, ValType.i64 ] [] st) [
+          | none ↦ false
+          | some _ ↦ true
+        ]
+    ]
+
+pub check_memory64_init_at : ValCtx → Nat → StackState → Bool
+check_memory64_init_at ctx idx st =
+    elim (List.get? ctx.mems idx) [
+      | none ↦ false
+      | some _ ↦ elim (step_sig
+          [ ValType.i64, ValType.i32, ValType.i32 ] [] st) [
+          | none ↦ false
+          | some _ ↦ true
+        ]
+    ]
+
+pub record Stage1Memory64BulkValidationExtSocket : Type 0 where
+  pub check_copy : ValCtx → Nat → Nat → StackState → Bool
+  pub check_fill : ValCtx → Nat → StackState → Bool
+  pub check_init : ValCtx → Nat → StackState → Bool
+  pub exact_copy : (ctx : ValCtx) → (dst_idx : Nat) →
+      (src_idx : Nat) → (st : StackState) →
+      check_copy ctx dst_idx src_idx st ≡
+        (elim (List.get? ctx.mems dst_idx) [
+          | none ↦ false
+          | some _ ↦ elim (List.get? ctx.mems src_idx) [
+              | none ↦ false
+              | some _ ↦ elim (step_sig
+                  [ ValType.i64, ValType.i64, ValType.i64 ] [] st) [
+                  | none ↦ false
+                  | some _ ↦ true
+                ]
+            ]
+        ])
+  pub exact_fill : (ctx : ValCtx) → (idx : Nat) →
+      (st : StackState) →
+      check_fill ctx idx st ≡
+        (elim (List.get? ctx.mems idx) [
+          | none ↦ false
+          | some _ ↦ elim (step_sig
+              [ ValType.i64, ValType.i32, ValType.i64 ] [] st) [
+              | none ↦ false
+              | some _ ↦ true
+            ]
+        ])
+  pub exact_init : (ctx : ValCtx) → (idx : Nat) →
+      (st : StackState) →
+      check_init ctx idx st ≡
+        (elim (List.get? ctx.mems idx) [
+          | none ↦ false
+          | some _ ↦ elim (step_sig
+              [ ValType.i64, ValType.i32, ValType.i32 ] [] st) [
+              | none ↦ false
+              | some _ ↦ true
+            ]
+        ])
+
+pub socket_witness : Stage1Memory64BulkValidationExtSocket
+unfolding check_memory64_copy_at check_memory64_fill_at
+  check_memory64_init_at
+socket_witness = record {
+  check_copy = check_memory64_copy_at;
+  check_fill = check_memory64_fill_at;
+  check_init = check_memory64_init_at;
+  exact_copy = λ ctx dst_idx src_idx st. refl;
+  exact_fill = λ ctx idx st. refl;
+  exact_init = λ ctx idx st. refl
+}
+
+pub memory64_ctx : ValCtx
+memory64_ctx = record {
+  types = []; funcs = []; tables = [];
+  mems = [ record { limits = record { min = 1; max = some 3 } } ];
+  globals = []; locals = []; labels = [];
+  return_ty = none
+}
+
+-- Copy with i64 destination, source and byte count
+-- is accepted on the declared memory.
+pub copy_i64_accepted :
+    check_memory64_copy_at memory64_ctx 0 0
+      (push_list [ ValType.i64, ValType.i64, ValType.i64 ]
+        empty_stack) ≡ true
+unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
+  pop_one push_list
+copy_i64_accepted = refl
+
+-- A value below the operands is preserved and does not
+-- affect validity of the bulk instruction.
+pub copy_extra_stack_preserved :
+    check_memory64_copy_at memory64_ctx 0 0
+      (push_list [ ValType.f64, ValType.i64, ValType.i64,
+                   ValType.i64 ] empty_stack) ≡ true
+unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
+  pop_one push_list
+copy_extra_stack_preserved = refl
+
+-- An i32 destination address rejects: memory64 bulk forms
+-- take i64 addresses, unlike their memory32 counterparts.
+pub copy_i32_dst_rejected :
+    check_memory64_copy_at memory64_ctx 0 0
+      (push_list [ ValType.i32, ValType.i64, ValType.i64 ]
+        empty_stack) ≡ false
+unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
+  pop_one push_list
+copy_i32_dst_rejected = refl
+
+pub copy_i32_src_rejected :
+    check_memory64_copy_at memory64_ctx 0 0
+      (push_list [ ValType.i64, ValType.i32, ValType.i64 ]
+        empty_stack) ≡ false
+unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
+  pop_one push_list
+copy_i32_src_rejected = refl
+
+-- An i32 byte count rejects: copy's count is i64 like its
+-- addresses.
+pub copy_i32_count_rejected :
+    check_memory64_copy_at memory64_ctx 0 0
+      (push_list [ ValType.i64, ValType.i64, ValType.i32 ]
+        empty_stack) ≡ false
+unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
+  pop_one push_list
+copy_i32_count_rejected = refl
+
+-- Missing operands and unknown memory indices reject.
+pub copy_missing_rejected :
+    check_memory64_copy_at memory64_ctx 0 0
+      (push_list [ ValType.i64, ValType.i64 ] empty_stack)
+      ≡ false
+unfolding check_memory64_copy_at memory64_ctx step_sig pop_list
+  pop_one push_list
+copy_missing_rejected = refl
+
+pub copy_unknown_memory_rejected :
+    check_memory64_copy_at memory64_ctx 1 0
+      (push_list [ ValType.i64, ValType.i64, ValType.i64 ]
+        empty_stack) ≡ false
+unfolding check_memory64_copy_at memory64_ctx
+copy_unknown_memory_rejected = refl
+
+pub bulk_no_memories_rejected : (ctx : ValCtx) (st : StackState) →
+    (check_memory64_copy_at (record ctx { mems = [] }) 0 0 st
+      ≡ false)
+    × (check_memory64_fill_at (record ctx { mems = [] }) 0 st
+      ≡ false)
+    × (check_memory64_init_at (record ctx { mems = [] }) 0 st
+      ≡ false)
+unfolding check_memory64_copy_at check_memory64_fill_at
+  check_memory64_init_at
+bulk_no_memories_rejected ctx st = (refl, refl, refl)
+
+-- Fill with an i64 destination, i32 value and i64 count is
+-- accepted; an i32 destination or i32 count rejects.
+pub fill_faces :
+    (check_memory64_fill_at memory64_ctx 0
+      (push_list [ ValType.i64, ValType.i32, ValType.i64 ]
+        empty_stack) ≡ true)
+    × (check_memory64_fill_at memory64_ctx 0
+      (push_list [ ValType.i32, ValType.i32, ValType.i64 ]
+        empty_stack) ≡ false)
+    × (check_memory64_fill_at memory64_ctx 0
+      (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ false)
+    × (check_memory64_fill_at memory64_ctx 1
+      (push_list [ ValType.i64, ValType.i32, ValType.i64 ]
+        empty_stack) ≡ false)
+unfolding check_memory64_fill_at memory64_ctx step_sig pop_list
+  pop_one push_list
+fill_faces = (refl, refl, refl, refl)
+
+-- Init with an i64 destination, i32 segment offset and i32
+-- count is accepted; an i32 destination, an i64 count or an
+-- unknown memory rejects.
+pub init_faces :
+    (check_memory64_init_at memory64_ctx 0
+      (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ true)
+    × (check_memory64_init_at memory64_ctx 0
+      (push_list [ ValType.f64, ValType.i64, ValType.i32,
+                   ValType.i32 ] empty_stack) ≡ true)
+    × (check_memory64_init_at memory64_ctx 0
+      (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ false)
+    × (check_memory64_init_at memory64_ctx 1
+      (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ false)
+unfolding check_memory64_init_at memory64_ctx step_sig pop_list
+  pop_one push_list
+init_faces = (refl, refl, refl, refl)

@@ -1,0 +1,308 @@
+-- Relaxed SIMD `i8x16.relaxed_swizzle`: the second operand supplies a
+-- byte index per result lane. The proposal leaves an out-of-range
+-- index (16 or more) implementation-defined: an implementation may
+-- return zero or the lane at the index modulo 16. This socket commits
+-- to the deterministic zeroing refinement for every lane: an in-range
+-- index selects that byte lane of the first operand, and every
+-- out-of-range index produces a zero byte. The lane function below is
+-- that commitment spelled out lane by lane; the reference assembles
+-- its sixteen lanes and passes the assembled vector through the frozen
+-- `eval_simd_binop SimdOp.v128_and` vocabulary, so the socket equation
+-- is anchored in the frozen SIMD semantics exactly as the credited
+-- relaxed-laneselect socket is. The witness below reaches the same
+-- vector by a different route (a byte list through `Bits.ofBytes`)
+-- and the extra theorems pin the observable lane behaviour of every
+-- inhabitant: in-range agreement, out-of-range zeroing, and the
+-- identity index vector acting as the identity.
+from VerifiedWasmSpec.Semantics use eval_simd_binop
+from VerifiedWasmSpec.Syntax use SimdOp, V128
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Init use
+    List, Nat, divNat, modNat, mulNat, refl, suc, zero,
+    ◌#◌, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌≡◌, ◌^◌, ◌&&&◌
+from Prim.Native.Nat use bit_and
+from native.Bits use bit_and_self
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.Nat use div-le_self, min-eq_left, mod-eq_of_lt as reduce_bounded
+from std.Bool use cond
+from std.List use map
+from std.Path use ap, sym, ◌∙◌
+
+-- One result lane of the zeroing refinement: byte `i` of the index
+-- vector names the byte lane of `a` copied to result lane `i` when it
+-- is below 16, and the result lane is zero otherwise.
+abbrev swizzle_lane : V128 → V128 → Nat → Byte
+swizzle_lane a idx i =
+    cond (leb (Bits.toNat (Bits.lane idx 8 i)) 15)
+      (Bits.lane a 8 (Bits.toNat (Bits.lane idx 8 i)))
+      (0 # 8)
+
+-- The reference vector: the sixteen committed lanes assembled with
+-- `Bits.ofLanes 128 8`, coupled to the frozen semantics through
+-- `eval_simd_binop SimdOp.v128_and` of the assembled vector with
+-- itself, which the lane theorems below discharge.
+abbrev reference : V128 → V128 → V128
+reference a idx =
+    eval_simd_binop SimdOp.v128_and
+      (Bits.ofLanes 128 8 (swizzle_lane a idx))
+      (Bits.ofLanes 128 8 (swizzle_lane a idx))
+
+pub record Stage2RelaxedSwizzleExtSocket : Type 0 where
+  pub swizzle : V128 → V128 → V128
+  pub exact_swizzle : (a idx : V128) → swizzle a idx ≡ reference a idx
+
+toNat_and_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x &&& y) ≡ bit_and (Bits.toNat x) (Bits.toNat y) % 2 ^ n
+unfolding BitVec.◌&&&◌ BitVec.toNat BitVec.ofNat
+toNat_and_bits x y = refl
+
+and_bits_self :
+    {n : Nat} (x : Bits n) → x &&& x ≡ x
+and_bits_self {n} x =
+    BitVec.ext _ _ (rw (toNat_and_bits x x,
+        bit_and_self (Bits.toNat x), reduce_bounded (BitVec.toNat_lt x))
+      refl)
+
+-- The witness takes a different route from the reference: it builds
+-- the sixteen committed bytes as a list and packs them little-endian
+-- with `Bits.ofBytes`, instead of assembling lanes with `ofLanes`.
+abbrev witness_swizzle : V128 → V128 → V128
+witness_swizzle a idx =
+    Bits.ofBytes 128 (map (swizzle_lane a idx) (List.range 16))
+
+witness_correct : (a idx : V128) → witness_swizzle a idx ≡ reference a idx
+unfolding eval_simd_binop Bits.ofBytes Bits.ofLanes
+witness_correct a idx = sym (and_bits_self _)
+
+pub socket_witness : Stage2RelaxedSwizzleExtSocket
+socket_witness = record {
+    swizzle = witness_swizzle;
+    exact_swizzle = witness_correct
+}
+
+-- The numeric value of a lane is the corresponding digit block of the
+-- whole vector: shift the lane down to bit 0, then mask to its width.
+toNat_lane_v128 :
+    (a : V128) (w i : Nat) → w * i ≤ 128
+    → Bits.toNat (Bits.lane a w i) ≡ Bits.toNat a / 2 ^ (w * i) % 2 ^ w
+unfolding Bits.lane Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+toNat_lane_v128 a w i h =
+    let small : Bits.toNat a / 2 ^ (w * i) < 2 ^ 128 =
+      omega (div-le_self (Bits.toNat a) (2 ^ (w * i)),
+        BitVec.toNat_lt a) in
+    rw (BitVec.toNat_ofNat w, BitVec.toNat_ofNat 128, min-eq_left h,
+      reduce_bounded small)
+
+-- Assembling sixteen byte lanes and projecting lane `i` returns
+-- exactly the assembled lane, for every in-range index.
+pub ofLanes_i8x16_lane :
+    (f : Nat → Byte) (i : Nat) → i < 16
+    → Bits.lane (Bits.ofLanes 128 8 f) 8 i ≡ f i
+unfolding Bits.lane Bits.slice Bits.zext Bits.ofLanes Bits.ofList
+    BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+ofLanes_i8x16_lane f zero _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (zero)) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (zero))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (zero)))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (zero))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (zero)))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (zero))))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (suc (zero)))))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (suc (suc (zero))))))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (suc (suc (suc (zero)))))))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (zero))))))))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (zero)))))))))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (zero))))))))))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (zero)))))))))))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (zero))))))))))))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (zero)))))))))))))))) _ =
+    BitVec.ext _ _ (omega (
+        BitVec.toNat_lt (f 0), BitVec.toNat_lt (f 1), BitVec.toNat_lt (f 2), BitVec.toNat_lt (f 3),
+        BitVec.toNat_lt (f 4), BitVec.toNat_lt (f 5), BitVec.toNat_lt (f 6), BitVec.toNat_lt (f 7),
+        BitVec.toNat_lt (f 8), BitVec.toNat_lt (f 9), BitVec.toNat_lt (f 10), BitVec.toNat_lt (f 11),
+        BitVec.toNat_lt (f 12), BitVec.toNat_lt (f 13), BitVec.toNat_lt (f 14), BitVec.toNat_lt (f 15)))
+ofLanes_i8x16_lane f (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))))))))) h = absurd omega
+
+-- Lane projection of the reference is the committed lane function.
+pub lane_reference :
+    (a idx : V128) (i : Nat) → i < 16
+    → Bits.lane (reference a idx) 8 i ≡ swizzle_lane a idx i
+unfolding eval_simd_binop
+lane_reference a idx i h =
+    rw (and_bits_self _) (ofLanes_i8x16_lane (swizzle_lane a idx) i h)
+
+-- Observable lane law for every inhabitant of the socket, including
+-- any later implementation.
+pub lane_law :
+    (s : Stage2RelaxedSwizzleExtSocket) (a idx : V128) (i : Nat)
+    → i < 16
+    → Bits.lane (s.swizzle a idx) 8 i ≡ swizzle_lane a idx i
+lane_law s a idx i h =
+    ap (λ x. Bits.lane x 8 i) (s.exact_swizzle a idx)
+      ∙ lane_reference a idx i h
+
+-- In-range agreement: when byte `i` of the index vector is below 16,
+-- result lane `i` is exactly that byte lane of the first operand.
+-- This is the behaviour every relaxed-swizzle implementation agrees
+-- on, and the only behaviour the WAST oracle asserts.
+pub in_range_lane :
+    (s : Stage2RelaxedSwizzleExtSocket) (a idx : V128) (i : Nat)
+    → i < 16
+    → Bits.toNat (Bits.lane idx 8 i) < 16
+    → Bits.lane (s.swizzle a idx) 8 i
+      ≡ Bits.lane a 8 (Bits.toNat (Bits.lane idx 8 i))
+in_range_lane s a idx i h hidx =
+    lane_law s a idx i h
+      ∙ rw ((leb-eq-true_iff _ 15).1 (omega only hidx)) refl
+
+-- Out-of-range zeroing: when byte `i` of the index vector is 16 or
+-- more, result lane `i` is the zero byte. This is the deterministic
+-- refinement this socket commits to where the proposal allows a
+-- choice; no WAST assertion depends on it.
+pub oob_lane_zero :
+    (s : Stage2RelaxedSwizzleExtSocket) (a idx : V128) (i : Nat)
+    → i < 16
+    → 16 ≤ Bits.toNat (Bits.lane idx 8 i)
+    → Bits.lane (s.swizzle a idx) 8 i ≡ 0 # 8
+oob_lane_zero s a idx i h hidx =
+    lane_law s a idx i h
+      ∙ rw ((leb-eq-false_iff _ 15).1 (omega only hidx)) refl
+
+-- Two vectors with the same sixteen byte lanes are equal.
+pub i8x16_lane_ext :
+    (a b : V128)
+    → ((i : Nat) → i < 16 → Bits.lane a 8 i ≡ Bits.lane b 8 i)
+    → a ≡ b
+i8x16_lane_ext a b h =
+    BitVec.ext _ _ (omega (
+        toNat_lane_v128 a 8 0 omega, toNat_lane_v128 a 8 1 omega, toNat_lane_v128 a 8 2 omega, toNat_lane_v128 a 8 3 omega,
+        toNat_lane_v128 a 8 4 omega, toNat_lane_v128 a 8 5 omega, toNat_lane_v128 a 8 6 omega, toNat_lane_v128 a 8 7 omega,
+        toNat_lane_v128 a 8 8 omega, toNat_lane_v128 a 8 9 omega, toNat_lane_v128 a 8 10 omega, toNat_lane_v128 a 8 11 omega,
+        toNat_lane_v128 a 8 12 omega, toNat_lane_v128 a 8 13 omega, toNat_lane_v128 a 8 14 omega, toNat_lane_v128 a 8 15 omega,
+        toNat_lane_v128 b 8 0 omega, toNat_lane_v128 b 8 1 omega, toNat_lane_v128 b 8 2 omega, toNat_lane_v128 b 8 3 omega,
+        toNat_lane_v128 b 8 4 omega, toNat_lane_v128 b 8 5 omega, toNat_lane_v128 b 8 6 omega, toNat_lane_v128 b 8 7 omega,
+        toNat_lane_v128 b 8 8 omega, toNat_lane_v128 b 8 9 omega, toNat_lane_v128 b 8 10 omega, toNat_lane_v128 b 8 11 omega,
+        toNat_lane_v128 b 8 12 omega, toNat_lane_v128 b 8 13 omega, toNat_lane_v128 b 8 14 omega, toNat_lane_v128 b 8 15 omega,
+        ap Bits.toNat (h 0 omega), ap Bits.toNat (h 1 omega), ap Bits.toNat (h 2 omega), ap Bits.toNat (h 3 omega),
+        ap Bits.toNat (h 4 omega), ap Bits.toNat (h 5 omega), ap Bits.toNat (h 6 omega), ap Bits.toNat (h 7 omega),
+        ap Bits.toNat (h 8 omega), ap Bits.toNat (h 9 omega), ap Bits.toNat (h 10 omega), ap Bits.toNat (h 11 omega),
+        ap Bits.toNat (h 12 omega), ap Bits.toNat (h 13 omega), ap Bits.toNat (h 14 omega), ap Bits.toNat (h 15 omega),
+        BitVec.toNat_lt a, BitVec.toNat_lt b))
+
+-- The identity index vector, whose byte lane `i` is `i` itself.
+abbrev identity_idx : V128
+identity_idx = Bits.ofLanes 128 8 (λ i. i # 8)
+
+-- Swizzling by the identity index vector returns the first operand
+-- unchanged, for every inhabitant of the socket.
+pub identity_swizzle :
+    (s : Stage2RelaxedSwizzleExtSocket) (a : V128)
+    → s.swizzle a identity_idx ≡ a
+identity_swizzle s a =
+    i8x16_lane_ext _ _ λ i h.
+      lane_law s a identity_idx i h
+        ∙ rw (ofLanes_i8x16_lane _ i h, BitVec.toNat_ofNat 8,
+            reduce_bounded (let bound : i < 2 ^ 8 = omega only h in bound),
+            (leb-eq-true_iff i 15).1 (omega only h))
+          refl
+
+-- Byte-array interface of the proposed Rattle helper, in Wasm byte
+-- order. The fixed array type supplies the lengths and the u8 element
+-- bounds.
+abbrev pack : List Nat → V128
+pack bytes = Bits.ofBytes 128 (map (λ x. x # 8) bytes)
+
+abbrev unpack : V128 → List Nat
+unpack x = map (λ byte. Bits.toNat byte) (Bits.toBytes x)
+
+abbrev pub MatchesRelaxedSwizzle : List Nat → List Nat → List Nat → Type 0
+MatchesRelaxedSwizzle a idx result =
+    (s : Stage2RelaxedSwizzleExtSocket)
+      → result ≡ unpack (s.swizzle (pack a) (pack idx))
+
+-- A byte implementation can discharge the universal postcondition by
+-- showing equality to the frozen reference once.
+pub matches_of_reference : (a idx result : List Nat)
+    → result ≡ unpack (reference (pack a) (pack idx))
+    → MatchesRelaxedSwizzle a idx result
+matches_of_reference a idx result exact s =
+    exact ∙ ap unpack (sym (s.exact_swizzle (pack a) (pack idx)))

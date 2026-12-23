@@ -1,0 +1,501 @@
+-- Shared unsigned division/remainder algebra for the frozen
+-- Wasm integer semantics: the `div_u` / `rem_u` arms of
+-- `eval_i32_binop` and `eval_i64_binop` trap with exactly
+-- `Trap.DivByZero` on a zero divisor and never otherwise
+-- (unlike `div_s`, there is no overflow corner), and their
+-- results are the natural-number quotient and remainder of
+-- the operand values -- quotient at most the dividend,
+-- remainder below the divisor, and the division identity
+-- `divisor * quotient + remainder = dividend` at the
+-- `toNat` level.  Downstream i32/i64 div/rem socket and
+-- unsigned-division lowering proofs can cite the trap
+-- characterisation, the bounds and the by-one / self /
+-- zero-dividend / small-dividend values instead of
+-- re-expanding the evaluator's zero test and the `BitVec`
+-- division at each use site.  Signed division and remainder
+-- are deliberately excluded: they are the credited
+-- SignedDivision / SignedRemainder modules, with sign
+-- handling and the `INT_MIN / -1` overflow trap that the
+-- unsigned operations do not have.
+from VerifiedWasmSpec.Syntax use I32BinOp, I64BinOp, U32, U64
+from VerifiedWasmSpec.Semantics use
+    Result, Trap, eval_i32_binop, eval_i64_binop
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use
+    Nat, addNat, divBits, divNat, eqBits, modBits, modNat,
+    mulNat, refl,
+    ◌#◌, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌^◌, ◌==◌
+use X86.Std.BitVec
+from X86.Proofs.Basics use beq_false_of_ne, beq_self, by_cases, eq_of_beq
+from native.Nat use
+    div-add-mod, div-eq_of_lt, div-le_self, div-one, div_self,
+    mod-eq_of_lt, mod-le, mod-one, mod_self, mod-lt, zero-div,
+    zero-mod
+from std.Path use ap, sym, ◌∙◌
+
+-- Numeric value of an unsigned quotient: the quotient of the
+-- operand values, with no width reduction to drop because a
+-- quotient never exceeds the dividend.
+toNat_div_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x / y) ≡ Bits.toNat x / Bits.toNat y
+unfolding BitVec.udiv BitVec.toNat BitVec.ofNat
+toNat_div_bits {n} x y =
+    mod-eq_of_lt (omega (div-le_self (Bits.toNat x)
+        (Bits.toNat y), BitVec.toNat_lt x))
+
+-- Numeric value of an unsigned remainder: the remainder of
+-- the operand values, again with no width reduction, because
+-- a remainder never exceeds the dividend.
+toNat_mod_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat (x % y) ≡ Bits.toNat x % Bits.toNat y
+unfolding BitVec.umod BitVec.toNat BitVec.ofNat
+toNat_mod_bits {n} x y =
+    mod-eq_of_lt (omega (mod-le (Bits.toNat x) (Bits.toNat y),
+        BitVec.toNat_lt x))
+
+toNat_zero_bits :
+    {n : Nat} → Bits.toNat (0 # n) ≡ 0
+unfolding BitVec.toNat BitVec.ofNat
+toNat_zero_bits = grind
+
+toNat_one_bits :
+    {n : Nat} → Bits.toNat (1 # n) ≡ 1 % 2 ^ n
+unfolding BitVec.toNat BitVec.ofNat
+toNat_one_bits = refl
+
+-- A nonzero word has a positive numeric value, and a word
+-- with positive numeric value is nonzero: the bridge between
+-- the evaluator's word-level zero test and the natural-number
+-- divisor the quotient/remainder laws speak about.
+toNat_pos_of_ne_zero :
+    {n : Nat} (x : Bits n) → x ≢ 0 # n → 0 < Bits.toNat x
+toNat_pos_of_ne_zero {n} x h =
+    let hne : Bits.toNat x ≢ 0 =
+        λ hz. h (BitVec.ext x (0 # n)
+          (hz ∙ sym toNat_zero_bits)) in
+    omega only hne
+
+ne_zero_of_toNat_pos :
+    {n : Nat} (x : Bits n) → 0 < Bits.toNat x → x ≢ 0 # n
+ne_zero_of_toNat_pos {n} x hpos h =
+    absurd (omega only (hpos, ap Bits.toNat h,
+        toNat_zero_bits))
+
+-- Division by one is the identity at any width, read through
+-- the numeric quotient.
+div_one_bits :
+    {n : Nat} (x : Bits n) → x / (1 # n) ≡ x
+div_one_bits {n} x =
+    BitVec.ext _ _ (grind (toNat_div_bits x (1 # n),
+        toNat_one_bits, div-one (Bits.toNat x),
+        BitVec.toNat_lt x))
+
+-- Remainder by one is always zero at any width.
+mod_one_bits :
+    {n : Nat} (x : Bits n) → x % (1 # n) ≡ 0 # n
+mod_one_bits {n} x =
+    BitVec.ext _ _ (grind (toNat_mod_bits x (1 # n),
+        toNat_one_bits, toNat_zero_bits,
+        mod-one (Bits.toNat x), BitVec.toNat_lt x))
+
+-- A nonzero word divided by itself is one.
+div_self_bits :
+    {n : Nat} (x : Bits n) → x ≢ 0 # n → x / x ≡ 1 # n
+div_self_bits {n} x h =
+    BitVec.ext _ _ (grind (toNat_div_bits x x, toNat_one_bits,
+        div_self (toNat_pos_of_ne_zero x h),
+        BitVec.toNat_lt x))
+
+-- A nonzero word modulo itself is zero.
+mod_self_bits :
+    {n : Nat} (x : Bits n) → x ≢ 0 # n → x % x ≡ 0 # n
+mod_self_bits {n} x h =
+    BitVec.ext _ _ (grind (toNat_mod_bits x x, toNat_zero_bits,
+        mod_self (Bits.toNat x)))
+
+-- Zero divided by, or modulo, any word is zero at the word
+-- level (the evaluator still traps on a zero divisor; these
+-- are the values it returns for a nonzero one).
+div_zero_bits :
+    {n : Nat} (y : Bits n) → (0 # n) / y ≡ 0 # n
+div_zero_bits {n} y =
+    BitVec.ext _ _ (grind (toNat_div_bits (0 # n) y,
+        toNat_zero_bits, zero-div (Bits.toNat y)))
+
+mod_zero_bits :
+    {n : Nat} (y : Bits n) → (0 # n) % y ≡ 0 # n
+mod_zero_bits {n} y =
+    BitVec.ext _ _ (grind (toNat_mod_bits (0 # n) y,
+        toNat_zero_bits, zero-mod (Bits.toNat y)))
+
+-- A dividend below the divisor has quotient zero and is its
+-- own remainder.
+div_eq_zero_of_lt_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat x < Bits.toNat y → x / y ≡ 0 # n
+div_eq_zero_of_lt_bits {n} x y h =
+    BitVec.ext _ _ (grind (toNat_div_bits x y, toNat_zero_bits,
+        div-eq_of_lt h))
+
+mod_eq_self_of_lt_bits :
+    {n : Nat} (x y : Bits n)
+    → Bits.toNat x < Bits.toNat y → x % y ≡ x
+mod_eq_self_of_lt_bits {n} x y h =
+    BitVec.ext _ _ (grind (toNat_mod_bits x y,
+        mod-eq_of_lt h))
+
+-- `i32.div_u` traps exactly on a zero divisor, with exactly
+-- `Trap.DivByZero`, and otherwise returns the word quotient:
+-- no other trap, and no overflow corner, is reachable.
+pub i32_div_u_trap_characterisation :
+    (a b : U32) (t : Trap)
+    → (eval_i32_binop I32BinOp.div_u a b
+       ≡ Result.trap Trap.DivByZero → b ≡ 0 # 32)
+      × (b ≡ 0 # 32
+         → eval_i32_binop I32BinOp.div_u a b
+           ≡ Result.trap Trap.DivByZero)
+      × (b ≢ 0 # 32
+         → eval_i32_binop I32BinOp.div_u a b
+           ≡ Result.ok (a / b))
+      × (eval_i32_binop I32BinOp.div_u a b ≡ Result.trap t
+         → (t ≡ Trap.DivByZero) × (b ≡ 0 # 32))
+unfolding eval_i32_binop
+i32_div_u_trap_characterisation a b t =
+    let hzero : b ≡ 0 # 32
+        → eval_i32_binop I32BinOp.div_u a b
+          ≡ Result.trap Trap.DivByZero =
+        λ h. rw (h, beq_self (0 # 32)) refl in
+    let hok : b ≢ 0 # 32
+        → eval_i32_binop I32BinOp.div_u a b
+          ≡ Result.ok (a / b) =
+        λ h. rw (beq_false_of_ne b (0 # 32) h) refl in
+    (λ h. by_cases (b == 0 # 32)
+            (λ c. eq_of_beq b (0 # 32) c)
+            (λ c. absurd (grind (hok
+              (λ hz. absurd (grind (rw hz at c,
+                beq_self (0 # 32)))), h))),
+     hzero, hok,
+     λ h. by_cases (b == 0 # 32)
+            (λ c. (grind (hzero (eq_of_beq b (0 # 32) c), h),
+                   eq_of_beq b (0 # 32) c))
+            (λ c. absurd (grind (hok
+              (λ hz. absurd (grind (rw hz at c,
+                beq_self (0 # 32)))), h))))
+
+-- `i32.rem_u` traps exactly on a zero divisor, with exactly
+-- `Trap.DivByZero`, and otherwise returns the word remainder.
+pub i32_rem_u_trap_characterisation :
+    (a b : U32) (t : Trap)
+    → (eval_i32_binop I32BinOp.rem_u a b
+       ≡ Result.trap Trap.DivByZero → b ≡ 0 # 32)
+      × (b ≡ 0 # 32
+         → eval_i32_binop I32BinOp.rem_u a b
+           ≡ Result.trap Trap.DivByZero)
+      × (b ≢ 0 # 32
+         → eval_i32_binop I32BinOp.rem_u a b
+           ≡ Result.ok (a % b))
+      × (eval_i32_binop I32BinOp.rem_u a b ≡ Result.trap t
+         → (t ≡ Trap.DivByZero) × (b ≡ 0 # 32))
+unfolding eval_i32_binop
+i32_rem_u_trap_characterisation a b t =
+    let hzero : b ≡ 0 # 32
+        → eval_i32_binop I32BinOp.rem_u a b
+          ≡ Result.trap Trap.DivByZero =
+        λ h. rw (h, beq_self (0 # 32)) refl in
+    let hok : b ≢ 0 # 32
+        → eval_i32_binop I32BinOp.rem_u a b
+          ≡ Result.ok (a % b) =
+        λ h. rw (beq_false_of_ne b (0 # 32) h) refl in
+    (λ h. by_cases (b == 0 # 32)
+            (λ c. eq_of_beq b (0 # 32) c)
+            (λ c. absurd (grind (hok
+              (λ hz. absurd (grind (rw hz at c,
+                beq_self (0 # 32)))), h))),
+     hzero, hok,
+     λ h. by_cases (b == 0 # 32)
+            (λ c. (grind (hzero (eq_of_beq b (0 # 32) c), h),
+                   eq_of_beq b (0 # 32) c))
+            (λ c. absurd (grind (hok
+              (λ hz. absurd (grind (rw hz at c,
+                beq_self (0 # 32)))), h))))
+
+-- `i64.div_u` traps exactly on a zero divisor, with exactly
+-- `Trap.DivByZero`, and otherwise returns the word quotient.
+pub i64_div_u_trap_characterisation :
+    (a b : U64) (t : Trap)
+    → (eval_i64_binop I64BinOp.div_u a b
+       ≡ Result.trap Trap.DivByZero → b ≡ 0 # 64)
+      × (b ≡ 0 # 64
+         → eval_i64_binop I64BinOp.div_u a b
+           ≡ Result.trap Trap.DivByZero)
+      × (b ≢ 0 # 64
+         → eval_i64_binop I64BinOp.div_u a b
+           ≡ Result.ok (a / b))
+      × (eval_i64_binop I64BinOp.div_u a b ≡ Result.trap t
+         → (t ≡ Trap.DivByZero) × (b ≡ 0 # 64))
+unfolding eval_i64_binop
+i64_div_u_trap_characterisation a b t =
+    let hzero : b ≡ 0 # 64
+        → eval_i64_binop I64BinOp.div_u a b
+          ≡ Result.trap Trap.DivByZero =
+        λ h. rw (h, beq_self (0 # 64)) refl in
+    let hok : b ≢ 0 # 64
+        → eval_i64_binop I64BinOp.div_u a b
+          ≡ Result.ok (a / b) =
+        λ h. rw (beq_false_of_ne b (0 # 64) h) refl in
+    (λ h. by_cases (b == 0 # 64)
+            (λ c. eq_of_beq b (0 # 64) c)
+            (λ c. absurd (grind (hok
+              (λ hz. absurd (grind (rw hz at c,
+                beq_self (0 # 64)))), h))),
+     hzero, hok,
+     λ h. by_cases (b == 0 # 64)
+            (λ c. (grind (hzero (eq_of_beq b (0 # 64) c), h),
+                   eq_of_beq b (0 # 64) c))
+            (λ c. absurd (grind (hok
+              (λ hz. absurd (grind (rw hz at c,
+                beq_self (0 # 64)))), h))))
+
+-- `i64.rem_u` traps exactly on a zero divisor, with exactly
+-- `Trap.DivByZero`, and otherwise returns the word remainder.
+pub i64_rem_u_trap_characterisation :
+    (a b : U64) (t : Trap)
+    → (eval_i64_binop I64BinOp.rem_u a b
+       ≡ Result.trap Trap.DivByZero → b ≡ 0 # 64)
+      × (b ≡ 0 # 64
+         → eval_i64_binop I64BinOp.rem_u a b
+           ≡ Result.trap Trap.DivByZero)
+      × (b ≢ 0 # 64
+         → eval_i64_binop I64BinOp.rem_u a b
+           ≡ Result.ok (a % b))
+      × (eval_i64_binop I64BinOp.rem_u a b ≡ Result.trap t
+         → (t ≡ Trap.DivByZero) × (b ≡ 0 # 64))
+unfolding eval_i64_binop
+i64_rem_u_trap_characterisation a b t =
+    let hzero : b ≡ 0 # 64
+        → eval_i64_binop I64BinOp.rem_u a b
+          ≡ Result.trap Trap.DivByZero =
+        λ h. rw (h, beq_self (0 # 64)) refl in
+    let hok : b ≢ 0 # 64
+        → eval_i64_binop I64BinOp.rem_u a b
+          ≡ Result.ok (a % b) =
+        λ h. rw (beq_false_of_ne b (0 # 64) h) refl in
+    (λ h. by_cases (b == 0 # 64)
+            (λ c. eq_of_beq b (0 # 64) c)
+            (λ c. absurd (grind (hok
+              (λ hz. absurd (grind (rw hz at c,
+                beq_self (0 # 64)))), h))),
+     hzero, hok,
+     λ h. by_cases (b == 0 # 64)
+            (λ c. (grind (hzero (eq_of_beq b (0 # 64) c), h),
+                   eq_of_beq b (0 # 64) c))
+            (λ c. absurd (grind (hok
+              (λ hz. absurd (grind (rw hz at c,
+                beq_self (0 # 64)))), h))))
+
+-- Exact numeric characterisation at both widths: whenever
+-- the evaluator returns a quotient or remainder, its `toNat`
+-- is the natural-number quotient or remainder of the operand
+-- values, with no width reduction.
+pub unsigned_div_rem_toNat :
+    (a b q r : U32) (x y w v : U64)
+    → (eval_i32_binop I32BinOp.div_u a b ≡ Result.ok q
+       → Bits.toNat q ≡ Bits.toNat a / Bits.toNat b)
+      × (eval_i32_binop I32BinOp.rem_u a b ≡ Result.ok r
+         → Bits.toNat r ≡ Bits.toNat a % Bits.toNat b)
+      × (eval_i64_binop I64BinOp.div_u x y ≡ Result.ok w
+         → Bits.toNat w ≡ Bits.toNat x / Bits.toNat y)
+      × (eval_i64_binop I64BinOp.rem_u x y ≡ Result.ok v
+         → Bits.toNat v ≡ Bits.toNat x % Bits.toNat y)
+unsigned_div_rem_toNat a b q r x y w v =
+    (λ h. let hb : b ≢ 0 # 32 =
+            λ hz. absurd (grind
+              ((i32_div_u_trap_characterisation a b
+                  Trap.DivByZero).1 hz, h)) in
+          let hq : q ≡ a / b =
+            grind ((i32_div_u_trap_characterisation a b
+              Trap.DivByZero).2 hb, h) in
+          rw hq (toNat_div_bits a b),
+     λ h. let hb : b ≢ 0 # 32 =
+            λ hz. absurd (grind
+              ((i32_rem_u_trap_characterisation a b
+                  Trap.DivByZero).1 hz, h)) in
+          let hr : r ≡ a % b =
+            grind ((i32_rem_u_trap_characterisation a b
+              Trap.DivByZero).2 hb, h) in
+          rw hr (toNat_mod_bits a b),
+     λ h. let hy : y ≢ 0 # 64 =
+            λ hz. absurd (grind
+              ((i64_div_u_trap_characterisation x y
+                  Trap.DivByZero).1 hz, h)) in
+          let hw : w ≡ x / y =
+            grind ((i64_div_u_trap_characterisation x y
+              Trap.DivByZero).2 hy, h) in
+          rw hw (toNat_div_bits x y),
+     λ h. let hy : y ≢ 0 # 64 =
+            λ hz. absurd (grind
+              ((i64_rem_u_trap_characterisation x y
+                  Trap.DivByZero).1 hz, h)) in
+          let hv : v ≡ x % y =
+            grind ((i64_rem_u_trap_characterisation x y
+              Trap.DivByZero).2 hy, h) in
+          rw hv (toNat_mod_bits x y))
+
+-- Quotient and remainder bounds with the division identity,
+-- at both widths, for a nonzero divisor: the quotient is at
+-- most the dividend, the remainder is below the divisor (and
+-- at most the dividend), and divisor times quotient plus
+-- remainder reconstructs the dividend exactly.
+pub unsigned_quotient_remainder_bounds :
+    (a b : U32) (x y : U64)
+    → b ≢ 0 # 32 → y ≢ 0 # 64
+    → (eval_i32_binop I32BinOp.div_u a b
+       ≡ Result.ok (a / b))
+      × (eval_i32_binop I32BinOp.rem_u a b
+         ≡ Result.ok (a % b))
+      × (Bits.toNat (a / b) ≤ Bits.toNat a)
+      × (Bits.toNat (a % b) < Bits.toNat b)
+      × (Bits.toNat (a % b) ≤ Bits.toNat a)
+      × (Bits.toNat b * Bits.toNat (a / b)
+         + Bits.toNat (a % b) ≡ Bits.toNat a)
+      × (eval_i64_binop I64BinOp.div_u x y
+         ≡ Result.ok (x / y))
+      × (eval_i64_binop I64BinOp.rem_u x y
+         ≡ Result.ok (x % y))
+      × (Bits.toNat (x / y) ≤ Bits.toNat x)
+      × (Bits.toNat (x % y) < Bits.toNat y)
+      × (Bits.toNat (x % y) ≤ Bits.toNat x)
+      × (Bits.toNat y * Bits.toNat (x / y)
+         + Bits.toNat (x % y) ≡ Bits.toNat x)
+unsigned_quotient_remainder_bounds a b x y hb hy =
+    ((i32_div_u_trap_characterisation a b Trap.DivByZero).2 hb,
+     (i32_rem_u_trap_characterisation a b Trap.DivByZero).2 hb,
+     rw (toNat_div_bits a b)
+       (div-le_self (Bits.toNat a) (Bits.toNat b)),
+     rw (toNat_mod_bits a b)
+       (mod-lt (Bits.toNat a)
+         (toNat_pos_of_ne_zero b hb)),
+     rw (toNat_mod_bits a b)
+       (mod-le (Bits.toNat a) (Bits.toNat b)),
+     grind (toNat_div_bits a b, toNat_mod_bits a b,
+       div-add-mod (Bits.toNat a) (Bits.toNat b)),
+     (i64_div_u_trap_characterisation x y Trap.DivByZero).2 hy,
+     (i64_rem_u_trap_characterisation x y Trap.DivByZero).2 hy,
+     rw (toNat_div_bits x y)
+       (div-le_self (Bits.toNat x) (Bits.toNat y)),
+     rw (toNat_mod_bits x y)
+       (mod-lt (Bits.toNat x)
+         (toNat_pos_of_ne_zero y hy)),
+     rw (toNat_mod_bits x y)
+       (mod-le (Bits.toNat x) (Bits.toNat y)),
+     grind (toNat_div_bits x y, toNat_mod_bits x y,
+       div-add-mod (Bits.toNat x) (Bits.toNat y)))
+
+-- Division and remainder by one at both widths: `a / 1` is
+-- `a` itself and `a % 1` is zero, through the evaluator.
+pub unsigned_div_rem_by_one :
+    (a : U32) (x : U64)
+    → (eval_i32_binop I32BinOp.div_u a (1 # 32)
+       ≡ Result.ok a)
+      × (eval_i32_binop I32BinOp.rem_u a (1 # 32)
+         ≡ Result.ok (0 # 32))
+      × (eval_i64_binop I64BinOp.div_u x (1 # 64)
+         ≡ Result.ok x)
+      × (eval_i64_binop I64BinOp.rem_u x (1 # 64)
+         ≡ Result.ok (0 # 64))
+unsigned_div_rem_by_one a x =
+    let h1_32 : (1 # 32) ≢ 0 # 32 =
+        ne_zero_of_toNat_pos (1 # 32)
+          (grind (toNat_one_bits, BitVec.toNat_lt a)) in
+    let h1_64 : (1 # 64) ≢ 0 # 64 =
+        ne_zero_of_toNat_pos (1 # 64)
+          (grind (toNat_one_bits, BitVec.toNat_lt x)) in
+    ((i32_div_u_trap_characterisation a (1 # 32)
+        Trap.DivByZero).2 h1_32
+       ∙ ap Result.ok (div_one_bits a),
+     (i32_rem_u_trap_characterisation a (1 # 32)
+        Trap.DivByZero).2 h1_32
+       ∙ ap Result.ok (mod_one_bits a),
+     (i64_div_u_trap_characterisation x (1 # 64)
+        Trap.DivByZero).2 h1_64
+       ∙ ap Result.ok (div_one_bits x),
+     (i64_rem_u_trap_characterisation x (1 # 64)
+        Trap.DivByZero).2 h1_64
+       ∙ ap Result.ok (mod_one_bits x))
+
+-- Division and remainder of a nonzero word by itself at both
+-- widths: `a / a` is one and `a % a` is zero, through the
+-- evaluator (the zero case traps, by the characterisations
+-- above, so the hypothesis is exact).
+pub unsigned_div_rem_self :
+    (a : U32) (x : U64)
+    → a ≢ 0 # 32 → x ≢ 0 # 64
+    → (eval_i32_binop I32BinOp.div_u a a
+       ≡ Result.ok (1 # 32))
+      × (eval_i32_binop I32BinOp.rem_u a a
+         ≡ Result.ok (0 # 32))
+      × (eval_i64_binop I64BinOp.div_u x x
+         ≡ Result.ok (1 # 64))
+      × (eval_i64_binop I64BinOp.rem_u x x
+         ≡ Result.ok (0 # 64))
+unsigned_div_rem_self a x ha hx =
+    ((i32_div_u_trap_characterisation a a Trap.DivByZero).2 ha ∙ ap Result.ok (div_self_bits a ha),
+     (i32_rem_u_trap_characterisation a a Trap.DivByZero).2 ha ∙ ap Result.ok (mod_self_bits a ha),
+     (i64_div_u_trap_characterisation x x Trap.DivByZero).2 hx ∙ ap Result.ok (div_self_bits x hx),
+     (i64_rem_u_trap_characterisation x x Trap.DivByZero).2 hx ∙ ap Result.ok (mod_self_bits x hx))
+
+-- Zero dividend at both widths: for a nonzero divisor, both
+-- `0 / b` and `0 % b` return zero through the evaluator.
+pub unsigned_div_rem_zero_dividend :
+    (b : U32) (y : U64)
+    → b ≢ 0 # 32 → y ≢ 0 # 64
+    → (eval_i32_binop I32BinOp.div_u (0 # 32) b
+       ≡ Result.ok (0 # 32))
+      × (eval_i32_binop I32BinOp.rem_u (0 # 32) b
+         ≡ Result.ok (0 # 32))
+      × (eval_i64_binop I64BinOp.div_u (0 # 64) y
+         ≡ Result.ok (0 # 64))
+      × (eval_i64_binop I64BinOp.rem_u (0 # 64) y
+         ≡ Result.ok (0 # 64))
+unsigned_div_rem_zero_dividend b y hb hy =
+    ((i32_div_u_trap_characterisation (0 # 32) b
+        Trap.DivByZero).2 hb
+       ∙ ap Result.ok (div_zero_bits b),
+     (i32_rem_u_trap_characterisation (0 # 32) b
+        Trap.DivByZero).2 hb
+       ∙ ap Result.ok (mod_zero_bits b),
+     (i64_div_u_trap_characterisation (0 # 64) y
+        Trap.DivByZero).2 hy
+       ∙ ap Result.ok (div_zero_bits y),
+     (i64_rem_u_trap_characterisation (0 # 64) y
+        Trap.DivByZero).2 hy
+       ∙ ap Result.ok (mod_zero_bits y))
+
+-- Small dividend at both widths: when the dividend's value
+-- is below the divisor's, the quotient is zero and the
+-- remainder is the dividend itself.  The divisor is then
+-- automatically nonzero, so neither operation traps.
+pub unsigned_div_rem_small_dividend :
+    (a b : U32) (x y : U64)
+    → Bits.toNat a < Bits.toNat b
+    → Bits.toNat x < Bits.toNat y
+    → (eval_i32_binop I32BinOp.div_u a b
+       ≡ Result.ok (0 # 32))
+      × (eval_i32_binop I32BinOp.rem_u a b
+         ≡ Result.ok a)
+      × (eval_i64_binop I64BinOp.div_u x y
+         ≡ Result.ok (0 # 64))
+      × (eval_i64_binop I64BinOp.rem_u x y
+         ≡ Result.ok x)
+unsigned_div_rem_small_dividend a b x y hab hxy =
+    let hb : b ≢ 0 # 32 =
+        ne_zero_of_toNat_pos b (omega only hab) in
+    let hy : y ≢ 0 # 64 =
+        ne_zero_of_toNat_pos y (omega only hxy) in
+    ((i32_div_u_trap_characterisation a b Trap.DivByZero).2 hb ∙ ap Result.ok (div_eq_zero_of_lt_bits a b hab),
+     (i32_rem_u_trap_characterisation a b Trap.DivByZero).2 hb ∙ ap Result.ok (mod_eq_self_of_lt_bits a b hab),
+     (i64_div_u_trap_characterisation x y Trap.DivByZero).2 hy ∙ ap Result.ok (div_eq_zero_of_lt_bits x y hxy),
+     (i64_rem_u_trap_characterisation x y Trap.DivByZero).2 hy ∙ ap Result.ok (mod_eq_self_of_lt_bits x y hxy))

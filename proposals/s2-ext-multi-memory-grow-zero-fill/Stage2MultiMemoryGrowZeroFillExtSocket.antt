@@ -1,0 +1,202 @@
+-- Multi-memory memory.grow zero-fill: growing the memory
+-- named by index idx, as opposed to the carried grow socket,
+-- which states only the old-size result and the updated page
+-- counts. This socket states what a reader of the grown
+-- memory observes: on success (idx names a declared slot,
+-- its limits are valid at the 65536-page bound, and the grown
+-- size fits the declared maximum) the result is the old page
+-- count, every byte below the old byte size keeps its value,
+-- and every byte in the newly added pages reads as zero; on
+-- failure the result is the -1 marker (none here) and the
+-- memory is unchanged, so bytes at or past the old end stay
+-- unreadable. A different memory slot is never touched: its
+-- bytes read exactly as before, grown or not.
+from X86.Init use
+    Bool, Nat, Option, addNat, eqNat, mulNat, none,
+    refl, some,
+    if◌then◌else◌, ◌&&◌, ◌+◌, ◌*◌, ◌≡◌, ◌==◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemType
+from VerifiedWasmSpec.Validation use limits_valid
+
+pub mmgz_cond :
+    MemType → Nat → Nat → Nat → Nat → Bool
+mmgz_cond mt count idx pages delta =
+    limits_valid 65536 mt.limits
+    && ((idx + 1) ≤ᵇ count)
+    && ((pages + delta) ≤ᵇ
+        elim mt.limits.max [ none ↦ 65536 | some hi ↦ hi ])
+
+pub mmgz_result_of :
+    MemType → Nat → Nat → Nat → Nat → Option Nat
+mmgz_result_of mt count idx pages delta =
+    if mmgz_cond mt count idx pages delta
+    then some pages else none
+
+pub mmgz_byte_of :
+    MemType → Nat → Nat → Nat → Nat → Nat → Nat → Option Nat
+mmgz_byte_of mt count idx pages delta offset old_byte =
+    if mmgz_cond mt count idx pages delta
+    then if offset <ᵇ (pages * 65536) then some old_byte
+         else if offset <ᵇ ((pages + delta) * 65536)
+              then some 0 else none
+    else if offset <ᵇ (pages * 65536) then some old_byte
+         else none
+
+pub mmgz_other_byte_of :
+    MemType → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Option Nat
+mmgz_other_byte_of mt count idx other pages delta other_pages
+    offset old_byte other_byte =
+    if idx == other
+    then mmgz_byte_of mt count idx pages delta offset old_byte
+    else if ((other + 1) ≤ᵇ count)
+            && (offset <ᵇ (other_pages * 65536))
+         then some other_byte else none
+
+pub record Stage2MultiMemoryGrowZeroFillExtSocket
+    : Type 0 where
+  pub grow_result :
+    MemType → Nat → Nat → Nat → Nat → Option Nat
+  pub grown_byte :
+    MemType → Nat → Nat → Nat → Nat → Nat → Nat → Option Nat
+  pub other_byte :
+    MemType → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat
+    → Nat → Option Nat
+  pub exact_result :
+    (mt : MemType) → (count idx pages delta : Nat) →
+    grow_result mt count idx pages delta ≡
+      (if (limits_valid 65536 mt.limits
+           && ((idx + 1) ≤ᵇ count)
+           && ((pages + delta) ≤ᵇ
+               elim mt.limits.max
+                 [ none ↦ 65536 | some hi ↦ hi ])) then some pages else none)
+  pub exact_grown_byte :
+    (mt : MemType) → (count idx pages delta offset old_byte
+      : Nat) →
+    grown_byte mt count idx pages delta offset old_byte ≡
+      (if (limits_valid 65536 mt.limits
+           && ((idx + 1) ≤ᵇ count)
+           && ((pages + delta) ≤ᵇ
+               elim mt.limits.max
+                 [ none ↦ 65536 | some hi ↦ hi ]))
+       then if offset <ᵇ (pages * 65536) then some old_byte
+            else if offset <ᵇ ((pages + delta) * 65536)
+                 then some 0 else none
+       else if offset <ᵇ (pages * 65536) then some old_byte
+            else none)
+  pub exact_other_byte :
+    (mt : MemType)
+    → (count idx other pages delta other_pages offset
+        old_byte other_val : Nat) →
+    other_byte mt count idx other pages delta other_pages
+        offset old_byte other_val ≡
+      (if idx == other
+       then (if (limits_valid 65536 mt.limits
+           && ((idx + 1) ≤ᵇ count)
+           && ((pages + delta) ≤ᵇ
+               elim mt.limits.max
+                 [ none ↦ 65536 | some hi ↦ hi ]))
+       then if offset <ᵇ (pages * 65536) then some old_byte
+            else if offset <ᵇ ((pages + delta) * 65536)
+                 then some 0 else none
+       else if offset <ᵇ (pages * 65536) then some old_byte
+            else none)
+       else if ((other + 1) ≤ᵇ count)
+               && (offset <ᵇ (other_pages * 65536))
+            then some other_val else none)
+
+pub socket_witness :
+    Stage2MultiMemoryGrowZeroFillExtSocket
+unfolding mmgz_result_of mmgz_byte_of mmgz_other_byte_of
+  mmgz_cond
+socket_witness = record {
+  grow_result = mmgz_result_of;
+  grown_byte = mmgz_byte_of;
+  other_byte = mmgz_other_byte_of;
+  exact_result = λ mt count idx pages delta. refl;
+  exact_grown_byte =
+    λ mt count idx pages delta offset old_byte. refl;
+  exact_other_byte =
+    λ mt count idx other pages delta other_pages offset
+      old_byte other_byte. refl
+}
+
+pub mmgz_mt :
+    MemType
+mmgz_mt = record { limits = record { min = 1; max = some 2 } }
+
+pub mmgz_grow_second_slot :
+    mmgz_result_of mmgz_mt 2 1 1 1 ≡ some 1
+unfolding mmgz_result_of mmgz_cond mmgz_mt limits_valid
+mmgz_grow_second_slot = refl
+
+pub mmgz_new_page_first_byte_zero :
+    mmgz_byte_of mmgz_mt 2 1 1 1 65536 65 ≡ some 0
+unfolding mmgz_byte_of mmgz_cond mmgz_mt limits_valid
+mmgz_new_page_first_byte_zero = refl
+
+pub mmgz_new_page_last_byte_zero :
+    mmgz_byte_of mmgz_mt 2 1 1 1 131071 65 ≡ some 0
+unfolding mmgz_byte_of mmgz_cond mmgz_mt limits_valid
+mmgz_new_page_last_byte_zero = refl
+
+pub mmgz_past_grown_end_unreadable :
+    mmgz_byte_of mmgz_mt 2 1 1 1 131072 65 ≡ none
+unfolding mmgz_byte_of mmgz_cond mmgz_mt limits_valid
+mmgz_past_grown_end_unreadable = refl
+
+pub mmgz_old_byte_preserved :
+    mmgz_byte_of mmgz_mt 2 1 1 1 10 65 ≡ some 65
+unfolding mmgz_byte_of mmgz_cond mmgz_mt limits_valid
+mmgz_old_byte_preserved = refl
+
+pub mmgz_grow_past_max_fails :
+    mmgz_result_of mmgz_mt 2 1 1 2 ≡ none
+unfolding mmgz_result_of mmgz_cond mmgz_mt limits_valid
+mmgz_grow_past_max_fails = refl
+
+-- Failure leaves the memory unchanged: the would-be new
+-- page stays unreadable and old bytes keep their values.
+pub mmgz_failed_grow_no_new_bytes :
+    mmgz_byte_of mmgz_mt 2 1 1 2 65536 65 ≡ none
+unfolding mmgz_byte_of mmgz_cond mmgz_mt limits_valid
+mmgz_failed_grow_no_new_bytes = refl
+
+pub mmgz_failed_grow_old_byte_kept :
+    mmgz_byte_of mmgz_mt 2 1 1 2 10 65 ≡ some 65
+unfolding mmgz_byte_of mmgz_cond mmgz_mt limits_valid
+mmgz_failed_grow_old_byte_kept = refl
+
+pub mmgz_undeclared_slot_fails :
+    mmgz_result_of mmgz_mt 2 2 1 1 ≡ none
+unfolding mmgz_result_of mmgz_cond mmgz_mt limits_valid
+mmgz_undeclared_slot_fails = refl
+
+pub mmgz_zero_delta_succeeds :
+    mmgz_result_of mmgz_mt 2 0 2 0 ≡ some 2
+unfolding mmgz_result_of mmgz_cond mmgz_mt limits_valid
+mmgz_zero_delta_succeeds = refl
+
+-- The other memory is untouched by growing slot 1.
+pub mmgz_other_slot_unchanged :
+    mmgz_other_byte_of mmgz_mt 2 1 0 1 1 1 10 65 66
+      ≡ some 66
+unfolding mmgz_other_byte_of mmgz_byte_of mmgz_cond mmgz_mt
+  limits_valid
+mmgz_other_slot_unchanged = refl
+
+pub mmgz_other_slot_past_end :
+    mmgz_other_byte_of mmgz_mt 2 1 0 1 1 1 65536 65 66
+      ≡ none
+unfolding mmgz_other_byte_of mmgz_byte_of mmgz_cond mmgz_mt
+  limits_valid
+mmgz_other_slot_past_end = refl
+
+-- Naming the grown slot itself reads the zero-filled page.
+pub mmgz_same_slot_reads_zero_fill :
+    mmgz_other_byte_of mmgz_mt 2 1 1 1 1 1 65536 65 66
+      ≡ some 0
+unfolding mmgz_other_byte_of mmgz_byte_of mmgz_cond mmgz_mt
+  limits_valid
+mmgz_same_slot_reads_zero_fill = refl

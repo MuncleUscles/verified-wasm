@@ -1,0 +1,116 @@
+-- FloatNanClosureAlgebra: the canonical-NaN closure invariant of the
+-- frozen float semantics. Every arithmetic f32/f64 binop result that
+-- is a NaN is exactly the canonical NaN, min/max return the canonical
+-- NaN whenever either operand is a NaN (either order), and copysign
+-- is exactly the magnitude/sign mask recombination. This is the
+-- determinism invariant downstream float socket proofs consume: no
+-- arithmetic path can leak a non-canonical NaN payload, so NaN
+-- results are bit-identical across implementations.
+from VerifiedWasmSpec.Semantics use
+    CANON_F32_NAN, CANON_F64_NAN, canonicalize_f32, canonicalize_f64,
+    eval_f32_binop, eval_f64_binop, is_nan_f32, is_nan_f64
+from VerifiedWasmSpec.Syntax use FloatBinOp, U32, U64
+from X86.Proofs.Basics use by_cases
+from X86.Init use inl, inr, refl, true, ◌#◌, ◌&&&◌, ◌|||◌, ◌≡◌, ◌⊎◌
+
+pub canonicalize_f32_nan_closure :
+    (x : U32)
+    → is_nan_f32 (canonicalize_f32 x) ≡ true
+    → canonicalize_f32 x ≡ CANON_F32_NAN
+unfolding canonicalize_f32
+canonicalize_f32_nan_closure x h =
+    by_cases (is_nan_f32 x)
+      (λ hx. rw hx refl)
+      (λ hx. absurd (cc only (hx, h)))
+
+pub canonicalize_f64_nan_closure :
+    (x : U64)
+    → is_nan_f64 (canonicalize_f64 x) ≡ true
+    → canonicalize_f64 x ≡ CANON_F64_NAN
+unfolding canonicalize_f64
+canonicalize_f64_nan_closure x h =
+    by_cases (is_nan_f64 x)
+      (λ hx. rw hx refl)
+      (λ hx. absurd (cc only (hx, h)))
+
+pub eval_f32_arith_nan_closure :
+    (a b : U32)
+    → (is_nan_f32 (eval_f32_binop FloatBinOp.add a b) ≡ true
+        → eval_f32_binop FloatBinOp.add a b ≡ CANON_F32_NAN)
+      × (is_nan_f32 (eval_f32_binop FloatBinOp.sub a b) ≡ true
+        → eval_f32_binop FloatBinOp.sub a b ≡ CANON_F32_NAN)
+      × (is_nan_f32 (eval_f32_binop FloatBinOp.mul a b) ≡ true
+        → eval_f32_binop FloatBinOp.mul a b ≡ CANON_F32_NAN)
+      × (is_nan_f32 (eval_f32_binop FloatBinOp.div a b) ≡ true
+        → eval_f32_binop FloatBinOp.div a b ≡ CANON_F32_NAN)
+unfolding eval_f32_binop
+eval_f32_arith_nan_closure a b =
+    (λ h. canonicalize_f32_nan_closure _ h,
+      λ h. canonicalize_f32_nan_closure _ h,
+      λ h. canonicalize_f32_nan_closure _ h,
+      λ h. canonicalize_f32_nan_closure _ h)
+
+pub eval_f64_arith_nan_closure :
+    (a b : U64)
+    → (is_nan_f64 (eval_f64_binop FloatBinOp.add a b) ≡ true
+        → eval_f64_binop FloatBinOp.add a b ≡ CANON_F64_NAN)
+      × (is_nan_f64 (eval_f64_binop FloatBinOp.sub a b) ≡ true
+        → eval_f64_binop FloatBinOp.sub a b ≡ CANON_F64_NAN)
+      × (is_nan_f64 (eval_f64_binop FloatBinOp.mul a b) ≡ true
+        → eval_f64_binop FloatBinOp.mul a b ≡ CANON_F64_NAN)
+      × (is_nan_f64 (eval_f64_binop FloatBinOp.div a b) ≡ true
+        → eval_f64_binop FloatBinOp.div a b ≡ CANON_F64_NAN)
+unfolding eval_f64_binop
+eval_f64_arith_nan_closure a b =
+    (λ h. canonicalize_f64_nan_closure _ h,
+      λ h. canonicalize_f64_nan_closure _ h,
+      λ h. canonicalize_f64_nan_closure _ h,
+      λ h. canonicalize_f64_nan_closure _ h)
+
+pub eval_f32_min_max_nan_absorb :
+    (a b : U32)
+    → ((is_nan_f32 a ≡ true) ⊎ (is_nan_f32 b ≡ true))
+    → (eval_f32_binop FloatBinOp.min a b ≡ CANON_F32_NAN)
+      × (eval_f32_binop FloatBinOp.max a b ≡ CANON_F32_NAN)
+unfolding eval_f32_binop
+eval_f32_min_max_nan_absorb a b h =
+    elim h [
+      | inl ha ↦ (rw ha refl, rw ha refl)
+      | inr hb ↦
+          by_cases (is_nan_f32 a)
+            (λ ha. (rw ha refl, rw ha refl))
+            (λ ha. (rw (ha, hb) refl, rw (ha, hb) refl))
+    ]
+
+pub eval_f64_min_max_nan_absorb :
+    (a b : U64)
+    → ((is_nan_f64 a ≡ true) ⊎ (is_nan_f64 b ≡ true))
+    → (eval_f64_binop FloatBinOp.min a b ≡ CANON_F64_NAN)
+      × (eval_f64_binop FloatBinOp.max a b ≡ CANON_F64_NAN)
+unfolding eval_f64_binop
+eval_f64_min_max_nan_absorb a b h =
+    elim h [
+      | inl ha ↦ (rw ha refl, rw ha refl)
+      | inr hb ↦
+          by_cases (is_nan_f64 a)
+            (λ ha. (rw ha refl, rw ha refl))
+            (λ ha. (rw (ha, hb) refl, rw (ha, hb) refl))
+    ]
+
+pub eval_copysign_mask_exact :
+    (a b : U32) (c d : U64)
+    → (eval_f32_binop FloatBinOp.copysign a b
+        ≡ (a &&& (0x7FFFFFFF # 32)) ||| (b &&& (0x80000000 # 32)))
+      × (eval_f64_binop FloatBinOp.copysign c d
+        ≡ (c &&& (0x7FFFFFFFFFFFFFFF # 64))
+          ||| (d &&& (0x8000000000000000 # 64)))
+unfolding eval_f32_binop eval_f64_binop
+eval_copysign_mask_exact a b c d =
+    let p1 : eval_f32_binop FloatBinOp.copysign a b
+        ≡ (a &&& (0x7FFFFFFF # 32)) ||| (b &&& (0x80000000 # 32)) =
+      refl in
+    let p2 : eval_f64_binop FloatBinOp.copysign c d
+        ≡ (c &&& (0x7FFFFFFFFFFFFFFF # 64))
+          ||| (d &&& (0x8000000000000000 # 64)) =
+      refl in
+    (p1, p2)

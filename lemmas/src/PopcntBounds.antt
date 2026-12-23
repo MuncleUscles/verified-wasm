@@ -1,0 +1,92 @@
+-- Shared popcount width bounds for the frozen Wasm integer semantics.
+-- Downstream i32/i64 popcnt unop and x86 popcnt lowering proofs need the
+-- exact fact that a popcount never exceeds its operand width, so the
+-- `Bits.ofNat` result encoding in `eval_i32_unop`/`eval_i64_unop` is
+-- lossless (no modular wraparound) at widths 32 and 64.
+from VerifiedWasmSpec.Semantics use eval_i32_unop, eval_i64_unop, popcount_bits
+from VerifiedWasmSpec.Syntax use I32UnOp, I64UnOp, U32, U64
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use Bool, List, Nat, [], false, refl, suc, true, zero, ◌≤◌, ◌≡◌, ◌∷◌
+use X86.Std.List
+
+-- Filtering a list never makes it longer, for any Boolean predicate.
+filter_length_le :
+    {A : Type 0} (p : A → Bool) (xs : List A)
+    → List.length (List.filter p xs) ≤ List.length xs
+filter_length_le p [] = omega
+filter_length_le p (x ∷ xs) = split (p x) refl (filter_length_le p xs)
+  where
+    split : (b : Bool) → p x ≡ b
+        → List.length (List.filter p xs) ≤ List.length xs
+        → List.length (List.filter p (x ∷ xs)) ≤ List.length (x ∷ xs)
+    split true e ih = grind (e, ih)
+    split false e ih = grind (e, ih)
+
+-- The shifted range used by `List.range` has exactly the requested length,
+-- independent of its starting offset.
+range'_length :
+    (start len : Nat) → List.length (List.range' start len) ≡ len
+range'_length start zero = refl
+range'_length start (suc len) =
+    let ih : List.length (List.range' (suc start) len) ≡ len =
+        range'_length (suc start) len in
+    omega only ih
+
+pub range_length :
+    (n : Nat) → List.length (List.range n) ≡ n
+range_length n = range'_length 0 n
+
+-- Exact width bound: popcount of an `n`-bit operand is at most `n`.
+pub popcount_le_width :
+    {n : Nat} (x : Bits n) → popcount_bits x ≤ n
+unfolding popcount_bits
+popcount_le_width {n} x =
+    let h1 : List.length (List.filter (Bits.bit x) (List.range n))
+        ≤ List.length (List.range n) =
+        filter_length_le (Bits.bit x) (List.range n) in
+    let h2 : List.length (List.range n) ≡ n = range_length n in
+    omega only (h1, h2)
+
+pub popcount_i32_le_32 :
+    (x : U32) → popcount_bits x ≤ 32
+popcount_i32_le_32 x = popcount_le_width x
+
+pub popcount_i64_le_64 :
+    (x : U64) → popcount_bits x ≤ 64
+popcount_i64_le_64 x = popcount_le_width x
+
+-- The encoded i32 popcnt result decodes back to the exact popcount:
+-- `popcount_bits x ≤ 32 < 2 ^ 32`, so `Bits.ofNat 32` cannot wrap.
+pub eval_i32_popcnt_toNat :
+    (x : U32)
+    → Bits.toNat (eval_i32_unop I32UnOp.popcnt x) ≡ popcount_bits x
+unfolding eval_i32_unop popcount_bits X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+eval_i32_popcnt_toNat x =
+    let h : popcount_bits x ≤ 32 = popcount_i32_le_32 x in
+    grind (h)
+
+pub eval_i64_popcnt_toNat :
+    (x : U64)
+    → Bits.toNat (eval_i64_unop I64UnOp.popcnt x) ≡ popcount_bits x
+unfolding eval_i64_unop popcount_bits X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+eval_i64_popcnt_toNat x =
+    let h : popcount_bits x ≤ 64 = popcount_i64_le_64 x in
+    grind (h)
+
+-- Consequently the decoded i32/i64 popcnt results obey the width bounds.
+pub eval_i32_popcnt_le_32 :
+    (x : U32) → Bits.toNat (eval_i32_unop I32UnOp.popcnt x) ≤ 32
+eval_i32_popcnt_le_32 x =
+    let e : Bits.toNat (eval_i32_unop I32UnOp.popcnt x) ≡ popcount_bits x =
+        eval_i32_popcnt_toNat x in
+    let h : popcount_bits x ≤ 32 = popcount_i32_le_32 x in
+    omega only (e, h)
+
+pub eval_i64_popcnt_le_64 :
+    (x : U64) → Bits.toNat (eval_i64_unop I64UnOp.popcnt x) ≤ 64
+eval_i64_popcnt_le_64 x =
+    let e : Bits.toNat (eval_i64_unop I64UnOp.popcnt x) ≡ popcount_bits x =
+        eval_i64_popcnt_toNat x in
+    let h : popcount_bits x ≤ 64 = popcount_i64_le_64 x in
+    omega only (e, h)

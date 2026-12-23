@@ -1,0 +1,227 @@
+-- Exact classification of `width_valid_for` (Validation.antt): for every
+-- value type, precisely which `MemWidth`s a load/store may use, which are
+-- rejected, and how an accepted width bounds `mem_byte_width`
+-- (Semantics.antt) and the alignment cap `max_align_log2`.  The frozen
+-- table: i32 = w8_u/w8_s/w16_u/w16_s/w32; i64 = all but plain w32;
+-- f32 = w32 only; f64 = w64 only; v128 = no width at all.  Every
+-- statement is quantified over the width (usually also the type); the
+-- constructor cases are the exhaustive analysis of that parameter.
+from VerifiedWasmSpec.Syntax use MemWidth, ValType
+from VerifiedWasmSpec.Validation use max_align_log2, width_valid_for
+from VerifiedWasmSpec.Semantics use mem_byte_width
+from X86.Init use false, inl, inr, refl, true, ◌≤◌, ◌≡◌, ◌⊎◌
+
+-- The exact set of widths an i32 load/store may use, as a proposition
+abbrev pub I32Width : MemWidth → Type 0
+I32Width w = (w ≡ MemWidth.w8_u) ⊎ (w ≡ MemWidth.w8_s)
+    ⊎ (w ≡ MemWidth.w16_u) ⊎ (w ≡ MemWidth.w16_s) ⊎ (w ≡ MemWidth.w32)
+
+-- The exact set of widths an i64 load/store may use: all but plain w32.
+abbrev pub I64Width : MemWidth → Type 0
+I64Width w = (w ≡ MemWidth.w8_u) ⊎ (w ≡ MemWidth.w8_s)
+    ⊎ (w ≡ MemWidth.w16_u) ⊎ (w ≡ MemWidth.w16_s)
+    ⊎ (w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s) ⊎ (w ≡ MemWidth.w64)
+
+-- i32 acceptance, forward: an accepted width is one of the five above.
+pub width_valid_i32_classified :
+    (w : MemWidth) → width_valid_for ValType.i32 w ≡ true → I32Width w
+unfolding width_valid_for
+width_valid_i32_classified MemWidth.w8_u _ = inl refl
+width_valid_i32_classified MemWidth.w8_s _ = inr (inl refl)
+width_valid_i32_classified MemWidth.w16_u _ = inr (inr (inl refl))
+width_valid_i32_classified MemWidth.w16_s _ = inr (inr (inr (inl refl)))
+width_valid_i32_classified MemWidth.w32_u h = cc
+width_valid_i32_classified MemWidth.w32_s h = cc
+width_valid_i32_classified MemWidth.w32 _ = inr (inr (inr (inr refl)))
+width_valid_i32_classified MemWidth.w64 h = cc
+
+-- i32 acceptance, backward: each of the five widths really is accepted.
+pub width_valid_i32_intro :
+    (w : MemWidth) → I32Width w → width_valid_for ValType.i32 w ≡ true
+unfolding width_valid_for
+width_valid_i32_intro w h =
+    elim h [ inl e ↦ rw e refl | inr h ↦ elim h [ inl e ↦ rw e refl
+      | inr h ↦ elim h [ inl e ↦ rw e refl | inr h ↦ elim h [ inl e ↦ rw e refl
+      | inr h ↦ rw h refl ] ] ] ]
+
+-- i64 acceptance, forward: only plain w32 is excluded (see I64Width).
+pub width_valid_i64_classified :
+    (w : MemWidth) → width_valid_for ValType.i64 w ≡ true → I64Width w
+unfolding width_valid_for
+width_valid_i64_classified MemWidth.w8_u _ = inl refl
+width_valid_i64_classified MemWidth.w8_s _ = inr (inl refl)
+width_valid_i64_classified MemWidth.w16_u _ = inr (inr (inl refl))
+width_valid_i64_classified MemWidth.w16_s _ = inr (inr (inr (inl refl)))
+width_valid_i64_classified MemWidth.w32_u _ = inr (inr (inr (inr (inl refl))))
+width_valid_i64_classified MemWidth.w32_s _ = inr (inr (inr (inr (inr (inl refl)))))
+width_valid_i64_classified MemWidth.w32 h = cc
+width_valid_i64_classified MemWidth.w64 _ = inr (inr (inr (inr (inr (inr refl)))))
+
+-- i64 acceptance, backward: every width in I64Width is accepted.
+pub width_valid_i64_intro :
+    (w : MemWidth) → I64Width w → width_valid_for ValType.i64 w ≡ true
+unfolding width_valid_for
+width_valid_i64_intro w h =
+    elim h [ inl e ↦ rw e refl | inr h ↦ elim h [ inl e ↦ rw e refl
+      | inr h ↦ elim h [ inl e ↦ rw e refl | inr h ↦ elim h [ inl e ↦ rw e refl
+      | inr h ↦ elim h [ inl e ↦ rw e refl | inr h ↦ elim h [ inl e ↦ rw e refl
+      | inr h ↦ rw h refl ] ] ] ] ] ]
+
+-- i64 rejection has a single cause: iff the width is plain w32.
+pub width_valid_i64_rejected_iff_w32 :
+    (w : MemWidth)
+    → (width_valid_for ValType.i64 w ≡ false → w ≡ MemWidth.w32)
+      × (w ≡ MemWidth.w32 → width_valid_for ValType.i64 w ≡ false)
+unfolding width_valid_for
+width_valid_i64_rejected_iff_w32 MemWidth.w8_u = (λ h. cc, λ e. cc)
+width_valid_i64_rejected_iff_w32 MemWidth.w8_s = (λ h. cc, λ e. cc)
+width_valid_i64_rejected_iff_w32 MemWidth.w16_u = (λ h. cc, λ e. cc)
+width_valid_i64_rejected_iff_w32 MemWidth.w16_s = (λ h. cc, λ e. cc)
+width_valid_i64_rejected_iff_w32 MemWidth.w32_u = (λ h. cc, λ e. cc)
+width_valid_i64_rejected_iff_w32 MemWidth.w32_s = (λ h. cc, λ e. cc)
+width_valid_i64_rejected_iff_w32 MemWidth.w32 = (λ _. refl, λ _. refl)
+width_valid_i64_rejected_iff_w32 MemWidth.w64 = (λ h. cc, λ e. cc)
+
+-- f32 acceptance is a singleton: natural width w32 and nothing else.
+pub width_valid_f32_classified :
+    (w : MemWidth)
+    → (width_valid_for ValType.f32 w ≡ true → w ≡ MemWidth.w32)
+      × (w ≡ MemWidth.w32 → width_valid_for ValType.f32 w ≡ true)
+unfolding width_valid_for
+width_valid_f32_classified MemWidth.w8_u = (λ h. cc, λ e. cc)
+width_valid_f32_classified MemWidth.w8_s = (λ h. cc, λ e. cc)
+width_valid_f32_classified MemWidth.w16_u = (λ h. cc, λ e. cc)
+width_valid_f32_classified MemWidth.w16_s = (λ h. cc, λ e. cc)
+width_valid_f32_classified MemWidth.w32_u = (λ h. cc, λ e. cc)
+width_valid_f32_classified MemWidth.w32_s = (λ h. cc, λ e. cc)
+width_valid_f32_classified MemWidth.w32 = (λ _. refl, λ _. refl)
+width_valid_f32_classified MemWidth.w64 = (λ h. cc, λ e. cc)
+
+-- f64 acceptance is a singleton: natural width w64 and nothing else.
+pub width_valid_f64_classified :
+    (w : MemWidth)
+    → (width_valid_for ValType.f64 w ≡ true → w ≡ MemWidth.w64)
+      × (w ≡ MemWidth.w64 → width_valid_for ValType.f64 w ≡ true)
+unfolding width_valid_for
+width_valid_f64_classified MemWidth.w8_u = (λ h. cc, λ e. cc)
+width_valid_f64_classified MemWidth.w8_s = (λ h. cc, λ e. cc)
+width_valid_f64_classified MemWidth.w16_u = (λ h. cc, λ e. cc)
+width_valid_f64_classified MemWidth.w16_s = (λ h. cc, λ e. cc)
+width_valid_f64_classified MemWidth.w32_u = (λ h. cc, λ e. cc)
+width_valid_f64_classified MemWidth.w32_s = (λ h. cc, λ e. cc)
+width_valid_f64_classified MemWidth.w32 = (λ h. cc, λ e. cc)
+width_valid_f64_classified MemWidth.w64 = (λ _. refl, λ _. refl)
+
+-- v128 has no memory width in this spec: every width is rejected.
+pub width_valid_v128_rejected :
+    (w : MemWidth) → width_valid_for ValType.v128 w ≡ false
+unfolding width_valid_for
+width_valid_v128_rejected MemWidth.w8_u = refl
+width_valid_v128_rejected MemWidth.w8_s = refl
+width_valid_v128_rejected MemWidth.w16_u = refl
+width_valid_v128_rejected MemWidth.w16_s = refl
+width_valid_v128_rejected MemWidth.w32_u = refl
+width_valid_v128_rejected MemWidth.w32_s = refl
+width_valid_v128_rejected MemWidth.w32 = refl
+width_valid_v128_rejected MemWidth.w64 = refl
+
+-- Global classification: any accepted pair is a numeric row + its width set.
+pub width_valid_true_cases :
+    (ty : ValType) (w : MemWidth)
+    → width_valid_for ty w ≡ true
+    → ((ty ≡ ValType.i32) × I32Width w)
+      ⊎ ((ty ≡ ValType.i64) × I64Width w)
+      ⊎ ((ty ≡ ValType.f32) × (w ≡ MemWidth.w32))
+      ⊎ ((ty ≡ ValType.f64) × (w ≡ MemWidth.w64))
+width_valid_true_cases ValType.i32 w h =
+    inl (refl, width_valid_i32_classified w h)
+width_valid_true_cases ValType.i64 w h =
+    inr (inl (refl, width_valid_i64_classified w h))
+width_valid_true_cases ValType.f32 w h =
+    inr (inr (inl (refl, (width_valid_f32_classified w).0 h)))
+width_valid_true_cases ValType.f64 w h =
+    inr (inr (inr (refl, (width_valid_f64_classified w).0 h)))
+width_valid_true_cases ValType.v128 w h =
+    let bad = rw (width_valid_v128_rejected w) at h in cc
+
+-- Signed 32-bit widths w32_u/w32_s are accepted for i64 only.
+pub width_valid_signed32_only_i64 :
+    (ty : ValType) (w : MemWidth)
+    → (w ≡ MemWidth.w32_u) ⊎ (w ≡ MemWidth.w32_s)
+    → width_valid_for ty w ≡ true
+    → ty ≡ ValType.i64
+unfolding width_valid_for
+width_valid_signed32_only_i64 ValType.i32 w e h =
+    elim e [ inl e ↦ cc | inr e ↦ cc ]
+width_valid_signed32_only_i64 ValType.i64 w e h = refl
+width_valid_signed32_only_i64 ValType.f32 w e h =
+    elim e [ inl e ↦ cc | inr e ↦ cc ]
+width_valid_signed32_only_i64 ValType.f64 w e h =
+    elim e [ inl e ↦ cc | inr e ↦ cc ]
+width_valid_signed32_only_i64 ValType.v128 w e h =
+    elim e [ inl e ↦ cc | inr e ↦ cc ]
+
+-- Accepted i32 widths: at most 4 bytes, alignment cap 2.
+pub width_valid_i32_mem_bounds :
+    (w : MemWidth) → width_valid_for ValType.i32 w ≡ true
+    → (mem_byte_width w ≤ 4) × (max_align_log2 w ≤ 2)
+unfolding width_valid_for mem_byte_width max_align_log2
+width_valid_i32_mem_bounds MemWidth.w8_u _ = (omega, omega)
+width_valid_i32_mem_bounds MemWidth.w8_s _ = (omega, omega)
+width_valid_i32_mem_bounds MemWidth.w16_u _ = (omega, omega)
+width_valid_i32_mem_bounds MemWidth.w16_s _ = (omega, omega)
+width_valid_i32_mem_bounds MemWidth.w32_u h = cc
+width_valid_i32_mem_bounds MemWidth.w32_s h = cc
+width_valid_i32_mem_bounds MemWidth.w32 _ = (omega, omega)
+width_valid_i32_mem_bounds MemWidth.w64 h = cc
+
+-- Accepted i64 widths: at most 8 bytes, alignment cap 3.
+pub width_valid_i64_mem_bounds :
+    (w : MemWidth) → width_valid_for ValType.i64 w ≡ true
+    → (mem_byte_width w ≤ 8) × (max_align_log2 w ≤ 3)
+unfolding width_valid_for mem_byte_width max_align_log2
+width_valid_i64_mem_bounds MemWidth.w8_u _ = (omega, omega)
+width_valid_i64_mem_bounds MemWidth.w8_s _ = (omega, omega)
+width_valid_i64_mem_bounds MemWidth.w16_u _ = (omega, omega)
+width_valid_i64_mem_bounds MemWidth.w16_s _ = (omega, omega)
+width_valid_i64_mem_bounds MemWidth.w32_u _ = (omega, omega)
+width_valid_i64_mem_bounds MemWidth.w32_s _ = (omega, omega)
+width_valid_i64_mem_bounds MemWidth.w32 h = cc
+width_valid_i64_mem_bounds MemWidth.w64 _ = (omega, omega)
+
+-- Float rows access exactly their natural size (f32: 4B/cap 2).
+pub width_valid_f32_mem_exact :
+    (w : MemWidth) → width_valid_for ValType.f32 w ≡ true
+    → (mem_byte_width w ≡ 4) × (max_align_log2 w ≡ 2)
+unfolding mem_byte_width max_align_log2
+width_valid_f32_mem_exact w h =
+    let e = (width_valid_f32_classified w).0 h in
+    (rw e refl, rw e refl)
+
+-- f64 counterpart: exactly 8 bytes, alignment cap 3.
+pub width_valid_f64_mem_exact :
+    (w : MemWidth) → width_valid_for ValType.f64 w ≡ true
+    → (mem_byte_width w ≡ 8) × (max_align_log2 w ≡ 3)
+unfolding mem_byte_width max_align_log2
+width_valid_f64_mem_exact w h =
+    let e = (width_valid_f64_classified w).0 h in
+    (rw e refl, rw e refl)
+
+-- Global bound: any accepted access touches at most 8B, cap at most 3.
+pub width_valid_mem_bounds :
+    (ty : ValType) (w : MemWidth)
+    → width_valid_for ty w ≡ true
+    → (mem_byte_width w ≤ 8) × (max_align_log2 w ≤ 3)
+width_valid_mem_bounds ValType.i32 w h =
+    let b = width_valid_i32_mem_bounds w h in
+    (omega only b.0, omega only b.1)
+width_valid_mem_bounds ValType.i64 w h = width_valid_i64_mem_bounds w h
+width_valid_mem_bounds ValType.f32 w h =
+    let b = width_valid_f32_mem_exact w h in
+    (omega only b.0, omega only b.1)
+width_valid_mem_bounds ValType.f64 w h =
+    let b = width_valid_f64_mem_exact w h in
+    (omega only b.0, omega only b.1)
+width_valid_mem_bounds ValType.v128 w h =
+    let bad = rw (width_valid_v128_rejected w) at h in cc
+

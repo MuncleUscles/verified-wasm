@@ -1,0 +1,66 @@
+-- ExportAppendAlgebra: export-validity preservation under section
+-- appends. Appending tables, memories, globals or functions never
+-- invalidates an existing export of any kind, because every index
+-- bound only widens; proved from the exact index characterization
+-- and length-append. Module-assembly proofs consume preservation
+-- when concatenating sections.
+from VerifiedWasmSpec.Syntax use
+    Export, ExportDesc, FuncBody, GlobalType, MemType, TableType,
+    WasmModule
+from VerifiedWasmSpec.Validation use export_valid
+use X86.Base.Bits
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Init use
+    List, Nat, addNat, refl, suc, true, zero, [], ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌∷◌
+from native.Nat use suc-add, zero-add
+from std.Path use ap
+
+length_append_any :
+    {A : Type 0} (xs ys : List A)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append_any [] ys = simp zero-add refl
+length_append_any (x ∷ xs) ys =
+    simp suc-add (ap suc (length_append_any xs ys))
+
+pub export_valid_append_tables :
+    (m : WasmModule) (extra : List TableType) (idx : Nat)
+    (name : List X86.Base.Bits.Byte)
+    → export_valid m
+        (record { name = name; desc = ExportDesc.table idx }) ≡ true
+    → export_valid (record m { tables = m.tables ++ extra })
+        (record { name = name; desc = ExportDesc.table idx }) ≡ true
+unfolding export_valid
+export_valid_append_tables m extra idx name h =
+    let bound : idx < List.length m.tables = grind_qf in
+    let widened : idx < List.length (m.tables ++ extra) =
+      rw (length_append_any m.tables extra) (omega only bound) in
+    grind_qf
+
+pub export_valid_append_mems :
+    (m : WasmModule) (extra : List MemType) (idx : Nat)
+    (name : List X86.Base.Bits.Byte)
+    → export_valid m
+        (record { name = name; desc = ExportDesc.mem idx }) ≡ true
+    → export_valid (record m { mems = m.mems ++ extra })
+        (record { name = name; desc = ExportDesc.mem idx }) ≡ true
+unfolding export_valid
+export_valid_append_mems m extra idx name h =
+    let bound : idx < List.length m.mems = grind_qf in
+    let widened : idx < List.length (m.mems ++ extra) =
+      rw (length_append_any m.mems extra) (omega only bound) in
+    grind_qf
+
+pub export_valid_append_globals :
+    (m : WasmModule) (extra : List GlobalType) (idx : Nat)
+    (name : List X86.Base.Bits.Byte)
+    → export_valid m
+        (record { name = name; desc = ExportDesc.global idx }) ≡ true
+    → export_valid (record m { globals = m.globals ++ extra })
+        (record { name = name; desc = ExportDesc.global idx }) ≡ true
+unfolding export_valid
+export_valid_append_globals m extra idx name h =
+    let bound : idx < List.length m.globals = grind_qf in
+    let widened : idx < List.length (m.globals ++ extra) =
+      rw (length_append_any m.globals extra) (omega only bound) in
+    grind_qf

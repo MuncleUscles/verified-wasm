@@ -1,0 +1,362 @@
+//! Four register expression stack for guarded straight-line loop bodies.
+//! A local.get can alias its pin until a statement boundary. No local
+//! write is accepted with live expressions below it.
+use crate::types::{IntBinKind, IntUnKind, WasmOp};
+use crate::jit_emit::*;
+use crate::jit_opt::update_op;
+use crate::jit_pins::{Updates, update_reg, Pins, reg, slot, load, store};
+use crate::x86_enc_fast::*;
+
+fn rex(code: &mut Vec<u8>, wide: bool, field: u8, rm: u8) {
+    let mut prefix: u8 = if wide { 0x48 } else { 0x40 };
+    if field >= 8 { prefix |= 4; }
+    if rm >= 8 { prefix |= 1; }
+    if prefix != 0x40 { put8(code, prefix); }
+}
+
+fn copy_reg(code: &mut Vec<u8>, wide: bool, dst: u8, src: u8) {
+    if dst == src { return; }
+    rex(code, wide, src, dst);
+    put8(code, 0x89);
+    put8(code, modrm_checked(3, src & 7, dst & 7));
+}
+
+fn add3(code: &mut Vec<u8>, wide: bool, dst: u8, lhs: u8, rhs: u8) {
+    let mut prefix: u8 = if wide { 0x48 } else { 0x40 };
+    if dst >= 8 { prefix |= 4; }
+    if rhs >= 8 { prefix |= 2; }
+    if lhs >= 8 { prefix |= 1; }
+    if prefix != 0x40 { put8(code, prefix); }
+    // The left operand is below depth four, so it cannot be R13.
+    put8(code, 0x8d);
+    put8(code, modrm_checked(0, dst & 7, 4));
+    put8(code, modrm_checked(0, rhs & 7, lhs & 7));
+}
+
+fn binary(code: &mut Vec<u8>, wide: bool, kind: IntBinKind, dst: u8, lhs: u8, rhs: u8) -> bool {
+    if kind == IntBinKind::Add && dst != lhs {
+        add3(code, wide, dst, lhs, rhs);
+        return true;
+    }
+    copy_reg(code, wide, dst, lhs);
+    if kind == IntBinKind::Mul {
+        rex(code, wide, dst, rhs);
+        emit(code, &[0x0f, 0xaf]);
+        put8(code, modrm_checked(3, dst & 7, rhs & 7));
+        return true;
+    }
+    let op: u8 = match kind {
+        IntBinKind::Add => 0x01,
+        IntBinKind::Or => 0x09,
+        IntBinKind::And => 0x21,
+        IntBinKind::Sub => 0x29,
+        IntBinKind::Xor => 0x31,
+        _ => { return false; },
+    };
+    rex(code, wide, rhs, dst);
+    put8(code, op);
+    put8(code, modrm_checked(3, rhs & 7, dst & 7));
+    true
+}
+
+fn imm(code: &mut Vec<u8>, wide: bool, form: u8, v: u32, dst: u8, src: u8) {
+    let small = v <= 127 || v >= 0xffff_ff80;
+    if form == 0x69 {
+        rex(code, wide, dst, src);
+        put8(code, if small { 0x6b } else { 0x69 });
+        put8(code, modrm_checked(3, dst & 7, src & 7));
+    } else {
+        copy_reg(code, wide, dst, src);
+        rex(code, wide, 0, dst);
+        if form < 0x80 {
+            put8(code, 0xc1);
+            put8(code, 0x80 | form | (dst & 7));
+            put8(code, (v & 0xFF) as u8);
+            return;
+        }
+        put8(code, if small { 0x83 } else { 0x81 });
+        put8(code, form | (dst & 7));
+    }
+    if small { put8(code, (v & 0xFF) as u8); }
+    else { emit(code, &v.to_le_bytes()); }
+}
+
+fn result_reg(next: WasmOp, p: Pins, depth: u8) -> u8 {
+    if depth == 1 {
+        if let WasmOp::LocalSet(x) = next { return reg(p, x); }
+    }
+    match depth { 1 => 0, 2 => 1, 3 => 2, _ => 13 }
+}
+
+// Only the most recent local.set matters. An OR with a nonzero
+// immediate proves a nonzero divisor on every iteration.
+fn nonzero(ops: &[WasmOp], start: usize, stop: usize) -> bool {
+    if stop <= start || stop > ops.len() { return false; }
+    let WasmOp::LocalGet(x) = ops[stop - 1] else { return false; };
+    let mut i = stop;
+    while i > start && i <= ops.len() {
+        i -= 1;
+        if ops[i] == WasmOp::LocalSet(x) {
+            if i < start || i - start < 2 { return false; }
+            let WasmOp::I32Const(v) = ops[i - 2] else { return false; };
+            return v != 0 && ops[i - 1] == WasmOp::I32Bin(IntBinKind::Or);
+        }
+    }
+    false
+}
+
+pub fn body(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize, p: Pins, invariant: u64) -> bool {
+    if end > ops.len() || end > 0x7fff_ffff { return false; }
+    let mut k = start;
+    let mut h: u8 = 0;
+    let mut a: u8 = 0;
+    let mut b: u8 = 0;
+    let mut c: u8 = 0;
+    let mut d: u8 = 0;
+    // Until depth four is needed, R13D can retain a constant divisor.
+    // Start unknown so the backedge never carries a hidden dependency.
+    let mut divisor: u32 = 0;
+    let mut tested = false;
+    let mut identity = end;
+    while k < end && k < ops.len() {
+        if k == identity { k += 1; continue; }
+        if (identity == end || k > identity) && end - k >= 7 && crate::jit_opt::zero_lhs(ops, k, end) {
+            identity = k + 6;
+            k += 4;
+            continue;
+        }
+        let op = ops[k];
+        k += 1;
+        let next = if k < end && k < ops.len() { ops[k] } else { WasmOp::Nop };
+        match op {
+            WasmOp::LocalGet(_) | WasmOp::I32Const(_) | WasmOp::I64Const(_) => {
+                let mut value: u64 = 0;
+                let mut wide = false;
+                let mut literal = true;
+                match op {
+                    WasmOp::I32Const(v) => value = v as u64,
+                    WasmOp::I64Const(v) => { value = v; wide = true; }
+                    _ => literal = false,
+                }
+                if literal && h != 0 && k < end && k < ops.len() {
+                    let form = match next {
+                        WasmOp::I32Bin(_) | WasmOp::I64Bin(_) => immediate_form(next, value),
+                        _ => 0,
+                    };
+                    if form != 0 {
+                        k += 1;
+                        let after = if k < end && k < ops.len() { ops[k] } else { WasmOp::Nop };
+                        // A masked select condition only needs flags.
+                        if !wide && form == 0xe0 && h >= 3 && after == WasmOp::Select {
+                            rex(code, false, 0, a);
+                            put8(code, 0xf7);
+                            put8(code, 0xc0 | (a & 7));
+                            emit(code, &((value & 0xffff_ffff) as u32).to_le_bytes());
+                            tested = true;
+                            continue;
+                        }
+                        let dst = result_reg(after, p, h);
+                        imm(code, wide, form, (value & 0xffff_ffff) as u32, dst, a);
+                        a = dst;
+                        continue;
+                    }
+                }
+                if h >= 4 { return false; }
+                h += 1;
+                if h == 4 { divisor = 0; }
+                d = c;
+                c = b;
+                b = a;
+                a = result_reg(next, p, h);
+                if let WasmOp::LocalGet(x) = op {
+                    a = reg(p, x);
+                    if a == 0 {
+                        a = result_reg(WasmOp::Nop, p, h);
+                        rex(code, true, a, 5);
+                        put8(code, 0x8b);
+                        address(code, a, Reg::Rbp, slot(x));
+                    }
+                } else if wide && invariant != 0 && value == invariant {
+                    a = 14;
+                } else if !wide && h == 2 && value != 0 &&
+                    (next == WasmOp::I32Bin(IntBinKind::RemU) || next == WasmOp::I32Bin(IntBinKind::DivU)) {
+                    a = 13;
+                    let v = (value & 0xffff_ffff) as u32;
+                    if divisor != v {
+                        emit(code, &[0x41, 0xbd]);
+                        emit(code, &v.to_le_bytes());
+                        divisor = v;
+                    }
+                } else {
+                    rex(code, wide, 0, a);
+                    put8(code, 0xb8 | (a & 7));
+                    if wide { emit(code, &value.to_le_bytes()); }
+                    else { emit(code, &((value & 0xffff_ffff) as u32).to_le_bytes()); }
+                }
+            }
+            WasmOp::LocalSet(x) => {
+                if h != 1 { return false; }
+                let dst = reg(p, x);
+                if dst == 0 {
+                    rex(code, true, a, 5);
+                    put8(code, 0x89);
+                    address(code, a, Reg::Rbp, slot(x));
+                } else { copy_reg(code, true, dst, a); }
+                h = 0;
+            }
+            WasmOp::I32Bin(kind) | WasmOp::I64Bin(kind) => {
+                if h < 2 { return false; }
+                h -= 1;
+                let wide = match op { WasmOp::I64Bin(_) => true, _ => false };
+                let mut dst = result_reg(next, p, h);
+                if kind == IntBinKind::DivU || kind == IntBinKind::RemU {
+                    if wide || h != 1 || k < 2 || k > ops.len() { return false; }
+                    if let WasmOp::I32Const(v) = ops[k - 2] {
+                        if v == 0 { return false; }
+                    } else if !nonzero(ops, start, k - 1) { return false; }
+                    copy_reg(code, false, 0, b);
+                    emit(code, &[0x31, 0xd2]);
+                    rex(code, false, 0, a);
+                    put8(code, 0xf7);
+                    put8(code, 0xf0 | (a & 7));
+                    copy_reg(code, false, dst, if kind == IntBinKind::DivU { 0 } else { 2 });
+                } else {
+                    // An immediate rotate consumes the entire binary result.
+                    // Reuse its final pin now, before the rotate is emitted.
+                    if h == 1 && k < end && end - k >= 3 && k + 2 < ops.len() {
+                        match ops[k + 1] {
+                            WasmOp::I32Bin(IntBinKind::Rotl) | WasmOp::I32Bin(IntBinKind::Rotr) |
+                            WasmOp::I64Bin(IntBinKind::Rotl) | WasmOp::I64Bin(IntBinKind::Rotr) => {
+                                match next {
+                                    WasmOp::I32Const(_) | WasmOp::I64Const(_) => dst = result_reg(ops[k + 2], p, h),
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let swap = dst == a && b != a && kind != IntBinKind::Sub;
+                    if swap {
+                        let tmp = a;
+                        a = b;
+                        b = tmp;
+                    } else if dst == a && b != a { dst = result_reg(WasmOp::Nop, p, h); }
+                    if !binary(code, wide, kind, dst, b, a) { return false; }
+                }
+                a = dst;
+                b = c;
+                c = d;
+            }
+            WasmOp::I32Un(kind) | WasmOp::I64Un(kind) => {
+                if h == 0 { return false; }
+                let wide = match op { WasmOp::I64Un(_) => true, _ => false };
+                let dst = result_reg(next, p, h);
+                let byte: u8 = match kind { IntUnKind::Clz => 0xbd, IntUnKind::Ctz => 0xbc, IntUnKind::Popcnt => 0xb8 };
+                put8(code, 0xf3);
+                rex(code, wide, dst, a);
+                emit(code, &[0x0f, byte]);
+                put8(code, modrm_checked(3, dst & 7, a & 7));
+                a = dst;
+            }
+            WasmOp::I32WrapI64 | WasmOp::I64ExtendI32U | WasmOp::I64ExtendI32S => {
+                if h == 0 { return false; }
+                let dst = result_reg(next, p, h);
+                // An i32 consumer ignores the high half. Keep the alias
+                // unless the wrapped value escapes or is widened again.
+                if op == WasmOp::I32WrapI64 {
+                    match next {
+                        WasmOp::I32Bin(_) | WasmOp::I32Un(_) => { continue; }
+                        _ => {}
+                    }
+                }
+                let signed = op == WasmOp::I64ExtendI32S;
+                rex(code, signed, dst, a);
+                put8(code, if signed { 0x63 } else { 0x8b });
+                put8(code, modrm_checked(3, dst & 7, a & 7));
+                a = dst;
+            }
+            WasmOp::Select => {
+                if h < 3 { return false; }
+                h -= 2;
+                let dst = result_reg(WasmOp::Nop, p, h);
+                if !tested {
+                    rex(code, false, a, a);
+                    put8(code, 0x85);
+                    put8(code, modrm_checked(3, a & 7, a & 7));
+                }
+                tested = false;
+                copy_reg(code, true, dst, c);
+                rex(code, true, dst, b);
+                emit(code, &[0x0f, 0x44]);
+                put8(code, modrm_checked(3, dst & 7, b & 7));
+                a = dst;
+                b = d;
+            }
+            WasmOp::MemLoad { kind, offset } => {
+                if h == 0 { return false; }
+                let dst = result_reg(next, p, h);
+                load(code, dst, a, kind, offset);
+                a = dst;
+            }
+            WasmOp::MemStore { kind, offset } => {
+                if h != 2 { return false; }
+                store(code, a, b, kind, offset);
+                h = 0;
+            }
+            _ => { return false; },
+        }
+    }
+    h == 0 && k == end
+}
+
+// Discard the binding whose next read is furthest away. Bound the
+// lookahead even for very long runs using just a few destinations.
+pub fn victim(p: &Updates, ops: &[WasmOp], mut i: usize, end: usize) -> u8 {
+    let free = update_reg(p, u32::MAX);
+    if free < 16 { return free; }
+    let mut candidates: u32 = 0xffc7;
+    let mut left: u32 = 256;
+    while i < end && i < ops.len() && left != 0 {
+        if let WasmOp::LocalGet(y) = ops[i] {
+            let r = update_reg(p, y);
+            let rest = candidates & !((1 as u32) << ((r as u32) & 31));
+            if rest == 0 { return r; }
+            candidates = rest;
+        }
+        i += 1;
+        left -= 1;
+    }
+    let mut r: u8 = 0;
+    while r < 15 && (candidates & ((1 as u32) << ((r as u32) & 15))) == 0 { r += 1; }
+    r
+}
+
+pub fn updates(code: &mut Vec<u8>, ops: &[WasmOp], start: usize, end: usize) -> bool {
+    if end > ops.len() { return false; }
+    let mut p = crate::jit_pins::empty_updates();
+    emit(code, &[0x56, 0x41, 0x52, 0x41, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+    let mut i = start;
+    while i < end && i < ops.len() {
+        let WasmOp::LocalGet(x) = ops[i] else { return false; };
+        let dst = crate::jit_pins::update_dst(code, &mut p, x, ops, i, end);
+        i += 1;
+        while i < end && i < ops.len() && ops[i] != WasmOp::LocalSet(x) {
+            if ops.len() - i < 2 { return false; }
+            let op = ops[i + 1];
+            match ops[i] {
+                WasmOp::LocalGet(y) => {
+                    let src = crate::jit_pins::update_reg(&p, y);
+                    update_rhs(code, update_op(op), dst, src, slot(y));
+                }
+                WasmOp::I32Const(v) => imm(code, false, immediate_form(op, v as u64), v, dst, dst),
+                _ => { return false; },
+            }
+            i += 2;
+        }
+        if i >= end { return false; }
+        i += 1;
+    }
+    crate::jit_pins::flush_updates(code, p);
+    emit(code, &[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x41, 0x5b, 0x41, 0x5a, 0x5e]);
+    i == end
+}

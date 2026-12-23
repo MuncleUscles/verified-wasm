@@ -1,0 +1,47 @@
+-- PushListReverseInvariantAlgebra: exact stack contents after pushing
+-- a signature. The pushed types appear in reverse order on top of the
+-- original stack, by induction over the signature with append
+-- associativity. Block/loop entry and call-argument layout proofs
+-- consume the exact contents, not only the height.
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use StackState, push_list
+use X86.Std.List
+from X86.Init use
+    Add, List, Nat, addNat, refl, some, suc, zero, [], ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+from native.Nat use suc-add, zero-add
+from std.List use reverse, reverse-cons
+from std.Path use ap
+
+append_assoc_types :
+    (xs ys zs : List ValType)
+    → (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs)
+append_assoc_types [] ys zs = refl
+append_assoc_types (x ∷ xs) ys zs =
+    let ih : (xs ++ ys) ++ zs ≡ xs ++ (ys ++ zs) =
+      append_assoc_types xs ys zs in
+    grind_qf
+
+pub push_list_stack_exact :
+    (ts : List ValType) (st : StackState)
+    → (push_list ts st).stack ≡ reverse ts ++ st.stack
+unfolding push_list
+push_list_stack_exact [] st = refl
+push_list_stack_exact (t ∷ ts) st =
+    let ih : (push_list ts (record st { stack = t ∷ st.stack })).stack
+        ≡ reverse ts ++ (t ∷ st.stack) =
+      push_list_stack_exact ts (record st { stack = t ∷ st.stack }) in
+    let assoc : (reverse ts ++ [ t ]) ++ st.stack
+        ≡ reverse ts ++ ([ t ] ++ st.stack) =
+      append_assoc_types (reverse ts) [ t ] st.stack in
+    rw (reverse-cons t ts) grind_qf
+
+pub push_list_poly_exact :
+    (ts : List ValType) (st : StackState)
+    → (push_list ts st).poly ≡ st.poly
+unfolding push_list
+push_list_poly_exact [] st = refl
+push_list_poly_exact (t ∷ ts) st =
+    let ih : (push_list ts (record st { stack = t ∷ st.stack })).poly
+        ≡ (record st { stack = t ∷ st.stack }).poly =
+      push_list_poly_exact ts (record st { stack = t ∷ st.stack }) in
+    grind_qf

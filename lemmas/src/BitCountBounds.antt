@@ -1,0 +1,361 @@
+-- Shared bit-count algebra for the frozen Wasm integer semantics:
+-- exact width bounds and zero / all-ones characterisations of
+-- `popcount_bits`, packaged across both widths through
+-- `eval_i32_unop` / `eval_i64_unop` (clz, ctz, popcnt). Downstream
+-- i32/i64 bitcount and bitscan/popcnt lowering socket proofs can cite
+-- these laws instead of re-inducting over filtered bit positions.
+from VerifiedWasmSpec.Syntax use I32UnOp, I64UnOp, U32, U64
+from VerifiedWasmSpec.Semantics use
+    eval_i32_unop, eval_i64_unop, popcount_bits
+from X86.Arith.Lanes use leadingZeros, trailingZeros
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use
+    Bool, List, Nat, [], addNat, eqBits, eqNat, false, refl, suc,
+    true, zero, ◌#◌, ◌+◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌==◌, ◌∈◌
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Proofs.Basics use
+    by_cases, eq_of_beq, filter_nil
+from std.Path use ap, sym, ◌∙◌
+
+-- Filtering a list of bit positions never lengthens it.
+filter_length_le :
+    (p : Nat → Bool) (xs : List Nat)
+    → List.length (List.filter p xs) ≤ List.length xs
+filter_length_le p [] = omega
+filter_length_le p (x ∷ xs) =
+    by_cases (p x)
+      (λ h. rw h (omega only (filter_length_le p xs)))
+      (λ h. rw h (omega only (filter_length_le p xs)))
+
+-- A shifted range has exactly the requested number of positions.
+range'_length :
+    (s n : Nat) → List.length (List.range' s n) ≡ n
+range'_length s zero = refl
+range'_length s (suc n) = omega only (range'_length (suc s) n)
+
+-- Every in-width index occurs in the corresponding shifted range.
+mem_range' :
+    (s n i : Nat) → s ≤ i → i < s + n → i ∈ List.range' s n
+mem_range' s zero i h1 h2 = absurd omega
+mem_range' s (suc n) i h1 h2 =
+    by_cases (i == s)
+      (λ h. rw (eq_of_beq i s h) ◌∈◌.head)
+      (λ h. ◌∈◌.tail (mem_range' (suc s) n i grind (omega only h2)))
+
+-- Conversely, every position in a shifted range lies in its interval.
+mem_range'_bounds :
+    (s n i : Nat) → i ∈ List.range' s n → (s ≤ i) × (i < s + n)
+mem_range'_bounds s zero i h = elim h [ ]
+mem_range'_bounds s (suc n) i ◌∈◌.head = (omega, omega)
+mem_range'_bounds s (suc n) i (◌∈◌.tail h) =
+    let ih = mem_range'_bounds (suc s) n i h in
+    (omega only ih.0, omega only ih.1)
+
+-- Keeping every position keeps the whole list.
+filter_length_eq_of_all_true :
+    (p : Nat → Bool) (xs : List Nat)
+    → ((y : Nat) → y ∈ xs → p y ≡ true)
+    → List.length (List.filter p xs) ≡ List.length xs
+filter_length_eq_of_all_true p [] h = refl
+filter_length_eq_of_all_true p (x ∷ xs) h =
+    rw (h x ◌∈◌.head)
+      (omega only
+        (filter_length_eq_of_all_true p xs
+          (λ y m. h y (◌∈◌.tail m))))
+
+-- Keeping the whole length forces every position to be kept: dropping
+-- the head would make the filtered list strictly shorter.
+all_true_of_filter_length_eq :
+    (p : Nat → Bool) (xs : List Nat)
+    → List.length (List.filter p xs) ≡ List.length xs
+    → (y : Nat) → y ∈ xs → p y ≡ true
+all_true_of_filter_length_eq p [] h y m = elim m [ ]
+all_true_of_filter_length_eq p (x ∷ xs) h y ◌∈◌.head =
+    by_cases (p x)
+      (λ c. c)
+      (λ c. absurd
+        (omega only (rw c at h, filter_length_le p xs)))
+all_true_of_filter_length_eq p (x ∷ xs) h y (◌∈◌.tail m) =
+    by_cases (p x)
+      (λ c. all_true_of_filter_length_eq p xs
+        (omega only (rw c at h)) y m)
+      (λ c. absurd
+        (omega only (rw c at h, filter_length_le p xs)))
+
+-- A kept position makes the filtered list nonempty.
+length_filter_pos_of_mem :
+    (p : Nat → Bool) (xs : List Nat) (i : Nat)
+    → i ∈ xs → p i ≡ true → 1 ≤ List.length (List.filter p xs)
+length_filter_pos_of_mem p [] i m h = elim m [ ]
+length_filter_pos_of_mem p (x ∷ xs) i ◌∈◌.head h = rw h omega
+length_filter_pos_of_mem p (x ∷ xs) i (◌∈◌.tail m) h =
+    by_cases (p x)
+      (λ c. rw c (omega only (length_filter_pos_of_mem p xs i m h)))
+      (λ c. rw c (length_filter_pos_of_mem p xs i m h))
+
+-- The first kept position of a shifted range, or the default when no
+-- position is kept, never exceeds the end of the interval. This is the
+-- structural fact behind the ctz width bound.
+headD_filter_range'_le :
+    (p : Nat → Bool) (s n d : Nat) → d ≤ s + n
+    → List.headD (List.filter p (List.range' s n)) d ≤ s + n
+headD_filter_range'_le p s zero d h = omega only h
+headD_filter_range'_le p s (suc n) d h =
+    by_cases (p s)
+      (λ c. rw c omega)
+      (λ c. rw c
+        (omega only
+          (headD_filter_range'_le p (suc s) n d (omega only h))))
+
+-- The zero word has no set bit at any index, in or out of width.
+bit_zero_word :
+    {n : Nat} (i : Nat) → Bits.bit (0 # n) i ≡ false
+unfolding Bits.bit BitVec.getLsbD BitVec.◌>>>◌ BitVec.ofNat BitVec.toNat
+bit_zero_word i = grind
+
+-- Popcount never exceeds the word width: it counts a filtered sublist
+-- of the `n` bit positions.
+pub popcount_bits_le_width :
+    {n : Nat} (x : Bits n) → popcount_bits x ≤ n
+unfolding popcount_bits
+popcount_bits_le_width {n} x =
+    let kept = filter_length_le (Bits.bit x) (List.range n) in
+    let total = range'_length zero n in
+    omega only (kept, total)
+
+-- A word with every in-width bit clear has popcount zero.
+pub popcount_bits_eq_zero_of_all_zero :
+    {n : Nat} (x : Bits n)
+    → ((i : Nat) → i < n → Bits.bit x i ≡ false)
+    → popcount_bits x ≡ zero
+unfolding popcount_bits
+popcount_bits_eq_zero_of_all_zero {n} x h =
+    ap List.length
+      (filter_nil (Bits.bit x) (List.range n)
+        (λ y m. h y (omega only (mem_range'_bounds zero n y m).1)))
+
+-- Popcount zero conversely clears every in-width bit: a single set
+-- bit would already contribute one to the count.
+pub all_zero_of_popcount_bits_eq_zero :
+    {n : Nat} (x : Bits n)
+    → popcount_bits x ≡ zero
+    → (i : Nat) → i < n → Bits.bit x i ≡ false
+unfolding popcount_bits
+all_zero_of_popcount_bits_eq_zero {n} x h i hi =
+    by_cases (Bits.bit x i)
+      (λ c. absurd
+        (omega only
+          (h, length_filter_pos_of_mem (Bits.bit x) (List.range n) i
+            (mem_range' zero n i omega (omega only hi)) c)))
+      (λ c. c)
+
+-- A word with every in-width bit set has popcount exactly the width.
+pub popcount_bits_eq_width_of_all_one :
+    {n : Nat} (x : Bits n)
+    → ((i : Nat) → i < n → Bits.bit x i ≡ true)
+    → popcount_bits x ≡ n
+unfolding popcount_bits
+popcount_bits_eq_width_of_all_one {n} x h =
+    let kept = filter_length_eq_of_all_true (Bits.bit x) (List.range n)
+        (λ y m. h y (omega only (mem_range'_bounds zero n y m).1)) in
+    let total = range'_length zero n in
+    omega only (kept, total)
+
+-- Popcount equal to the width conversely sets every in-width bit:
+-- dropping any position would shorten the filtered list.
+pub all_one_of_popcount_bits_eq_width :
+    {n : Nat} (x : Bits n)
+    → popcount_bits x ≡ n
+    → (i : Nat) → i < n → Bits.bit x i ≡ true
+unfolding popcount_bits
+all_one_of_popcount_bits_eq_width {n} x h i hi =
+    let total = range'_length zero n in
+    all_true_of_filter_length_eq (Bits.bit x) (List.range n)
+      (omega only (h, total)) i (mem_range' zero n i omega (omega only hi))
+
+-- Leading-zero count never exceeds the width: the zero word gives the
+-- width itself, any other word gives `n - 1 - log2` of its value.
+leadingZeros_le_width :
+    {n : Nat} (x : Bits n) → leadingZeros x ≤ n
+unfolding leadingZeros
+leadingZeros_le_width {n} x =
+    by_cases (x == 0 # n)
+      (λ h. rw h omega)
+      (λ h. rw h omega)
+
+-- Trailing-zero count never exceeds the width: it is the first set-bit
+-- position, or the width when there is none.
+trailingZeros_le_width :
+    {n : Nat} (x : Bits n) → trailingZeros x ≤ n
+unfolding trailingZeros Bits.onePositions
+trailingZeros_le_width {n} x =
+    omega only (headD_filter_range'_le (Bits.bit x) zero n n omega)
+
+-- The zero word has no set-bit positions, so its trailing-zero count
+-- is exactly the width.
+trailingZeros_zero_word :
+    {n : Nat} → trailingZeros (0 # n) ≡ n
+unfolding trailingZeros Bits.onePositions
+trailingZeros_zero_word {n} =
+    rw (filter_nil (Bits.bit (0 # n)) (List.range n)
+      (λ y m. bit_zero_word y)) refl
+
+-- The numeric value of a popcnt result is the popcount itself, with
+-- no modular wraparound, at both widths.
+pub eval_i32_popcnt_toNat :
+    (x : U32)
+    → Bits.toNat (eval_i32_unop I32UnOp.popcnt x) ≡ popcount_bits x
+unfolding eval_i32_unop BitVec.toNat BitVec.ofNat
+eval_i32_popcnt_toNat x =
+    let bound : popcount_bits x ≤ 32 = popcount_bits_le_width x in
+    by_cases (popcount_bits x == 0)
+      (λ h. omega only (bound, h))
+      (λ h. omega only (bound, h))
+
+pub eval_i64_popcnt_toNat :
+    (x : U64)
+    → Bits.toNat (eval_i64_unop I64UnOp.popcnt x) ≡ popcount_bits x
+unfolding eval_i64_unop BitVec.toNat BitVec.ofNat
+eval_i64_popcnt_toNat x =
+    let bound : popcount_bits x ≤ 64 = popcount_bits_le_width x in
+    by_cases (popcount_bits x == 0)
+      (λ h. omega only (bound, h))
+      (λ h. omega only (bound, h))
+
+-- The numeric values of clz / ctz results are the zero counts
+-- themselves, again without wraparound.
+eval_i32_clz_toNat :
+    (x : U32)
+    → Bits.toNat (eval_i32_unop I32UnOp.clz x) ≡ leadingZeros x
+unfolding eval_i32_unop BitVec.toNat BitVec.ofNat
+eval_i32_clz_toNat x = omega only (leadingZeros_le_width x)
+
+eval_i64_clz_toNat :
+    (x : U64)
+    → Bits.toNat (eval_i64_unop I64UnOp.clz x) ≡ leadingZeros x
+unfolding eval_i64_unop BitVec.toNat BitVec.ofNat
+eval_i64_clz_toNat x = omega only (leadingZeros_le_width x)
+
+eval_i32_ctz_toNat :
+    (x : U32)
+    → Bits.toNat (eval_i32_unop I32UnOp.ctz x) ≡ trailingZeros x
+unfolding eval_i32_unop BitVec.toNat BitVec.ofNat
+eval_i32_ctz_toNat x = omega only (trailingZeros_le_width x)
+
+eval_i64_ctz_toNat :
+    (x : U64)
+    → Bits.toNat (eval_i64_unop I64UnOp.ctz x) ≡ trailingZeros x
+unfolding eval_i64_unop BitVec.toNat BitVec.ofNat
+eval_i64_ctz_toNat x = omega only (trailingZeros_le_width x)
+
+-- Every i32 bit-count operation (clz, ctz, popcnt) returns a value
+-- numerically at most the width 32.
+pub eval_i32_unop_toNat_le_width :
+    (op : I32UnOp) (x : U32)
+    → Bits.toNat (eval_i32_unop op x) ≤ 32
+eval_i32_unop_toNat_le_width I32UnOp.clz x =
+    rw (eval_i32_clz_toNat x) (leadingZeros_le_width x)
+eval_i32_unop_toNat_le_width I32UnOp.ctz x =
+    rw (eval_i32_ctz_toNat x) (trailingZeros_le_width x)
+eval_i32_unop_toNat_le_width I32UnOp.popcnt x =
+    rw (eval_i32_popcnt_toNat x) (popcount_bits_le_width x)
+
+-- Every i64 bit-count operation returns a value numerically at most
+-- the width 64.
+pub eval_i64_unop_toNat_le_width :
+    (op : I64UnOp) (x : U64)
+    → Bits.toNat (eval_i64_unop op x) ≤ 64
+eval_i64_unop_toNat_le_width I64UnOp.clz x =
+    rw (eval_i64_clz_toNat x) (leadingZeros_le_width x)
+eval_i64_unop_toNat_le_width I64UnOp.ctz x =
+    rw (eval_i64_ctz_toNat x) (trailingZeros_le_width x)
+eval_i64_unop_toNat_le_width I64UnOp.popcnt x =
+    rw (eval_i64_popcnt_toNat x) (popcount_bits_le_width x)
+
+-- clz of the zero word is exactly the width, at both widths.
+pub eval_i32_clz_eq_width_of_zero :
+    (x : U32) → x ≡ 0 # 32
+    → eval_i32_unop I32UnOp.clz x ≡ 32 # 32
+unfolding eval_i32_unop leadingZeros BitVec.toNat BitVec.ofNat
+eval_i32_clz_eq_width_of_zero x h = rw h refl
+
+pub eval_i64_clz_eq_width_of_zero :
+    (x : U64) → x ≡ 0 # 64
+    → eval_i64_unop I64UnOp.clz x ≡ 64 # 64
+unfolding eval_i64_unop leadingZeros BitVec.toNat BitVec.ofNat
+eval_i64_clz_eq_width_of_zero x h = rw h refl
+
+-- A clz result equal to the width forces the input to be zero: any
+-- nonzero word has a set bit, so its count is at most width - 1.
+pub zero_of_eval_i32_clz_eq_width :
+    (x : U32) → eval_i32_unop I32UnOp.clz x ≡ 32 # 32
+    → x ≡ 0 # 32
+unfolding leadingZeros BitVec.toNat BitVec.ofNat
+zero_of_eval_i32_clz_eq_width x h =
+    let count : leadingZeros x ≡ 32 =
+        sym (eval_i32_clz_toNat x) ∙ ap Bits.toNat h in
+    by_cases (x == 0 # 32)
+      (λ c. eq_of_beq x (0 # 32) c)
+      (λ c. absurd (omega only (rw c at count)))
+
+pub zero_of_eval_i64_clz_eq_width :
+    (x : U64) → eval_i64_unop I64UnOp.clz x ≡ 64 # 64
+    → x ≡ 0 # 64
+unfolding leadingZeros BitVec.toNat BitVec.ofNat
+zero_of_eval_i64_clz_eq_width x h =
+    let count : leadingZeros x ≡ 64 =
+        sym (eval_i64_clz_toNat x) ∙ ap Bits.toNat h in
+    by_cases (x == 0 # 64)
+      (λ c. eq_of_beq x (0 # 64) c)
+      (λ c. absurd (omega only (rw c at count)))
+
+-- ctz of the zero word is exactly the width, at both widths.
+pub eval_i32_ctz_eq_width_of_zero :
+    (x : U32) → x ≡ 0 # 32
+    → eval_i32_unop I32UnOp.ctz x ≡ 32 # 32
+unfolding eval_i32_unop
+eval_i32_ctz_eq_width_of_zero x h =
+    rw (h, trailingZeros_zero_word) refl
+
+pub eval_i64_ctz_eq_width_of_zero :
+    (x : U64) → x ≡ 0 # 64
+    → eval_i64_unop I64UnOp.ctz x ≡ 64 # 64
+unfolding eval_i64_unop
+eval_i64_ctz_eq_width_of_zero x h =
+    rw (h, trailingZeros_zero_word) refl
+
+-- popcnt of the zero word is zero, at both widths.
+pub eval_i32_popcnt_eq_zero_of_zero :
+    (x : U32) → x ≡ 0 # 32
+    → eval_i32_unop I32UnOp.popcnt x ≡ 0 # 32
+unfolding eval_i32_unop
+eval_i32_popcnt_eq_zero_of_zero x h =
+    rw (h, popcount_bits_eq_zero_of_all_zero (0 # 32)
+      (λ i hi. bit_zero_word i)) refl
+
+pub eval_i64_popcnt_eq_zero_of_zero :
+    (x : U64) → x ≡ 0 # 64
+    → eval_i64_unop I64UnOp.popcnt x ≡ 0 # 64
+unfolding eval_i64_unop
+eval_i64_popcnt_eq_zero_of_zero x h =
+    rw (h, popcount_bits_eq_zero_of_all_zero (0 # 64)
+      (λ i hi. bit_zero_word i)) refl
+
+-- popcnt of an all-ones word is exactly the width, at both widths.
+pub eval_i32_popcnt_eq_width_of_all_one :
+    (x : U32)
+    → ((i : Nat) → i < 32 → Bits.bit x i ≡ true)
+    → eval_i32_unop I32UnOp.popcnt x ≡ 32 # 32
+unfolding eval_i32_unop
+eval_i32_popcnt_eq_width_of_all_one x h =
+    rw (popcount_bits_eq_width_of_all_one x h) refl
+
+pub eval_i64_popcnt_eq_width_of_all_one :
+    (x : U64)
+    → ((i : Nat) → i < 64 → Bits.bit x i ≡ true)
+    → eval_i64_unop I64UnOp.popcnt x ≡ 64 # 64
+unfolding eval_i64_unop
+eval_i64_popcnt_eq_width_of_all_one x h =
+    rw (popcount_bits_eq_width_of_all_one x h) refl

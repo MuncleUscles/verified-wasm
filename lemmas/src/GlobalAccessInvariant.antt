@@ -1,0 +1,272 @@
+-- Global-access execution invariant for the frozen small-step
+-- semantics: the exact `VerifiedWasmSpec.Semantics.exec_instr`
+-- outcome of `global_get` and `global_set` for every globals list,
+-- stack shape and index, including the precise failure frontier.
+--
+-- Consumer: Stage-2 interpreter dispatch and Stage-3 JIT global-slot
+-- lowering proofs. A lowering that keeps a global in a fixed memory
+-- cell, or a simulation proof stepping a `global.*` instruction,
+-- needs the whole outcome at once: `global_get` returns the store
+-- verbatim and pushes the looked-up value; `global_set` writes
+-- exactly one slot while linear memory, the page cap, the globals
+-- length, locals, control frames and call depth are all preserved;
+-- and each instruction fails on exactly one frontier. This module
+-- packages that contract so consumers cite it instead of unfolding
+-- `exec_instr` and re-splitting on the stack and index lookup.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `LocalGlobalCheckAlgebra` is validation-time: it classifies
+--     the `check_instr` outcome from the declared global type and
+--     its mutability flag. The runtime semantics has no mutability
+--     check at all, and that module says nothing about the store,
+--     stack or failure outcome of executing the access.
+--   * `LocalGlobalRoundtripAlgebra` proves set-then-get roundtrips
+--     and slot-count preservation of the list operations; it does
+--     not give the full `exec_instr` outcome, the memory/page-cap
+--     preservation, or the failure frontier.
+--   * `TrapStoreInvariant` proves every `Fail` returns the input
+--     store for all opcodes; it does not say which global accesses
+--     fail or what a successful one pushes, pops or writes.
+--   * `MemGrowBounds`/`MemLoadStoreAlgebra` concern linear memory,
+--     not the globals vector.
+-- Here the subject is the execution outcome itself. Note the exact
+-- frontier the frozen semantics implements: `global_get` fails iff
+-- the index lookup misses, while `global_set` fails iff the stack
+-- is empty -- an out-of-range write index does NOT fail, it leaves
+-- the globals list unchanged (the `List.set` no-op), pinned below.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Store, Trap, WasmVal, exec_instr
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use
+    List, Nat, [], none, refl, some, suc, zero, ◌≤◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- Writing one global slot never changes the number of globals.
+set_globals_length :
+    (xs : List WasmVal) (idx : Nat) (v : WasmVal)
+    → List.length (List.set xs idx v) ≡ List.length xs
+set_globals_length [] idx v =
+    let empty_globals : List WasmVal = [] in
+    let key_fact :
+        List.length (List.set empty_globals idx v)
+        ≡ List.length empty_globals =
+        refl in
+    key_fact
+set_globals_length (x ∷ xs) zero v =
+    let key_fact :
+        List.length (List.set (x ∷ xs) zero v) ≡ List.length (x ∷ xs) =
+        refl in
+    key_fact
+set_globals_length (x ∷ xs) (suc idx) v =
+    let key_fact :
+        List.length (List.set xs idx v) ≡ List.length xs =
+        set_globals_length xs idx v in
+    grind only key_fact
+
+-- A missed lookup means the index is at or past the globals' end.
+get_none_globals_length :
+    (xs : List WasmVal) (idx : Nat)
+    → List.get? xs idx ≡ none
+    → List.length xs ≤ idx
+get_none_globals_length [] idx h =
+    let empty_globals : List WasmVal = [] in
+    let key_fact : List.length empty_globals ≤ idx = grind in
+    key_fact
+get_none_globals_length (x ∷ xs) zero h =
+    let key_fact : List.length (x ∷ xs) ≤ zero = grind only h in
+    key_fact
+get_none_globals_length (x ∷ xs) (suc idx) h =
+    let key_fact : List.length xs ≤ idx =
+        get_none_globals_length xs idx h in
+    grind only key_fact
+
+-- An out-of-range write is the identity on the globals list: this is
+-- why `global_set` with a missing index still continues.
+set_globals_oob_identity :
+    (xs : List WasmVal) (idx : Nat) (v : WasmVal)
+    → List.length xs ≤ idx
+    → List.set xs idx v ≡ xs
+set_globals_oob_identity [] idx v h =
+    let empty_globals : List WasmVal = [] in
+    let key_fact : List.set empty_globals idx v ≡ empty_globals =
+        refl in
+    key_fact
+set_globals_oob_identity (x ∷ xs) zero v h =
+    let key_fact : List.set (x ∷ xs) zero v ≡ x ∷ xs =
+        grind only h in
+    key_fact
+set_globals_oob_identity (x ∷ xs) (suc idx) v h =
+    let key_fact : List.set xs idx v ≡ xs =
+        set_globals_oob_identity xs idx v (grind only h) in
+    grind only key_fact
+
+-- `global_get` on a present index pushes exactly the looked-up
+-- value, returns the store verbatim (memory, globals and page cap
+-- all untouched), and leaves locals/ctrls/call-depth alone.
+pub global_get_some_exact :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal)
+    → List.get? s.globals idx ≡ some v
+    → (exec_instr m (Instr.global_get idx) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = v ∷ fr.stack }) rest)
+      × ((record fr { stack = v ∷ fr.stack }).locals ≡ fr.locals)
+      × ((record fr { stack = v ∷ fr.stack }).ctrls ≡ fr.ctrls)
+      × ((record fr { stack = v ∷ fr.stack }).call_depth
+          ≡ fr.call_depth)
+unfolding exec_instr
+global_get_some_exact m idx rest s fr v h =
+    let key_fact :
+        exec_instr m (Instr.global_get idx) rest s fr
+        ≡ InstrOutcome.Next s (record fr { stack = v ∷ fr.stack }) rest =
+        rw h refl in
+    (key_fact, refl, refl, refl)
+
+-- `global_get` on a missing index fails with `InvalidModule`,
+-- returns the input store, and the miss certifies out-of-range.
+pub global_get_none_fail_exact :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → List.get? s.globals idx ≡ none
+    → (exec_instr m (Instr.global_get idx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule)
+      × (List.length s.globals ≤ idx)
+unfolding exec_instr
+global_get_none_fail_exact m idx rest s fr h =
+    let key_fact :
+        exec_instr m (Instr.global_get idx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        rw h refl in
+    (key_fact, get_none_globals_length s.globals idx h)
+
+-- The failure frontier of `global_get`, backwards: any failure is
+-- the missing-index failure with input store and `InvalidModule`.
+-- With the two theorems above this is the exact iff.
+pub global_get_fail_iff_missing :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m (Instr.global_get idx) rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s)
+      × (e ≡ Trap.InvalidModule)
+      × (List.get? s.globals idx ≡ none)
+      × (List.length s.globals ≤ idx)
+unfolding exec_instr
+global_get_fail_iff_missing m idx rest s s' fr e h =
+    let key_fact :
+        (s' ≡ s) × (e ≡ Trap.InvalidModule)
+        × (List.get? s.globals idx ≡ none) = grind in
+    (key_fact.0, key_fact.1, key_fact.2,
+     get_none_globals_length s.globals idx key_fact.2)
+
+-- `global_set` on a nonempty stack pops exactly the top value into
+-- the addressed slot: memory and page cap unchanged, globals length
+-- preserved, locals/ctrls/call-depth untouched, code is `rest`.
+pub global_set_cons_invariant :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → (s' : Store) × (fr' : Frame) × (code : InstrSeq)
+      × (exec_instr m (Instr.global_set idx) rest s fr
+          ≡ InstrOutcome.Next s' fr' code)
+      × (s'.mem ≡ s.mem)
+      × (s'.max_pages ≡ s.max_pages)
+      × (s'.globals ≡ List.set s.globals idx v)
+      × (List.length s'.globals ≡ List.length s.globals)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.stack ≡ tl)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+global_set_cons_invariant m idx rest s fr v tl h =
+    let key_fact :
+        exec_instr m (Instr.global_set idx) rest s fr
+        ≡ InstrOutcome.Next
+            (record s { globals = List.set s.globals idx v })
+            (record fr { stack = tl }) rest =
+        rw h refl in
+    (record s { globals = List.set s.globals idx v },
+     record fr { stack = tl }, rest, key_fact,
+     refl, refl, refl, set_globals_length s.globals idx v,
+     refl, refl, refl, refl, refl)
+
+-- `global_set` fails exactly on the empty stack. A missing index
+-- never fails a set, and there is no mutability check at runtime.
+pub global_set_fail_iff_empty :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr : Frame) (e : Trap)
+    → exec_instr m (Instr.global_set idx) rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s) × (e ≡ Trap.InvalidModule) × (fr.stack ≡ [])
+unfolding exec_instr
+global_set_fail_iff_empty m idx rest s s' fr e h =
+    let key_fact :
+        (s' ≡ s) × (e ≡ Trap.InvalidModule) × (fr.stack ≡ []) =
+        grind in
+    key_fact
+
+pub global_set_empty_fail_exact :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame)
+    → fr.stack ≡ []
+    → exec_instr m (Instr.global_set idx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+global_set_empty_fail_exact m idx rest s fr h =
+    let key_fact :
+        exec_instr m (Instr.global_set idx) rest s fr
+        ≡ InstrOutcome.Fail s Trap.InvalidModule =
+        rw h refl in
+    key_fact
+
+-- An out-of-range `global_set` continues with the globals list
+-- literally unchanged and still pops the top value: the store's
+-- memory, globals and page cap are all exactly the input ones.
+pub global_set_oob_store_unchanged :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s : Store) (fr : Frame) (v : WasmVal) (tl : List WasmVal)
+    → fr.stack ≡ v ∷ tl
+    → List.length s.globals ≤ idx
+    → (s' : Store) × (fr' : Frame)
+      × (exec_instr m (Instr.global_set idx) rest s fr
+          ≡ InstrOutcome.Next s' fr' rest)
+      × (s'.globals ≡ s.globals)
+      × (s'.mem ≡ s.mem)
+      × (s'.max_pages ≡ s.max_pages)
+      × (fr'.stack ≡ tl)
+      × (fr'.locals ≡ fr.locals)
+unfolding exec_instr
+global_set_oob_store_unchanged m idx rest s fr v tl h hoob =
+    let key_fact :
+        List.set s.globals idx v ≡ s.globals =
+        set_globals_oob_identity s.globals idx v hoob in
+    (record s { globals = List.set s.globals idx v },
+     record fr { stack = tl }, rw h refl,
+     key_fact, refl, refl, refl, refl)
+
+-- A successful `global_get` never writes: the returned store is the
+-- input store itself, so a get-then-set sequence at the same index
+-- reads the pre-get globals (the read half of the roundtrip, at
+-- execution level rather than list level).
+pub global_get_next_store_unchanged :
+    (m : WasmModule) (idx : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code : InstrSeq)
+    → exec_instr m (Instr.global_get idx) rest s fr
+      ≡ InstrOutcome.Next s' fr' code
+    → (s' ≡ s)
+      × (s'.mem ≡ s.mem)
+      × (s'.globals ≡ s.globals)
+      × (s'.max_pages ≡ s.max_pages)
+      × (fr'.locals ≡ fr.locals)
+      × (fr'.ctrls ≡ fr.ctrls)
+      × (fr'.call_depth ≡ fr.call_depth)
+      × (code ≡ rest)
+unfolding exec_instr
+global_get_next_store_unchanged m idx rest s s' fr fr' code h =
+    let key_fact :
+        (s' ≡ s) × (fr'.locals ≡ fr.locals)
+        × (fr'.ctrls ≡ fr.ctrls)
+        × (fr'.call_depth ≡ fr.call_depth) × (code ≡ rest) = grind in
+    (key_fact.0, grind only key_fact.0, grind only key_fact.0,
+     grind only key_fact.0, key_fact.1, key_fact.2, key_fact.3,
+     key_fact.4)

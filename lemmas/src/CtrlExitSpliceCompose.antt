@@ -1,0 +1,261 @@
+-- CtrlExitSpliceCompose: composition of nested control-frame exit
+-- splices.  Leaving a block, loop or function frame splices
+-- `take arity stack ++ saved_stack`; leaving two nested frames
+-- splices twice.  This module proves the splice algebra by
+-- induction on the operand list -- take over append in both
+-- regimes, the two-splice composition law in both arity regimes,
+-- exact spliced length -- and composes it through two consecutive
+-- `step` exits at `snil`, so nested structured-control exits can
+-- be reasoned about as one splice with an exact stack.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, StepResult, Store, WasmVal, step
+from VerifiedWasmSpec.Syntax use InstrSeq, WasmModule
+from X86.Init use
+    List, Nat, addNat, refl, subNat, suc, zero, [], ◌++◌, ◌+◌, ◌-◌,
+    ◌≤◌, ◌≡◌,
+    ◌∷◌
+use X86.Std.List
+
+-- Taking from an append inside the prefix never reaches the
+-- suffix: the frame law for exits whose arity fits the inner
+-- operand stack.
+take_append_within :
+    (xs ys : List WasmVal) (a : Nat)
+    → a ≤ List.length xs
+    → List.take a (xs ++ ys) ≡ List.take a xs
+take_append_within [] ys zero h = refl
+take_append_within [] ys (suc a) h = absurd omega
+take_append_within (x ∷ xs) ys zero h = refl
+take_append_within (x ∷ xs) ys (suc a) h =
+    grind (take_append_within xs ys a (omega only h))
+
+-- Taking past the prefix consumes it whole and continues into
+-- the suffix at the shifted arity.
+take_append_past :
+    (xs ys : List WasmVal) (a : Nat)
+    → List.length xs ≤ a
+    → List.take a (xs ++ ys)
+        ≡ xs ++ List.take (a - List.length xs) ys
+take_append_past [] ys a h = grind
+take_append_past (x ∷ xs) ys zero h = absurd omega
+take_append_past (x ∷ xs) ys (suc a) h =
+    grind (take_append_past xs ys a (omega only h))
+
+-- Length of a splice is exact: the smaller of arity and stack
+-- height, plus the saved suffix.  No values are duplicated or
+-- lost beyond the arity truncation.
+length_take :
+    (xs : List WasmVal) (a : Nat)
+    → List.length (List.take a xs) ≤ a
+    × List.length (List.take a xs) ≤ List.length xs
+length_take [] a = grind
+length_take (x ∷ xs) zero = grind
+length_take (x ∷ xs) (suc a) = grind (length_take xs a)
+
+length_append :
+    (xs ys : List WasmVal)
+    → List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append [] ys = grind
+length_append (x ∷ xs) ys = grind (length_append xs ys)
+
+-- Two nested exits compose to one splice when the outer arity
+-- fits inside the inner arity: the outer exit sees only inner
+-- results, and the inner saved stack is framed out entirely.
+pub splice_compose_within :
+    (stack saved1 saved2 : List WasmVal) (a b : Nat)
+    → b ≤ a
+    → a ≤ List.length stack
+    → List.take b (List.take a stack ++ saved1) ++ saved2
+        ≡ List.take b stack ++ saved2
+    × List.length (List.take b (List.take a stack ++ saved1) ++ saved2)
+        ≤ b + List.length saved2
+splice_compose_within stack saved1 saved2 a b h hlen =
+    (grind (take_append_within (List.take a stack) saved1 b
+              (omega (h, length_take_eq stack a hlen)),
+            take_take_le stack a b h),
+     grind (length_append (List.take b (List.take a stack ++ saved1))
+              saved2,
+            length_take (List.take a stack ++ saved1) b))
+  where
+    length_take_eq :
+        (xs : List WasmVal) (a : Nat)
+        → a ≤ List.length xs
+        → List.length (List.take a xs) ≡ a
+    length_take_eq [] zero h = refl
+    length_take_eq [] (suc a) h = absurd omega
+    length_take_eq (x ∷ xs) zero h = refl
+    length_take_eq (x ∷ xs) (suc a) h =
+        grind (length_take_eq xs a (omega only h))
+    take_take_le :
+        (xs : List WasmVal) (a b : Nat)
+        → b ≤ a
+        → List.take b (List.take a xs) ≡ List.take b xs
+    take_take_le [] a b h = grind
+    take_take_le (x ∷ xs) zero zero h = refl
+    take_take_le (x ∷ xs) zero (suc b) h = absurd omega
+    take_take_le (x ∷ xs) (suc a) zero h = refl
+    take_take_le (x ∷ xs) (suc a) (suc b) h =
+        grind (take_take_le xs a b (omega only h))
+
+-- Two nested exits compose to one splice when the outer arity
+-- reaches past the inner results into the inner saved stack:
+-- all inner results survive, followed by the needed prefix of
+-- the inner saved stack, then the outer saved stack.
+pub splice_compose_past :
+    (stack saved1 saved2 : List WasmVal) (a b : Nat)
+    → a ≤ List.length stack
+    → a ≤ b
+    → List.take b (List.take a stack ++ saved1) ++ saved2
+        ≡ List.take a stack
+            ++ List.take (b - a) saved1 ++ saved2
+    × List.length (List.take a stack ++ List.take (b - a) saved1
+          ++ saved2)
+        ≤ b + List.length saved2
+splice_compose_past stack saved1 saved2 a b hlen hle =
+    (grind (take_append_past (List.take a stack) saved1 b
+              (omega (hle, length_take_eq stack a hlen)),
+            length_take_eq stack a hlen),
+     grind (length_append (List.take a stack
+                ++ List.take (b - a) saved1) saved2,
+            length_append (List.take a stack)
+              (List.take (b - a) saved1),
+            length_take_eq stack a hlen,
+            length_take saved1 (b - a)))
+  where
+    length_take_eq :
+        (xs : List WasmVal) (a : Nat)
+        → a ≤ List.length xs
+        → List.length (List.take a xs) ≡ a
+    length_take_eq [] zero h = refl
+    length_take_eq [] (suc a) h = absurd omega
+    length_take_eq (x ∷ xs) zero h = refl
+    length_take_eq (x ∷ xs) (suc a) h =
+        grind (length_take_eq xs a (omega only h))
+
+-- A single exit splice preserves the saved suffix verbatim as a
+-- suffix and truncates the inner stack to at most the arity:
+-- values below the frame boundary are untouched and in order.
+pub splice_saved_suffix_frame :
+    (stack saved : List WasmVal) (a : Nat)
+    → List.length (List.take a stack ++ saved)
+        ≡ List.length (List.take a stack) + List.length saved
+    × List.length (List.take a stack ++ saved)
+        ≤ a + List.length saved
+splice_saved_suffix_frame stack saved a =
+    (length_append (List.take a stack) saved,
+     grind (length_append (List.take a stack) saved,
+            length_take stack a))
+
+-- Two consecutive block exits at `snil` compose: stepping out of
+-- the inner block and then the outer block lands in exactly the
+-- doubly-spliced stack with both frames popped, the store
+-- untouched and no fuel spent (exits are free in this semantics).
+pub two_block_exits_compose :
+    (m : WasmModule) (f : Nat) (s : Store) (fr : Frame)
+    (a b : Nat) (saved1 saved2 : List WasmVal)
+    (rest1 rest2 : InstrSeq) (cfs : List CtrlFrame)
+    → fr.ctrls
+        ≡ record
+            { kind = CtrlKind.block_k a
+            ; saved_stack = saved1
+            ; rest_code = InstrSeq.snil
+            }
+          ∷ record
+            { kind = CtrlKind.block_k b
+            ; saved_stack = saved2
+            ; rest_code = rest2
+            }
+          ∷ cfs
+    → step m f s fr InstrSeq.snil
+        ≡ StepResult.Running f s
+            (record fr
+              { stack = List.take a fr.stack ++ saved1
+              ; ctrls = record
+                  { kind = CtrlKind.block_k b
+                  ; saved_stack = saved2
+                  ; rest_code = rest2
+                  } ∷ cfs
+              })
+            InstrSeq.snil
+    × step m f s
+          (record fr
+            { stack = List.take a fr.stack ++ saved1
+            ; ctrls = record
+                { kind = CtrlKind.block_k b
+                ; saved_stack = saved2
+                ; rest_code = rest2
+                } ∷ cfs
+            })
+          InstrSeq.snil
+        ≡ StepResult.Running f s
+            (record fr
+              { stack = List.take b (List.take a fr.stack ++ saved1)
+                  ++ saved2
+              ; ctrls = cfs
+              })
+            rest2
+unfolding step
+two_block_exits_compose m f s fr a b saved1 saved2 rest1 rest2 cfs h =
+    (grind (h), refl)
+
+-- Loop exit splices exactly like block exit at fallthrough (the
+-- loop frame is popped, not retained, when the body completes),
+-- and composing a loop exit inside a block exit gives the same
+-- double splice as two block exits: fallthrough composition does
+-- not depend on the frame kind.
+pub loop_then_block_exit_compose :
+    (m : WasmModule) (f : Nat) (s : Store) (fr : Frame)
+    (p a b : Nat) (body : InstrSeq)
+    (saved1 saved2 : List WasmVal) (rest2 : InstrSeq)
+    (cfs : List CtrlFrame)
+    → fr.ctrls
+        ≡ record
+            { kind = CtrlKind.loop_k p a body
+            ; saved_stack = saved1
+            ; rest_code = InstrSeq.snil
+            }
+          ∷ record
+            { kind = CtrlKind.block_k b
+            ; saved_stack = saved2
+            ; rest_code = rest2
+            }
+          ∷ cfs
+    → step m f s fr InstrSeq.snil
+        ≡ StepResult.Running f s
+            (record fr
+              { stack = List.take a fr.stack ++ saved1
+              ; ctrls = record
+                  { kind = CtrlKind.block_k b
+                  ; saved_stack = saved2
+                  ; rest_code = rest2
+                  } ∷ cfs
+              })
+            InstrSeq.snil
+    × List.length (List.take b (List.take a fr.stack ++ saved1)
+          ++ saved2)
+        ≤ b + List.length saved2
+unfolding step
+loop_then_block_exit_compose m f s fr p a b body saved1 saved2 rest2 cfs h =
+    (grind (h),
+     grind (length_append (List.take b (List.take a fr.stack ++ saved1))
+              saved2,
+            length_take (List.take a fr.stack ++ saved1) b))
+
+-- Exit splice with zero arity discards the whole inner stack and
+-- restores exactly the saved stack; composing a zero-arity inner
+-- exit with any outer exit therefore depends only on the saved
+-- stacks, never on discarded inner values, and the composed
+-- splice length is bounded by the outer arity plus the outer
+-- saved stack.
+pub zero_arity_exit_erases_inner :
+    (stack saved1 saved2 : List WasmVal) (b : Nat)
+    → List.take zero stack ++ saved1 ≡ saved1
+    × List.take b (List.take zero stack ++ saved1) ++ saved2
+        ≡ List.take b saved1 ++ saved2
+    × List.length (List.take b (List.take zero stack ++ saved1)
+          ++ saved2)
+        ≤ b + List.length saved2
+zero_arity_exit_erases_inner stack saved1 saved2 b =
+    (refl, refl,
+     grind (length_append (List.take b saved1) saved2,
+            length_take saved1 b))

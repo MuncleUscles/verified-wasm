@@ -1,0 +1,215 @@
+-- Stage-1 custom-page-sizes bulk-memory validation: the
+-- typing judgment for memory.copy, memory.fill and
+-- memory.init on a memory whose page size is 1 byte or the
+-- Core 65536 bytes. The page size must be one of the two
+-- permitted sizes, the named memory index must resolve in
+-- ctx.mems, and the operand stack must then supply exactly
+-- the frozen step_sig transition with i32 addresses and byte
+-- counts: copy pops [i32, i32, i32] (destination, source,
+-- count), fill pops [i32, i32, i32] (destination, value,
+-- count) and init pops [i32, i32, i32] (destination, segment
+-- offset, count). Values below the operands are preserved
+-- and any missing or mistyped operand, unknown index or
+-- impermissible page size rejects. The custom-page typing
+-- socket fixes load/store/size/grow typing and the s2
+-- custom-page copy-fill/init sockets fix run-time ranges
+-- against pages * page_size; this socket fixes the Stage-1
+-- instruction-level stack judgment for the bulk forms.
+from X86.Init use Bool, Nat, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, empty_stack, pop_list, pop_one, push_list,
+    step_sig
+
+pub cps_bulk_page_size_ok : Nat → Bool
+cps_bulk_page_size_ok size =
+    if size ≤ᵇ 1 then 1 ≤ᵇ size
+    else (65536 ≤ᵇ size) && (size ≤ᵇ 65536)
+
+pub check_cps_copy_at : ValCtx → Nat → Nat → Nat → StackState → Bool
+check_cps_copy_at ctx dst_idx src_idx size st =
+    cps_bulk_page_size_ok size
+    && elim (List.get? ctx.mems dst_idx) [
+      | none ↦ false
+      | some _ ↦ elim (List.get? ctx.mems src_idx) [
+          | none ↦ false
+          | some _ ↦ elim (step_sig
+              [ ValType.i32, ValType.i32, ValType.i32 ] [] st) [
+              | none ↦ false
+              | some _ ↦ true
+            ]
+        ]
+    ]
+
+pub check_cps_fill_at : ValCtx → Nat → Nat → StackState → Bool
+check_cps_fill_at ctx idx size st =
+    cps_bulk_page_size_ok size
+    && elim (List.get? ctx.mems idx) [
+      | none ↦ false
+      | some _ ↦ elim (step_sig
+          [ ValType.i32, ValType.i32, ValType.i32 ] [] st) [
+          | none ↦ false
+          | some _ ↦ true
+        ]
+    ]
+
+pub check_cps_init_at : ValCtx → Nat → Nat → StackState → Bool
+check_cps_init_at ctx idx size st =
+    cps_bulk_page_size_ok size
+    && elim (List.get? ctx.mems idx) [
+      | none ↦ false
+      | some _ ↦ elim (step_sig
+          [ ValType.i32, ValType.i32, ValType.i32 ] [] st) [
+          | none ↦ false
+          | some _ ↦ true
+        ]
+    ]
+
+pub record Stage1CustomPageBulkValidationExtSocket : Type 0 where
+  pub check_copy : ValCtx → Nat → Nat → Nat → StackState → Bool
+  pub check_fill : ValCtx → Nat → Nat → StackState → Bool
+  pub check_init : ValCtx → Nat → Nat → StackState → Bool
+  pub exact_copy : (ctx : ValCtx) → (dst_idx : Nat) →
+      (src_idx : Nat) → (size : Nat) → (st : StackState) →
+      check_copy ctx dst_idx src_idx size st ≡
+        ((if size ≤ᵇ 1 then 1 ≤ᵇ size
+          else (65536 ≤ᵇ size) && (size ≤ᵇ 65536))
+         && elim (List.get? ctx.mems dst_idx) [
+          | none ↦ false
+          | some _ ↦ elim (List.get? ctx.mems src_idx) [
+              | none ↦ false
+              | some _ ↦ elim (step_sig
+                  [ ValType.i32, ValType.i32, ValType.i32 ] [] st) [
+                  | none ↦ false
+                  | some _ ↦ true
+                ]
+            ]
+        ])
+  pub exact_fill : (ctx : ValCtx) → (idx : Nat) →
+      (size : Nat) → (st : StackState) →
+      check_fill ctx idx size st ≡
+        ((if size ≤ᵇ 1 then 1 ≤ᵇ size
+          else (65536 ≤ᵇ size) && (size ≤ᵇ 65536))
+         && elim (List.get? ctx.mems idx) [
+          | none ↦ false
+          | some _ ↦ elim (step_sig
+              [ ValType.i32, ValType.i32, ValType.i32 ] [] st) [
+              | none ↦ false
+              | some _ ↦ true
+            ]
+        ])
+  pub exact_init : (ctx : ValCtx) → (idx : Nat) →
+      (size : Nat) → (st : StackState) →
+      check_init ctx idx size st ≡
+        ((if size ≤ᵇ 1 then 1 ≤ᵇ size
+          else (65536 ≤ᵇ size) && (size ≤ᵇ 65536))
+         && elim (List.get? ctx.mems idx) [
+          | none ↦ false
+          | some _ ↦ elim (step_sig
+              [ ValType.i32, ValType.i32, ValType.i32 ] [] st) [
+              | none ↦ false
+              | some _ ↦ true
+            ]
+        ])
+
+pub socket_witness : Stage1CustomPageBulkValidationExtSocket
+unfolding check_cps_copy_at check_cps_fill_at check_cps_init_at
+  cps_bulk_page_size_ok
+socket_witness = record {
+  check_copy = check_cps_copy_at;
+  check_fill = check_cps_fill_at;
+  check_init = check_cps_init_at;
+  exact_copy = λ ctx dst_idx src_idx size st. refl;
+  exact_fill = λ ctx idx size st. refl;
+  exact_init = λ ctx idx size st. refl
+}
+
+pub cps_ctx : ValCtx
+cps_ctx = record {
+  types = []; funcs = []; tables = [];
+  mems = [ record { limits = record { min = 16; max = some 32 } } ];
+  globals = []; locals = []; labels = [];
+  return_ty = none
+}
+
+-- Copy, fill and init with i32 operands are accepted at
+-- either permitted page size.
+pub cps_bulk_accepted :
+    (check_cps_copy_at cps_ctx 0 0 1
+      (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ true)
+    × (check_cps_copy_at cps_ctx 0 0 65536
+      (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ true)
+    × (check_cps_fill_at cps_ctx 0 1
+      (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ true)
+    × (check_cps_init_at cps_ctx 0 1
+      (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ true)
+unfolding check_cps_copy_at check_cps_fill_at check_cps_init_at
+  cps_bulk_page_size_ok cps_ctx step_sig pop_list pop_one push_list
+cps_bulk_accepted = (refl, refl, refl, refl)
+
+-- No other page size is admitted, even with a well-typed
+-- operand stack.
+pub cps_bulk_bad_page_size :
+    (check_cps_copy_at cps_ctx 0 0 2
+      (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ false)
+    × (check_cps_fill_at cps_ctx 0 4096
+      (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ false)
+    × (check_cps_init_at cps_ctx 0 0
+      (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ false)
+unfolding check_cps_copy_at check_cps_fill_at check_cps_init_at
+  cps_bulk_page_size_ok cps_ctx step_sig pop_list pop_one push_list
+cps_bulk_bad_page_size = (refl, refl, refl)
+
+-- An i64 address rejects: custom-page bulk forms take i32
+-- addresses, unlike their memory64 counterparts.
+pub cps_bulk_i64_rejected :
+    (check_cps_copy_at cps_ctx 0 0 1
+      (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ false)
+    × (check_cps_fill_at cps_ctx 0 1
+      (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ false)
+    × (check_cps_init_at cps_ctx 0 1
+      (push_list [ ValType.i64, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ false)
+unfolding check_cps_copy_at check_cps_fill_at check_cps_init_at
+  cps_bulk_page_size_ok cps_ctx step_sig pop_list pop_one push_list
+cps_bulk_i64_rejected = (refl, refl, refl)
+
+-- A value below the operands is preserved; missing operands
+-- and unknown memory indices reject.
+pub cps_bulk_stack_faces :
+    (check_cps_copy_at cps_ctx 0 0 1
+      (push_list [ ValType.f64, ValType.i32, ValType.i32,
+                   ValType.i32 ] empty_stack) ≡ true)
+    × (check_cps_fill_at cps_ctx 0 1
+      (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ false)
+    × (check_cps_init_at cps_ctx 1 1
+      (push_list [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack) ≡ false)
+unfolding check_cps_copy_at check_cps_fill_at check_cps_init_at
+  cps_bulk_page_size_ok cps_ctx step_sig pop_list pop_one push_list
+cps_bulk_stack_faces = (refl, refl, refl)
+
+pub cps_bulk_no_memories_rejected : (ctx : ValCtx)
+    (st : StackState) →
+    (check_cps_copy_at (record ctx { mems = [] }) 0 0 1 st
+      ≡ false)
+    × (check_cps_fill_at (record ctx { mems = [] }) 0 1 st
+      ≡ false)
+    × (check_cps_init_at (record ctx { mems = [] }) 0 1 st
+      ≡ false)
+unfolding check_cps_copy_at check_cps_fill_at check_cps_init_at
+  cps_bulk_page_size_ok
+cps_bulk_no_memories_rejected ctx st = (refl, refl, refl)

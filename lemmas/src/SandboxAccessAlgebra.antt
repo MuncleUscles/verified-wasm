@@ -1,0 +1,221 @@
+-- Exact algebra of the SFI sandbox gate: which accesses
+-- `sandbox_allows_access` permits in each region, and how
+-- `flat_translate` turns that permission, together with the user
+-- and shadow-stack flags, into a translation or a page fault.
+from VerifiedWasmSpec.Syntax use U64
+from VerifiedWasmSpec.X86JitSpec use
+    SandboxRegions, flat_translate, sandbox_allows_access
+from X86.State.Translation use
+    Access, Access-isShadow, Access-isUser, AccessKind, PageFaultCause,
+    Translation
+use X86.Base.Bits
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌, leb_iff, ltb_iff
+from X86.Init use
+    Nat, addNat, false, inl, inr, true,
+    !◌, if◌then◌else◌, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌||◌, ◌⊎◌
+from X86.Proofs.Basics use by_cases
+from std.Logic use ◌↔◌
+
+-- Reads and writes see exactly the same sandbox: the data regions
+-- grant both or neither, at every address and code length.
+pub sandbox_read_write_symm :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → sandbox_allows_access sb code_len AccessKind.read addr
+      ≡ sandbox_allows_access sb code_len AccessKind.write addr
+unfolding sandbox_allows_access
+sandbox_read_write_symm sb code_len addr =
+    grind_qf ((leb_iff sb.mem_base addr), (leb_iff sb.scratch_base addr))
+
+-- Data access is permitted exactly inside the linear-memory region
+-- or the scratch region, and nowhere else.
+pub sandbox_read_iff_regions :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → sandbox_allows_access sb code_len AccessKind.read addr ≡ true
+      ↔ ((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+        ⊎ ((sb.scratch_base ≤ addr)
+          × (addr < sb.scratch_base + sb.scratch_cap))
+unfolding sandbox_allows_access
+sandbox_read_iff_regions sb code_len addr = (fwd, bwd)
+  where
+    fwd : (((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+          || ((sb.scratch_base ≤ᵇ addr)
+            && (addr <ᵇ sb.scratch_base + sb.scratch_cap))) ≡ true
+        → ((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+          ⊎ ((sb.scratch_base ≤ addr)
+            × (addr < sb.scratch_base + sb.scratch_cap))
+    fwd h = by_cases
+        ((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+        (λ hm. inl ((leb_iff sb.mem_base addr).0 (grind_qf hm),
+            (ltb_iff addr (sb.mem_base + sb.mem_cap)).0 (grind_qf hm)))
+        (λ hm. inr
+            ((leb_iff sb.scratch_base addr).0 (grind_qf (h, hm)),
+                (ltb_iff addr (sb.scratch_base + sb.scratch_cap)).0
+                    (grind_qf (h, hm))))
+    bwd : ((sb.mem_base ≤ addr) × (addr < sb.mem_base + sb.mem_cap))
+          ⊎ ((sb.scratch_base ≤ addr)
+            × (addr < sb.scratch_base + sb.scratch_cap))
+        → (((sb.mem_base ≤ᵇ addr) && (addr <ᵇ sb.mem_base + sb.mem_cap))
+          || ((sb.scratch_base ≤ᵇ addr)
+            && (addr <ᵇ sb.scratch_base + sb.scratch_cap))) ≡ true
+    bwd (inl hm) = grind_qf
+        ((leb_iff sb.mem_base addr).1 hm.0,
+            (ltb_iff addr (sb.mem_base + sb.mem_cap)).1 hm.1)
+    bwd (inr hs) = grind_qf
+        ((leb_iff sb.scratch_base addr).1 hs.0,
+            (ltb_iff addr (sb.scratch_base + sb.scratch_cap)).1 hs.1)
+
+-- Execution is permitted exactly inside the loaded-code window
+-- starting at the code base: no data region is executable.
+pub sandbox_execute_iff_code_window :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → sandbox_allows_access sb code_len AccessKind.execute addr ≡ true
+      ↔ (sb.code_base ≤ addr) × (addr < sb.code_base + code_len)
+unfolding sandbox_allows_access
+sandbox_execute_iff_code_window sb code_len addr = (fwd, bwd)
+  where
+    fwd : ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + code_len))
+          ≡ true
+        → (sb.code_base ≤ addr) × (addr < sb.code_base + code_len)
+    fwd h = ((leb_iff sb.code_base addr).0 (grind_qf h),
+        (ltb_iff addr (sb.code_base + code_len)).0 (grind_qf h))
+    bwd : (sb.code_base ≤ addr) × (addr < sb.code_base + code_len)
+        → ((sb.code_base ≤ᵇ addr) && (addr <ᵇ sb.code_base + code_len))
+          ≡ true
+    bwd hw = grind_qf
+        ((leb_iff sb.code_base addr).1 hw.0,
+            (ltb_iff addr (sb.code_base + code_len)).1 hw.1)
+
+-- Outside the loaded-code window, on either side, execution is
+-- refused outright.
+pub sandbox_execute_outside_window_rejected :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → (addr < sb.code_base) ⊎ (sb.code_base + code_len ≤ addr)
+    → sandbox_allows_access sb code_len AccessKind.execute addr ≡ false
+sandbox_execute_outside_window_rejected sb code_len addr hout =
+    by_cases (sandbox_allows_access sb code_len AccessKind.execute addr)
+      (λ ht. absurd (omega only
+          ((sandbox_execute_iff_code_window sb code_len addr).0 ht, hout)))
+      (λ hf. hf)
+
+-- Growing the loaded-code window never revokes an execute
+-- permission that a shorter window already granted.
+pub sandbox_execute_monotone_code_len :
+    (sb : SandboxRegions) (short long addr : Nat)
+    → short ≤ long
+    → sandbox_allows_access sb short AccessKind.execute addr ≡ true
+    → sandbox_allows_access sb long AccessKind.execute addr ≡ true
+sandbox_execute_monotone_code_len sb short long addr hle ht =
+    let hw = (sandbox_execute_iff_code_window sb short addr).0 ht in
+    (sandbox_execute_iff_code_window sb long addr).1
+        (hw.0, omega only (hw.1, hle))
+
+-- The loaded-code length is irrelevant to data access: reads and
+-- writes consult only the memory and scratch regions.
+pub sandbox_data_code_len_irrel :
+    (sb : SandboxRegions) (code_len₁ code_len₂ addr : Nat)
+    → (sandbox_allows_access sb code_len₁ AccessKind.read addr
+        ≡ sandbox_allows_access sb code_len₂ AccessKind.read addr)
+      × (sandbox_allows_access sb code_len₁ AccessKind.write addr
+        ≡ sandbox_allows_access sb code_len₂ AccessKind.write addr)
+unfolding sandbox_allows_access
+sandbox_data_code_len_irrel sb code_len₁ code_len₂ addr =
+    (grind_qf, grind_qf)
+
+-- Shadow-stack accesses are never granted by the flat sandbox,
+-- at any address: they fault before region permission is consulted.
+pub sandbox_shadow_rejected :
+    (sb : SandboxRegions) (code_len addr : Nat)
+    → (sandbox_allows_access sb code_len AccessKind.shadowRead addr
+        ≡ false)
+      × (sandbox_allows_access sb code_len AccessKind.shadowWrite addr
+        ≡ false)
+unfolding sandbox_allows_access
+sandbox_shadow_rejected sb code_len addr = (grind_qf, grind_qf)
+
+-- A flat translation succeeds, at the identity address, exactly
+-- for a user-mode, non-shadow access the sandbox permits.
+pub flat_translate_ok_iff :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64) (acc : Access)
+    → flat_translate sb code_len la acc ≡ Translation.ok (Bits.toNat la)
+      ↔ (Access-isUser acc ≡ true)
+        × (Access-isShadow acc ≡ false)
+        × (sandbox_allows_access sb code_len acc.kind (Bits.toNat la)
+            ≡ true)
+unfolding flat_translate
+flat_translate_ok_iff sb code_len la acc = (fwd, bwd)
+  where
+    fwd : (if Access-isUser acc && ! Access-isShadow acc
+              && sandbox_allows_access sb code_len acc.kind (Bits.toNat la)
+            then Translation.ok (Bits.toNat la)
+            else Translation.pageFault PageFaultCause.permissions)
+          ≡ Translation.ok (Bits.toNat la)
+        → (Access-isUser acc ≡ true)
+          × (Access-isShadow acc ≡ false)
+          × (sandbox_allows_access sb code_len acc.kind (Bits.toNat la)
+              ≡ true)
+    fwd h = grind_qf h
+    bwd : (Access-isUser acc ≡ true)
+          × (Access-isShadow acc ≡ false)
+          × (sandbox_allows_access sb code_len acc.kind (Bits.toNat la)
+              ≡ true)
+        → (if Access-isUser acc && ! Access-isShadow acc
+              && sandbox_allows_access sb code_len acc.kind (Bits.toNat la)
+            then Translation.ok (Bits.toNat la)
+            else Translation.pageFault PageFaultCause.permissions)
+          ≡ Translation.ok (Bits.toNat la)
+    bwd h = grind_qf (h.0, h.1, h.2)
+
+-- Every other flat translation is the same permissions page fault,
+-- and the fault fiber is exactly the three failed conditions:
+-- non-user, shadow, or sandbox-refused.
+pub flat_translate_fault_iff :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64) (acc : Access)
+    → flat_translate sb code_len la acc
+        ≡ Translation.pageFault PageFaultCause.permissions
+      ↔ (Access-isUser acc ≡ false)
+        ⊎ (Access-isShadow acc ≡ true)
+        ⊎ (sandbox_allows_access sb code_len acc.kind (Bits.toNat la)
+            ≡ false)
+unfolding flat_translate
+flat_translate_fault_iff sb code_len la acc = (fwd, bwd)
+  where
+    fwd : (if Access-isUser acc && ! Access-isShadow acc
+              && sandbox_allows_access sb code_len acc.kind (Bits.toNat la)
+            then Translation.ok (Bits.toNat la)
+            else Translation.pageFault PageFaultCause.permissions)
+          ≡ Translation.pageFault PageFaultCause.permissions
+        → (Access-isUser acc ≡ false)
+          ⊎ (Access-isShadow acc ≡ true)
+          ⊎ (sandbox_allows_access sb code_len acc.kind (Bits.toNat la)
+              ≡ false)
+    fwd h = grind_qf h
+    bwd : (Access-isUser acc ≡ false)
+          ⊎ (Access-isShadow acc ≡ true)
+          ⊎ (sandbox_allows_access sb code_len acc.kind (Bits.toNat la)
+              ≡ false)
+        → (if Access-isUser acc && ! Access-isShadow acc
+              && sandbox_allows_access sb code_len acc.kind (Bits.toNat la)
+            then Translation.ok (Bits.toNat la)
+            else Translation.pageFault PageFaultCause.permissions)
+          ≡ Translation.pageFault PageFaultCause.permissions
+    bwd h = grind_qf h
+
+-- A successful instruction fetch through the flat translation
+-- therefore lands inside the loaded-code window, in user mode:
+-- the sandbox containment the JIT relies on, composed end to end.
+pub flat_translate_ok_execute_window :
+    (sb : SandboxRegions) (code_len : Nat) (la : U64) (acc : Access)
+    → flat_translate sb code_len la acc ≡ Translation.ok (Bits.toNat la)
+    → acc.kind ≡ AccessKind.execute
+    → (Access-isUser acc ≡ true)
+      × (sb.code_base ≤ Bits.toNat la)
+      × (Bits.toNat la < sb.code_base + code_len)
+flat_translate_ok_execute_window sb code_len la acc hok hkind =
+    let (huser, _, hallow) =
+        (flat_translate_ok_iff sb code_len la acc).0 hok in
+    let hexec : sandbox_allows_access sb code_len AccessKind.execute
+            (Bits.toNat la) ≡ true =
+        rw (← hkind) hallow in
+    let hw = (sandbox_execute_iff_code_window sb code_len
+        (Bits.toNat la)).0 hexec in
+    (huser, hw.0, hw.1)

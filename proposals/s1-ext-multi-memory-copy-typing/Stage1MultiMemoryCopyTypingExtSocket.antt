@@ -1,0 +1,144 @@
+-- Multi-memory copy typing: memory.copy with explicit
+-- destination and source memory indices is well typed
+-- exactly when both indices resolve in the declared memory
+-- list and the operand stack supplies [i32 i32 i32]
+-- (destination offset, source offset, length) consumed by
+-- the frozen step_sig into no results. An unknown
+-- destination or source index rejects for every stack, and
+-- an i64 operand rejects because multi-memory keeps i32
+-- addressing. No carried socket states this: multi-memory
+-- typing covers load/store/size/grow, init-fill typing
+-- covers memory.init and memory.fill, and the s2 copy
+-- socket bounds the ranges at runtime; none types the
+-- two-index memory.copy against step_sig.
+from X86.Init use
+    Bool, List, Nat, [], false, none, refl, some, true,
+    ◌≡◌, ◌∷◌
+use X86.Std.List
+from VerifiedWasmSpec.Syntax use ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, pop_list, pop_one, push_list,
+    step_sig
+
+pub mm_copy_stack_ok : StackState → Bool
+mm_copy_stack_ok st =
+    elim (step_sig
+        [ ValType.i32, ValType.i32, ValType.i32 ] [] st) [
+      | none ↦ false
+      | some _ ↦ true
+    ]
+
+pub mm_copy_typing_of :
+    List Nat → Nat → Nat → StackState → Bool
+mm_copy_typing_of pages_list dst_idx src_idx st =
+    elim (List.get? pages_list dst_idx) [
+      | none ↦ false
+      | some _ ↦ elim (List.get? pages_list src_idx) [
+          | none ↦ false
+          | some _ ↦ mm_copy_stack_ok st
+        ]
+    ]
+
+pub record Stage1MultiMemoryCopyTypingExtSocket
+    : Type 0 where
+  pub copy_typing :
+    List Nat → Nat → Nat → StackState → Bool
+  pub exact_copy_typing : (pages_list : List Nat) →
+      (dst_idx src_idx : Nat) → (st : StackState) →
+      copy_typing pages_list dst_idx src_idx st ≡
+        (elim (List.get? pages_list dst_idx) [
+          | none ↦ false
+          | some _ ↦ elim (List.get? pages_list src_idx) [
+              | none ↦ false
+              | some _ ↦ elim (step_sig
+                  [ ValType.i32, ValType.i32, ValType.i32 ]
+                  [] st) [
+                  | none ↦ false
+                  | some _ ↦ true
+                ]
+            ]
+        ])
+
+pub socket_witness :
+    Stage1MultiMemoryCopyTypingExtSocket
+unfolding mm_copy_typing_of mm_copy_stack_ok
+socket_witness = record {
+  copy_typing = mm_copy_typing_of;
+  exact_copy_typing =
+    λ pages_list dst_idx src_idx st. refl
+}
+
+-- Unknown indices reject for every stack.
+pub mm_copy_unknown_dst_rejected :
+    (src_idx : Nat) → (st : StackState) →
+    mm_copy_typing_of [] 0 src_idx st ≡ false
+unfolding mm_copy_typing_of
+mm_copy_unknown_dst_rejected src_idx st = refl
+
+pub mm_copy_unknown_src_rejected : (st : StackState) →
+    mm_copy_typing_of (1 ∷ []) 0 1 st ≡ false
+unfolding mm_copy_typing_of
+mm_copy_unknown_src_rejected st = refl
+
+-- Resolved distinct indices with the exact i32 triple
+-- accept, in either direction between the two memories.
+pub mm_copy_second_to_first_accepted :
+    mm_copy_typing_of (1 ∷ 2 ∷ []) 0 1
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack)
+      ≡ true
+unfolding mm_copy_typing_of mm_copy_stack_ok step_sig
+  pop_list pop_one push_list
+mm_copy_second_to_first_accepted = refl
+
+pub mm_copy_first_to_second_accepted :
+    mm_copy_typing_of (1 ∷ 2 ∷ []) 1 0
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack)
+      ≡ true
+unfolding mm_copy_typing_of mm_copy_stack_ok step_sig
+  pop_list pop_one push_list
+mm_copy_first_to_second_accepted = refl
+
+pub mm_copy_same_memory_accepted :
+    mm_copy_typing_of (1 ∷ 2 ∷ []) 1 1
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i32 ]
+        empty_stack)
+      ≡ true
+unfolding mm_copy_typing_of mm_copy_stack_ok step_sig
+  pop_list pop_one push_list
+mm_copy_same_memory_accepted = refl
+
+-- Extra values below the triple stay on the stack.
+pub mm_copy_extra_stack_accepted :
+    mm_copy_typing_of (1 ∷ 2 ∷ []) 1 0
+      (push_list
+        [ ValType.f64, ValType.i32, ValType.i32,
+         ValType.i32 ]
+        empty_stack)
+      ≡ true
+unfolding mm_copy_typing_of mm_copy_stack_ok step_sig
+  pop_list pop_one push_list
+mm_copy_extra_stack_accepted = refl
+
+-- A missing operand and an i64 length both reject.
+pub mm_copy_missing_operand_rejected :
+    mm_copy_typing_of (1 ∷ 2 ∷ []) 1 0
+      (push_list [ ValType.i32, ValType.i32 ] empty_stack)
+      ≡ false
+unfolding mm_copy_typing_of mm_copy_stack_ok step_sig
+  pop_list pop_one push_list
+mm_copy_missing_operand_rejected = refl
+
+pub mm_copy_i64_length_rejected :
+    mm_copy_typing_of (1 ∷ 2 ∷ []) 1 0
+      (push_list
+        [ ValType.i32, ValType.i32, ValType.i64 ]
+        empty_stack)
+      ≡ false
+unfolding mm_copy_typing_of mm_copy_stack_ok step_sig
+  pop_list pop_one push_list
+mm_copy_i64_length_rejected = refl

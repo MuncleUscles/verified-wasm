@@ -1,0 +1,42 @@
+-- unwind_branch alone determines whether the label is in scope. Its
+-- success does not depend on operands, saved locals, or continuation code.
+-- Erase those fields for this test. Projected transfers with arbitrary
+-- payloads and code are proved in proofs/BranchRoute.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.verified_wasm_core.types use callframe-RuntimeCtrl as Ctrl
+from RattleGenerated.Prelude use Option, Some, None
+from VerifiedWasmSpec.Semantics use CtrlFrame, CtrlKind, unwind_branch
+from VerifiedWasmSpec.Syntax use InstrSeq
+from X86.Init use List, [], none, some, ◌++◌
+from native.Bool use leb
+from native.List use get_elem?, length, take, drop
+from std.List use map, reverse
+from std.Bool use cond
+from std.Path use ◌≡◌
+
+abbrev pub MatchesSpecUnwindBranch : ℕ → List ℕ → List Ctrl → List ℕ → List Ctrl → Option ℕ → Type 0
+MatchesSpecUnwindBranch depth stack labels after kept result =
+    let shape : (Ctrl → CtrlFrame) = λ row. record {
+        kind = elim row [
+          | Ctrl.Block n _ _ ↦ CtrlKind.block_k n
+          | Ctrl.Loop _ _ ↦ CtrlKind.loop_k 0 0 InstrSeq.snil
+          | Ctrl.Function n _ _ ↦ CtrlKind.func_k n [] ];
+        saved_stack = []; rest_code = InstrSeq.snil } in
+    let cut = length labels - depth in
+    let slot = cut - 1 in
+    let refused : (Option ℕ × List ℕ × List Ctrl) = (None, stack, labels) in
+    let transfer : (ℕ → ℕ → ℕ → ℕ → Option ℕ × List ℕ × List Ctrl) = λ k n b p.
+        cond (leb n 1)
+          (cond (leb (b + n) (length stack))
+            (Some p, take b stack ++ drop (length stack - n) stack, take k labels)
+            refused)
+          refused in
+    (result, after, kept) ≡ elim (unwind_branch depth [] (reverse (map shape labels)) []) [
+      | none ↦ refused
+      | some _ ↦ elim (get_elem? labels slot) [
+          | some (Ctrl.Block n b p) ↦ transfer slot n b p
+          | some (Ctrl.Function n b p) ↦ transfer slot n b p
+          | some (Ctrl.Loop b p) ↦ transfer cut 0 b p
+          | none ↦ refused
+        ]
+    ]

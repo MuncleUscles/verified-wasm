@@ -1,0 +1,72 @@
+-- ConstInstrTyping: exact typing faces for the constant and
+-- parametric arms of the frozen check_instr (nop, unreachable,
+-- the five const instructions). LocalGlobalTyping / CallTyping /
+-- MemoryInstrTyping cover the indexed arms; these context-free
+-- arms push exactly their declared type (or go polymorphic) for
+-- every context and stack, which sequence-typing bricks consume.
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, U64, V128, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, check_seq, poly_stack, pop_any, push_list
+from X86.Init use [], refl, some, ◌#◌, ◌∷◌, ◌≡◌
+
+-- nop types as the identity on validator states.
+pub check_nop_identity :
+    (ctx : ValCtx) (st : StackState)
+    → check_instr ctx Instr.nop st ≡ some st
+unfolding check_instr
+check_nop_identity ctx st =
+    let step = refl in
+    step
+
+-- unreachable types to the polymorphic stack from any state.
+pub check_unreachable_poly :
+    (ctx : ValCtx) (st : StackState)
+    → check_instr ctx Instr.unreachable st ≡ some poly_stack
+unfolding check_instr
+check_unreachable_poly ctx st =
+    let step = refl in
+    step
+
+-- Each const instruction pushes exactly its declared type; the
+-- immediate value plays no role in typing.
+pub check_const_faces :
+    (ctx : ValCtx) (st : StackState) (a : U32) (b : U64) (c : V128)
+    → (check_instr ctx (Instr.i32_const a) st
+       ≡ some (push_list [ ValType.i32 ] st))
+      × (check_instr ctx (Instr.i64_const b) st
+         ≡ some (push_list [ ValType.i64 ] st))
+      × (check_instr ctx (Instr.f32_const a) st
+         ≡ some (push_list [ ValType.f32 ] st))
+      × (check_instr ctx (Instr.f64_const b) st
+         ≡ some (push_list [ ValType.f64 ] st))
+      × (check_instr ctx (Instr.v128_const c) st
+         ≡ some (push_list [ ValType.v128 ] st))
+unfolding check_instr
+check_const_faces ctx st a b c = (refl, refl, refl, refl, refl)
+
+-- A const above a polymorphic base still pushes its concrete type:
+-- polymorphism is preserved below, not absorbed into the push.
+pub check_i32_const_poly_base :
+    (ctx : ValCtx)
+    → check_instr ctx (Instr.i32_const (0 # 32)) poly_stack
+      ≡ some (push_list [ ValType.i32 ] poly_stack)
+unfolding check_instr
+check_i32_const_poly_base ctx =
+    let step = refl in
+    step
+
+-- Const-then-drop is the identity on validator states: the pushed
+-- type is exactly what drop consumes, above any base stack.
+pub check_seq_const_drop_identity :
+    (ctx : ValCtx) (st : StackState) (a : U32)
+    → check_seq ctx
+        (InstrSeq.scons (Instr.i32_const a)
+          (InstrSeq.scons Instr.drop InstrSeq.snil)) st
+      ≡ some st
+unfolding check_seq check_instr push_list pop_any
+check_seq_const_drop_identity ctx st a =
+    let step : check_seq ctx
+          (InstrSeq.scons (Instr.i32_const a)
+            (InstrSeq.scons Instr.drop InstrSeq.snil)) st
+        ≡ some st = refl in
+    step

@@ -1,0 +1,210 @@
+-- Call-entry invariant for the frozen small-step semantics.
+--
+-- Consumer: Stage-2 call dispatch and Stage-3 call lowering. Entering a
+-- callee through `VerifiedWasmSpec.Semantics.exec_instr` on
+-- `Instr.call` must be predicted exactly: when the depth guard traps,
+-- when a missing function or type entry traps, and otherwise the exact
+-- new frame (arguments reversed off the operand stack, declared locals
+-- default-initialised, empty operand stack, a `func_k` control frame
+-- saving the caller's locals, residual stack and continuation, and
+-- `call_depth` incremented by one). This module states that whole
+-- frontier, forwards and backwards, so call proofs cite it instead of
+-- re-unfolding the call arm per use site.
+--
+-- Distinction from the nearest credited predecessors:
+--   * `CallDepthInvariant` proves the depth/func-frame-count invariant
+--     is preserved and pins the guard frontier in terms of frame
+--     counts; it never states the callee frame a successful call
+--     installs, nor the missing-function/type trap conditions.
+--   * `TrapStoreInvariant` proves every `Fail` carries the input
+--     store; it does not say which call conditions fail with which
+--     reason, nor what a successful call entry looks like.
+--   * `StepClassificationInvariant` classifies `StepResult` sources
+--     generically, leaving the call arm's outcome unopened.
+--   * `CtrlUnwindAlgebra` / `TrapUnwindAlgebra` cover unwinding out of
+--     frames and trap terminality, not entry into a callee frame.
+-- Here entry itself is the theorem: guard, lookup failures and the
+-- exact installed frame, with backwards classifications of both the
+-- `Next` and `Fail` outcomes and the lift through one funded `step`.
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, MAX_CALL_DEPTH, StepResult, Store, Trap,
+    WasmVal, apply_fuel, default_val, exec_instr, step
+from VerifiedWasmSpec.Syntax use
+    FuncBody, FuncType, Instr, InstrSeq, WasmModule
+use X86.Std.List
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    List, Nat, [], addNat, false, none, refl, some, suc, true,
+    ◌++◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌∷◌, ◌⊎◌
+
+-- Depth guard: at or beyond `MAX_CALL_DEPTH` (stated as an exact
+-- overshoot) a call traps `CallStackExhausted` with the input store,
+-- before any function or type lookup is consulted.
+pub call_entry_depth_guard_fail_exact :
+    (m : WasmModule) (fidx k : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → fr.call_depth ≡ MAX_CALL_DEPTH + k
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.CallStackExhausted
+unfolding exec_instr
+call_entry_depth_guard_fail_exact m fidx k rest s fr h =
+    let gate : (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ true = grind_qf in
+    rw gate refl
+
+-- Missing function: below the depth cap, an out-of-range function
+-- index traps `InvalidModule` with the input store.
+pub call_entry_missing_func_fail_exact :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame)
+    → fr.call_depth < MAX_CALL_DEPTH
+    → List.get? m.funcs fidx ≡ none
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+call_entry_missing_func_fail_exact m fidx rest s fr hdepth hfunc =
+    let gate : (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false = grind_qf in
+    rw (gate, hfunc) refl
+
+-- Missing type: below the depth cap, a callee whose declared type
+-- index is out of range traps `InvalidModule` with the input store.
+pub call_entry_missing_type_fail_exact :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (callee : FuncBody)
+    → fr.call_depth < MAX_CALL_DEPTH
+    → List.get? m.funcs fidx ≡ some callee
+    → List.get? m.types callee.type_idx ≡ none
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s Trap.InvalidModule
+unfolding exec_instr
+call_entry_missing_type_fail_exact m fidx rest s fr callee hdepth hfunc htype =
+    let gate : (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false = grind_qf in
+    rw (gate, hfunc, htype) refl
+
+-- Successful entry, exact installed frame: locals are the arguments
+-- (top `params` stack values, reversed back into parameter order)
+-- followed by default-initialised declared locals; the operand stack
+-- starts empty; a `func_k` control frame with the result arity saves
+-- the caller's locals, the residual stack below the arguments and the
+-- continuation; `call_depth` is incremented; code is the callee body;
+-- the store is unchanged.
+pub call_entry_next_exact :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (callee : FuncBody) (ft : FuncType)
+    → fr.call_depth < MAX_CALL_DEPTH
+    → List.get? m.funcs fidx ≡ some callee
+    → List.get? m.types callee.type_idx ≡ some ft
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Next s
+          (record { locals = List.reverse
+                        (List.take (List.length ft.params) fr.stack)
+                        ++ List.map default_val callee.locals;
+                    stack = [];
+                    ctrls = (record
+                      { kind =
+                          VerifiedWasmSpec.Semantics.CtrlKind.func_k
+                            (List.length ft.results) fr.locals;
+                        saved_stack = List.drop
+                          (List.length ft.params) fr.stack;
+                        rest_code = rest }) ∷ fr.ctrls;
+                    call_depth = suc fr.call_depth })
+          callee.body
+unfolding exec_instr
+call_entry_next_exact m fidx rest s fr callee ft hdepth hfunc htype =
+    let gate : (MAX_CALL_DEPTH ≤ᵇ fr.call_depth) ≡ false = grind_qf in
+    rw (gate, hfunc, htype) refl
+
+-- Backwards `Next` classification: a continuing call outcome certifies
+-- the depth was below the cap, exhibits the exact callee and signature
+-- that were looked up, and pins every field of the installed frame.
+pub call_entry_next_classification :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s s' : Store)
+    (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Next s' fr' code'
+    → (s' ≡ s) × (fr.call_depth < MAX_CALL_DEPTH)
+      × ((callee : FuncBody) × (ft : FuncType)
+         × (List.get? m.funcs fidx ≡ some callee)
+         × (List.get? m.types callee.type_idx ≡ some ft)
+         × (code' ≡ callee.body)
+         × (fr'.locals ≡ List.reverse
+               (List.take (List.length ft.params) fr.stack)
+               ++ List.map default_val callee.locals)
+         × (fr'.stack ≡ [])
+         × (fr'.ctrls ≡ (record
+               { kind = VerifiedWasmSpec.Semantics.CtrlKind.func_k
+                   (List.length ft.results) fr.locals;
+                 saved_stack = List.drop
+                   (List.length ft.params) fr.stack;
+                 rest_code = rest }) ∷ fr.ctrls)
+         × (fr'.call_depth ≡ suc fr.call_depth))
+unfolding exec_instr
+call_entry_next_classification m fidx rest s s' fr fr' code' h =
+    let key_fact : exec_instr m (Instr.call fidx) rest s fr
+        ≡ InstrOutcome.Next s' fr' code' = h in
+    grind (key_fact)
+
+-- Backwards `Fail` classification: a trapping call is either the
+-- depth guard (`CallStackExhausted`, depth at or beyond the cap) or,
+-- below the cap, an `InvalidModule` lookup failure of the function or
+-- of the callee's type. No other call trap exists; store unchanged.
+pub call_entry_fail_classification :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s s' : Store)
+    (fr : Frame) (e : Trap)
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≡ InstrOutcome.Fail s' e
+    → (s' ≡ s)
+      × (((MAX_CALL_DEPTH ≤ fr.call_depth)
+          × (e ≡ Trap.CallStackExhausted))
+         ⊎ ((fr.call_depth < MAX_CALL_DEPTH)
+            × (e ≡ Trap.InvalidModule)
+            × ((List.get? m.funcs fidx ≡ none)
+               ⊎ ((callee : FuncBody)
+                  × (List.get? m.funcs fidx ≡ some callee)
+                  × (List.get? m.types callee.type_idx ≡ none)))))
+unfolding exec_instr
+call_entry_fail_classification m fidx rest s s' fr e h =
+    let key_fact : exec_instr m (Instr.call fidx) rest s fr
+        ≡ InstrOutcome.Fail s' e = h in
+    grind (key_fact)
+
+-- A call never finishes the whole computation by itself: entry is
+-- `Next` or `Fail`, never `Done`, at any depth and in any module.
+pub call_entry_never_done :
+    (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s s' : Store)
+    (fr : Frame) (vals : List WasmVal)
+    → exec_instr m (Instr.call fidx) rest s fr
+      ≢ InstrOutcome.Done s' vals
+unfolding exec_instr
+call_entry_never_done m fidx rest s s' fr vals =
+    let key_fact : exec_instr m (Instr.call fidx) rest s fr
+        ≢ InstrOutcome.Done s' vals = grind in
+    key_fact
+
+-- Lift through one funded step: successful entry is a `Running` step
+-- charging exactly one fuel unit, installing the exact callee frame.
+pub call_entry_step_running_exact :
+    (m : WasmModule) (f fidx : Nat) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (callee : FuncBody) (ft : FuncType)
+    → fr.call_depth < MAX_CALL_DEPTH
+    → List.get? m.funcs fidx ≡ some callee
+    → List.get? m.types callee.type_idx ≡ some ft
+    → step m (suc f) s fr (InstrSeq.scons (Instr.call fidx) rest)
+      ≡ StepResult.Running f s
+          (record { locals = List.reverse
+                        (List.take (List.length ft.params) fr.stack)
+                        ++ List.map default_val callee.locals;
+                    stack = [];
+                    ctrls = (record
+                      { kind =
+                          VerifiedWasmSpec.Semantics.CtrlKind.func_k
+                            (List.length ft.results) fr.locals;
+                        saved_stack = List.drop
+                          (List.length ft.params) fr.stack;
+                        rest_code = rest }) ∷ fr.ctrls;
+                    call_depth = suc fr.call_depth })
+          callee.body
+unfolding step apply_fuel
+call_entry_step_running_exact m f fidx rest s fr callee ft hdepth hfunc htype =
+    let hexec = call_entry_next_exact m fidx rest s fr callee ft
+        hdepth hfunc htype in
+    rw hexec refl

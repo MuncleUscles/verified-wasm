@@ -1,0 +1,174 @@
+-- Shared trap and outcome classification algebra for the
+-- frozen fuel-metered semantics: the `Trap` constructors,
+-- the `Result` and `InstrOutcome` sums, `apply_fuel` and
+-- `step_rem_fuel`, and the unconditional `unreachable` and
+-- `nop` arms of `exec_instr`.  Distinct trap reasons are
+-- never equal, a successful `Result.ok` is never a
+-- `Result.trap`, the three instruction outcomes are
+-- pairwise distinct, and charging fuel through
+-- `apply_fuel` preserves exactly the outcome kind, the
+-- store and the remaining fuel.  Downstream interpreter,
+-- trap-code mapping and step-classification proofs can cite
+-- these faces instead of re-deriving constructor
+-- disjointness at each use site.
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from VerifiedWasmSpec.Semantics use
+    Frame, InstrOutcome, Result, StepResult, Store,
+    Trap, WasmVal, apply_fuel, exec_instr, step, step_rem_fuel
+from X86.Init use
+    List, Nat, refl, suc, zero, ◌≡◌, ◌≢◌
+
+-- The eight trap reasons are pairwise distinct in the
+-- groupings downstream trap-code maps rely on: fuel
+-- exhaustion is not unreachability, division by zero is
+-- not integer overflow, and neither memory nor call traps
+-- collapse into invalid-module.
+trap_reasons_distinct :
+    (Trap.OutOfFuel ≢ Trap.Unreachable)
+    × (Trap.DivByZero ≢ Trap.IntegerOverflow)
+    × (Trap.OutOfBoundsMemory ≢ Trap.InvalidModule)
+    × (Trap.IndirectCallMismatch ≢ Trap.CallStackExhausted)
+    × (Trap.OutOfFuel ≢ Trap.DivByZero)
+    × (Trap.Unreachable ≢ Trap.OutOfBoundsMemory)
+trap_reasons_distinct =
+    (λ h. absurd (cc h), λ h. absurd (cc h),
+     λ h. absurd (cc h), λ h. absurd (cc h),
+     λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- A successful result is never a trap, and a trap is never
+-- a success, at every payload type: the two `Result`
+-- constructors are disjoint in both directions.
+pub result_ok_trap_distinct :
+    (A : Type 0) (v : A) (t : Trap)
+    → (Result.ok v ≢ Result.trap t)
+      × (Result.trap t ≢ Result.ok v)
+result_ok_trap_distinct A v t =
+    (λ h. absurd (cc h), λ h. absurd (cc h))
+
+-- Equal successful results carry equal payloads and equal
+-- traps carry equal reasons, so case analysis on a
+-- `Result` equality never loses information.
+pub result_injective :
+    (A : Type 0) (v w : A) (t u : Trap)
+    → ((Result.ok v ≡ Result.ok w → v ≡ w)
+       × ((r : Result A) → r ≡ Result.trap t
+          → r ≡ Result.trap u → t ≡ u))
+      × ((v ≡ w → Result.ok v ≡ Result.ok w)
+         × ((r : Result A) → r ≡ Result.trap t
+            → t ≡ u → r ≡ Result.trap u))
+result_injective A v w t u =
+    ((λ h. grind h, λ r h1 h2. grind (h1, h2)),
+     (λ h. grind h, λ r h1 h2. rw (h1, h2)))
+
+-- The three instruction outcomes are pairwise distinct: a
+-- continuation is neither a return nor a failure, and a
+-- return is not a failure, for every store, frame, code
+-- and value list.
+pub instr_outcome_distinct :
+    (s : Store) (fr : Frame) (code : InstrSeq)
+    (vals : List WasmVal) (t : Trap)
+    → (InstrOutcome.Next s fr code
+       ≢ InstrOutcome.Done s vals)
+      × (InstrOutcome.Next s fr code
+         ≢ InstrOutcome.Fail s t)
+      × (InstrOutcome.Done s vals
+         ≢ InstrOutcome.Fail s t)
+instr_outcome_distinct s fr code vals t =
+    (λ h. absurd (cc h), λ h. absurd (cc h),
+     λ h. absurd (cc h))
+
+-- Charging fuel through `apply_fuel` preserves the outcome
+-- kind exactly: a continuation stays running with the same
+-- store, frame and code, a return stays returned with the
+-- same values, and a failure stays trapped with the same
+-- reason, all at exactly the charged remaining fuel.
+pub apply_fuel_classify :
+    (f : Nat) (s : Store) (fr : Frame) (code : InstrSeq)
+    (vals : List WasmVal) (t : Trap)
+    → (apply_fuel f (InstrOutcome.Next s fr code)
+       ≡ StepResult.Running f s fr code)
+      × (apply_fuel f (InstrOutcome.Done s vals)
+         ≡ StepResult.Returned f s vals)
+      × (apply_fuel f (InstrOutcome.Fail s t)
+         ≡ StepResult.Trapped f s t)
+      × (step_rem_fuel
+           (apply_fuel f (InstrOutcome.Next s fr code))
+         ≡ f)
+unfolding apply_fuel step_rem_fuel
+apply_fuel_classify f s fr code vals t =
+    (refl, refl, refl, refl)
+
+-- The remaining-fuel projection reads back exactly the
+-- fuel each step result carries, in all three kinds, so
+-- fuel accounting never has to case-split twice.
+pub step_rem_fuel_classify :
+    (f : Nat) (s : Store) (fr : Frame) (code : InstrSeq)
+    (vals : List WasmVal) (t : Trap)
+    → (step_rem_fuel (StepResult.Running f s fr code) ≡ f)
+      × (step_rem_fuel (StepResult.Returned f s vals) ≡ f)
+      × (step_rem_fuel (StepResult.Trapped f s t) ≡ f)
+unfolding step_rem_fuel
+step_rem_fuel_classify f s fr code vals t =
+    (refl, refl, refl)
+
+-- Executing `unreachable` fails with exactly
+-- `Trap.Unreachable`, preserving the store, for every
+-- continuation and frame; stepped with positive fuel it is
+-- trapped with one less fuel and the same reason.
+pub unreachable_exec :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (f : Nat)
+    → (exec_instr m Instr.unreachable rest s fr
+       ≡ InstrOutcome.Fail s Trap.Unreachable)
+      × (step m (suc f) s fr
+           (InstrSeq.scons Instr.unreachable rest)
+         ≡ StepResult.Trapped f s Trap.Unreachable)
+unfolding exec_instr step apply_fuel
+unreachable_exec m rest s fr f = (refl, refl)
+
+-- Executing `nop` always continues with the identical
+-- store, frame and continuation; stepped with positive
+-- fuel it is running with one less fuel and nothing else
+-- changed.
+pub nop_exec :
+    (m : WasmModule) (rest : InstrSeq) (s : Store)
+    (fr : Frame) (f : Nat)
+    → (exec_instr m Instr.nop rest s fr
+       ≡ InstrOutcome.Next s fr rest)
+      × (step m (suc f) s fr (InstrSeq.scons Instr.nop rest)
+         ≡ StepResult.Running f s fr rest)
+unfolding exec_instr step apply_fuel
+nop_exec m rest s fr f = (refl, refl)
+
+-- With zero fuel, stepping any instruction is trapped with
+-- exactly `Trap.OutOfFuel` at zero remaining fuel and the
+-- store untouched, whatever the instruction would have
+-- done; in particular `nop` and `unreachable` agree at
+-- zero fuel even though they differ at positive fuel.
+pub step_zero_fuel_classify :
+    (m : WasmModule) (s : Store) (fr : Frame)
+    (ins : Instr) (rest : InstrSeq)
+    → (step m zero s fr (InstrSeq.scons ins rest)
+       ≡ StepResult.Trapped zero s Trap.OutOfFuel)
+      × (step m zero s fr
+           (InstrSeq.scons Instr.nop rest)
+         ≡ step m zero s fr
+             (InstrSeq.scons Instr.unreachable rest))
+unfolding step
+step_zero_fuel_classify m s fr ins rest = (refl, refl)
+
+-- A trapped step result is never a returned one and never
+-- a running one, at any fuels, stores and payloads, so a
+-- finishing run's classification is unambiguous.
+pub step_result_distinct :
+    (f g : Nat) (s s' : Store) (fr : Frame)
+    (code : InstrSeq) (vals : List WasmVal) (t : Trap)
+    → (StepResult.Trapped f s t
+       ≢ StepResult.Returned g s' vals)
+      × (StepResult.Trapped f s t
+         ≢ StepResult.Running g s' fr code)
+      × (StepResult.Returned f s vals
+         ≢ StepResult.Running g s' fr code)
+step_result_distinct f g s s' fr code vals t =
+    (λ h. absurd (cc h), λ h. absurd (cc h),
+     λ h. absurd (cc h))

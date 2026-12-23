@@ -1,0 +1,51 @@
+-- Float-gate monotonicity: enabling floats in the engine config only
+-- widens which types, block types, instructions and sequences pass the
+-- float gate. Engine-configuration sockets cite this to transport a
+-- no-float validation verdict to a float-enabled engine.
+from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, ValType
+from VerifiedWasmSpec.Validation use
+    bt_allowed, instr_floats_ok, seq_floats_ok, type_allowed
+from X86.Init use Bool, false, refl, true, ◌&&◌, ◌≡◌
+
+pub type_allowed_mono :
+    (fl : Bool) (t : ValType)
+    → type_allowed false t ≡ true → type_allowed fl t ≡ true
+unfolding type_allowed
+type_allowed_mono fl ValType.i32 h = refl
+type_allowed_mono fl ValType.i64 h = refl
+type_allowed_mono fl ValType.f32 h = grind only (h, fl)
+type_allowed_mono fl ValType.f64 h = grind only (h, fl)
+type_allowed_mono fl ValType.v128 h = refl
+
+pub bt_allowed_mono :
+    (fl : Bool) (bt : BlockType)
+    → bt_allowed false bt ≡ true → bt_allowed fl bt ≡ true
+unfolding bt_allowed
+bt_allowed_mono fl BlockType.empty h = refl
+bt_allowed_mono fl (BlockType.val t) h = grind only (h, type_allowed_mono fl t)
+bt_allowed_mono fl (BlockType.type_idx idx) h = refl
+
+mutual
+  unfolding instr_floats_ok seq_floats_ok
+  pub instr_floats_ok_mono :
+      (fl : Bool) (ins : Instr)
+      → instr_floats_ok false ins ≡ true → instr_floats_ok fl ins ≡ true
+  instr_floats_ok_mono fl (Instr.block bt body) h =
+      grind only (h, bt_allowed_mono fl bt, seq_floats_ok_mono fl body)
+  instr_floats_ok_mono fl (Instr.loop bt body) h =
+      grind only (h, bt_allowed_mono fl bt, seq_floats_ok_mono fl body)
+  instr_floats_ok_mono fl (Instr.if_else bt tb eb) h =
+      grind only (h, bt_allowed_mono fl bt, seq_floats_ok_mono fl tb,
+                  seq_floats_ok_mono fl eb)
+  instr_floats_ok_mono fl (Instr.mem_load ty w arg) h =
+      grind only (h, type_allowed_mono fl ty)
+  instr_floats_ok_mono fl (Instr.mem_store ty w arg) h =
+      grind only (h, type_allowed_mono fl ty)
+  instr_floats_ok_mono fl ins h = grind only (h, fl)
+
+  pub seq_floats_ok_mono :
+      (fl : Bool) (code : InstrSeq)
+      → seq_floats_ok false code ≡ true → seq_floats_ok fl code ≡ true
+  seq_floats_ok_mono fl InstrSeq.snil h = refl
+  seq_floats_ok_mono fl (InstrSeq.scons ins rest) h =
+      grind only (h, instr_floats_ok_mono fl ins, seq_floats_ok_mono fl rest)

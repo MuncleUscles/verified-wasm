@@ -1,0 +1,47 @@
+-- Shared typed-sequence algebra over the frozen validation rules:
+-- exact characterization of the `TypedInstrs` predicate for empty
+-- and cons sequences, and its agreement with the finish-frame
+-- test. Stage-1 validator bricks import these instead of
+-- unfolding the predicate per sequence socket (20% royalty
+-- attribution).
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, TypedInstrs, ValCtx, check_instr, check_seq,
+    empty_stack, finish_frame, push_list
+from X86.Init use List, none, refl, some, true, [], ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- The empty sequence is typed exactly when the input stack
+-- already finishes the result frame.
+typed_instrs_snil :
+    (ctx : ValCtx) (t1 t2 : List ValType)
+    → TypedInstrs ctx InstrSeq.snil t1 t2
+      ≡ (finish_frame t2 (push_list t1 empty_stack) ≡ true)
+unfolding TypedInstrs check_seq
+typed_instrs_snil ctx t1 t2 =
+    grind (finish_frame t2 (push_list t1 empty_stack))
+
+-- A cons sequence whose head rejects is untyped for every result
+-- list: the predicate collapses to the empty type.
+pub typed_instrs_head_rejected :
+    (ctx : ValCtx) (ins : Instr) (rest : InstrSeq)
+    (t1 t2 : List ValType)
+    → check_instr ctx ins (push_list t1 empty_stack) ≡ none
+    → TypedInstrs ctx (InstrSeq.scons ins rest) t1 t2 ≡ (⊥)
+unfolding TypedInstrs check_seq
+typed_instrs_head_rejected ctx ins rest t1 t2 h = rw h refl
+
+-- A cons sequence whose head checks to a known state is typed
+-- exactly when the tail checks from that state to a finishing
+-- frame.
+pub typed_instrs_cons_some :
+    (ctx : ValCtx) (ins : Instr) (rest : InstrSeq)
+    (t1 t2 : List ValType) (st : StackState)
+    → check_instr ctx ins (push_list t1 empty_stack) ≡ some st
+    → TypedInstrs ctx (InstrSeq.scons ins rest) t1 t2
+      ≡ (elim (check_seq ctx rest st) [
+            | none ↦ ⊥
+            | some out ↦ finish_frame t2 out ≡ true
+          ])
+unfolding TypedInstrs check_seq
+typed_instrs_cons_some ctx ins rest t1 t2 st h = rw h refl

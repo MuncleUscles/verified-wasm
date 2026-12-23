@@ -1,0 +1,382 @@
+-- Exact algebra of the integer comparison operators eval_i32_relop and
+-- eval_i64_relop: every one of the ten operators at each width is the
+-- boolean embedding Bits.ofBool 32 of its comparison predicate, so the
+-- result is always the i32 zero or one, greater-than is less-than with
+-- the operands swapped, greater-or-equal is less-or-equal swapped, and
+-- a predicate known true or false pins the result to one or zero.
+-- Everything is parameterized by the operands; no ground instance and
+-- no unfolding of the comparison predicates themselves is needed.
+from VerifiedWasmSpec.Syntax use I32RelOp, I64RelOp, U32, U64
+from VerifiedWasmSpec.Semantics use eval_i32_relop, eval_i64_relop
+use X86.Base.Bits
+from X86.Init use
+    Bool, eqBits, eqBool, false, inl, inr, refl, true,
+    ◌!=◌, ◌#◌, ◌==◌, ◌≡◌, ◌⊎◌
+
+-- The boolean embedding at width 32 lands on the two i32 constants:
+-- false embeds as zero and true embeds as one, for any condition.
+ofbool32_cases : (c : Bool) →
+    (Bits.ofBool 32 c ≡ 0 # 32) ⊎ (Bits.ofBool 32 c ≡ 1 # 32)
+unfolding Bits.ofBool
+ofbool32_cases true = inr refl
+ofbool32_cases false = inl refl
+
+-- A condition known true embeds as one; known false, as zero.  These
+-- two transport a predicate equation into a result equation below.
+ofbool32_of_true : (c : Bool) → c ≡ true → Bits.ofBool 32 c ≡ 1 # 32
+unfolding Bits.ofBool
+ofbool32_of_true c h = rw h refl
+
+ofbool32_of_false : (c : Bool) → c ≡ false → Bits.ofBool 32 c ≡ 0 # 32
+unfolding Bits.ofBool
+ofbool32_of_false c h = rw h refl
+
+-- Internal defining equations, i32 (non-pub helpers): each operator
+-- is Bits.ofBool 32 of its predicate on the U32 operands, in order.
+
+eval_i32_relop_eq : (a b : U32) →
+    eval_i32_relop I32RelOp.eq a b ≡ Bits.ofBool 32 (a == b)
+unfolding eval_i32_relop
+eval_i32_relop_eq a b = refl
+
+eval_i32_relop_ne : (a b : U32) →
+    eval_i32_relop I32RelOp.ne a b ≡ Bits.ofBool 32 (a != b)
+unfolding eval_i32_relop
+eval_i32_relop_ne a b = refl
+
+eval_i32_relop_lt_s : (a b : U32) →
+    eval_i32_relop I32RelOp.lt_s a b ≡ Bits.ofBool 32 (Bits.slt a b)
+unfolding eval_i32_relop
+eval_i32_relop_lt_s a b = refl
+
+eval_i32_relop_lt_u : (a b : U32) →
+    eval_i32_relop I32RelOp.lt_u a b ≡ Bits.ofBool 32 (Bits.ult a b)
+unfolding eval_i32_relop
+eval_i32_relop_lt_u a b = refl
+
+eval_i32_relop_gt_s : (a b : U32) →
+    eval_i32_relop I32RelOp.gt_s a b ≡ Bits.ofBool 32 (Bits.slt b a)
+unfolding eval_i32_relop
+eval_i32_relop_gt_s a b = refl
+
+eval_i32_relop_gt_u : (a b : U32) →
+    eval_i32_relop I32RelOp.gt_u a b ≡ Bits.ofBool 32 (Bits.ult b a)
+unfolding eval_i32_relop
+eval_i32_relop_gt_u a b = refl
+
+eval_i32_relop_le_s : (a b : U32) →
+    eval_i32_relop I32RelOp.le_s a b ≡ Bits.ofBool 32 (Bits.sle a b)
+unfolding eval_i32_relop
+eval_i32_relop_le_s a b = refl
+
+eval_i32_relop_le_u : (a b : U32) →
+    eval_i32_relop I32RelOp.le_u a b ≡ Bits.ofBool 32 (Bits.ule a b)
+unfolding eval_i32_relop
+eval_i32_relop_le_u a b = refl
+
+eval_i32_relop_ge_s : (a b : U32) →
+    eval_i32_relop I32RelOp.ge_s a b ≡ Bits.ofBool 32 (Bits.sle b a)
+unfolding eval_i32_relop
+eval_i32_relop_ge_s a b = refl
+
+eval_i32_relop_ge_u : (a b : U32) →
+    eval_i32_relop I32RelOp.ge_u a b ≡ Bits.ofBool 32 (Bits.ule b a)
+unfolding eval_i32_relop
+eval_i32_relop_ge_u a b = refl
+
+-- Internal defining equations, i64 (non-pub helpers): each operator
+-- is Bits.ofBool 32 of its predicate on the U64 operands, in order.
+
+eval_i64_relop_eq : (a b : U64) →
+    eval_i64_relop I64RelOp.eq a b ≡ Bits.ofBool 32 (a == b)
+unfolding eval_i64_relop
+eval_i64_relop_eq a b = refl
+
+eval_i64_relop_ne : (a b : U64) →
+    eval_i64_relop I64RelOp.ne a b ≡ Bits.ofBool 32 (a != b)
+unfolding eval_i64_relop
+eval_i64_relop_ne a b = refl
+
+eval_i64_relop_lt_s : (a b : U64) →
+    eval_i64_relop I64RelOp.lt_s a b ≡ Bits.ofBool 32 (Bits.slt a b)
+unfolding eval_i64_relop
+eval_i64_relop_lt_s a b = refl
+
+eval_i64_relop_lt_u : (a b : U64) →
+    eval_i64_relop I64RelOp.lt_u a b ≡ Bits.ofBool 32 (Bits.ult a b)
+unfolding eval_i64_relop
+eval_i64_relop_lt_u a b = refl
+
+eval_i64_relop_gt_s : (a b : U64) →
+    eval_i64_relop I64RelOp.gt_s a b ≡ Bits.ofBool 32 (Bits.slt b a)
+unfolding eval_i64_relop
+eval_i64_relop_gt_s a b = refl
+
+eval_i64_relop_gt_u : (a b : U64) →
+    eval_i64_relop I64RelOp.gt_u a b ≡ Bits.ofBool 32 (Bits.ult b a)
+unfolding eval_i64_relop
+eval_i64_relop_gt_u a b = refl
+
+eval_i64_relop_le_s : (a b : U64) →
+    eval_i64_relop I64RelOp.le_s a b ≡ Bits.ofBool 32 (Bits.sle a b)
+unfolding eval_i64_relop
+eval_i64_relop_le_s a b = refl
+
+eval_i64_relop_le_u : (a b : U64) →
+    eval_i64_relop I64RelOp.le_u a b ≡ Bits.ofBool 32 (Bits.ule a b)
+unfolding eval_i64_relop
+eval_i64_relop_le_u a b = refl
+
+eval_i64_relop_ge_s : (a b : U64) →
+    eval_i64_relop I64RelOp.ge_s a b ≡ Bits.ofBool 32 (Bits.sle b a)
+unfolding eval_i64_relop
+eval_i64_relop_ge_s a b = refl
+
+eval_i64_relop_ge_u : (a b : U64) →
+    eval_i64_relop I64RelOp.ge_u a b ≡ Bits.ofBool 32 (Bits.ule b a)
+unfolding eval_i64_relop
+eval_i64_relop_ge_u a b = refl
+
+-- Classification, i32: whatever the operator and operands, the
+-- result is the i32 zero or the i32 one, never any other pattern.
+pub eval_i32_relop_classified : (op : I32RelOp) (a b : U32) →
+    (eval_i32_relop op a b ≡ 0 # 32)
+      ⊎ (eval_i32_relop op a b ≡ 1 # 32)
+eval_i32_relop_classified I32RelOp.eq a b =
+    elim (ofbool32_cases (a == b))
+      [ inl h ↦ inl (rw (eval_i32_relop_eq a b) h)
+      | inr h ↦ inr (rw (eval_i32_relop_eq a b) h) ]
+eval_i32_relop_classified I32RelOp.ne a b =
+    elim (ofbool32_cases (a != b))
+      [ inl h ↦ inl (rw (eval_i32_relop_ne a b) h)
+      | inr h ↦ inr (rw (eval_i32_relop_ne a b) h) ]
+eval_i32_relop_classified I32RelOp.lt_s a b =
+    elim (ofbool32_cases (Bits.slt a b))
+      [ inl h ↦ inl (rw (eval_i32_relop_lt_s a b) h)
+      | inr h ↦ inr (rw (eval_i32_relop_lt_s a b) h) ]
+eval_i32_relop_classified I32RelOp.lt_u a b =
+    elim (ofbool32_cases (Bits.ult a b))
+      [ inl h ↦ inl (rw (eval_i32_relop_lt_u a b) h)
+      | inr h ↦ inr (rw (eval_i32_relop_lt_u a b) h) ]
+eval_i32_relop_classified I32RelOp.gt_s a b =
+    elim (ofbool32_cases (Bits.slt b a))
+      [ inl h ↦ inl (rw (eval_i32_relop_gt_s a b) h)
+      | inr h ↦ inr (rw (eval_i32_relop_gt_s a b) h) ]
+eval_i32_relop_classified I32RelOp.gt_u a b =
+    elim (ofbool32_cases (Bits.ult b a))
+      [ inl h ↦ inl (rw (eval_i32_relop_gt_u a b) h)
+      | inr h ↦ inr (rw (eval_i32_relop_gt_u a b) h) ]
+eval_i32_relop_classified I32RelOp.le_s a b =
+    elim (ofbool32_cases (Bits.sle a b))
+      [ inl h ↦ inl (rw (eval_i32_relop_le_s a b) h)
+      | inr h ↦ inr (rw (eval_i32_relop_le_s a b) h) ]
+eval_i32_relop_classified I32RelOp.le_u a b =
+    elim (ofbool32_cases (Bits.ule a b))
+      [ inl h ↦ inl (rw (eval_i32_relop_le_u a b) h)
+      | inr h ↦ inr (rw (eval_i32_relop_le_u a b) h) ]
+eval_i32_relop_classified I32RelOp.ge_s a b =
+    elim (ofbool32_cases (Bits.sle b a))
+      [ inl h ↦ inl (rw (eval_i32_relop_ge_s a b) h)
+      | inr h ↦ inr (rw (eval_i32_relop_ge_s a b) h) ]
+eval_i32_relop_classified I32RelOp.ge_u a b =
+    elim (ofbool32_cases (Bits.ule b a))
+      [ inl h ↦ inl (rw (eval_i32_relop_ge_u a b) h)
+      | inr h ↦ inr (rw (eval_i32_relop_ge_u a b) h) ]
+
+-- OfBool form, i32: there is a single boolean condition, namely
+-- the operator's predicate, whose embedding is the result.
+pub eval_i32_relop_ofbool_form : (op : I32RelOp) (a b : U32) →
+    (c : Bool) × (eval_i32_relop op a b ≡ Bits.ofBool 32 c)
+eval_i32_relop_ofbool_form I32RelOp.eq a b =
+    (a == b, eval_i32_relop_eq a b)
+eval_i32_relop_ofbool_form I32RelOp.ne a b =
+    (a != b, eval_i32_relop_ne a b)
+eval_i32_relop_ofbool_form I32RelOp.lt_s a b =
+    (Bits.slt a b, eval_i32_relop_lt_s a b)
+eval_i32_relop_ofbool_form I32RelOp.lt_u a b =
+    (Bits.ult a b, eval_i32_relop_lt_u a b)
+eval_i32_relop_ofbool_form I32RelOp.gt_s a b =
+    (Bits.slt b a, eval_i32_relop_gt_s a b)
+eval_i32_relop_ofbool_form I32RelOp.gt_u a b =
+    (Bits.ult b a, eval_i32_relop_gt_u a b)
+eval_i32_relop_ofbool_form I32RelOp.le_s a b =
+    (Bits.sle a b, eval_i32_relop_le_s a b)
+eval_i32_relop_ofbool_form I32RelOp.le_u a b =
+    (Bits.ule a b, eval_i32_relop_le_u a b)
+eval_i32_relop_ofbool_form I32RelOp.ge_s a b =
+    (Bits.sle b a, eval_i32_relop_ge_s a b)
+eval_i32_relop_ofbool_form I32RelOp.ge_u a b =
+    (Bits.ule b a, eval_i32_relop_ge_u a b)
+
+-- Classification, i64: whatever the operator and operands, the
+-- result is the i32 zero or the i32 one, never any other pattern.
+pub eval_i64_relop_classified : (op : I64RelOp) (a b : U64) →
+    (eval_i64_relop op a b ≡ 0 # 32)
+      ⊎ (eval_i64_relop op a b ≡ 1 # 32)
+eval_i64_relop_classified I64RelOp.eq a b =
+    elim (ofbool32_cases (a == b))
+      [ inl h ↦ inl (rw (eval_i64_relop_eq a b) h)
+      | inr h ↦ inr (rw (eval_i64_relop_eq a b) h) ]
+eval_i64_relop_classified I64RelOp.ne a b =
+    elim (ofbool32_cases (a != b))
+      [ inl h ↦ inl (rw (eval_i64_relop_ne a b) h)
+      | inr h ↦ inr (rw (eval_i64_relop_ne a b) h) ]
+eval_i64_relop_classified I64RelOp.lt_s a b =
+    elim (ofbool32_cases (Bits.slt a b))
+      [ inl h ↦ inl (rw (eval_i64_relop_lt_s a b) h)
+      | inr h ↦ inr (rw (eval_i64_relop_lt_s a b) h) ]
+eval_i64_relop_classified I64RelOp.lt_u a b =
+    elim (ofbool32_cases (Bits.ult a b))
+      [ inl h ↦ inl (rw (eval_i64_relop_lt_u a b) h)
+      | inr h ↦ inr (rw (eval_i64_relop_lt_u a b) h) ]
+eval_i64_relop_classified I64RelOp.gt_s a b =
+    elim (ofbool32_cases (Bits.slt b a))
+      [ inl h ↦ inl (rw (eval_i64_relop_gt_s a b) h)
+      | inr h ↦ inr (rw (eval_i64_relop_gt_s a b) h) ]
+eval_i64_relop_classified I64RelOp.gt_u a b =
+    elim (ofbool32_cases (Bits.ult b a))
+      [ inl h ↦ inl (rw (eval_i64_relop_gt_u a b) h)
+      | inr h ↦ inr (rw (eval_i64_relop_gt_u a b) h) ]
+eval_i64_relop_classified I64RelOp.le_s a b =
+    elim (ofbool32_cases (Bits.sle a b))
+      [ inl h ↦ inl (rw (eval_i64_relop_le_s a b) h)
+      | inr h ↦ inr (rw (eval_i64_relop_le_s a b) h) ]
+eval_i64_relop_classified I64RelOp.le_u a b =
+    elim (ofbool32_cases (Bits.ule a b))
+      [ inl h ↦ inl (rw (eval_i64_relop_le_u a b) h)
+      | inr h ↦ inr (rw (eval_i64_relop_le_u a b) h) ]
+eval_i64_relop_classified I64RelOp.ge_s a b =
+    elim (ofbool32_cases (Bits.sle b a))
+      [ inl h ↦ inl (rw (eval_i64_relop_ge_s a b) h)
+      | inr h ↦ inr (rw (eval_i64_relop_ge_s a b) h) ]
+eval_i64_relop_classified I64RelOp.ge_u a b =
+    elim (ofbool32_cases (Bits.ule b a))
+      [ inl h ↦ inl (rw (eval_i64_relop_ge_u a b) h)
+      | inr h ↦ inr (rw (eval_i64_relop_ge_u a b) h) ]
+
+-- OfBool form, i64: there is a single boolean condition, namely
+-- the operator's predicate, whose embedding is the result.
+pub eval_i64_relop_ofbool_form : (op : I64RelOp) (a b : U64) →
+    (c : Bool) × (eval_i64_relop op a b ≡ Bits.ofBool 32 c)
+eval_i64_relop_ofbool_form I64RelOp.eq a b =
+    (a == b, eval_i64_relop_eq a b)
+eval_i64_relop_ofbool_form I64RelOp.ne a b =
+    (a != b, eval_i64_relop_ne a b)
+eval_i64_relop_ofbool_form I64RelOp.lt_s a b =
+    (Bits.slt a b, eval_i64_relop_lt_s a b)
+eval_i64_relop_ofbool_form I64RelOp.lt_u a b =
+    (Bits.ult a b, eval_i64_relop_lt_u a b)
+eval_i64_relop_ofbool_form I64RelOp.gt_s a b =
+    (Bits.slt b a, eval_i64_relop_gt_s a b)
+eval_i64_relop_ofbool_form I64RelOp.gt_u a b =
+    (Bits.ult b a, eval_i64_relop_gt_u a b)
+eval_i64_relop_ofbool_form I64RelOp.le_s a b =
+    (Bits.sle a b, eval_i64_relop_le_s a b)
+eval_i64_relop_ofbool_form I64RelOp.le_u a b =
+    (Bits.ule a b, eval_i64_relop_le_u a b)
+eval_i64_relop_ofbool_form I64RelOp.ge_s a b =
+    (Bits.sle b a, eval_i64_relop_ge_s a b)
+eval_i64_relop_ofbool_form I64RelOp.ge_u a b =
+    (Bits.ule b a, eval_i64_relop_ge_u a b)
+
+-- Operand swap, i32: greater-than is less-than read backwards
+-- and greater-or-equal is less-or-equal read backwards, signed and
+-- unsigned alike, for every pair of operands.
+pub eval_i32_relop_gt_s_swap : (a b : U32) →
+    eval_i32_relop I32RelOp.gt_s a b
+      ≡ eval_i32_relop I32RelOp.lt_s b a
+eval_i32_relop_gt_s_swap a b =
+    rw (eval_i32_relop_gt_s a b, eval_i32_relop_lt_s b a) refl
+
+pub eval_i32_relop_gt_u_swap : (a b : U32) →
+    eval_i32_relop I32RelOp.gt_u a b
+      ≡ eval_i32_relop I32RelOp.lt_u b a
+eval_i32_relop_gt_u_swap a b =
+    rw (eval_i32_relop_gt_u a b, eval_i32_relop_lt_u b a) refl
+
+pub eval_i32_relop_ge_s_swap : (a b : U32) →
+    eval_i32_relop I32RelOp.ge_s a b
+      ≡ eval_i32_relop I32RelOp.le_s b a
+eval_i32_relop_ge_s_swap a b =
+    rw (eval_i32_relop_ge_s a b, eval_i32_relop_le_s b a) refl
+
+pub eval_i32_relop_ge_u_swap : (a b : U32) →
+    eval_i32_relop I32RelOp.ge_u a b
+      ≡ eval_i32_relop I32RelOp.le_u b a
+eval_i32_relop_ge_u_swap a b =
+    rw (eval_i32_relop_ge_u a b, eval_i32_relop_le_u b a) refl
+
+-- Operand swap, i64: greater-than is less-than read backwards
+-- and greater-or-equal is less-or-equal read backwards, signed and
+-- unsigned alike, for every pair of operands.
+pub eval_i64_relop_gt_s_swap : (a b : U64) →
+    eval_i64_relop I64RelOp.gt_s a b
+      ≡ eval_i64_relop I64RelOp.lt_s b a
+eval_i64_relop_gt_s_swap a b =
+    rw (eval_i64_relop_gt_s a b, eval_i64_relop_lt_s b a) refl
+
+pub eval_i64_relop_gt_u_swap : (a b : U64) →
+    eval_i64_relop I64RelOp.gt_u a b
+      ≡ eval_i64_relop I64RelOp.lt_u b a
+eval_i64_relop_gt_u_swap a b =
+    rw (eval_i64_relop_gt_u a b, eval_i64_relop_lt_u b a) refl
+
+pub eval_i64_relop_ge_s_swap : (a b : U64) →
+    eval_i64_relop I64RelOp.ge_s a b
+      ≡ eval_i64_relop I64RelOp.le_s b a
+eval_i64_relop_ge_s_swap a b =
+    rw (eval_i64_relop_ge_s a b, eval_i64_relop_le_s b a) refl
+
+pub eval_i64_relop_ge_u_swap : (a b : U64) →
+    eval_i64_relop I64RelOp.ge_u a b
+      ≡ eval_i64_relop I64RelOp.le_u b a
+eval_i64_relop_ge_u_swap a b =
+    rw (eval_i64_relop_ge_u a b, eval_i64_relop_le_u b a) refl
+
+-- Equality and inequality, i32: the eq predicate holding pins
+-- eq to one and failing pins it to zero; ne is pinned by its own
+-- predicate in exactly the same way, so eq and ne results are each
+-- read off their predicate equation with no case split on operands.
+pub eval_i32_relop_eq_one_of : (a b : U32) →
+    (a == b) ≡ true → eval_i32_relop I32RelOp.eq a b ≡ 1 # 32
+eval_i32_relop_eq_one_of a b h =
+    rw (eval_i32_relop_eq a b) (ofbool32_of_true (a == b) h)
+
+pub eval_i32_relop_eq_zero_of : (a b : U32) →
+    (a == b) ≡ false → eval_i32_relop I32RelOp.eq a b ≡ 0 # 32
+eval_i32_relop_eq_zero_of a b h =
+    rw (eval_i32_relop_eq a b) (ofbool32_of_false (a == b) h)
+
+pub eval_i32_relop_ne_one_of : (a b : U32) →
+    (a != b) ≡ true → eval_i32_relop I32RelOp.ne a b ≡ 1 # 32
+eval_i32_relop_ne_one_of a b h =
+    rw (eval_i32_relop_ne a b) (ofbool32_of_true (a != b) h)
+
+pub eval_i32_relop_ne_zero_of : (a b : U32) →
+    (a != b) ≡ false → eval_i32_relop I32RelOp.ne a b ≡ 0 # 32
+eval_i32_relop_ne_zero_of a b h =
+    rw (eval_i32_relop_ne a b) (ofbool32_of_false (a != b) h)
+
+-- Equality and inequality, i64: the eq predicate holding pins
+-- eq to one and failing pins it to zero; ne is pinned by its own
+-- predicate in exactly the same way, so eq and ne results are each
+-- read off their predicate equation with no case split on operands.
+pub eval_i64_relop_eq_one_of : (a b : U64) →
+    (a == b) ≡ true → eval_i64_relop I64RelOp.eq a b ≡ 1 # 32
+eval_i64_relop_eq_one_of a b h =
+    rw (eval_i64_relop_eq a b) (ofbool32_of_true (a == b) h)
+
+pub eval_i64_relop_eq_zero_of : (a b : U64) →
+    (a == b) ≡ false → eval_i64_relop I64RelOp.eq a b ≡ 0 # 32
+eval_i64_relop_eq_zero_of a b h =
+    rw (eval_i64_relop_eq a b) (ofbool32_of_false (a == b) h)
+
+pub eval_i64_relop_ne_one_of : (a b : U64) →
+    (a != b) ≡ true → eval_i64_relop I64RelOp.ne a b ≡ 1 # 32
+eval_i64_relop_ne_one_of a b h =
+    rw (eval_i64_relop_ne a b) (ofbool32_of_true (a != b) h)
+
+pub eval_i64_relop_ne_zero_of : (a b : U64) →
+    (a != b) ≡ false → eval_i64_relop I64RelOp.ne a b ≡ 0 # 32
+eval_i64_relop_ne_zero_of a b h =
+    rw (eval_i64_relop_ne a b) (ofbool32_of_false (a != b) h)

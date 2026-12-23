@@ -1,0 +1,204 @@
+-- Call-depth invariant for the frozen small-step semantics.
+--
+-- Stage-2 call/return sockets and the Stage-3 call lowering both reason
+-- about `Frame.call_depth` against the `MAX_CALL_DEPTH` guard in
+-- `exec_instr`, but nothing in the credited library relates `call_depth`
+-- to the control-frame stack it is supposed to count. This module proves
+-- the invariant the guard relies on: in every reachable frame,
+-- `call_depth + 1` is exactly the number of `func_k` control frames
+-- (the root frame installed by `run_metered` plus one per live call).
+-- The invariant is preserved by every instruction outcome and by every
+-- `step`, including block/loop/if entry, branch and return unwinds that
+-- cross a function frame, and the `snil` frame-exit step. Corollaries
+-- pin the exact guard frontier: a call is admitted exactly when the
+-- func-frame count is at most `MAX_CALL_DEPTH`.
+from VerifiedWasmSpec.Semantics use
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, StepResult,
+    Store, Trap, WasmVal, apply_fuel, exec_instr, step, unwind_branch,
+    unwind_return
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use List, Nat, Option, [], addNat, none, refl, some, subNat, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
+
+-- Number of function frames on a control stack.
+abbrev pub count_func : List CtrlFrame → Nat
+count_func [] = zero
+count_func (cf ∷ rest) =
+    elim cf.kind [ CtrlKind.func_k _ _ ↦ suc (count_func rest)
+                 | _ ↦ count_func rest ]
+
+-- The invariant: call depth counts live calls below the root frame.
+-- Inside a call tree `suc call_depth` is exactly the func-frame count;
+-- after a branch or return crosses the root frame itself the saturating
+-- depth subtraction leaves both at zero, so the invariant is the pair
+-- of bounds `call_depth ≤ count_func ≤ suc call_depth`, which every
+-- transition preserves and which pins the guard frontier exactly.
+abbrev pub depth_invariant : Frame → Type 0
+depth_invariant fr =
+    (fr.call_depth ≤ count_func fr.ctrls)
+    × (count_func fr.ctrls ≤ suc fr.call_depth)
+
+-- Branch unwind accounting: the returned pop count `p` is exactly the
+-- number of function frames the unwind removed (0 or 1), so the residual
+-- control stack's func count plus `p` is the original func count.
+pub unwind_branch_count_func :
+    (l : Nat) (stack locals : List WasmVal) (ctrls : List CtrlFrame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame)
+    (nxt : InstrSeq) (p : Nat)
+    → unwind_branch l stack ctrls locals ≡ some (locs, stk, cfs, nxt, p)
+    → count_func cfs + p ≡ count_func ctrls
+unfolding unwind_branch
+unwind_branch_count_func zero stack locals [] locs stk cfs nxt p h = cc
+unwind_branch_count_func zero stack locals (cf ∷ rest) locs stk cfs nxt p h = grind
+unwind_branch_count_func (suc l) stack locals [] locs stk cfs nxt p h = cc
+unwind_branch_count_func (suc l) stack locals (cf ∷ rest) locs stk cfs nxt p h =
+    grind (unwind_branch_count_func l stack locals rest)
+
+-- Return unwind accounting: a successful return search removes exactly
+-- one function frame, however many block/loop frames it skips.
+pub unwind_return_count_func :
+    (stack : List WasmVal) (ctrls : List CtrlFrame)
+    (locs stk : List WasmVal) (cfs : List CtrlFrame) (nxt : InstrSeq)
+    → unwind_return stack ctrls ≡ some (locs, stk, cfs, nxt)
+    → suc (count_func cfs) ≡ count_func ctrls
+unfolding unwind_return
+unwind_return_count_func stack [] locs stk cfs nxt h = cc
+unwind_return_count_func stack (cf ∷ rest) locs stk cfs nxt h =
+    grind (unwind_return_count_func stack rest)
+
+-- Branch case of the invariant, isolated because the unwind result must
+-- be destructured before its func-count accounting applies.
+exec_br_depth_invariant :
+    (m : WasmModule) (l : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → depth_invariant fr
+    → exec_instr m (Instr.br l) rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → depth_invariant fr'
+unfolding exec_instr
+exec_br_depth_invariant m l rest s s' fr fr' code' hinv h =
+    go (unwind_branch l fr.stack fr.ctrls fr.locals) refl h
+  where
+    go : (r : Option (List WasmVal × List WasmVal × List CtrlFrame × InstrSeq × Nat))
+        → unwind_branch l fr.stack fr.ctrls fr.locals ≡ r
+        → (elim r [
+              none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some (locs, stk, cfs, nxt, p) ↦
+                InstrOutcome.Next s
+                  (record fr { locals = locs; stack = stk; ctrls = cfs;
+                               call_depth = fr.call_depth - p }) nxt
+            ]) ≡ InstrOutcome.Next s' fr' code'
+        → depth_invariant fr'
+    go none _ h = cc
+    go (some (locs, stk, cfs, nxt, p)) hr h =
+        grind (unwind_branch_count_func l fr.stack fr.locals fr.ctrls
+                 locs stk cfs nxt p hr)
+
+-- Every instruction outcome that continues execution preserves the
+-- call-depth invariant: block/loop/if entry pushes a non-function
+-- frame, call pushes a function frame and increments depth, and
+-- branch/return unwinds decrement depth by exactly the number of
+-- function frames removed.
+pub exec_next_depth_invariant :
+    (m : WasmModule) (ins : Instr) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → depth_invariant fr
+    → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → depth_invariant fr'
+unfolding exec_instr unwind_branch unwind_return
+exec_next_depth_invariant m Instr.nop rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.unreachable rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.drop rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.select rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.i32_eqz rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.i64_eqz rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.i32_wrap_i64 rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.i64_extend_i32_s rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.i64_extend_i32_u rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.memory_size rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.memory_grow rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.return_instr rest s s' fr fr' code' hinv h = grind (unwind_return_count_func fr.stack fr.ctrls)
+exec_next_depth_invariant m (Instr.i32_const _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.i64_const _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.f32_const _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.f64_const _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.v128_const _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.i32_unop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.i32_binop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.i32_relop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.i64_unop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.i64_binop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.i64_relop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.f32_binop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.f64_binop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.simd_binop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.local_get _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.local_set _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.local_tee _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.global_get _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.global_set _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.br l) rest s s' fr fr' code' hinv h = exec_br_depth_invariant m l rest s s' fr fr' code' hinv h
+exec_next_depth_invariant m (Instr.br_if l) rest s s' fr fr' code' hinv h = grind (unwind_branch_count_func l)
+exec_next_depth_invariant m (Instr.call _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.call_indirect _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.mem_load _ _ _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.mem_store _ _ _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.block _ _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.loop _ _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.if_else _ _ _) rest s s' fr fr' code' hinv h = grind
+
+-- A full `step` that keeps running preserves the invariant, including
+-- the `snil` frame-exit step that pops a block, loop or function frame
+-- without consuming fuel.
+pub step_running_depth_invariant :
+    (m : WasmModule) (fuel rem : Nat) (s s' : Store)
+    (fr fr' : Frame) (code code' : InstrSeq)
+    → depth_invariant fr
+    → step m fuel s fr code ≡ StepResult.Running rem s' fr' code'
+    → depth_invariant fr'
+unfolding step apply_fuel exec_instr
+step_running_depth_invariant m fuel rem s s' fr fr' InstrSeq.snil code' hinv h = grind
+step_running_depth_invariant m zero rem s s' fr fr' (InstrSeq.scons ins rest) code' hinv h = cc
+step_running_depth_invariant m (suc f) rem s s' fr fr' (InstrSeq.scons ins rest) code' hinv h =
+    exec_next_depth_invariant m ins rest s s' fr fr' code' hinv (grind)
+
+-- The root frame installed by `run_metered` satisfies the invariant
+-- with equality: depth zero against the single root function frame.
+pub root_frame_depth_invariant :
+    (arity : Nat) (locals stack : List WasmVal)
+    → (zero ≤ count_func
+        [ record { kind = CtrlKind.func_k arity [];
+                   saved_stack = [];
+                   rest_code = InstrSeq.snil } ])
+      × (count_func
+          [ record { kind = CtrlKind.func_k arity [];
+                     saved_stack = [];
+                     rest_code = InstrSeq.snil } ]
+         ≤ suc zero)
+root_frame_depth_invariant arity locals stack =
+    grind (count_func,
+           depth_invariant)
+
+-- Guard frontier, upper side: under the invariant, once the func-frame
+-- count exceeds `MAX_CALL_DEPTH` the call guard must trap, because the
+-- depth is already at least the cap.
+pub depth_invariant_guard_traps :
+    (fr : Frame)
+    → depth_invariant fr
+    → suc MAX_CALL_DEPTH ≤ count_func fr.ctrls
+    → MAX_CALL_DEPTH ≤ fr.call_depth
+depth_invariant_guard_traps fr hinv hcount =
+    let hlo : fr.call_depth ≤ count_func fr.ctrls = hinv.0 in
+    let hhi : count_func fr.ctrls ≤ suc fr.call_depth = hinv.1 in
+    omega (hlo, hhi, hcount)
+
+-- Guard frontier, lower side: under the invariant, a func-frame count
+-- strictly below `MAX_CALL_DEPTH` keeps the depth strictly below the
+-- cap, so the call guard admits the call.
+pub depth_invariant_guard_admits :
+    (fr : Frame)
+    → depth_invariant fr
+    → count_func fr.ctrls < MAX_CALL_DEPTH
+    → fr.call_depth < MAX_CALL_DEPTH
+depth_invariant_guard_admits fr hinv hcount =
+    let hlo : fr.call_depth ≤ count_func fr.ctrls = hinv.0 in
+    let hhi : count_func fr.ctrls ≤ suc fr.call_depth = hinv.1 in
+    omega (hlo, hhi, hcount)

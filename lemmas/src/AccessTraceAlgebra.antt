@@ -1,0 +1,265 @@
+-- AccessTraceAlgebra: exact algebra of the byte-access traces the
+-- frozen JIT model emits, `loc_to_accesses` (loads / RMW) and
+-- `bytes_to_accesses` (stores), composed with the containment
+-- predicate `AllAccessesContained`. Downstream Stage-3 socket
+-- proofs consume these laws to discharge the access list of a
+-- ProgStep ask_load / ask_store / ask_rmw step from per-byte
+-- region bounds. Distinct from JitSfiCompose (abstract trace
+-- insert/split over arbitrary MemoryAccess lists): here the traces
+-- are the concrete per-byte traces built from a Loc / Bytes, with
+-- width exactly 1 and the write flag fixed by construction.
+from VerifiedWasmSpec.X86JitSpec use
+    AccessContained, AllAccessesContained, MemoryAccess, SandboxRegions,
+    bytes_to_accesses, loc_to_accesses
+from X86.Base.Address use Bytes, Loc
+from X86.Init use
+    Bool, List, Nat, [], addNat, false, inl, inr, true, zero,
+    ◌++◌, ◌+◌, ◌∷◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∈◌
+use X86.Std.List
+
+-- A load trace has exactly one access per byte of the location.
+pub loc_trace_length :
+    (is_w : Bool) (loc : Loc)
+    → List.length (loc_to_accesses is_w loc) ≡ List.length loc
+unfolding loc_to_accesses
+loc_trace_length is_w [] =
+    let empty : List.length (loc_to_accesses is_w []) ≡ zero =
+      grind in
+    grind only empty
+loc_trace_length is_w (a ∷ rest) =
+    let ih : List.length (loc_to_accesses is_w rest)
+        ≡ List.length rest =
+      loc_trace_length is_w rest in
+    grind only ih
+
+-- A store trace has exactly one access per written byte.
+pub bytes_accesses_length :
+    (bs : Bytes)
+    → List.length (bytes_to_accesses bs) ≡ List.length bs
+unfolding bytes_to_accesses
+bytes_accesses_length [] =
+    let empty : List.length (bytes_to_accesses []) ≡ zero =
+      grind in
+    grind only empty
+bytes_accesses_length (x ∷ rest) =
+    let ih : List.length (bytes_to_accesses rest)
+        ≡ List.length rest =
+      bytes_accesses_length rest in
+    grind only ih
+
+-- Head/tail decomposition of a load trace: the first access is
+-- the width-1 access at the head address with the given flag.
+pub loc_trace_cons :
+    (is_w : Bool) (a : Nat) (rest : Loc)
+    → loc_to_accesses is_w (a ∷ rest)
+      ≡ (record { addr = a; width = 1; is_write = is_w })
+        ∷ loc_to_accesses is_w rest
+unfolding loc_to_accesses
+loc_trace_cons is_w a rest =
+    let head_access : MemoryAccess =
+      record { addr = a; width = 1; is_write = is_w } in
+    let tail_trace : List MemoryAccess =
+      loc_to_accesses is_w rest in
+    grind only (head_access, tail_trace)
+
+-- Head/tail decomposition of a store trace: every emitted access
+-- is a width-1 write at the byte's own address.
+pub bytes_trace_cons :
+    (a : Nat) (b : _) (rest : Bytes)
+    → bytes_to_accesses ((a, b) ∷ rest)
+      ≡ (record { addr = a; width = 1; is_write = true })
+        ∷ bytes_to_accesses rest
+unfolding bytes_to_accesses
+bytes_trace_cons a b rest =
+    let head_access : MemoryAccess =
+      record { addr = a; width = 1; is_write = true } in
+    let tail_trace : List MemoryAccess =
+      bytes_to_accesses rest in
+    grind only (head_access, tail_trace)
+
+-- Load traces concatenate over concatenated locations: an RMW
+-- read phase over two sub-locations emits the joined trace.
+pub loc_trace_append :
+    (is_w : Bool) (xs ys : Loc)
+    → loc_to_accesses is_w (xs ++ ys)
+      ≡ loc_to_accesses is_w xs ++ loc_to_accesses is_w ys
+unfolding loc_to_accesses
+loc_trace_append is_w [] ys =
+    let left : loc_to_accesses is_w ([] ++ ys)
+        ≡ loc_to_accesses is_w ys =
+      grind in
+    grind only left
+loc_trace_append is_w (a ∷ xs) ys =
+    let ih : loc_to_accesses is_w (xs ++ ys)
+        ≡ loc_to_accesses is_w xs ++ loc_to_accesses is_w ys =
+      loc_trace_append is_w xs ys in
+    grind only ih
+
+-- Store traces concatenate over concatenated byte lists.
+pub bytes_accesses_append :
+    (xs ys : Bytes)
+    → bytes_to_accesses (xs ++ ys)
+      ≡ bytes_to_accesses xs ++ bytes_to_accesses ys
+unfolding bytes_to_accesses
+bytes_accesses_append [] ys =
+    let left : bytes_to_accesses ([] ++ ys)
+        ≡ bytes_to_accesses ys =
+      grind in
+    grind only left
+bytes_accesses_append (x ∷ xs) ys =
+    let ih : bytes_to_accesses (xs ++ ys)
+        ≡ bytes_to_accesses xs ++ bytes_to_accesses ys =
+      bytes_accesses_append xs ys in
+    grind only ih
+
+-- The read and write traces over the same location have the same
+-- length and addresses; only the flag differs (RMW shape).
+pub loc_accesses_read_write_length :
+    (loc : Loc)
+    → List.length (loc_to_accesses false loc)
+      ≡ List.length (loc_to_accesses true loc)
+loc_accesses_read_write_length loc =
+    let read_len : List.length (loc_to_accesses false loc)
+        ≡ List.length loc =
+      loc_trace_length false loc in
+    let write_len : List.length (loc_to_accesses true loc)
+        ≡ List.length loc =
+      loc_trace_length true loc in
+    grind only (read_len, write_len)
+
+-- If every byte of a location lies in the guest-memory window,
+-- the whole emitted trace is contained (mem side).
+pub loc_accesses_contained_mem :
+    (sb : SandboxRegions) (is_w : Bool) (loc : Loc)
+    → ((a : Nat) → a ∈ loc
+        → (sb.mem_base ≤ a) × (a < sb.mem_base + sb.mem_cap))
+    → AllAccessesContained sb (loc_to_accesses is_w loc)
+unfolding loc_to_accesses
+loc_accesses_contained_mem sb is_w [] h =
+    let empty : AllAccessesContained sb (loc_to_accesses is_w []) =
+      grind in
+    empty
+loc_accesses_contained_mem sb is_w (a ∷ rest) h =
+    let head_bounds : (sb.mem_base ≤ a)
+        × (a < sb.mem_base + sb.mem_cap) =
+      h a ◌∈◌.head in
+    let head_ok : AccessContained sb
+        (record { addr = a; width = 1; is_write = is_w }) =
+      inl (head_bounds.0, omega only head_bounds.1) in
+    let tail_ok : AllAccessesContained sb
+        (loc_to_accesses is_w rest) =
+      loc_accesses_contained_mem sb is_w rest
+        (λ x m. h x (◌∈◌.tail m)) in
+    grind only (head_ok, tail_ok)
+
+-- Scratch-side twin: a location entirely inside the scratch
+-- window emits a contained trace.
+pub loc_accesses_contained_scratch :
+    (sb : SandboxRegions) (is_w : Bool) (loc : Loc)
+    → ((a : Nat) → a ∈ loc
+        → (sb.scratch_base ≤ a)
+          × (a < sb.scratch_base + sb.scratch_cap))
+    → AllAccessesContained sb (loc_to_accesses is_w loc)
+unfolding loc_to_accesses
+loc_accesses_contained_scratch sb is_w [] h =
+    let empty : AllAccessesContained sb (loc_to_accesses is_w []) =
+      grind in
+    empty
+loc_accesses_contained_scratch sb is_w (a ∷ rest) h =
+    let head_bounds : (sb.scratch_base ≤ a)
+        × (a < sb.scratch_base + sb.scratch_cap) =
+      h a ◌∈◌.head in
+    let head_ok : AccessContained sb
+        (record { addr = a; width = 1; is_write = is_w }) =
+      inr (head_bounds.0, omega only head_bounds.1) in
+    let tail_ok : AllAccessesContained sb
+        (loc_to_accesses is_w rest) =
+      loc_accesses_contained_scratch sb is_w rest
+        (λ x m. h x (◌∈◌.tail m)) in
+    grind only (head_ok, tail_ok)
+
+-- A store whose every byte address lies in the guest-memory
+-- window emits a contained write trace.
+pub bytes_accesses_contained_mem :
+    (sb : SandboxRegions) (bs : Bytes)
+    → ((x : _) → x ∈ bs
+        → (sb.mem_base ≤ x.0) × (x.0 < sb.mem_base + sb.mem_cap))
+    → AllAccessesContained sb (bytes_to_accesses bs)
+unfolding bytes_to_accesses
+bytes_accesses_contained_mem sb [] h =
+    let empty : AllAccessesContained sb (bytes_to_accesses []) =
+      grind in
+    empty
+bytes_accesses_contained_mem sb (x ∷ rest) h =
+    let head_bounds : (sb.mem_base ≤ x.0)
+        × (x.0 < sb.mem_base + sb.mem_cap) =
+      h x ◌∈◌.head in
+    let head_ok : AccessContained sb
+        (record { addr = x.0; width = 1; is_write = true }) =
+      inl (head_bounds.0, omega only head_bounds.1) in
+    let tail_ok : AllAccessesContained sb
+        (bytes_to_accesses rest) =
+      bytes_accesses_contained_mem sb rest
+        (λ y m. h y (◌∈◌.tail m)) in
+    grind only (head_ok, tail_ok)
+
+-- Scratch-side store twin (frame slots / spills written through
+-- the model store step).
+pub bytes_accesses_contained_scratch :
+    (sb : SandboxRegions) (bs : Bytes)
+    → ((x : _) → x ∈ bs
+        → (sb.scratch_base ≤ x.0)
+          × (x.0 < sb.scratch_base + sb.scratch_cap))
+    → AllAccessesContained sb (bytes_to_accesses bs)
+unfolding bytes_to_accesses
+bytes_accesses_contained_scratch sb [] h =
+    let empty : AllAccessesContained sb (bytes_to_accesses []) =
+      grind in
+    empty
+bytes_accesses_contained_scratch sb (x ∷ rest) h =
+    let head_bounds : (sb.scratch_base ≤ x.0)
+        × (x.0 < sb.scratch_base + sb.scratch_cap) =
+      h x ◌∈◌.head in
+    let head_ok : AccessContained sb
+        (record { addr = x.0; width = 1; is_write = true }) =
+      inr (head_bounds.0, omega only head_bounds.1) in
+    let tail_ok : AllAccessesContained sb
+        (bytes_to_accesses rest) =
+      bytes_accesses_contained_scratch sb rest
+        (λ y m. h y (◌∈◌.tail m)) in
+    grind only (head_ok, tail_ok)
+
+
+-- Joining two contained traces (private helper; the abstract
+-- append law itself lives in the credited trace modules).
+join_contained :
+    (sb : SandboxRegions) (xs ys : List MemoryAccess)
+    → AllAccessesContained sb xs
+    → AllAccessesContained sb ys
+    → AllAccessesContained sb (xs ++ ys)
+join_contained sb [] ys hx hy =
+    let tail_ok : AllAccessesContained sb ys = hy in
+    tail_ok
+join_contained sb (x ∷ xs) ys hx hy =
+    let head_ok : AccessContained sb x = hx.0 in
+    let tail_ok : AllAccessesContained sb (xs ++ ys) =
+      join_contained sb xs ys hx.1 hy in
+    (head_ok, tail_ok)
+
+-- The RMW joined trace (read phase then write phase over the
+-- same location) is contained whenever the location is in the
+-- guest-memory window: both phases discharge from one bound.
+pub rmw_accesses_contained_mem :
+    (sb : SandboxRegions) (loc : Loc)
+    → ((a : Nat) → a ∈ loc
+        → (sb.mem_base ≤ a) × (a < sb.mem_base + sb.mem_cap))
+    → AllAccessesContained sb
+        (loc_to_accesses false loc ++ loc_to_accesses true loc)
+rmw_accesses_contained_mem sb loc h =
+    let read_ok : AllAccessesContained sb
+        (loc_to_accesses false loc) =
+      loc_accesses_contained_mem sb false loc h in
+    let write_ok : AllAccessesContained sb
+        (loc_to_accesses true loc) =
+      loc_accesses_contained_mem sb true loc h in
+    join_contained sb _ _ read_ok write_ok

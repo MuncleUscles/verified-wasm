@@ -1,0 +1,241 @@
+-- Length and content laws for the two spec byte-list helpers behind
+-- linear memory: zero_bytes, the fresh zero pages memory.grow appends,
+-- and write_bytes_at, the byte-wise store loop mem_store_bytes runs
+-- after its bounds check.  Downstream Stage-1 proofs can cite exact
+-- length, all-zero content, read-back, preservation, and
+-- out-of-bounds facts without unfolding either recursion again.
+from VerifiedWasmSpec.Semantics use write_bytes_at, zero_bytes
+from X86.Base.Bits use Byte
+from X86.Init use
+    List, Nat, [], addNat, eqBits, none, refl, some, suc, true,
+    zero, ◌#◌, ◌++◌, ◌+◌, ◌==◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+-- ---------------------------------------------------------------------
+-- List.set basics: the single-byte update write_bytes_at iterates.
+-- Setting a byte never changes the length, never touches a different
+-- index, reads back at its own index, and is a no-op past the end.
+-- ---------------------------------------------------------------------
+
+length_set : (xs : List Byte) (i : Nat) (b : Byte) →
+    List.length (List.set xs i b) ≡ List.length xs
+length_set [] _ _ = refl
+length_set (_ ∷ xs) zero _ = refl
+length_set (_ ∷ xs) (suc i) b =
+    let ih = length_set xs i b in
+    rw ih refl
+
+set_oob : (xs : List Byte) (k : Nat) (b : Byte) →
+    List.set xs (List.length xs + k) b ≡ xs
+set_oob [] _ _ = refl
+set_oob (x ∷ xs) k b =
+    let len_cons : List.length (x ∷ xs) ≡ suc (List.length xs) = refl in
+    let step : suc (List.length xs) + k
+               ≡ suc (List.length xs + k) = omega in
+    let ih = set_oob xs k b in
+    rw (len_cons, step, ih) refl
+
+get_set_self : (xs : List Byte) (i : Nat) (v b : Byte) →
+    List.get? xs i ≡ some v →
+    List.get? (List.set xs i b) i ≡ some b
+get_set_self [] zero _ _ h = cc
+get_set_self [] (suc _) _ _ h = cc
+get_set_self (_ ∷ _) zero _ _ _ = refl
+get_set_self (_ ∷ xs) (suc i) v b h = get_set_self xs i v b h
+
+get_set_above : (xs : List Byte) (i k : Nat) (b : Byte) →
+    List.get? (List.set xs (i + suc k) b) i ≡ List.get? xs i
+get_set_above [] _ _ _ = refl
+get_set_above (x ∷ xs) zero k b =
+    let step : zero + suc k ≡ suc k = omega in
+    rw step refl
+get_set_above (_ ∷ xs) (suc i) k b =
+    let step : suc i + suc k ≡ suc (i + suc k) = omega in
+    rw step (get_set_above xs i k b)
+
+length_append : (xs ys : List Byte) →
+    List.length (xs ++ ys) ≡ List.length xs + List.length ys
+length_append [] ys =
+    let step : List.length {A = Byte} [] + List.length ys
+               ≡ List.length ys = omega in
+    rw step refl
+length_append (x ∷ xs) ys =
+    let len_cons : List.length (x ∷ xs) ≡ suc (List.length xs) = refl in
+    let step : suc (List.length xs) + List.length ys
+               ≡ suc (List.length xs + List.length ys) = omega in
+    let ih = length_append xs ys in
+    rw (len_cons, step, ih) refl
+
+-- ---------------------------------------------------------------------
+-- zero_bytes: exact length, all-zero content, and splitting.
+-- ---------------------------------------------------------------------
+
+-- A grow by n bytes adds exactly n bytes: no rounding inside the
+-- helper itself (the page multiple is the caller's delta * 65536).
+pub zero_bytes_length : (n : Nat) →
+    List.length (zero_bytes n) ≡ n
+unfolding zero_bytes
+zero_bytes_length zero = refl
+zero_bytes_length (suc n) =
+    let ih = zero_bytes_length n in
+    rw ih refl
+
+-- Every fresh byte is zero, so grown memory reads back as zeros
+-- before any store touches it.
+pub zero_bytes_all_zero : (n : Nat) →
+    List.all (zero_bytes n) (λ b. b == (0 # 8)) ≡ true
+unfolding zero_bytes X86.Std.BitVec.toNat X86.Std.BitVec.ofNat
+zero_bytes_all_zero zero = refl
+zero_bytes_all_zero (suc n) =
+    let ih = zero_bytes_all_zero n in
+    rw ih refl
+
+-- Any in-range index of a fresh block reads zero.  The index is
+-- written i + k so the bound is structural, with no ≤ hypothesis.
+pub zero_bytes_get : (i k : Nat) →
+    List.get? (zero_bytes (suc (i + k))) i ≡ some (0 # 8)
+unfolding zero_bytes
+zero_bytes_get zero _ = refl
+zero_bytes_get (suc i) k =
+    let step : suc i + k ≡ suc (i + k) = omega in
+    rw step (zero_bytes_get i k)
+
+-- Symmetrically, every index at or past the end reads nothing.
+pub zero_bytes_get_oob : (n k : Nat) →
+    List.get? (zero_bytes n) (n + k) ≡ none
+unfolding zero_bytes
+zero_bytes_get_oob zero _ = refl
+zero_bytes_get_oob (suc n) k =
+    let step : suc n + k ≡ suc (n + k) = omega in
+    rw step (zero_bytes_get_oob n k)
+
+-- A fresh block splits at any point: growing in two steps appends
+-- the same bytes as growing once by the sum.
+pub zero_bytes_append : (m n : Nat) →
+    zero_bytes (m + n) ≡ zero_bytes m ++ zero_bytes n
+unfolding zero_bytes
+zero_bytes_append zero n =
+    let step : zero + n ≡ n = omega in
+    rw step refl
+zero_bytes_append (suc m) n =
+    let step : suc m + n ≡ suc (m + n) = omega in
+    let ih = zero_bytes_append m n in
+    rw (step, ih) refl
+
+-- Only the empty grow produces the empty block.
+pub zero_bytes_eq_nil : (n : Nat) →
+    zero_bytes n ≡ [] → n ≡ zero
+unfolding zero_bytes
+zero_bytes_eq_nil zero _ = refl
+zero_bytes_eq_nil (suc _) h = cc
+
+-- The memory.grow length law in the form the step rule needs:
+-- appending a fresh block extends memory by exactly its size.
+pub mem_grow_length : (mem : List Byte) (n : Nat) →
+    List.length (mem ++ zero_bytes n) ≡ List.length mem + n
+mem_grow_length mem n =
+    let split = length_append mem (zero_bytes n) in
+    let fresh = zero_bytes_length n in
+    rw (split, fresh) refl
+
+-- ---------------------------------------------------------------------
+-- write_bytes_at: length preservation, read-back, preservation of
+-- untouched bytes, and the out-of-bounds no-op.
+-- ---------------------------------------------------------------------
+
+-- Storing an empty payload changes nothing, at any index.
+write_bytes_at_nil : (mem : List Byte) (idx : Nat) →
+    write_bytes_at mem idx [] ≡ mem
+unfolding write_bytes_at
+write_bytes_at_nil _ _ = refl
+
+-- A store never grows or shrinks memory, whatever the payload and
+-- wherever it starts: each List.set step preserves the length, so
+-- the whole loop does.  This is what keeps the bounds check in
+-- mem_store_bytes valid for the memory it returns.
+pub write_bytes_at_length : (bs mem : List Byte) (idx : Nat) →
+    List.length (write_bytes_at mem idx bs) ≡ List.length mem
+unfolding write_bytes_at
+write_bytes_at_length [] _ _ = refl
+write_bytes_at_length (b ∷ bs) mem idx =
+    let ih = write_bytes_at_length bs (List.set mem idx b) (suc idx) in
+    let step = length_set mem idx b in
+    rw (ih, step) refl
+
+-- Bytes below the store's starting index are untouched: the loop
+-- only ever writes at idx, suc idx, ... so an index i < idx (written
+-- structurally as the start being i + suc k) keeps its old value,
+-- including reading none past the end.
+pub write_bytes_at_preserves_below :
+    (bs mem : List Byte) (i k : Nat) →
+    List.get? (write_bytes_at mem (i + suc k) bs) i ≡ List.get? mem i
+unfolding write_bytes_at
+write_bytes_at_preserves_below [] _ _ _ = refl
+write_bytes_at_preserves_below (b ∷ bs) mem i k =
+    let start : suc (i + suc k) ≡ i + suc (suc k) = omega in
+    let ih = write_bytes_at_preserves_below
+               bs (List.set mem (i + suc k) b) i (suc k) in
+    let untouched = get_set_above mem i k b in
+    rw (start, ih, untouched) refl
+
+-- The first stored byte reads back at the starting index: later
+-- payload bytes land strictly above it and cannot overwrite it.
+-- The some v hypothesis is exactly the in-bounds condition.
+pub write_bytes_at_get_head :
+    (mem : List Byte) (idx : Nat) (b v : Byte) (bs : List Byte) →
+    List.get? mem idx ≡ some v →
+    List.get? (write_bytes_at mem idx (b ∷ bs)) idx ≡ some b
+unfolding write_bytes_at
+write_bytes_at_get_head mem idx b v bs h =
+    let start : suc idx ≡ idx + suc zero = omega in
+    let later = write_bytes_at_preserves_below
+                  bs (List.set mem idx b) idx zero in
+    let first = get_set_self mem idx v b h in
+    rw (start, later, first) refl
+
+-- A store that starts at or past the end of memory is a no-op:
+-- every List.set in the loop lands out of bounds.  (mem_store_bytes
+-- traps before this case, but the loop itself is total and safe.)
+pub write_bytes_at_oob : (bs mem : List Byte) (k : Nat) →
+    write_bytes_at mem (List.length mem + k) bs ≡ mem
+unfolding write_bytes_at
+write_bytes_at_oob [] _ _ = refl
+write_bytes_at_oob (b ∷ bs) mem k =
+    let start : suc (List.length mem + k)
+                ≡ List.length mem + suc k = omega in
+    let dropped = set_oob mem k b in
+    let ih = write_bytes_at_oob bs mem (suc k) in
+    rw (start, dropped, ih) refl
+
+-- Writing zeros over a fresh zero block leaves it byte-for-byte
+-- unchanged, at any starting index: in-range sets rewrite zero
+-- with zero, out-of-range sets do nothing.
+set_zero_bytes : (n i : Nat) →
+    List.set (zero_bytes n) i (0 # 8) ≡ zero_bytes n
+unfolding zero_bytes
+set_zero_bytes zero _ = refl
+set_zero_bytes (suc _) zero = refl
+set_zero_bytes (suc n) (suc i) =
+    let ih = set_zero_bytes n i in
+    rw ih refl
+
+pub write_zero_bytes_over_zero_bytes : (m n idx : Nat) →
+    write_bytes_at (zero_bytes n) idx (zero_bytes m) ≡ zero_bytes n
+unfolding write_bytes_at zero_bytes
+write_zero_bytes_over_zero_bytes zero _ _ = refl
+write_zero_bytes_over_zero_bytes (suc m) n idx =
+    let first = set_zero_bytes n idx in
+    let ih = write_zero_bytes_over_zero_bytes m n (suc idx) in
+    rw (first, ih) refl
+
+-- Grow-then-store, composed: after appending n fresh bytes, any
+-- store into the result still leaves exactly length mem + n bytes,
+-- so page-count arithmetic survives a store unchanged.
+pub grow_then_write_length :
+    (mem bs : List Byte) (n idx : Nat) →
+    List.length (write_bytes_at (mem ++ zero_bytes n) idx bs)
+      ≡ List.length mem + n
+grow_then_write_length mem bs n idx =
+    let stored = write_bytes_at_length bs (mem ++ zero_bytes n) idx in
+    let grown = mem_grow_length mem n in
+    rw (stored, grown) refl

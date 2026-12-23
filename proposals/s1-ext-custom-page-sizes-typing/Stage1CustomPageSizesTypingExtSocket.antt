@@ -1,0 +1,150 @@
+from X86.Init use Bool, List, Nat, Option, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌∷◌, ◌||◌, ◌≡◌
+use X86.Std.List
+from std.List use reverse-cons
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from VerifiedWasmSpec.Syntax use MemArg, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, max_align_log2, poly_stack, pop_list, pop_one,
+    push_list, step_sig, width_valid_for
+
+-- Stage-1 custom-page-sizes instruction typing: load, store,
+-- memory.size and memory.grow on a memory whose page size is 1
+-- byte or the Core 65536 bytes. The page size is part of the
+-- judgment: any other size is refused even on a polymorphic
+-- stack. Addressing stays i32 (custom page sizes does not change
+-- the address type), loads and stores keep the frozen
+-- width/align discipline, and size/grow count pages of the chosen
+-- size, so their stack shape is the frozen step_sig shape.
+
+pub cps_page_size_ok : Nat → Bool
+cps_page_size_ok ps = (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+    || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+
+pub cps_load_step : Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+cps_load_step ps ty w arg st =
+    if cps_page_size_ok ps
+       && width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+    then elim (pop_one ValType.i32 st) [
+      | none ↦ none
+      | some st1 ↦ some (push_list [ ty ] st1)
+    ]
+    else none
+
+pub cps_store_step : Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+cps_store_step ps ty w arg st =
+    if cps_page_size_ok ps
+       && width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+    then elim (pop_one ty st) [
+      | none ↦ none
+      | some st1 ↦ elim (pop_one ValType.i32 st1) [
+        | none ↦ none
+        | some st2 ↦ some st2
+      ]
+    ]
+    else none
+
+pub cps_size_step : Nat → StackState → Option StackState
+cps_size_step ps st =
+    if cps_page_size_ok ps
+    then some (push_list [ ValType.i32 ] st)
+    else none
+
+pub cps_grow_step : Nat → StackState → Option StackState
+cps_grow_step ps st =
+    if cps_page_size_ok ps
+    then elim (pop_one ValType.i32 st) [
+      | none ↦ none
+      | some st1 ↦ some (push_list [ ValType.i32 ] st1)
+    ]
+    else none
+
+pub record Stage1CustomPageSizesTypingExtSocket : Type 0 where
+  pub load_step : Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+  pub store_step : Nat → ValType → MemWidth → MemArg →
+    StackState → Option StackState
+  pub size_step : Nat → StackState → Option StackState
+  pub grow_step : Nat → StackState → Option StackState
+  pub exact_load : (ps : Nat) → (ty : ValType) → (w : MemWidth) →
+    (arg : MemArg) → (st : StackState) →
+    load_step ps ty w arg st ≡
+      (if ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+           || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+          && width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i32 ] [ ty ] st
+       else none)
+  pub exact_store : (ps : Nat) → (ty : ValType) → (w : MemWidth) →
+    (arg : MemArg) → (st : StackState) →
+    store_step ps ty w arg st ≡
+      (if ((ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+           || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps))
+          && width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i32, ty ] [] st
+       else none)
+  pub exact_size : (ps : Nat) → (st : StackState) →
+    size_step ps st ≡
+      (if (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+          || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+       then step_sig [] [ ValType.i32 ] st
+       else none)
+  pub exact_grow : (ps : Nat) → (st : StackState) →
+    grow_step ps st ≡
+      (if (ps ≤ᵇ 1) && (1 ≤ᵇ ps)
+          || (ps ≤ᵇ 65536) && (65536 ≤ᵇ ps)
+       then step_sig [ ValType.i32 ] [ ValType.i32 ] st
+       else none)
+
+pub socket_witness : Stage1CustomPageSizesTypingExtSocket
+unfolding cps_load_step cps_store_step cps_size_step cps_grow_step
+    cps_page_size_ok step_sig pop_list pop_one push_list
+socket_witness = record {
+  load_step = cps_load_step;
+  store_step = cps_store_step;
+  size_step = cps_size_step;
+  grow_step = cps_grow_step;
+  exact_load = λ ps ty w arg st.
+    grind_qf only (reverse-cons ValType.i32 []);
+  exact_store = λ ps ty w arg st.
+    grind_qf only (reverse-cons ValType.i32 [ ty ],
+                   reverse-cons ty []);
+  exact_size = λ ps st. refl;
+  exact_grow = λ ps st.
+    grind_qf only (reverse-cons ValType.i32 [])
+}
+
+pub cps_load_one_byte_page :
+    cps_load_step 1 ValType.i32 MemWidth.w8_u
+        (record { align = 0; offset = 0 })
+        (record { poly = false; stack = [ ValType.i32 ] }) ≡
+      some (record { poly = false; stack = [ ValType.i32 ] })
+unfolding cps_load_step cps_page_size_ok pop_one push_list
+    width_valid_for max_align_log2
+cps_load_one_byte_page = refl
+
+pub cps_load_bad_page_size_rejected :
+    cps_load_step 4096 ValType.i32 MemWidth.w32
+        (record { align = 0; offset = 0 }) poly_stack ≡ none
+unfolding cps_load_step cps_page_size_ok width_valid_for max_align_log2
+cps_load_bad_page_size_rejected = refl
+
+pub cps_size_core_page :
+    cps_size_step 65536 empty_stack ≡
+      some (record { poly = false; stack = [ ValType.i32 ] })
+unfolding cps_size_step cps_page_size_ok push_list
+cps_size_core_page = refl
+
+pub cps_grow_bad_page_size_rejected :
+    cps_grow_step 2
+        (record { poly = false; stack = [ ValType.i32 ] }) ≡ none
+unfolding cps_grow_step cps_page_size_ok
+cps_grow_bad_page_size_rejected = refl
+
+pub cps_store_overaligned_rejected :
+    cps_store_step 1 ValType.i64 MemWidth.w8_u
+        (record { align = 1; offset = 0 }) poly_stack ≡ none
+unfolding cps_store_step cps_page_size_ok width_valid_for
+    max_align_log2
+cps_store_overaligned_rejected = refl

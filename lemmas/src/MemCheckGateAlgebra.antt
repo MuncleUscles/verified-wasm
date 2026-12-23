@@ -1,0 +1,67 @@
+-- Exact typing gates for memory instructions: loads/stores check
+-- exactly as their signature step when a memory exists, the width is
+-- valid for the type and the alignment fits; otherwise they reject,
+-- as do memory.size/grow without a memory.
+from VerifiedWasmSpec.Syntax use Instr, MemArg, MemType, MemWidth, ValType
+from VerifiedWasmSpec.Validation use
+    StackState, ValCtx, check_instr, max_align_log2, push_list, step_sig,
+    width_valid_for
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    List, Nat, Option, [], false, none, refl, some, true, ◌&&◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+pub check_mem_load_no_mem :
+    (ctx : ValCtx) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (st : StackState)
+    → ctx.mems ≡ []
+    → check_instr ctx (Instr.mem_load ty w arg) st ≡ none
+unfolding check_instr
+check_mem_load_no_mem ctx ty w arg st h = rw h refl
+
+pub check_mem_store_no_mem :
+    (ctx : ValCtx) (ty : ValType) (w : MemWidth) (arg : MemArg)
+    (st : StackState)
+    → ctx.mems ≡ []
+    → check_instr ctx (Instr.mem_store ty w arg) st ≡ none
+unfolding check_instr
+check_mem_store_no_mem ctx ty w arg st h = rw h refl
+
+pub check_mem_load_ok :
+    (ctx : ValCtx) (mt : MemType) (mts : List MemType)
+    (ty : ValType) (w : MemWidth) (arg : MemArg) (st : StackState)
+    → ctx.mems ≡ mt ∷ mts
+    → width_valid_for ty w ≡ true
+    → (arg.align ≤ᵇ max_align_log2 w) ≡ true
+    → check_instr ctx (Instr.mem_load ty w arg) st
+      ≡ step_sig [ ValType.i32 ] [ ty ] st
+unfolding check_instr
+check_mem_load_ok ctx mt mts ty w arg st hm hw ha = rw (hm, hw, ha) refl
+
+pub check_mem_store_ok :
+    (ctx : ValCtx) (mt : MemType) (mts : List MemType)
+    (ty : ValType) (w : MemWidth) (arg : MemArg) (st : StackState)
+    → ctx.mems ≡ mt ∷ mts
+    → width_valid_for ty w ≡ true
+    → (arg.align ≤ᵇ max_align_log2 w) ≡ true
+    → check_instr ctx (Instr.mem_store ty w arg) st
+      ≡ step_sig [ ValType.i32, ty ] [] st
+unfolding check_instr
+check_mem_store_ok ctx mt mts ty w arg st hm hw ha = rw (hm, hw, ha) refl
+
+pub check_memory_size_no_mem :
+    (ctx : ValCtx) (st : StackState)
+    → ctx.mems ≡ []
+    → check_instr ctx Instr.memory_size st ≡ none
+unfolding check_instr
+check_memory_size_no_mem ctx st h = rw h refl
+
+pub check_memory_grow_ok :
+    (ctx : ValCtx) (mt : MemType) (mts : List MemType) (st : StackState)
+    → ctx.mems ≡ mt ∷ mts
+    → (check_instr ctx Instr.memory_grow st
+        ≡ step_sig [ ValType.i32 ] [ ValType.i32 ] st)
+      × (check_instr ctx Instr.memory_size st
+        ≡ some (push_list [ ValType.i32 ] st))
+unfolding check_instr
+check_memory_grow_ok ctx mt mts st hm = rw hm (refl, refl)

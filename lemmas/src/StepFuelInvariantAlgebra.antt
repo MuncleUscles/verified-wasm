@@ -1,0 +1,46 @@
+-- StepFuelInvariantAlgebra: fuel invariant of the frozen step
+-- semantics. Remaining fuel never exceeds the starting fuel, a
+-- sequence-end frame exit preserves fuel exactly, and executing an
+-- instruction charges exactly one fuel unit. Metering proofs compose
+-- these bounds over runs instead of unfolding step per outcome.
+from VerifiedWasmSpec.Semantics use
+    Frame, StepResult, Store, apply_fuel, exec_instr, step, step_rem_fuel
+from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
+from X86.Init use Nat, refl, suc, zero, ◌≤◌, ◌≡◌
+
+pub step_rem_fuel_le :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (code : InstrSeq)
+    → step_rem_fuel (step m fuel s fr code) ≤ fuel
+unfolding step step_rem_fuel apply_fuel
+step_rem_fuel_le m fuel s fr InstrSeq.snil = grind_qf
+step_rem_fuel_le m zero s fr (InstrSeq.scons _ _) = omega
+step_rem_fuel_le m (suc fuel) s fr (InstrSeq.scons ins rest) =
+    split (exec_instr m ins rest s fr)
+  where
+    split : (o : VerifiedWasmSpec.Semantics.InstrOutcome)
+        → step_rem_fuel (apply_fuel fuel o) ≤ suc fuel
+    split (VerifiedWasmSpec.Semantics.InstrOutcome.Next _ _ _) = omega
+    split (VerifiedWasmSpec.Semantics.InstrOutcome.Done _ _) = omega
+    split (VerifiedWasmSpec.Semantics.InstrOutcome.Fail _ _) = omega
+
+pub step_snil_fuel_preserved :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    → step_rem_fuel (step m fuel s fr InstrSeq.snil) ≡ fuel
+unfolding step step_rem_fuel
+step_snil_fuel_preserved m fuel s fr = grind_qf
+
+pub step_scons_fuel_charged :
+    (m : WasmModule) (fuel : Nat) (s : Store) (fr : Frame)
+    (ins : Instr) (rest : InstrSeq)
+    → step_rem_fuel (step m (suc fuel) s fr (InstrSeq.scons ins rest))
+      ≡ fuel
+unfolding step step_rem_fuel apply_fuel
+step_scons_fuel_charged m fuel s fr ins rest =
+    split (exec_instr m ins rest s fr)
+  where
+    split : (o : VerifiedWasmSpec.Semantics.InstrOutcome)
+        → step_rem_fuel (apply_fuel fuel o) ≡ fuel
+    split (VerifiedWasmSpec.Semantics.InstrOutcome.Next _ _ _) = refl
+    split (VerifiedWasmSpec.Semantics.InstrOutcome.Done _ _) = refl
+    split (VerifiedWasmSpec.Semantics.InstrOutcome.Fail _ _) = refl

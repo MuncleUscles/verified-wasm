@@ -1,0 +1,64 @@
+-- Shared Result/Trap shape algebra for Stage-2 interpreter sockets:
+-- ok/trap constructor tags, trap exclusion, and counting successful
+-- results in a batch by induction. Anchored on the frozen
+-- VerifiedWasmSpec.Semantics Result and Trap types.
+from VerifiedWasmSpec.Semantics use Result, Trap
+from X86.Init use
+    List, Nat, [], addNat, eqNat, false, refl, suc, true, zero,
+    ◌++◌, ◌+◌, ◌<◌, ◌≤◌, ◌==◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+
+abbrev pub result_tag : {A : Type 0} → Result A → Nat
+result_tag (Result.ok _) = zero
+result_tag (Result.trap _) = suc zero
+
+pub result_tags_exact :
+    {A : Type 0} (v : A) (e : Trap)
+    → (result_tag {A = A} (Result.ok v) ≡ zero)
+      × (result_tag {A = A} (Result.trap e) ≡ suc zero)
+      × (result_tag {A = A} (Result.ok v)
+         < result_tag {A = A} (Result.trap e))
+result_tags_exact v e = (refl, refl, omega)
+
+pub result_tag_le_one :
+    {A : Type 0} (r : Result A) → result_tag r ≤ suc zero
+result_tag_le_one (Result.ok v) = omega
+result_tag_le_one (Result.trap e) = omega
+
+pub result_tags_never_cross :
+    {A : Type 0} (v : A) (e : Trap)
+    → ((result_tag {A = A} (Result.ok v) == suc zero) ≡ false)
+      × ((result_tag {A = A} (Result.trap e) == zero) ≡ false)
+      × (result_tag {A = A} (Result.ok v) ≤ suc zero)
+result_tags_never_cross v e = (refl, refl, omega)
+
+abbrev pub count_ok : {A : Type 0} → List (Result A) → Nat
+count_ok [] = zero
+count_ok (Result.ok _ ∷ rs) = suc (count_ok rs)
+count_ok (Result.trap _ ∷ rs) = count_ok rs
+
+pub count_ok_le_length :
+    {A : Type 0} (rs : List (Result A))
+    → count_ok rs ≤ List.length rs
+count_ok_le_length [] = omega
+count_ok_le_length (Result.ok v ∷ rs) = omega (count_ok_le_length rs)
+count_ok_le_length (Result.trap e ∷ rs) = omega (count_ok_le_length rs)
+
+pub count_ok_append :
+    {A : Type 0} (xs ys : List (Result A))
+    → count_ok (xs ++ ys) ≡ count_ok xs + count_ok ys
+count_ok_append [] ys = omega
+count_ok_append (Result.ok v ∷ xs) ys =
+    let ih : count_ok (xs ++ ys) ≡ count_ok xs + count_ok ys =
+        count_ok_append xs ys in
+    omega (ih)
+count_ok_append (Result.trap e ∷ xs) ys = count_ok_append xs ys
+
+pub count_ok_map_ok_all :
+    {A : Type 0} (vs : List A)
+    → count_ok (List.map Result.ok vs) ≡ List.length vs
+count_ok_map_ok_all [] = refl
+count_ok_map_ok_all (v ∷ vs) =
+    let ih : count_ok (List.map Result.ok vs) ≡ List.length vs =
+        count_ok_map_ok_all vs in
+    rw ih refl

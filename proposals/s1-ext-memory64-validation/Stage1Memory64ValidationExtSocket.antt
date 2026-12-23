@@ -1,0 +1,388 @@
+from X86.Init use Bool, List, Nat, Option, mulNat, [], false, none, refl, some, true,
+    if◌then◌else◌, ◌&&◌, ◌*◌, ◌∷◌, ◌≡◌
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Proofs.Basics use and_left, and_right
+use X86.Std.List
+from std.List use reverse-cons
+from VerifiedWasmSpec.Syntax use Limits, MemArg, MemType, MemWidth, ValType, WasmModule
+from VerifiedWasmSpec.Validation use
+    StackState, empty_stack, export_valid, limits_valid, max_align_log2, poly_stack,
+    pop_list, pop_one, push_list, resolve_func_sigs, step_sig, validate_func, validate_module,
+    width_valid_for
+
+-- Stage-1 memory64 validation: the frozen Core-2.0 validate_module
+-- judgment with the memory32 page bound 65536 raised to the memory64
+-- bound 2^48 = 281474976710656 pages (so a full memory spans 2^64
+-- bytes), with the single-memory cap retained: memory64 widens the
+-- address type, it does not change how many memories a module may
+-- declare. Every other conjunct is
+-- the frozen one: each export index is in range for its kind, function
+-- signatures resolve, and each function body validates against the
+-- resolved signatures. Function-body checking inside validate_func is
+-- still the frozen Core typing; the i64 addressing discipline of
+-- memory.size / memory.grow / load / store is pinned separately by
+-- the step operations below, whose stack signatures take and return
+-- ValType.i64 where the frozen check_instr takes ValType.i32.
+pub validate_memory64_module : WasmModule → Bool
+validate_memory64_module m =
+    (List.length m.mems ≤ᵇ 1)
+    && List.all m.mems (λ mt. limits_valid 281474976710656 mt.limits)
+    && List.all m.exports (export_valid m)
+    && elim (resolve_func_sigs m.types m.funcs) [
+      | none ↦ false
+      | some sigs ↦ List.all m.funcs (validate_func m sigs)
+    ]
+
+-- A memory64 type is well formed when its byte capacity fits the
+-- 64-bit address space: min pages of 65536 bytes each, and likewise
+-- for the declared maximum when present, with min not above max.
+-- This byte-capacity form is the witness route; the socket contract
+-- states the same check in the frozen page-count form limits_valid.
+pub memory64_type_ok : MemType → Bool
+memory64_type_ok mt =
+    (mt.limits.min * 65536 ≤ᵇ 18446744073709551616)
+    && elim mt.limits.max [
+      | none ↦ true
+      | some hi ↦ (mt.limits.min ≤ᵇ hi)
+          && (hi * 65536 ≤ᵇ 18446744073709551616)
+    ]
+
+-- Byte capacity and page count say the same thing at the memory64
+-- bound: n pages fit in 2^64 bytes exactly when n does not exceed
+-- 2^48 pages.
+pub pages_fit_address_space : (n : Nat) →
+    (n * 65536 ≤ᵇ 18446744073709551616) ≡ (n ≤ᵇ 281474976710656)
+pages_fit_address_space n = grind_qf
+
+pub memory64_type_ok_cases : (lo : Nat) → (hi : Option Nat) →
+    ((lo * 65536 ≤ᵇ 18446744073709551616)
+     && elim hi [
+          | none ↦ true
+          | some h ↦ (lo ≤ᵇ h) && (h * 65536 ≤ᵇ 18446744073709551616)
+        ])
+    ≡ limits_valid 281474976710656 (record { min = lo; max = hi })
+unfolding limits_valid
+memory64_type_ok_cases lo none =
+    rw (pages_fit_address_space lo)
+memory64_type_ok_cases lo (some hi) =
+    rw (pages_fit_address_space lo, pages_fit_address_space hi)
+
+pub memory64_type_ok_exact : (mt : MemType) →
+    memory64_type_ok mt ≡ limits_valid 281474976710656 mt.limits
+unfolding memory64_type_ok
+memory64_type_ok_exact mt =
+    memory64_type_ok_cases mt.limits.min mt.limits.max
+
+-- The i64 addressing steps, built directly from pop_one / push_list:
+-- memory.size pushes an i64 page count, memory.grow pops and pushes
+-- i64, a load pops an i64 address and pushes the loaded type, and a
+-- store pops the stored value first and the i64 address below it.
+-- Loads and stores additionally require the frozen width/align
+-- discipline width_valid_for and max_align_log2.
+pub memory64_size_step : StackState → Option StackState
+memory64_size_step st = some (push_list [ ValType.i64 ] st)
+
+pub memory64_grow_step : StackState → Option StackState
+memory64_grow_step st =
+    elim (pop_one ValType.i64 st) [
+      | none ↦ none
+      | some st1 ↦ some (push_list [ ValType.i64 ] st1)
+    ]
+
+pub memory64_load_step : ValType → MemWidth → MemArg → StackState → Option StackState
+memory64_load_step ty w arg st =
+    if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+    then elim (pop_one ValType.i64 st) [
+      | none ↦ none
+      | some st1 ↦ some (push_list [ ty ] st1)
+    ]
+    else none
+
+pub memory64_store_step : ValType → MemWidth → MemArg → StackState → Option StackState
+memory64_store_step ty w arg st =
+    if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+    then elim (pop_one ty st) [
+      | none ↦ none
+      | some st1 ↦ elim (pop_one ValType.i64 st1) [
+        | none ↦ none
+        | some st2 ↦ some st2
+      ]
+    ]
+    else none
+
+pub memory64_size_step_exact : (st : StackState) →
+    memory64_size_step st ≡ step_sig [] [ ValType.i64 ] st
+unfolding memory64_size_step step_sig pop_list
+memory64_size_step_exact st = refl
+
+pub memory64_grow_step_exact : (st : StackState) →
+    memory64_grow_step st ≡ step_sig [ ValType.i64 ] [ ValType.i64 ] st
+unfolding memory64_grow_step step_sig pop_list pop_one
+memory64_grow_step_exact st =
+    grind_qf only (reverse-cons ValType.i64 [])
+
+pub memory64_load_step_exact : (ty : ValType) → (w : MemWidth) →
+    (arg : MemArg) → (st : StackState) →
+    memory64_load_step ty w arg st ≡
+      (if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i64 ] [ ty ] st
+       else none)
+unfolding memory64_load_step step_sig pop_list pop_one
+memory64_load_step_exact ty w arg st =
+    grind_qf only (reverse-cons ValType.i64 [])
+
+pub memory64_store_step_exact : (ty : ValType) → (w : MemWidth) →
+    (arg : MemArg) → (st : StackState) →
+    memory64_store_step ty w arg st ≡
+      (if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i64, ty ] [] st
+       else none)
+unfolding memory64_store_step step_sig pop_list pop_one push_list
+memory64_store_step_exact ty w arg st =
+    grind_qf only (reverse-cons ValType.i64 [ ty ],
+                   reverse-cons ty [])
+
+pub record Stage1Memory64ValidationExtSocket : Type 0 where
+  pub validate : WasmModule → Bool
+  pub check_type : MemType → Bool
+  pub size_step : StackState → Option StackState
+  pub grow_step : StackState → Option StackState
+  pub load_step : ValType → MemWidth → MemArg → StackState → Option StackState
+  pub store_step : ValType → MemWidth → MemArg → StackState → Option StackState
+  pub exact_validation : (m : WasmModule) →
+    validate m ≡
+      ((List.length m.mems ≤ᵇ 1)
+       && List.all m.mems (λ mt. limits_valid 281474976710656 mt.limits)
+       && List.all m.exports (export_valid m)
+       && elim (resolve_func_sigs m.types m.funcs) [
+            | none ↦ false
+            | some sigs ↦ List.all m.funcs (validate_func m sigs)
+          ])
+  pub type_exact : (mt : MemType) →
+    check_type mt ≡ limits_valid 281474976710656 mt.limits
+  pub size_exact : (st : StackState) →
+    size_step st ≡ step_sig [] [ ValType.i64 ] st
+  pub grow_exact : (st : StackState) →
+    grow_step st ≡ step_sig [ ValType.i64 ] [ ValType.i64 ] st
+  pub load_exact : (ty : ValType) → (w : MemWidth) →
+    (arg : MemArg) → (st : StackState) →
+    load_step ty w arg st ≡
+      (if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i64 ] [ ty ] st
+       else none)
+  pub store_exact : (ty : ValType) → (w : MemWidth) →
+    (arg : MemArg) → (st : StackState) →
+    store_step ty w arg st ≡
+      (if width_valid_for ty w && arg.align ≤ᵇ max_align_log2 w
+       then step_sig [ ValType.i64, ty ] [] st
+       else none)
+
+pub socket_witness : Stage1Memory64ValidationExtSocket
+unfolding validate_memory64_module
+socket_witness = record {
+  validate = validate_memory64_module;
+  check_type = memory64_type_ok;
+  size_step = memory64_size_step;
+  grow_step = memory64_grow_step;
+  load_step = memory64_load_step;
+  store_step = memory64_store_step;
+  exact_validation = λ m. refl;
+  type_exact = memory64_type_ok_exact;
+  size_exact = memory64_size_step_exact;
+  grow_exact = memory64_grow_step_exact;
+  load_exact = memory64_load_step_exact;
+  store_exact = memory64_store_step_exact
+}
+
+-- Raising the page bound only accepts more limits: anything valid
+-- for memory32 is valid for memory64, memory by memory and therefore
+-- for the whole memory list of a module.
+pub limits_valid64_of_core : (lim : Limits) →
+    limits_valid 65536 lim ≡ true →
+    limits_valid 281474976710656 lim ≡ true
+unfolding limits_valid
+limits_valid64_of_core lim h = grind_qf only h
+
+pub all_mem_limits64_of_core : (mems : List MemType) →
+    List.all mems (λ mt. limits_valid 65536 mt.limits) ≡ true →
+    List.all mems (λ mt. limits_valid 281474976710656 mt.limits) ≡ true
+all_mem_limits64_of_core [] h = refl
+all_mem_limits64_of_core (mt ∷ mems) h =
+    let head_ok : limits_valid 65536 mt.limits ≡ true =
+        and_left _ _ h in
+    let tail_ok : List.all mems (λ t. limits_valid 65536 t.limits) ≡ true =
+        and_right _ _ h in
+    grind_qf only (limits_valid64_of_core mt.limits head_ok,
+                   all_mem_limits64_of_core mems tail_ok)
+
+-- On modules the frozen judgment can already speak about (at most
+-- one memory, within the memory32 bound) the extension judgment
+-- agrees with validate_module conjunct for conjunct.
+pub memory64_core_agreement : (m : WasmModule) →
+    (List.length m.mems ≤ᵇ 1) ≡ true →
+    List.all m.mems (λ mt. limits_valid 65536 mt.limits) ≡ true →
+    validate_memory64_module m ≡ validate_module m
+unfolding validate_memory64_module validate_module
+memory64_core_agreement m hcap hlim =
+    rw (hcap, hlim, all_mem_limits64_of_core m.mems hlim)
+
+-- A module carrying only memories validates exactly when it
+-- declares at most one memory and that memory type is within the
+-- memory64 bound; the export and function checks are vacuous over
+-- empty lists.
+pub module_with_memories64 : List MemType → WasmModule
+module_with_memories64 mems = record {
+  types = []; funcs = []; tables = []; mems = mems;
+  globals = []; exports = []; datas = []
+}
+
+pub memories64_only_accepted : (mems : List MemType) →
+    (List.length mems ≤ᵇ 1) ≡ true →
+    List.all mems (λ mt. limits_valid 281474976710656 mt.limits) ≡ true →
+    validate_memory64_module (module_with_memories64 mems) ≡ true
+unfolding validate_memory64_module module_with_memories64 resolve_func_sigs
+memories64_only_accepted mems hcap h = rw (hcap, h)
+
+pub memories64_head_rejected : (mt : MemType) →
+    limits_valid 281474976710656 mt.limits ≡ false →
+    validate_memory64_module (module_with_memories64 [ mt ]) ≡ false
+unfolding validate_memory64_module module_with_memories64 resolve_func_sigs
+memories64_head_rejected mt h = rw h
+
+-- Strict extension, first witness: 65537 pages is one page past the
+-- whole memory32 address space, so the frozen judgment rejects the
+-- module while the memory64 judgment accepts it.
+pub oversized_memory64_accepted :
+    (validate_memory64_module
+       (module_with_memories64 [
+         record { limits = record { min = 65537; max = none } }
+       ]) ≡ true)
+    × (validate_module
+       (module_with_memories64 [
+         record { limits = record { min = 65537; max = none } }
+       ]) ≡ false)
+unfolding validate_module module_with_memories64 limits_valid
+oversized_memory64_accepted =
+    (memories64_only_accepted _ refl refl, refl)
+
+-- The full 2^48-page memory, minimum and maximum both at the bound,
+-- is accepted; one page more of minimum is rejected outright.
+pub full_memory64_accepted :
+    validate_memory64_module
+      (module_with_memories64 [
+        record { limits = record { min = 281474976710656;
+                                   max = some 281474976710656 } }
+      ]) ≡ true
+unfolding limits_valid
+full_memory64_accepted = memories64_only_accepted _ refl refl
+
+pub beyond_memory64_rejected :
+    validate_memory64_module
+      (module_with_memories64 [
+        record { limits = record { min = 281474976710657; max = none } }
+      ]) ≡ false
+unfolding limits_valid
+beyond_memory64_rejected = memories64_head_rejected _ refl
+
+-- A declared maximum below the minimum is rejected at any scale.
+pub inverted_limits64_rejected :
+    validate_memory64_module
+      (module_with_memories64 [
+        record { limits = record { min = 3; max = some 2 } }
+      ]) ≡ false
+unfolding limits_valid
+inverted_limits64_rejected = memories64_head_rejected _ refl
+
+-- Typing witnesses for the i64 addressing discipline. Size pushes
+-- i64 even on a polymorphic stack; grow needs an i64 operand, so
+-- the Core i32 operand shape is rejected, as is an empty stack.
+pub size_step64_poly :
+    memory64_size_step poly_stack ≡
+      some (record { poly = true; stack = [ ValType.i64 ] })
+unfolding memory64_size_step push_list
+size_step64_poly = refl
+
+pub grow_step64_i64 :
+    memory64_grow_step (record { poly = false; stack = [ ValType.i64 ] }) ≡
+      some (record { poly = false; stack = [ ValType.i64 ] })
+unfolding memory64_grow_step pop_one push_list
+grow_step64_i64 = refl
+
+pub grow_step64_rejects_i32 :
+    memory64_grow_step (record { poly = false; stack = [ ValType.i32 ] }) ≡
+      none
+unfolding memory64_grow_step pop_one
+grow_step64_rejects_i32 = refl
+
+pub grow_step64_empty_rejected :
+    memory64_grow_step empty_stack ≡ none
+unfolding memory64_grow_step pop_one
+grow_step64_empty_rejected = refl
+
+-- A load pops an i64 address: the Core i32 address shape is
+-- rejected, a bad width for the value type is rejected, and an
+-- alignment past the access width is rejected, while a well-formed
+-- load on a polymorphic stack pushes the loaded type.
+pub load_step64_poly :
+    memory64_load_step ValType.i64 MemWidth.w64
+        (record { align = 3; offset = 0 }) poly_stack ≡
+      some (record { poly = true; stack = [ ValType.i64 ] })
+unfolding memory64_load_step pop_one push_list width_valid_for
+    max_align_log2
+load_step64_poly = refl
+
+pub load_step64_rejects_i32_address :
+    memory64_load_step ValType.i64 MemWidth.w64
+        (record { align = 0; offset = 0 })
+        (record { poly = false; stack = [ ValType.i32 ] }) ≡
+      none
+unfolding memory64_load_step pop_one width_valid_for max_align_log2
+load_step64_rejects_i32_address = refl
+
+pub load_step64_bad_width_rejected :
+    memory64_load_step ValType.i32 MemWidth.w64
+        (record { align = 0; offset = 0 }) poly_stack ≡
+      none
+unfolding memory64_load_step width_valid_for max_align_log2
+load_step64_bad_width_rejected = refl
+
+pub load_step64_overaligned_rejected :
+    memory64_load_step ValType.i64 MemWidth.w8_u
+        (record { align = 1; offset = 0 }) poly_stack ≡
+      none
+unfolding memory64_load_step width_valid_for max_align_log2
+load_step64_overaligned_rejected = refl
+
+-- A store pops the value above the i64 address, in that order:
+-- [i32 value, i64 address] is accepted and empties the stack, the
+-- swapped shape is rejected, and on a polymorphic stack the store
+-- leaves the stack polymorphic.
+pub store_step64_order :
+    memory64_store_step ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (record { poly = false; stack = [ ValType.i32, ValType.i64 ] }) ≡
+      some (record { poly = false; stack = [] })
+unfolding memory64_store_step pop_one width_valid_for max_align_log2
+store_step64_order = refl
+
+pub store_step64_swapped_rejected :
+    memory64_store_step ValType.i32 MemWidth.w32
+        (record { align = 2; offset = 0 })
+        (record { poly = false; stack = [ ValType.i64, ValType.i32 ] }) ≡
+      none
+unfolding memory64_store_step pop_one width_valid_for max_align_log2
+store_step64_swapped_rejected = refl
+
+pub store_step64_poly :
+    memory64_store_step ValType.i32 MemWidth.w32
+        (record { align = 0; offset = 0 }) poly_stack ≡
+      some poly_stack
+unfolding memory64_store_step pop_one width_valid_for max_align_log2
+store_step64_poly = refl
+
+pub store_step64_empty_rejected :
+    memory64_store_step ValType.i64 MemWidth.w64
+        (record { align = 0; offset = 0 }) empty_stack ≡
+      none
+unfolding memory64_store_step pop_one width_valid_for max_align_log2
+store_step64_empty_rejected = refl

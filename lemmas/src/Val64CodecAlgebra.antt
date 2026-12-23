@@ -1,0 +1,257 @@
+-- Shared 64-bit slot codec algebra for the JIT entry/exit
+-- convention: `encode_wasm_val64` packs a runtime value into
+-- one 64-bit slot (frame args, globals, the return slot) and
+-- `decode_wasm_val64` unpacks a slot at a known `ValType`.
+-- This module pins the codec itself -- per-type round-trips
+-- in both directions, the exact truncation at i32/f32 (high
+-- half cleared) and at v128 (high 64 bits dropped, then
+-- stable), and that a decoded slot always has the type it
+-- was decoded at, pointwise over a type list.  Downstream
+-- frame/global/return-slot socket proofs can cite these
+-- faces instead of re-expanding the zext chains in the codec
+-- at each use site.  Memory byte encoding is deliberately
+-- excluded: that is the byte codec, not the slot codec.
+from VerifiedWasmSpec.Semantics use WasmVal
+from VerifiedWasmSpec.Syntax use U32, U64, V128, ValType
+from VerifiedWasmSpec.X86JitSpec use
+    decode_wasm_val64, encode_wasm_val64, val_has_type,
+    vals_match_types
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Init use
+    List, Nat, [], false, refl, suc, true, ◌#◌, ◌<◌,
+    ◌∷◌, ◌≡◌, ◌^◌, ◌%◌, addNat, mulNat, modNat
+use X86.Std.BitVec
+use X86.Std.List
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, ◌∙◌
+
+-- Truncating a zero-extended 32-bit word back to 32 bits is
+-- the identity; the arithmetic step in the i32/f32 faces.
+zext32_zext64 :
+    (x : Bits 32) → Bits.zext 32 (Bits.zext 64 x) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat
+    BitVec.toNat
+zext32_zext64 x =
+    BitVec.ext _ _
+      (grind (BitVec.toNat_lt x,
+              mod-eq_of_lt (BitVec.toNat_lt x)))
+
+-- Zero-extending a 64-bit word to 128 and truncating back
+-- to 64 is the identity; the step in the v128 faces.
+zext64_zext128 :
+    (x : Bits 64) → Bits.zext 64 (Bits.zext 128 x) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat
+    BitVec.toNat
+zext64_zext128 x =
+    BitVec.ext _ _
+      (grind (BitVec.toNat_lt x,
+              mod-eq_of_lt (BitVec.toNat_lt x)))
+
+-- The numeric value of a zero extension is unchanged.
+toNat_zext :
+    {m n : Nat} (x : Bits m)
+    → Bits.toNat (Bits.zext n x)
+      ≡ Bits.toNat x % 2 ^ n
+unfolding Bits.zext BitVec.setWidth BitVec.ofNat
+    BitVec.toNat
+toNat_zext x = refl
+
+-- Decode-after-encode at each scalar type, constructor by
+-- constructor: i32, i64, f32 and f64 values survive a slot
+-- round-trip exactly.
+pub decode_encode_scalar_faces :
+    (x : U32) (y : U64)
+    → (decode_wasm_val64 ValType.i32
+         (encode_wasm_val64 (WasmVal.v32 x))
+       ≡ WasmVal.v32 x)
+      × (decode_wasm_val64 ValType.i64
+           (encode_wasm_val64 (WasmVal.v64 y))
+         ≡ WasmVal.v64 y)
+      × (decode_wasm_val64 ValType.f32
+           (encode_wasm_val64 (WasmVal.vf32 x))
+         ≡ WasmVal.vf32 x)
+      × (decode_wasm_val64 ValType.f64
+           (encode_wasm_val64 (WasmVal.vf64 y))
+         ≡ WasmVal.vf64 y)
+unfolding encode_wasm_val64 decode_wasm_val64
+decode_encode_scalar_faces x y =
+    (ap WasmVal.v32 (zext32_zext64 x), refl,
+     ap WasmVal.vf32 (zext32_zext64 x), refl)
+
+-- Encode-after-decode: at i64/f64 a slot decodes and
+-- re-encodes to itself; at i32/f32 re-encoding clears the
+-- high half, landing below 2^32 with the low half kept.
+pub encode_decode_faces :
+    (raw : U64)
+    → (encode_wasm_val64
+         (decode_wasm_val64 ValType.i64 raw) ≡ raw)
+      × (encode_wasm_val64
+           (decode_wasm_val64 ValType.f64 raw) ≡ raw)
+      × (encode_wasm_val64
+           (decode_wasm_val64 ValType.i32 raw)
+         ≡ Bits.zext 64 (Bits.zext 32 raw))
+      × (Bits.toNat
+           (encode_wasm_val64
+              (decode_wasm_val64 ValType.i32 raw))
+         < 2 ^ 32)
+      × (encode_wasm_val64
+           (decode_wasm_val64 ValType.f32 raw)
+         ≡ Bits.zext 64 (Bits.zext 32 raw))
+      × (Bits.toNat
+           (encode_wasm_val64
+              (decode_wasm_val64 ValType.f32 raw))
+         < 2 ^ 32)
+unfolding encode_wasm_val64 decode_wasm_val64
+encode_decode_faces raw =
+    (refl, refl, refl,
+     grind (toNat_zext (Bits.zext 32 raw),
+            BitVec.toNat_lt (Bits.zext 32 raw)),
+     refl,
+     grind (toNat_zext (Bits.zext 32 raw),
+            BitVec.toNat_lt (Bits.zext 32 raw)))
+
+-- The 64-bit constructors encode as the identity and decode
+-- back as themselves; no extension or truncation touches an
+-- i64/f64 slot at any point.
+pub encode_decode_v64_vf64_identity :
+    (y : U64)
+    → (encode_wasm_val64 (WasmVal.v64 y) ≡ y)
+      × (encode_wasm_val64 (WasmVal.vf64 y) ≡ y)
+      × (decode_wasm_val64 ValType.i64 y
+         ≡ WasmVal.v64 y)
+      × (decode_wasm_val64 ValType.f64 y
+         ≡ WasmVal.vf64 y)
+      × (encode_wasm_val64 (WasmVal.v64 y)
+         ≡ encode_wasm_val64 (WasmVal.vf64 y))
+unfolding encode_wasm_val64 decode_wasm_val64
+encode_decode_v64_vf64_identity y =
+    (refl, refl, refl, refl, refl)
+
+-- A decoded slot always has the type it was decoded at, for
+-- every type including v128, and the singleton list of it
+-- pointwise matches the singleton type list.  This is what
+-- lets exit decoding hand back a well-typed result.
+pub decode_val_has_type :
+    (t : ValType) (raw : U64)
+    → (val_has_type (decode_wasm_val64 t raw) t ≡ true)
+      × (vals_match_types [ decode_wasm_val64 t raw ]
+           [ t ] ≡ true)
+unfolding decode_wasm_val64 val_has_type vals_match_types
+decode_val_has_type ValType.i32 raw = (refl, refl)
+decode_val_has_type ValType.i64 raw = (refl, refl)
+decode_val_has_type ValType.f32 raw = (refl, refl)
+decode_val_has_type ValType.f64 raw = (refl, refl)
+decode_val_has_type ValType.v128 raw = (refl, refl)
+
+-- The v128 truncation, characterised exactly: encoding a
+-- v128 keeps only its low 64 bits, decoding that slot gives
+-- the zero-extended low half, and re-encoding the truncated
+-- value reproduces the same slot, so the loss happens once
+-- and is then stable.
+pub encode_v128_truncation :
+    (b : V128)
+    → (encode_wasm_val64 (WasmVal.vv128 b)
+       ≡ Bits.zext 64 b)
+      × (decode_wasm_val64 ValType.v128
+           (encode_wasm_val64 (WasmVal.vv128 b))
+         ≡ WasmVal.vv128
+             (Bits.zext 128 (Bits.zext 64 b)))
+      × (encode_wasm_val64
+           (decode_wasm_val64 ValType.v128
+              (encode_wasm_val64 (WasmVal.vv128 b)))
+         ≡ encode_wasm_val64 (WasmVal.vv128 b))
+      × (Bits.toNat (encode_wasm_val64 (WasmVal.vv128 b))
+         < 2 ^ 64)
+unfolding encode_wasm_val64 decode_wasm_val64
+encode_v128_truncation b =
+    (refl, refl,
+     ap (λ w. Bits.zext 64 w)
+        (ap (λ v. Bits.zext 128 v) refl)
+       ∙ zext64_zext128 (Bits.zext 64 b),
+     BitVec.toNat_lt (Bits.zext 64 b))
+
+-- Slot normalisation is idempotent at every type: decoding
+-- a slot, re-encoding, and decoding again at the same type
+-- returns the first decoding, v128 included, because the
+-- first decoding already holds only what a slot can hold.
+pub decode_encode_decode_idempotent :
+    (t : ValType) (raw : U64)
+    → decode_wasm_val64 t
+        (encode_wasm_val64 (decode_wasm_val64 t raw))
+      ≡ decode_wasm_val64 t raw
+unfolding encode_wasm_val64 decode_wasm_val64
+decode_encode_decode_idempotent ValType.i32 raw =
+    ap WasmVal.v32 (zext32_zext64 (Bits.zext 32 raw))
+decode_encode_decode_idempotent ValType.i64 raw = refl
+decode_encode_decode_idempotent ValType.f32 raw =
+    ap WasmVal.vf32 (zext32_zext64 (Bits.zext 32 raw))
+decode_encode_decode_idempotent ValType.f64 raw = refl
+decode_encode_decode_idempotent ValType.v128 raw =
+    ap WasmVal.vv128
+      (ap (λ w. Bits.zext 128 w)
+          (zext64_zext128 raw))
+
+-- Decoding one raw slot at each type of a type list yields
+-- a value list that pointwise matches that type list, with
+-- the same length: the list form of `decode_val_has_type`,
+-- for decoding a whole frame of slots at known types.
+pub vals_match_decoded_slots :
+    (ts : List ValType) (raw : U64)
+    → (vals_match_types
+         (List.map (λ t. decode_wasm_val64 t raw) ts) ts
+       ≡ true)
+      × (List.length
+           (List.map (λ t. decode_wasm_val64 t raw) ts)
+         ≡ List.length ts)
+unfolding vals_match_types
+vals_match_decoded_slots [] raw = (refl, refl)
+vals_match_decoded_slots (t ∷ ts) raw =
+    let ih = vals_match_decoded_slots ts raw in
+    (grind ((decode_val_has_type t raw).0, ih.0),
+     ap suc ih.1)
+
+-- Cons inversion and mismatch faces for pointwise typing:
+-- a matching cons splits into head type and tail match, the
+-- empty list matches only the empty type list, and either
+-- side being empty against a cons is a definite mismatch.
+pub vals_match_types_cons_faces :
+    (v : WasmVal) (vs : List WasmVal)
+    (t : ValType) (ts : List ValType)
+    → (vals_match_types (v ∷ vs) (t ∷ ts) ≡ true
+       → (val_has_type v t ≡ true)
+         × (vals_match_types vs ts ≡ true))
+      × (vals_match_types [] [] ≡ true)
+      × (vals_match_types [] (t ∷ ts) ≡ false)
+      × (vals_match_types (v ∷ vs) [] ≡ false)
+      × ((val_has_type v t ≡ true)
+         → (vals_match_types vs ts ≡ true)
+         → vals_match_types (v ∷ vs) (t ∷ ts) ≡ true)
+unfolding vals_match_types
+vals_match_types_cons_faces v vs t ts =
+    (λ h. grind h, refl, refl, refl,
+     λ hv hvs. grind (hv, hvs))
+
+-- The zero slot decodes to the zero value at every type and
+-- re-encodes to zero, so a cleared frame slot reads back as
+-- the type's default bits rather than garbage.
+pub decode_encode_zero_slot :
+    (raw : U64) → raw ≡ 0 # 64
+    → (decode_wasm_val64 ValType.i32 raw
+       ≡ WasmVal.v32 (0 # 32))
+      × (decode_wasm_val64 ValType.i64 raw
+         ≡ WasmVal.v64 (0 # 64))
+      × (decode_wasm_val64 ValType.f32 raw
+         ≡ WasmVal.vf32 (0 # 32))
+      × (decode_wasm_val64 ValType.f64 raw
+         ≡ WasmVal.vf64 (0 # 64))
+      × (decode_wasm_val64 ValType.v128 raw
+         ≡ WasmVal.vv128 (0 # 128))
+      × (encode_wasm_val64
+           (decode_wasm_val64 ValType.v128 raw)
+         ≡ 0 # 64)
+unfolding encode_wasm_val64 decode_wasm_val64
+    Bits.zext BitVec.setWidth BitVec.ofNat BitVec.toNat
+decode_encode_zero_slot raw h =
+    let step = h in
+    rw step (refl, refl, refl, refl, refl, refl)

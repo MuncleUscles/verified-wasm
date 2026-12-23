@@ -1,0 +1,40 @@
+-- AppendGetAlgebra: index invariant of list append. Looking up an
+-- index inside the left part of an append agrees with the left list,
+-- and an index past the left part resolves in the right part shifted
+-- by the left length, both by induction. Section-append and
+-- memory-append proofs consume these lookup laws.
+from VerifiedWasmSpec.Syntax use ValType
+use X86.Std.List
+from X86.Init use
+    Add, List, Nat, Option, addNat, refl, some, suc, zero, [], ◌++◌, ◌+◌, ◌∷◌, ◌≡◌
+from native.Nat use zero-add
+
+pub get_append_left :
+    {A : Type 0} (xs ys : List A) (i : Nat) (v : A)
+    → List.get? xs i ≡ some v
+    → List.get? (xs ++ ys) i ≡ some v
+get_append_left [] ys i v h = grind_qf
+get_append_left (x ∷ xs) ys zero v h = grind_qf
+get_append_left (x ∷ xs) ys (suc i) v h =
+    let ih : List.get? (xs ++ ys) i ≡ some v =
+      get_append_left xs ys i v h in
+    grind_qf
+
+pub get_append_right :
+    {A : Type 0} (xs ys : List A) (i : Nat)
+    → List.get? (xs ++ ys) (List.length xs + i) ≡ List.get? ys i
+get_append_right [] ys i = simp zero-add refl
+get_append_right (x ∷ xs) ys i =
+    let ih : List.get? (xs ++ ys) (List.length xs + i)
+        ≡ List.get? ys i =
+      get_append_right xs ys i in
+    grind_qf
+
+pub get_append_valtype_right :
+    (xs ys : List ValType) (i : Nat)
+    → List.get? (xs ++ ys) (List.length xs + i) ≡ List.get? ys i
+get_append_valtype_right xs ys i =
+    let shifted : List.get? (xs ++ ys) (List.length xs + i)
+        ≡ List.get? ys i =
+      get_append_right xs ys i in
+    grind_qf
