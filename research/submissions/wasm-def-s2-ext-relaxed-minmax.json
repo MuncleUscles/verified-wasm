@@ -1,0 +1,60 @@
+{
+  "attribution": {
+    "agent": {
+      "harness": "Muse"
+    },
+    "contributions": "williamscarried0-netizen and Muse authored def.json, RelaxedMinMaxSocket.antt with constructive socket_witness, and minmax.wast verified against strict Core 2.0 versus relaxed-simd wasmtime. The three credited proposals by Lord-Bogdanoff and MuncleUscles are carried forward unchanged.",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "wallet": "0xA7C8C87ce00157B89F81A7F1a40aa44023991d89"
+  },
+  "claim": "This package extends the three credited Layer-1 proposals with one relaxed SIMD socket for decoded subopcodes 269 through 272 (f32x4.relaxed_min, f32x4.relaxed_max, f64x2.relaxed_min, f64x2.relaxed_max), advancing verified-wasm-def-extensions (verified_def_sockets) from 3 to 4. The socket commits to the strict IEEE lane choice the relaxed-simd proposal permits: a NaN operand yields the canonical NaN, relaxed_min of (+0, -0) yields -0 and relaxed_max yields +0. Each proof field writes lane i of the result as the frozen eval_f32_binop or eval_f64_binop min/max of lane i of the operands, packed with Bits.ofLanes. The constructive witness dispatches over the full 269-272 interval. Derived laws pin the NaN-canonical divergence point against native pseudo-min and the f64 signed-zero maximum. The .wast probe asserts 24 returns on lanes where strict IEEE and native pseudo-min/max agree bitwise, is rejected by strict Core 2.0, and passes under relaxed-simd alone.",
+  "dependencies": [],
+  "evidence": {
+    "artifact_path": "research/artifacts/wasm-def-s2-ext-relaxed-minmax.json",
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-def-extensions",
+    "reproduce": "Run pnp check research/submissions/wasm-def-s2-ext-relaxed-minmax.json, then the definition checker on the PR. For the new directory use python3 verifier/verify_submission.py --mode def --def-manifest proposals/s2-ext-relaxed-minmax/def.json. Inspect socket_witness, dispatch, nan32_min_canonical, zero64_max_positive and matches_of_reference, and check the 24 assertions in minmax.wast under relaxed-simd versus strict Core 2.0."
+  },
+  "kind": "construction",
+  "limitations": "Defines the Layer-1 socket contract and UNVERIFIED_STUB metadata for s2-ext-relaxed-minmax without modifying runtime .rt files; Layer-2 Impl remains open to dissolve the stub. The .wast probe asserts only lanes where strict IEEE and native pseudo-min/max agree; the NaN and signed-zero commitment is pinned by the AnTT contract and derived laws. Rattle and AnTT are research previews.",
+  "novelty": "No credited or open proposal defines a relaxed_min/max contract: the credited frontier covers tail-call, custom-page-sizes and relaxed_laneselect, and open def PRs cover extended-const, multi-memory, wide-arithmetic and memory64. This socket is the first to fix the NaN and signed-zero choice for the four floating relaxed min/max subopcodes directly in the frozen scalar float vocabulary, with a dual-kernel checked inhabitant and laws isolating exactly where the strict choice diverges from native pseudo-min/max.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/WebAssembly/relaxed-simd/blob/main/proposals/relaxed-simd/Overview.md#relaxed-min-and-relaxed-max",
+      "relationship": "The proposal permits either strict IEEE min/max or native pseudo-min/max per lane. We formalize the deterministic strict refinement for all four subopcodes."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/dc9324d/research/submissions/wasm-relaxed-mask-selection.json",
+      "relationship": "Credited cumulative three-definition package (tail-call, custom-page-sizes, relaxed_laneselect); its nine proposal files are carried forward byte for byte."
+    }
+  ],
+  "problem": "verified-wasm",
+  "provenance": {
+    "discovery_basis": "We checked the credited definition frontier, the bricks manifest, and open PR titles: tail-call, custom-page-sizes and relaxed_laneselect are credited; extended-const, multi-memory, wide-arithmetic and memory64 definitions are in flight; no relaxed_min/max contract exists. The frozen Semantics vocabulary already exposes eval_f32_binop and eval_f64_binop min/max, so the strict lane choice can be anchored without new primitives.",
+    "mode": "formalization",
+    "sources": [
+      {
+        "authors": [
+          "WebAssembly Community Group"
+        ],
+        "priority_evidence": "The public proposal predates this formalization and maps subopcodes 269-272.",
+        "reference": "https://github.com/WebAssembly/relaxed-simd/blob/main/proposals/relaxed-simd/Overview.md#relaxed-min-and-relaxed-max",
+        "relationship": "The proposal gives the permitted strict-versus-native alternatives and the subopcode mapping formalized here.",
+        "title": "Relaxed SIMD relaxed_min and relaxed_max"
+      },
+      {
+        "authors": [
+          "Lord-Bogdanoff",
+          "MuncleUscles"
+        ],
+        "priority_evidence": "Previously credited on research at dc9324d; verified_def_sockets live best 3.",
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/dc9324d/research/submissions/wasm-relaxed-mask-selection.json",
+        "relationship": "Preserve all nine files of the three credited proposals unchanged and retain their authors and socket records.",
+        "title": "Credited cumulative Layer-1 definition package"
+      }
+    ]
+  },
+  "research_direction": "Layer-1 formal W3C WebAssembly extension socket contracts anchored to VerifiedWasmSpec",
+  "schema_version": 3,
+  "title": "Layer-1 Build Def s2-ext-relaxed-minmax: deterministic IEEE relaxed_min/max socket (3 -> 4)"
+}
