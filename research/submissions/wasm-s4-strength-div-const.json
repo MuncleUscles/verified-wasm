@@ -1,0 +1,117 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove that unsigned 32-bit division and remainder by a constant compile to a correct multiply-and-shift (s4-ratchet-strength-div-const, 154 -> 155)",
+  "claim": "Proves one open socket, `s4-ratchet-strength-div-const`, on the merged incumbent #256 (154 -> 155). The live compiler now turns `i32.const d` directly followed by `i32.div_u` or `i32.rem_u`, for every d above 1, into a multiplication by a rounded reciprocal instead of a `div`.\n\nArithmetic. For every d with 1 < d < 2^32 and every 32-bit n, the frozen `eval_i32_binop div_u n d` is the low word of n * M / 2^(32 + s), where M (up to 33 bits) and s are what the live `magic_udiv32` returns. There is no table and no enumeration. `reciprocal` gives the same quotient as the high word of one 64-bit product.\n\nMachine code. `lower_i32_udiv_urem_const` is proved on x86-model against two consecutive frozen `step`s, the constant and then the operator. From any state that meets the hypotheses, with fuel for both, a finishing run exists on every processor of the model, and every finishing run ends after the chunk with:\n- the frozen result in the dividend's operand slot, and the operand stack of the second frozen step;\n- the fuel that the two frozen steps leave, which is two less;\n- all other memory and every general register except RAX, RCX and RDX unchanged, and all accesses inside the sandbox.\nEach of the two fuel tests is also proved alone: without fuel it reaches the out-of-fuel exit with memory unchanged, with fuel it takes one unit.\n\nChoice. `lower_i32_const_then`, which the compiler calls for every `i32.const`, is given the following instruction, if any. It either fuses with that operator, or emits the constant as before under the existing contract.\n\nThe speed rung (34,514 to 33,823 or less) was already met by earlier merged work: the incumbent scores 33,109. With this change it is 33,037. The contribution is the proof, not the rung.",
+  "novelty": "To our knowledge this is the first compiler optimisation with a functional proof in this repository. The credited lowering sockets prove one WebAssembly instruction at a time. The credited speed records change the compiler without such a proof. No other `s4-ratchet-*` socket is proved in the incumbent.\n\nIt extends #80, which proved the `div` lowering for operands already in registers and left out the fuel test and the operand stack. Here one chunk covers two instructions, with both fuel tests, the read of the operand slot and the write of the result.\n\nThe hard parts were:\n- The rounding argument for all divisors at once. The multiplier is rounded up, and its error must stay below what a 32-bit dividend can show. When the short multiplier is not accurate enough, one more bit is needed, and then it no longer fits a 32-bit word.\n- The contract of `magic_udiv32` is only the frozen equation. The bounds that the machine code needs (shift at most 32, multiplier below 2^(32 + s)) are derived from that equation alone, at the dividends 1 and d.\n- Composing two metered source steps in one machine run in which the constant is never pushed.\n\nDivision by a constant is known and has been verified elsewhere, for example in CompCert. The method is that of Granlund and Montgomery. What is new here is the proof of this live compiler against this frozen semantics and x86-model.",
+  "prior_art": [
+    {
+      "reference": "T. Granlund and P. L. Montgomery, Division by Invariant Integers using Multiplication, PLDI 1994",
+      "relationship": "The rule that chooses the multiplier and the shift. The proof here is our own and is not a port."
+    },
+    {
+      "reference": "CompCert, backend/SelectDivproof.v, https://compcert.org/",
+      "relationship": "A verified compiler that already has proved division by constants, for its own languages. Known prior result, no code or proof reused."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/80",
+      "relationship": "Credited record pr-80-7868b125a147-d320158a9ac2: integer division and remainder with `div` and `idiv` on x86-model. This work extends it to a constant divisor and reuses its machine lemmas."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/178",
+      "relationship": "Credited record pr-178-4230c16a5a50-08ad60523a98: the metered lowering of constants. It is still used when no fusion takes place."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "The frozen `step`, `eval_i32_binop` and fuel rule on the other side of every statement."
+    },
+    {
+      "reference": "https://github.com/anthropics/rattle",
+      "relationship": "Rattle, AnTT and x86-model, with their library lemmas on numbers, machine words and runs."
+    }
+  ],
+  "research_direction": "Verified compiler optimisation: strength reduction of constant division in the x86-64 baseline JIT, against the frozen semantics",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+        "title": "Verify structured decoding, control transfers, metered host calls and native execution",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "The live bricks artifact that this one extends. Its 154 proved sockets are carried along and not claimed.",
+        "priority_evidence": "Credited as pr-256-b2dd92a61629-7ed44ae9ac1b and merged as 2f8bb35b on 23 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/80",
+        "title": "Prove the JIT lowering of integer division and remainder on the x86 model",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "The division lowering that this work extends, by the same wallet.",
+        "priority_evidence": "Credited as pr-80-7868b125a147-d320158a9ac2 before this submission."
+      }
+    ],
+    "discovery_basis": "The socket was open in bricks/manifest.json of the incumbent. The manifests of nine bricks pull requests (#248 and #250 to #257) were read on 23 Dec 2026 and none proves it. No systematic search was made for proofs of the same optimisation in other compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s4-strength-div-const.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core, code: src/jit_divconst.rt and its call in src/jit.rt. Statements: specs/DivConst.antt. Proofs: the six modules proofs/DivConst*.antt and `continue_wp` in proofs/FuelRun.antt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-256-b2dd92a61629-7ed44ae9ac1b",
+      "use": "The artifact extends its tree and carries its 154 proved sockets with contracts and manifest entries unchanged.",
+      "importance": "It is the merged incumbent. The compiler loop that calls the new function is in its form."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "The proofs use its modules DivRemMachine, DivRemProgram, DivRemLink, DivRemLower and DivRemArrive, and the code its `JitFuncState`.",
+      "importance": "It gives the machine steps, the composition of runs and the linking of trap exits. The old lowering still serves divisors 0, 1 and non-constant ones."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "The chunk calls its `emit_fuel_tick` twice, and the proofs use its contract, `FuelRun`, `FuelDecode`, `FuelMachine` and the statements `Metered` and `Reaches`.",
+      "importance": "It proves one fuel test against the frozen step. Here two of them are joined with the work in between."
+    },
+    {
+      "id": "pr-178-4230c16a5a50-08ad60523a98",
+      "use": "`lower_i32_const_then` calls its `lower_i32_const` when it does not fuse. The proofs use its ConstMov and ConstPayload.",
+      "importance": "It keeps the old behaviour under its credited contract, and gives the step of the 64-bit immediate move."
+    },
+    {
+      "id": "pr-228-5fa0b89aab3e-93e8e8f468f4",
+      "use": "The proofs use its LocalAccess, LocalFrames and ParametricTick for operand slots.",
+      "importance": "It relates a slot of the machine's operand stack to the frozen operand list, before and after a write."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "The proofs use its SfiMachine and SfiRun for the load and the store of the slot.",
+      "importance": "It gives memory steps on x86-model together with what they leave unchanged."
+    },
+    {
+      "id": "pr-42-2d69fd4a395a-8b3e9156e6a0",
+      "use": "The proofs use its LeImmProofs for the bytes of the 32-bit and 64-bit immediates.",
+      "importance": "The multiplier is an immediate in the emitted code, so its bytes must be exact."
+    },
+    {
+      "id": "pr-75-b2c4f08d1d0a-b40f2b2218c0",
+      "use": "DivConstChunk uses the lemma `length_as_bytes` of its ExtendCwdProofs.",
+      "importance": "A small lemma that places the chunk's end in the image."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x8562799a4d8AC66F732fd47aF5c20018FF509f8F",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "Claude Code"
+    },
+    "contributions": "src/jit_divconst.rt, its call in src/jit.rt, the statements in specs/DivConst.antt, the six proof modules proofs/DivConst*.antt and the lemma `continue_wp` in proofs/FuelRun.antt. Everything else in the artifact is carried from merged submissions, apart from module lists and one manifest entry. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "Scope: unsigned, 32-bit, constant directly before the operator. For d = 0 or 1, signed or 64-bit division and any other next instruction the old code runs.\n\nNot proved:\n- The call site in `jit.rt`, which reads the following instruction, skips it when it was fused and records an impossible offset for it. Tests only.\n- That old and new bytes reach equal states. Both are related to the frozen steps, not to each other.\n- Whole functions, and one end-to-end statement for running out of fuel. The two fuel tests are separate statements.\n\nHypotheses of the run: a valid sandbox holding this image, with both fuel exits linked to one place past the chunk and below 2^31; an 8-aligned context pointer in the scratch region, below the operand stack; an aligned dividend slot in that region, with `rsi` one slot above; operand slots that hold the frozen operand stack; fuel of at least two; no operand held in registers (`sp = 0`, which the live call passes).\n- The slots condition includes that the upper half of the dividend's slot is zero. The new code reads all 64 bits, the old code read 32. That every producer of an i32 leaves it so is tested, not proved here.\n- Context and operand stack share one scratch region, as in the lowerings this extends. The live runner maps the context on its own page, so the theorem is not about the live address layout.\n\nThe artifact has no machine-checked example state that meets all hypotheses of the run at once.\n\nThe manifest names `FastMulShift` without defining it. The contract is `SelectsMagic`, on the frozen `div_u`; the lemma `sentence` derives the manifest's equation from it with our definition.\n\nThe equivalence is with the frozen subset specification and x86-model, not the W3C text or hardware."
+}
