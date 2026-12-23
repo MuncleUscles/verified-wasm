@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Resolve indirect Wasm calls against the last active table entry and both vectors of the function signature",
+  "claim": "This adds s2-tables-call-indirect to the 167 sockets in #281. For every table, selector and signature environment, callframe.resolve_call_indirect proves the exact Result. A present non-null reference must name an existing function whose type exists and whose parameter and result sequences exactly match the requested sequences. The check compares types in order, even when two equivalent signatures have different indices. Missing slots, null references, dangling indices and mismatches produce IndirectCallFault. After static checking the validator emits CallIndirect and the interpreter executes it. ActiveWindow proves that the last overlapping active segment wins, including an explicit null. MatchesTableTarget binds the lookup and signature to the actual requested type, table, function array and type array of the live module. Missing module type or table indices yield InvalidModule. For a valid table the resolver uses the initial funcref image and declared minimum. The statement observes the chosen direct step after selector removal on success and the frozen indirect fault on lookup failure. ResolvedStep gives separate fuel, depth, entry and return lemmas under their stated lookup and frame hypotheses. The live handler pops one selector above the frame floor after the instruction tick and delegates successful entry to step_call.",
+  "novelty": "The parent validates indirect operands but records a placeholder and defers the module. This change carries both indices into execution. A right-biased fold gives the installed image without allocating the declared table size. The executable search splits the segment list, searches the later half first and returns a borrowed slice and offset. A second proof relates that lookup in the live module to the exact callee or error. SignatureMatch connects concrete vector equality to the frozen non-polymorphic finish_frame test. Direct code generation now binds ordered, typed direct sites before it selects pinned locals, and rejects runtime selectors in that image format. This preserves the split between an executable table interpreter and the restricted compiler.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+      "relationship": "Indirect uses StartSection.past to prove that a missing type or table index returns InvalidModule before dispatch."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/112",
+      "relationship": "SignatureMatch reuses StateChecks.plain when relating a sequence to the frozen non-polymorphic stack."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/158",
+      "relationship": "The earlier bundle by disturbing includes independent table decoding. The current table parser has the MuncleUscles attribution preserved in the #281 overlay."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+      "relationship": "The scalar validator soundness theorem retains its original scope. The new operation stays outside this closed subset."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/275",
+      "relationship": "The split between the closed compiler and the residual compiler, including direct site entry, predates this change."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/277",
+      "relationship": "The straight-run compiler remains inherited through #278. Indirect calls cannot enter its plain instruction route."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/257",
+      "relationship": "The concurrent union by ezmlpbarjrej mentions table resolution in its PR description. This work extends our independent private resolver and takes no priority over other proposals."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/254",
+      "relationship": "The concurrent union by mimkhan154665-eng describes decoding the indirect call indices. The work claimed here is runtime dispatch after decoding."
+    }
+  ],
+  "research_direction": "Connect the sparse initial funcref table to a checked interpreter dispatch and a typed call boundary for later native lowering.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/281",
+        "title": "Pin frequently accessed scalar locals in R12 through R15 across branches and operand-cache flushes (166 to 167)",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Carry the complete 751-file register and session compiler. Keep its scalar local plan and bind direct call sites before selecting pins.",
+        "priority_evidence": "Credited record pr-281-862a8bfd51c6-f2914ed8b006 merged to research at ad7125859e34b2aba46f05cb3283514b892be99d."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/244",
+        "title": "Prove that a run of the live interpreter is the frozen run_metered, for validated scalar modules in flat form (s2-interp-step-engine)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Use the existing paid instruction loop and direct step_call implementation for successful entry.",
+        "priority_evidence": "Credited record pr-244-2b0f1a51b86c-070fdd7c0a22 merged to research at 98cd5e9f0d7f683af024cee37fcc4a46d8168f15."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/229",
+        "title": "Block, loop, branch and br_table: five sockets from typing to an x86 jump table",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Use the live label_arity.type_call_indirect validation before emitting the two indices.",
+        "priority_evidence": "Credited record pr-229-ac4a826e9c80-7bc1d630fded merged to research at ee004888e73def508ae7894d49c4dff6ad6b9b8e."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/204",
+        "title": "Prove import vectors, scalar globals and element segments in the module decoder",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Reuse the validated element segment vectors, flags, offsets and references to represent the initial image.",
+        "priority_evidence": "Credited record pr-204-9abf0ebf6883-3eee6e6b7190 merged to research at 5c4ead558406bffbbeedecf9542d066c5c7eb8d4."
+      }
+    ],
+    "discovery_basis": "The private resolver and sparse initial-image proof were first developed in 1cbf851d36e94513d95f217609d219fca5c8e5c9. We ported those ideas to the flat interpreter in #281 and added a module-level composition proof, explicit runtime dispatch, direct-site binding and native tests. We compared the credited records with open PR descriptions and the submission records available in this repository. Independent unions may contain overlapping implementations. This is a construction claim limited to the incremental socket. No priority claim is made for the general algorithm. The 751 original files from #281 remain present, with five additions and 22 changed files including the manifest. The eight direct dependencies cover the immediate parent, interpreter and session behavior, static checking, table and element parsing, call frames and type views. Additional proof and compiler sources are listed in prior art. Author names identify the recorded GitHub accounts and do not establish wallet identity."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-sparse-table-dispatch.json",
+    "reproduce": "Run pnp check research/submissions/wasm-sparse-table-dispatch.json and pnp preflight PR_NUMBER --wait. In the pinned workspace run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the overlay with #281. Check the generated goals of active_window, resolve_call_indirect and table_target and the s2-tables-call-indirect interpreter probe. Exercise overlapping segments and null overwrites, a nonzero offset, equal signature vectors under distinct type indices, mismatched parameters and results, missing slots and an unsigned selector beyond the minimum. Compare values, traps, memory and fuel at each budget, including out of fuel before resolution. Check that callers without a dynamic target still compile."
+  },
+  "dependencies": [
+    {
+      "id": "pr-281-862a8bfd51c6-f2914ed8b006",
+      "use": "Carry the complete 751-file register and session compiler. Keep its scalar local plan and bind direct call sites before selecting pins.",
+      "importance": "The previous leaf selection relies on a direct-call image. Explicitly rejecting dynamic sites preserves that boundary."
+    },
+    {
+      "id": "pr-278-43b06a21efa9-a8775d7d2270",
+      "use": "Retain the session API and its run, write and start theorems. Extend the case analysis for the new operation.",
+      "importance": "The interpreter is exercised across successive calls with persistent state. The conditional session theorems keep their existing profile."
+    },
+    {
+      "id": "pr-244-2b0f1a51b86c-070fdd7c0a22",
+      "use": "Use the existing paid instruction loop and direct step_call implementation for successful entry.",
+      "importance": "This preserves the existing depth guard, return position, argument order and caller continuation without a second instruction payment."
+    },
+    {
+      "id": "pr-229-ac4a826e9c80-7bc1d630fded",
+      "use": "Use the live label_arity.type_call_indirect validation before emitting the two indices.",
+      "importance": "The runtime dispatch consumes the selector and arguments of this existing checked instruction shape."
+    },
+    {
+      "id": "pr-204-9abf0ebf6883-3eee6e6b7190",
+      "use": "Reuse the validated element segment vectors, flags, offsets and references to represent the initial image.",
+      "importance": "An overlapping active segment may write a null slot. Keeping those ordered segments is necessary for the right-biased lookup."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Reuse the bounded table-section parser carried through #204, with its funcref tag and limit information.",
+      "importance": "The image lookup checks the table kind and minimum before inspecting any element run. The parser supplies those bounds."
+    },
+    {
+      "id": "pr-49-0f510d6ba507-f896fb0129e4",
+      "use": "Keep the call stack limit and activation machinery in the call-frame component.",
+      "importance": "Resolving a target must not relax the depth guard or create a separate call stack."
+    },
+    {
+      "id": "pr-152-512dde83f334-9b10fb3d6f8e",
+      "use": "Reuse TypeViews.entry_view and vector_view for parameters and results.",
+      "importance": "These definitions connect both concrete type vectors to frozen types for the exact structural signature proof."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the work. Codex and independent subagents implemented the interpreter dispatch, sparse lookup, structural signature and module proofs, direct-call binding and regression tests. Existing authorship and socket history remain in the overlay.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, frozen semantics, native ABI checks against V8, Cachegrind"
+    }
+  },
+  "limitations": "The frozen Store has no table and its indirect instruction always faults. The successful lookup is an explicit table extension using the frozen direct call. It does not assert that the original indirect equation succeeds. The selector has already been removed for the step observation. Correspondence with the frozen callee frame uses matching frozen function and signature lookups. The existing whole-run and session theorems retain their restricted operation sets. They do not prove an end-to-end simulation of arbitrary indirect programs. Runtime support here is for import-free modules with immutable initial funcref tables within the existing scalar profile. Table growth, mutation and host import binding are outside scope. Search has logarithmic call depth and linear worst-case segment visits. Native compilation can scan the body and store one record per direct call. A dynamic site makes the direct-only image unavailable. The claim covers one Stage 2 resolver socket. It makes no native lowering or speed claim."
+}
