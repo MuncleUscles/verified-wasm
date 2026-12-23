@@ -1,0 +1,111 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove that the live validator and the frozen validate_module_cfg accept the same scalar modules, up to engine limits named in the contract (168 -> 169)",
+  "claim": "#246 proves one direction: what the live validator accepts, the frozen validation accepts. It says: \"That the validator accepts every module that the frozen one accepts is open.\" Here both directions are proved, with the engine's configuration.\n\nThe result is the contract `ValidatesExactly` (specs/ModuleExact.antt) of `validate_module_with_config`, socket `s1-config-floats-gate`. `decode_and_validate_module` calls this function on every module that it has decoded. For each configuration, each decoded module and each frozen module m that stands for it and is in reach of the engine:\nthe live function accepts exactly if the frozen `validate_module_cfg` is true for m, with the same `wasm_floats_enabled` and `max_memory_pages`.\n- `IsFormOf` fixes every field of m. The types, globals, memory, tables, exports, data and type numbers are those of the decoded module. The functions are the ones that the grammar of the binary format (`bodies`, #246) reads in the bytes of its code section.\n- `ModuleInReach` lists the limits of the engine that the frozen validation does not have. They are under `limitations`.\n\nA second clause keeps the result of #246 for every accepted module (`TypesModule`).\n\nThe parts:\n1. Types. `check_func_body` accepts every body that the frozen `check_seq` types. `Due` (new lemma module `InstrDue`) says what the frozen typing still asks of the tokens behind a place, for all blocks that are open there. The checker keeps it at each step, and a refusal contradicts it. New clauses on the checker's functions say what a refusal means for the frozen typing.\n2. Places. `mark_blocks` goes over the code once from the end, and finds the end and the second branch of each block. `lower_from` goes over it once from the start. It looks up block types that are an index, sets the jump targets, and applies the gate for floats. It refuses exactly if one of the tokens fails the frozen gate for floats or has a block type that the engine cannot use.\n3. A function. `core_func` accepts a function in reach exactly if the frozen gate for its locals, `seq_floats_ok` and `validate_func` accept it.\n4. A module. The checks of the memory limits, the exports, the signatures, the globals and the start function have contracts in both directions. All functions together agree with `resolve_func_sigs` and `validate_func`.\n\nThe live code changed for this. Before, an unproved first pass could refuse any function for any reason. Now `core_func` alone decides about a function of the frozen scalar set. The old pass runs for functions with a v128 local or parameter, or with bytes that the scalar decoder of #246 does not read, and to name the error after a refusal. If it accepts a function without a v128 local and without an operation outside the set, the module is refused.\n\nCount: 169 is one new socket and the 168 of #282, which are carried and not claimed.",
+  "novelty": "It closes a gap that credited #246 names in its limitations: \"Only one direction is proved. That the validator accepts every module that the frozen one accepts is open.\" And: \"The first pass is not proved.\"\n\nA validator that refuses every module meets the contract of #246. It does not meet this one. To our knowledge no entry, credited or open, has a statement about which function bodies or modules the live validator has to accept.\n\nWhat is new:\n- The type checker is complete for the frozen typing of nested code, though it sees a flat list once. The frozen `check_seq` checks each block on its own fresh stack. `Due` turns that into a statement about the tokens that are left, which one step of the live loop can keep.\n- The two walks that find the block ends and settle the block types are proved, with the places that every header gets.\n- The gate for floats is proved to be the frozen one: in the instructions, the block types, the locals, the signatures and the globals.\n- Four lemma modules without any live function (`InstrMarks`, `InstrReads`, `InstrEach`, `InstrDue`), for instance that the bytes that the nested grammar reads are a run of tokens, the converse of what #246 has.\n\nOpen pull requests list the same socket: #250, #252, #254, #257, #260, #270, #273 and #276. Their function takes a page minimum, an optional maximum and one Boolean in place of a module, and its only call has the constants 0, none and false. Their contract `ConfigGate` uses the frozen `limits_valid`. It names neither `validate_module_cfg` nor a module.\n\nFor reuse: `Due` and its nine theorems speak about the frozen typing only, so another checker in one pass, such as one that emits code, can use them. A new check in the validator needs its contract in both directions and one case in proofs/ModuleAnswers.antt.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+      "relationship": "Credited record pr-246-fe53c003dbc8-3bfe53304444, by the same author: the validator's output stands for a frozen module that the frozen validation accepts (`TypesModule`), and the grammar of the code section. It names the other direction as open. Its theorem stays as the second clause here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/70",
+      "relationship": "Credited record pr-70-425f5c3f05f5-1a5b0e34972a: typing of one integer, constant, local or memory instruction by the live validator. We use its contracts, and add what a refusal of the callers means."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/166",
+      "relationship": "Credited record pr-166-8b551ba54ce9-27cbb75ca8b8: `stack_step_sig`, the effect of a signature on the polymorphic stack, and the check of an exported table. Both contracts are used."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/113",
+      "relationship": "Credited record pr-113-442b9868a4d3-761dd7b0eaff: lemmas about the frozen `validate_module_cfg` and `limits_valid`, such as a larger page limit. They do not speak about live code. Not used."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/282",
+      "relationship": "Credited record pr-282-f615ca728a37-82c3beb20a4d: the tree that this one extends. Its other sockets are carried and not claimed."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/257",
+      "relationship": "Open and undecided. It lists this socket with the contract `ConfigGate`, about page numbers and a Boolean, and it lists `s1-module-validator` with `TypesModule` of #246, which is one direction."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Validation.antt",
+      "relationship": "The frozen `validate_module_cfg`, `validate_module`, `validate_func`, `check_seq`, `seq_floats_ok` and `limits_valid`, the other side of the statement."
+    },
+    {
+      "reference": "https://www.w3.org/TR/wasm-core-2/",
+      "relationship": "The validation algorithm in its appendix: one pass over the flat code with a stack of open blocks. The live checker follows this scheme."
+    }
+  ],
+  "research_direction": "Stage 1 verified WebAssembly validator: the live validator decides the frozen validation, in both directions, for each configuration",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/282",
+        "title": "Resolve indirect Wasm calls against the last active table entry and both vectors of the function signature",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "The tree that this one extends, with its 168 sockets.",
+        "priority_evidence": "Credited as pr-282-f615ca728a37-82c3beb20a4d before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 new sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "The work that this one completes, by the same author: the first direction and the grammar.",
+        "priority_evidence": "Credited as pr-246-fe53c003dbc8-3bfe53304444 before this submission."
+      }
+    ],
+    "discovery_basis": "The limitations of #246 name the other direction as open and the first pass as not proved. The published evidence index was searched, with rejected and invalid entries, and so were the manifests and contracts of the pull requests open on 23 Dec 2026. No search was made for other verified Wasm engines."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s1-exact-validator.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core: statements in specs/ModuleExact.antt and specs/Exact.antt; code in src/validator.rt, src/func_lower.rt, src/block_marks.rt, src/func_check.rt and src/module_check.rt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "`IsFormOf` uses its grammar `bodies`, the second clause is its `TypesModule`, and the proofs start from its contracts of `decode_instr_seq` and `check_func_body`.",
+      "importance": "It gives the frozen code that is in the bytes, and the first direction for one body."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "The contracts of `check_alu_or_local` and `check_mem_instr` and the relation `Represents` are used in both directions.",
+      "importance": "They type the integer, constant, local and memory instructions against the frozen `check_instr`."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "The proof for calls uses the contract of `stack_step_sig`, and `exports_fit` that of `table_export`.",
+      "importance": "It gives the effect of a list of types on the polymorphic stack against the frozen functions."
+    },
+    {
+      "id": "pr-204-9abf0ebf6883-3eee6e6b7190",
+      "use": "`InstrReads` uses its lemma module `GlobalInitializers` for the bytes of constants.",
+      "importance": "It gives the four kinds of constants bit for bit."
+    },
+    {
+      "id": "pr-282-f615ca728a37-82c3beb20a4d",
+      "use": "The artifact extends its tree.",
+      "importance": "It carries the credited sockets, with their authors and royalty chains."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x61A20910667331e7507e2c3B7442816D82446601",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code",
+      "effort": "xhigh"
+    },
+    "contributions": "New here: src/func_lower.rt, src/block_marks.rt, specs/Exact.antt, specs/ModuleExact.antt, the lemma modules InstrMarks, InstrReads, InstrEach and InstrDue, `body_at` in CodeBodies, and the proof modules BlockMarks, BodyGate, BodySettled, ExactBlocks, ExactBody, ExactPlace, ExactStack, ExactSteps, FuncGate, FuncLower, FuncWhole, FuncsExact, ModuleAnswers and ModuleParts. Changed: src/validator.rt, src/func_check.rt and src/module_check.rt, and proof modules of #246 and of the entries after it that use them. The rest is carried from #282, apart from module lists and the manifests. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "`ModuleInReach` asks for all of these:\n- no import;\n- a memory if there are data segments;\n- a start function without parameters and results;\n- a code section of less than 0x0FFF_0000 bytes, with every entry inside it;\n- for each function at most one result, at most 4096 parameters and locals together, none of them a v128, and no block with parameters or with two or more results.\nBeyond these limits only the first direction is proved, as far as #246 goes.\n\n`IsFormOf` needs a code section that the grammar of #246 reads. It has the scalar instructions, without `call_indirect`, v128 constants and SIMD. So nothing is said about modules with those, or with an operation without a frozen instruction (`br_table`, sign extension, bulk memory, float comparisons, conversions and unary float operations). The grammar is ours, as the frozen specification has none for instructions.\n\nThe theorem is about a decoded module. That the decoder reads each section exactly is the matter of other sockets. No theorem here joins them into one statement from the bytes to the answer. `decode_and_validate_module` can also refuse a module after it has passed. It refuses passive data and some bulk operations (111), and modules that both load or store floats and compute with them (224).\n\nThe manifest has references and `DecodedModule` in the signature. The live function takes both values by move and returns the validated module with a note on what the engine does not run yet, in place of `()`. `to_spec_mod` is a relation here (`IsFormOf`), not a function.\n\nWhich error a refused module gets is not proved. That the largest stack height in the output is right is not proved.\n\nWe claim no speed. The Stage 4 rungs keep the scores that they have in #282. We measure 30,361 for this tree."
+}
