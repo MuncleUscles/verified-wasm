@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Type literal pairs in one pass and pack independent scalar local updates in the x86 JIT",
+  "claim": "The development run scored 2,314 on the universal nine-workload metric. The credited #268 score is 2,604, with 2,354 required for a step. Using the same development setup, the old artifact scored 2,603. The mean fell from 2,217 to 2,110 and the worst from 2,990 to 2,519. Decode, validation and compilation retired 975,493 fewer instructions per repetition. The adversarial workload fell from 2,930 to 2,436. This is a cumulative performance submission with the existing 147 proved entries.",
+  "novelty": "The type checker recognizes a known integer above the current frame base followed by a same-width literal and binary operator. Both instructions stay in the executable stream. The proof reconstructs the intermediate operand stack and both frozen typing steps. Ordinary local reads and writes now use their checked push or pop directly. The decoder proves the one-byte index case and combines eight continued digits of a wide unsigned immediate before decoding the bounded remainder. The height pass classifies plain operations by their stack effects. The JIT can use a materialized local and its literal directly, retaining a destination through eligible shifts and final assignments. It omits a default local initialization only when a first write at function scope dominates subsequent reads. A separate path packs four independent scalar local updates into AVX2 lanes after checking slot ranges, dependencies, broadcast stability, freshness and register state. It preserves the upper halves of i32 slots, accounts for all consumed instructions and uses the ordinary lowering outside its eligibility checks.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/268",
+      "relationship": "pr-268-47f2a23f70bd-48514dcd3025 — This is the measured parent at 2,604. The new immediate chains consume the stored write path and the packed updates depend on the existing local homes."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+      "relationship": "pr-262-a9073b2e2598-c4ee94a52b45 — The shortcuts return to the same register and fuel machinery on refusal. The inherited image writer, execution paths and proof set are part of the measured program."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+      "relationship": "pr-246-fe53c003dbc8-3bfe53304444 — It provides the scalar token and typing bridge for showing that the pair consumes two consecutive specification steps."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/166",
+      "relationship": "pr-166-8b551ba54ce9-27cbb75ca8b8 — The tail enforces both the tenth-byte limit and the absolute cursor after eight continuation bytes."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/66",
+      "relationship": "pr-66-aebfc0a05544-e7b4ae8e1a38 — These connect the concrete bytes to the recursive parser, including legal padding and the cursor on success."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/259",
+      "relationship": "My separate Stage 1 work grouped scalar operations in a packed validator. Here the token engine reconstructs the intermediate typed state for a literal and binary operation using FuncTrail."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/272",
+      "relationship": "This concurrent Stage 1 proposal extends the run vocabulary of #259. I compared the stated scope. No code from that proposal is included."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/152",
+      "relationship": "The retained signed immediate grammar and magnitude machinery, vector handling from #203 and #204 and the metering bridge from #244 arrive via #268. Their earlier attribution and record dependencies remain in that parent."
+    }
+  ],
+  "research_direction": "Reduce compiler work on scalar Wasm by retaining known operand types across adjacent instructions and scheduling independent updates together.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/268",
+        "title": "Decode signed groups and plan register writes backwards (universal 2,869 → 2,604)",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Extend my previous register planner and decoder. Keep its scalar token layout, signed decoding, cached write destinations, immediate emitters, proofs and full 577-file overlay.",
+        "priority_evidence": "Public record pr-268-47f2a23f70bd-48514dcd3025 is credited on research at f11070cc3dd12cc771088930502c95ec961bb250."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+        "title": "Run all nine programs in the Rattle engine with a register JIT: universal score about 2,870 (26,186 before)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Retain brilliantnodes' register engine, typed homes, spill allocation and interpreter. Use its exported InstrTokens.word_some and word_none to transfer decoding facts.",
+        "priority_evidence": "Public record pr-262-a9073b2e2598-c4ee94a52b45 is credited on research at b83f58cf0ddc1c9063cc9980d5b6b944e27d79e0."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Extend brilliantnodes' FuncPlain, FuncTrail and InstrTokens proofs. The new transitions reuse its plain_step relation and distinction between typed frames and the operand stack.",
+        "priority_evidence": "Public record pr-246-fe53c003dbc8-3bfe53304444 is credited on research at b2a983928b11f8b6e799f86c9405e0db421b1823."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/166",
+        "title": "Prove bounded section parsing, direct-call typing and three x86 emission paths",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use the WideLeb decoder and its bounded suffix proof for the residual two unsigned groups. Shorter prefixes still use the full bounded decoder.",
+        "priority_evidence": "Public record pr-166-8b551ba54ce9-27cbb75ca8b8 is credited on research at cbf2bb81f4c4cd95d9e7dbedbeb75e88f01bf3f5."
+      }
+    ],
+    "discovery_basis": "The starting artifact is #268, SHA-256 e62792b9107afac0ba5a545d0d110e63958e77a65b01cd79dd8ba3a4635053f5. The 17-file delta changes 12 Rattle sources and five proof files. A profile of the same nine-workload runner identified instruction dispatch, scalar type checks, word decoding and register emission costs. In development the local packs scored 2,577, the index and initial-write changes 2,545 and immediate lowering 2,454. Shift and final-write reuse plus stack effects scored 2,449. The typed pair brought this to 2,394, the wide prefix to 2,383, then direct local typing and inlining to 2,314. Each number describes the cumulative build. We checked credited records and concurrent research PRs for overlap. This search does not establish priority outside this repository."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "wasm-core20-x86-64-universal-9w-v2",
+    "artifact_path": "research/artifacts/wasm-typed-pairs-and-scalar-local-updates.json",
+    "reproduce": "Run pnp check research/submissions/wasm-typed-pairs-and-scalar-local-updates.json then pnp preflight PR_NUMBER --wait. In the pinned cumulative checker use python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the nine workload scores to #268. For typing try both integer widths above and at the frame base, unknown operands and mismatched local writes. Exercise padded and truncated indices, ninth and tenth byte extremes, and immediate shifts near both word widths. Compare interpreter and JIT results, fuel, traps, globals and memory with V8 for values and the prior build for receipts. Include forward aliasing, repeated destinations and overwritten broadcast sources among four consecutive local updates."
+  },
+  "dependencies": [
+    {
+      "id": "pr-268-47f2a23f70bd-48514dcd3025",
+      "use": "Extend my previous register planner and decoder. Keep its scalar token layout, signed decoding, cached write destinations, immediate emitters, proofs and full 577-file overlay.",
+      "importance": "This is the measured parent at 2,604. The new immediate chains consume the stored write path and the packed updates depend on the existing local homes."
+    },
+    {
+      "id": "pr-262-a9073b2e2598-c4ee94a52b45",
+      "use": "Retain brilliantnodes' register engine, typed homes, spill allocation and interpreter. Use its exported InstrTokens.word_some and word_none to transfer decoding facts.",
+      "importance": "The shortcuts return to the same register and fuel machinery on refusal. The inherited image writer, execution paths and proof set are part of the measured program."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Extend brilliantnodes' FuncPlain, FuncTrail and InstrTokens proofs. The new transitions reuse its plain_step relation and distinction between typed frames and the operand stack.",
+      "importance": "It provides the scalar token and typing bridge for showing that the pair consumes two consecutive specification steps."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Use the WideLeb decoder and its bounded suffix proof for the residual two unsigned groups. Shorter prefixes still use the full bounded decoder.",
+      "importance": "The tail enforces both the tenth-byte limit and the absolute cursor after eight continuation bytes."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "Apply the Prefix grammar and the terminal and continuation lemmas in both the one-byte index path and the eight-digit proof.",
+      "importance": "These connect the concrete bytes to the recursive parser, including legal padding and the cursor on success."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "Use the original Typecheck stack rules, local lookup and push and pop facts in the new ordinary scalar and typed-pair paths.",
+      "importance": "Frame bases and known versus unknown operands determine when the checker can retain a type already on the stack."
+    },
+    {
+      "id": "pr-8-2ceca27efe4d-c500f3fe97ae",
+      "use": "Retain brilliantnodes' StartSection byte and suffix facts reached through Prefix and InstrTokens.",
+      "importance": "The proof needs the same byte at the live cursor and at the head of the corresponding grammar suffix."
+    },
+    {
+      "id": "pr-74-13ee6ba93022-937740f28c1f",
+      "use": "Reuse the uleb_cursor_bounds argument in the retained wide-immediate token path.",
+      "importance": "The result cursor must stay inside the decoding window and make progress before the next instruction can be read."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the work. Codex and subagents implemented the new decoder and type proofs, JIT scheduling changes and independent regression tests. The artifact preserves its parent manifest and upstream authorship.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, x86 builds, V8 comparisons, emitted images and Cachegrind"
+    }
+  },
+  "limitations": "The proof changes establish decoding and scalar typing obligations. Native JIT equivalence and exact diagnostic ordering are supported by finite comparisons. The original register compiler, FFI, memory mapping and x86-64-v3 assumptions remain. AVX2 operates on local slots. The packed path requires an empty operand stack, settled initializers and independent destinations. A dependent update uses ordinary lowering. The development build matched V8 validity and the previous compiler's error codes over three suites of 957, 1,252 and 664 cases. In a separate check of 91 functions we observed 65 packed batches and matched 4,238 calls per engine against #268. Branch sort increased by three score units and SIMD by one. The verdict executable grew by 17,024 bytes. Scores can vary with the build environment."
+}
