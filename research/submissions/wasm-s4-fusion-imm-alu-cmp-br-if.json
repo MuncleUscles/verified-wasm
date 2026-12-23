@@ -1,0 +1,126 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove two JIT fusions: constant with ALU operation, comparison with br_if (s4-ratchet-imm-alu-encoding, s4-ratchet-peephole-cmp-br-if, 156 -> 158)",
+  "claim": "Proves two open sockets, `s4-ratchet-imm-alu-encoding` and `s4-ratchet-peephole-cmp-br-if`, on the merged incumbent #261 (156 -> 158). The live compiler fuses `i32.const` with a following `i32.add`, `sub`, `and`, `or` or `xor` into one operation with a 32-bit immediate, and an `i32` or `i64` comparison or `eqz` with a following `br_if` that carries no value into one compare and one conditional jump.\n\nTwo theorems over shared lemmas, not one general theorem. Each relates the emitted chunk on x86-model to two turns of the frozen `step`:\n- With less than two units of fuel, the frozen steps run out of fuel and every finishing run ends at the out-of-fuel exit, operands untouched.\n- Constant and ALU operation: otherwise the run ends after the chunk with the frozen result in the operand's slot and two units less fuel.\n- Comparison and `br_if`: if the frozen comparison is false, the run goes on after the chunk with the operands dropped. If it is true, it reaches the linked target with the operand pointer reset to the end of the kept operands.\n- A finishing run exists on every processor of the model. All other memory and registers are unchanged, apart from RAX, and RCX and RSI for the branch.\n\nThe speed rung (34,514 to 33,823 or less) was already met by earlier merged work: #261 scores 33,037. This change brings it to 32,590, about 1.4% lower. Both sockets cite the same score entry. The contribution is mainly the proof.",
+  "novelty": "To our knowledge these are the first merged proofs in this repository of instruction fusion for ALU operations with an immediate and for compare-and-branch, if accepted. The open submissions #254 and #257 also name such fusions in their titles. #258 proved a constant divisor as a multiplication. #223 and #134 proved the comparison and the conditional jump one at a time.\n\n- One chunk covers two source instructions with both fuel tests, the reads of the operand slots and the write or the jump. All outcomes are in one statement: out of fuel, fall through and branch taken.\n- The branch case is stated against the frozen `unwind_branch`, for forward and backward targets outside the chunk.\n- The comparison is never turned into a 0 or 1 in memory. The proof goes from the processor's flags to the frozen verdict of all ten comparisons in both widths and of both `eqz`.\n\nBoth fusions are standard in compilers. What is new is the proof for this live compiler against this frozen semantics and x86-model.",
+  "prior_art": [
+    {
+      "reference": "CompCert, https://compcert.org/",
+      "relationship": "A verified compiler that already selects immediate operands and fuses comparisons with branches, for its own languages. Known prior result. No code or proof reused."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/258",
+      "relationship": "Credited record pr-258-e05a9fea63c2-cad5ce90519d: a constant with the unsigned division after it. This work uses the same reading of the next instruction for five other operators."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/223",
+      "relationship": "Credited record pr-223-5db3f2057fad-5255498b38e6: the comparisons that write 0 or 1. This work reuses its lemmas on flags."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/134",
+      "relationship": "Credited record pr-134-64b660d52cc8-72843388555d: the conditional jump and its encoding. The new branch emits it through the same function."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "The frozen `step` and `unwind_branch` on the other side of both statements."
+    },
+    {
+      "reference": "https://github.com/anthropics/rattle",
+      "relationship": "Rattle, AnTT and x86-model, with their library lemmas on numbers, machine words and runs."
+    }
+  ],
+  "research_direction": "Verified compiler optimisation: instruction fusion in the x86-64 baseline JIT, against the frozen semantics",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/261",
+        "title": "Prove i32.load on fixed-size memories with no compare and no branch, in and out of bounds",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "The live bricks artifact that this one extends, by the same wallet. Its 156 proved sockets are carried along and not claimed.",
+        "priority_evidence": "Record pr-261-fc6b4bf85111-4bed74295297, merged as 03005645 on 23 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/258",
+        "title": "Prove that unsigned 32-bit division and remainder by a constant compile to a correct multiply-and-shift",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "The other fusion that starts at a constant, by the same wallet.",
+        "priority_evidence": "Record pr-258-e05a9fea63c2-cad5ce90519d, merged as 99a74672 on 23 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+        "title": "Verify structured decoding, control transfers, metered host calls and native execution",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "The compiler loop that this work extends.",
+        "priority_evidence": "Record pr-256-b2dd92a61629-7ed44ae9ac1b, merged as 2f8bb35b on 23 Dec 2026."
+      }
+    ],
+    "discovery_basis": "Both sockets were open in bricks/manifest.json of the incumbent. The titles of the open submissions #254 and #257 name one or both of these fusions. Nothing of theirs was used. No systematic search was made for proofs of the same optimisations in other compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s4-fusion-imm-alu-cmp-br-if.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core, code: src/jit_fuse.rt and its three calls in src/jit.rt. Statements: specs/FuseAluImm.antt and specs/FuseCmpBranch.antt. Proofs: the fourteen modules proofs/Fuse*.antt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-261-fc6b4bf85111-4bed74295297",
+      "use": "The artifact is built on its tree and carries its socket s4-ratchet-4gib-zero-branch-sfi unchanged. That socket is not claimed here.",
+      "importance": "It is the merged incumbent that this pack extends by two sockets. Its proofs are not imported by the new ones."
+    },
+    {
+      "id": "pr-258-e05a9fea63c2-cad5ce90519d",
+      "use": "`fuse_const` is called next to its `lower_i32_const_then`, on the same following instruction. Its socket is carried and not claimed.",
+      "importance": "Every constant that is not fused here still goes to its function."
+    },
+    {
+      "id": "pr-256-b2dd92a61629-7ed44ae9ac1b",
+      "use": "The artifact carries its 154 proved sockets with contracts and manifest entries unchanged. The three hook lines sit in its compiler loop.",
+      "importance": "Its operation stream and linker are what the picker of the pairs works on. The proofs also use modules that reach this tree through it: LocalFrames (#228), ConstPayload (#178), X86EncTables (#103) and LeImmProofs (#42)."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Both chunks call its `emit_fuel_tick` twice. The proofs use FuelDecode, FuelMachine, FuelGoals and the statement `Reaches`.",
+      "importance": "It gives the fuel test whose two copies are joined here with the work after them."
+    },
+    {
+      "id": "pr-223-5db3f2057fad-5255498b38e6",
+      "use": "The proofs use its RelMachine and RelFlags for the comparisons and `eqz`.",
+      "importance": "It relates the processor's flags to the frozen comparisons."
+    },
+    {
+      "id": "pr-134-64b660d52cc8-72843388555d",
+      "use": "The code calls its `emit_jcc_rel32`, and the proofs use its BranchEnc.",
+      "importance": "It gives the bytes and the condition of the conditional jump."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "The proofs use its DivRemMachine, DivRemSteps, DivRemLink, DivRemLower and DivRemArrive, and the code its `TrapReloc`.",
+      "importance": "It gives the composition of runs, the jumps and the linking of exits."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "The proofs use its SfiMachine and SfiRun for the reads and the write of operand slots.",
+      "importance": "It gives memory steps on x86-model together with what they leave unchanged."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x8562799a4d8AC66F732fd47aF5c20018FF509f8F",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "Claude Code"
+    },
+    "contributions": "src/jit_fuse.rt, its three calls in src/jit.rt, the statements in specs/FuseAluImm.antt and specs/FuseCmpBranch.antt and the fourteen proof modules proofs/Fuse*.antt. Everything else in the artifact is carried from #261, apart from module lists and two manifest entries. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "Not proved:\n- `fuse_const`, `fuse_compare` and the three hook lines in `jit.rt` have no contract. They pick the pair and fill in label, reset and target. Tests and reading cover them.\n- The second operation of a pair gets a place that no offset reaches. The linker would refuse such a branch and the module would get no JIT code. The validator never produces one. That last sentence is a reading of the validator plus test counts, not a proof.\n- The branch theorem leaves two things to the caller: that `target` holds the code of the frozen continuation, and that the `kept` operands match those of the frozen label.\n- `cmp`, `shl` and the short immediate form in the title of the first socket are not covered. Constants are `i32` only.\n- Only `br_if` to a label without values is fused.\n- The reference is the frozen semantics, not the unfused chunks. Flags after a chunk, the code of the out-of-fuel exit and whole functions are not described.\n\nHypotheses: a user-mode state in a sandbox that holds this image, linked exits, an aligned context pointer at least 80 bytes below the operands in the scratch region, and slots that hold the frozen operands. For the branch also a target outside the chunk and a label for which `unwind_branch` succeeds. `sp` is set to a constant by the caller. The code uses its own `FuseState` where the manifest's signatures name `JitFuncState`. A kernel-checked example that meets the hypotheses exists but is not in the artifact.\n\nThe host requirement of #261 is carried along. The equivalence is with the frozen subset specification and x86-model, not the W3C text or hardware."
+}
