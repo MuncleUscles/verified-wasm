@@ -1,0 +1,58 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the JIT 4 GiB guard-page effective-address lowering (s3-sfi-4gib-guard-lowering)",
+  "claim": "Proves the open socket `s3-sfi-4gib-guard-lowering`, and only that one. Its single dependency, `s3-sfi-bounds-lowering`, is already `proved_swarm`.\n\nThe JIT computes a guest effective address before every guarded access: for a non-zero static offset it emits `mov edx, offset` and a 64-bit `add rax, rdx`. At the packed frontier those two instructions are written inline at the head of `fn emit_guard` in `crates/verified_wasm_core/src/jit_sfi.rt`. This submission lifts them into the socket's sealed function `emit_guard_page_ea` in its own module `src/jit_guard4g.rt`, routes `emit_guard` through it, so the function is live on the path `compile_module_x86_64 -> compile_internal_func -> emit_sfi_check -> emit_guard`, and proves the sealed contract `Simulates4GiBGuardEaOnX86Model offset (added_bytes buf.old buf.new)` under the sealed `requires GuardRegionReserved 0x2_0000_0000`.\n\nThe theorem says that wherever the chunk sits in the emitted image, its run on `x86-model` cannot fault, makes no access outside the sandbox, reaches the end of the chunk, leaves memory untouched and `rax` holding the 64-bit effective address `sfi_ea64 base offset`, and -- the part the brick is about -- that **this address is contained in the guest region for every 32-bit base, every static offset and every access of up to 16 bytes, with no bounds check anywhere in the chunk**. Containment is a consequence of the reservation and of the arithmetic, not of a test: both operands are below 2^32 and the add is 64-bit, so the sum is the mathematical one, below 2^33, and the reservation above the guest's memory contains it. The byte-exact second promise `buf.new = buf.old ++ cond (offset == 0) [] [0xBA, offset bytes, 0x48, 0x01, 0xD0]` is what keeps the neighbouring brick's own byte contract provable through the new call.\n\nOne finding came out of stating the reservation honestly. The largest effective address the lowering can compute is (2^32 - 1) + (2^32 - 1) = 2^33 - 2, so a 16-byte v128 access from there ends at 2^33 + 14. **A flat 8 GiB reservation, which is what `GuardRegionReserved 0x2_0000_0000` names, is therefore 16 bytes short of sound for the widest access**; the predicate asks for `2^33 + 16 <= sb.mem_cap`, the tight bound, and the engine must reserve that slop above the 8 GiB. An implementation that reserves exactly 8 GiB and omits the compare is unsound for v128.",
+  "novelty": "The credited sibling `s3-sfi-bounds-lowering` proves what the bounds *check* does: in bounds the run falls through, out of bounds it leaves for the trap pad. This socket is the other half of the sandbox argument, the one that says the check is not what keeps the access inside the sandbox. Nothing upstream states containment for the emitted code without a test: the frozen `sfi_no_u32_wraparound` states the arithmetic half only, and the frozen `sfi_bounds_guard_sound` needs `sfi_ea64 base offset + width <= sb.mem_len`, which is exactly the hypothesis a guard-page lowering does not have. The 16-byte shortfall of a flat 8 GiB reservation is, as far as the pinned tree shows, unstated anywhere.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/X86JitSpec.antt",
+      "relationship": "The frozen `SandboxRegions`, `ValidSandbox`, `sandbox_permission`, `AccessContained`, `SimulatesChunkOnModel`, `sfi_ea64` and the proved `sfi_no_u32_wraparound` and `sfi_bounds_guard_sound`."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/94",
+      "relationship": "The credited guarded load and store on x86-model, which proves what the bounds check does and whose encoder contracts and chunk-composition idioms this filing reuses. This submission proves the complementary half: that containment follows from the arithmetic, so the check is not load-bearing for it."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "The Day-0 `emit_sfi_addr_check`, whose inline address computation this submission extracts."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/bricks/manifest.json",
+      "relationship": "The merged brick s3-sfi-bounds-lowering. Its `ReachesFromGuestAccess`, its instruction lemmas `load_offset` and `add_offset`, its decodings `decode_offset` and `decode_add_offset`, and its chunk-composition frame. The new brick's run is built on them, and its byte contract keeps that brick's own contract provable through the new call."
+    }
+  ],
+  "research_direction": "Stage 3 verified x86-64 JIT: the guard-page address computation, and why a 4 GiB reservation makes containment independent of the bounds check",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/bricks/manifest.json",
+        "title": "64-bit zero-extended SFI guard, simulated on x86-model",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "The single dependency this socket builds on; it is proved_swarm in the enrolled verified-wasm-bricks-180 ratchet. This filing adds the open socket s3-sfi-4gib-guard-lowering as a delta over that ratchet baseline.",
+        "priority_evidence": "Merged in the repository baseline before this filing; the dependency brick s3-sfi-bounds-lowering reads proved_swarm in the ratchet manifest it ships with."
+      }
+    ],
+    "discovery_basis": "Inspected VerifiedWasm code-only relay (`./pnp-wasm relay`), `bricks/manifest.json`, open PRs on `MuncleUscles/verified-wasm`, and live Studionet `ResearchV6` standings for `verified-wasm-bricks-180`."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s3-sfi-4gib-guard-lowering.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout, then `bazelisk run //crates/verified_wasm_core:verified_wasm_core.dev` (the trial passes) and `bazelisk build //crates/verified_wasm_core:verified_wasm_core` for the verdict; then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full`."
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "crates/verified_wasm_core/src/jit_guard4g.rt (new, this socket's sealed function and its inner byte emitter), crates/verified_wasm_core/specs/GuardEa.antt (new, the two predicates the manifest names), crates/verified_wasm_core/proofs/GuardEaRun.antt and proofs/GuardEaContracts.antt (new, the run and the contracts), the single call into the new function from src/jit_sfi.rt, the matching repair of proofs/SfiContracts.antt's byte proof for `emit_guard`, and the module registrations in src/lib.rt, specs/Lib.antt and proofs/Lib.antt. Impl author PowerVANO; no lemma-module royalty is due (no swarm lemma module is imported), and the 20% cross-layer royalty on the dependency s3-sfi-bounds-lowering is declared.",
+    "agent": {
+      "harness": "claude-code"
+    }
+  },
+  "limitations": "One brick, one function.\n\n**The reservation is a hypothesis, not a fact about the running engine.** `GuardRegionReserved` asks only that the reservation be at least 2^33 bytes, and the run's own hypothesis is `2^33 + 16 <= sb.mem_cap`. Nothing in the repository maps that reservation -- there is no `mmap` or `mprotect` under `crates/verified_wasm_core/src/` -- so the hypothesis is discharged by the embedder, not here. That is the honest shape of a guard-page argument, and it is why the 16-byte shortfall above matters.\n\nThe theorem is about the bytes this function adds, run on `x86-model`. `Simulates4GiBGuardEaOnX86Model` and `GuardRegionReserved` are this submission's own predicates, under the names bricks/manifest.json gives them, built only from frozen pieces of `VerifiedWasmSpec.X86JitSpec` and from the sibling's `ReachesFromGuestAccess`.\n\nThe chunk is the address computation alone. What makes an out-of-bounds access *trap* is the compare that stays in `emit_guard`, which is the sibling brick's business; this filing does not remove it, and the zero-branch ratchet `s4-ratchet-4gib-zero-branch-sfi` that would is left open."
+}
