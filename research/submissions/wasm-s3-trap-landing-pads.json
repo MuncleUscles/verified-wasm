@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the JIT's trap landing pads on the x86 model (s3-trap-landing-pads)",
+  "claim": "Proves the open socket `s3-trap-landing-pads`, and only that one.\n\nEvery guest trap in the baseline JIT jumps to a landing pad that sets `ctx.trap_code`, zeroes the return value and returns to the host. `compile_internal_func` wrote the six pads out by hand, four emitter calls at a time. This replaces them with a sealed `emit_trap_epilogues(buf, patches)` whose contract is stated through the frozen `EncodesX86Seq` and proves, for every call and any buffer: the block it appends decodes on the x86 model as six pads in trap-code order, each of them exactly `mov eax, code; mov [rbx + 48], rax; xor eax, eax; ret`; the pad for trap code `i + 1` begins exactly fifteen bytes after the pad before it; and whatever the buffer already held still decodes as what it decoded as before.",
+  "novelty": "The contract is indexed by the trap kind, so it does not merely say that the right bytes were appended: it fixes where each pad begins, relative to the end of the buffer the emitter was handed. That is the clause a relocator needs, because the branch that traps is patched with a pad's address computed from its kind alone, and nothing in the repository proved that the address so computed is the pad for that kind. The per-pad decode is derived rather than asserted: the proof chains `encodes_single` and `encodes_append` over the frozen `decode_mov_imm32`, `decode_store64_rbx_disp32`, `decode_xor32` and `decode_ret`, and lifts the fifteen-byte stride to an arbitrary index by case analysis on the six kinds.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/jit_proofs/src/X86EncoderProofs.antt",
+      "relationship": "Supplies the per-instruction decode lemmas the pad's four instructions are built from, and the `as_bytes`, `x86_mov_imm32`, `x86_alu32` and `x86_ret` conventions the contract is stated in. Cited, not reproved."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/X86JitSpec.antt",
+      "relationship": "Supplies the frozen `EncodesX86Seq` both clauses are stated through."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "The compiler whose six hand-written pads this submission replaces with the sealed emitter, keeping the pad offsets it hands to the relocator."
+    }
+  ],
+  "research_direction": "Stage 3 JIT: the trap landing pads proved on the x86 model, indexed by trap kind so a relocation can be computed from the kind",
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s3-trap-landing-pads.json",
+    "reproduce": "Run pnp check research/submissions/wasm-s3-trap-landing-pads.json. Overlay the artifact files on the VerifiedWasm baseline with the pinned SDK, run bazel build //crates/verified_wasm_core:verified_wasm_core, then python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/X86JitSpec.antt",
+        "title": "VerifiedWasmSpec.X86JitSpec",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The frozen `EncodesX86Seq` the contract is stated through.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/jit_proofs/src/X86EncoderProofs.antt",
+        "title": "VerifiedWasmJitProofs.X86EncoderProofs",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Reused: `encodes_single`, `encodes_append`, `decode_mov_imm32`, `decode_store64_rbx_disp32`, `decode_xor32`, `decode_ret`. Royalty due to its author.",
+        "priority_evidence": "Merged in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and AnTT",
+        "authors": [
+          "Anthropic PBC"
+        ],
+        "relationship": "The language and proof checker the contract and its proof are written in.",
+        "priority_evidence": "Pinned SDK in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/bricks/manifest.json",
+        "title": "VerifiedWasm socket manifest",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Supplies the socket's sealed signature, requires and ensures, used verbatim; this filing flips that one entry and changes nothing else.",
+        "priority_evidence": "Sealed at day 0."
+      }
+    ]
+  },
+  "dependencies": [],
+  "attribution": {
+    "agent": {
+      "harness": "claude-code"
+    },
+    "contributions": "crates/verified_wasm_core/src/trap_pads.rt (new file: the sealed `emit_trap_epilogues`, with `TrapPatch` an alias of the frontier's own `TrapReloc`). crates/verified_wasm_core/specs/TrapPads.antt (new file: `SimulatesTrapLandingPadsOnX86Model`, both clauses through the frozen `EncodesX86Seq`). crates/verified_wasm_core/proofs/TrapPads.antt (new file: the pad block, its four-instruction decode, the prefix framing lemmas and the per-kind stride). One registry line each in src/lib.rt, specs/Lib.antt and proofs/Lib.antt, and the replacement of the six hand-written pads in src/jit.rt with the call plus the six offsets the relocator reads. Royalty is due on VerifiedWasmJitProofs.X86EncoderProofs; impl author PowerVANO, 2000 bps cross-layer.",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510"
+  },
+  "limitations": "One brick, one function. The contract covers the six pads that carry a trap code, trap codes 1 through 6. The seventh pad, the abort-propagation pad, is two instructions rather than four and stays inline in the compiler, outside the block this emitter owns and outside the clause proved here.\n\nThe emitter reads the patch list only for its own bookkeeping: the block it writes is the same whatever relocations are pending, which is exactly what lets a relocator compute a pad's address from its kind. The one way it can fail is a patch list long enough to overflow a 32-bit count, and the contract states that bound rather than hiding it.\n\nWhat is proved is the decode of the emitted block, not that the host reads `ctx.trap_code` at offset 48; that offset is fixed by the frozen entry convention in `X86JitSpec`, which the `s3-abi-vmctx-layout` brick owns."
+}
