@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Decode signed groups directly and plan local destinations backwards in the register JIT",
+  "claim": "The development run on x86-64 scored 2,603 across the nine workloads against the credited 2,869 for #262. This is a reduction of 266, exceeding the required 250. Rebuilding the parent locally scored 2,868. The mean fell from 2,271 to 2,217. The slowest workload, decode_validate_compile, fell from 3,465 to 2,990. The combined score is the floor of half the sum of mean and maximum. The carried manifest has 143 swarm and four day-zero entries, with no change in count.",
+  "novelty": "The compiler previously searched forward from candidate instructions for a later assignment. plan_write starts from each scalar write and propagates possible paths back at most 15 operations, stopping at earlier writes or barriers. A u16 mask records the depth-zero route and its highest bit identifies the setter. The live lookup still checks pending local reads. Integer pairs avoid redundant conversions when the right operand cannot require a spill, and eligible immediate chains reuse a scratch register. The validator stores each vector half in two u32 fields so ordinary tokens carry less alignment padding. Its decoder handles signed i32 constants directly for one and two groups, and for three through five groups with a complete five-byte window. The checked magnitude fallback handles other prefixes. New proof terms relate the cursor and signed value to the original grammar, establish the vector split and recombination, and allow a known type-preserving top operand to stay in place.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+      "relationship": "The measured parent is pr-262-a9073b2e2598-c4ee94a52b45. We reuse the complete register engine and all existing proofs. Our differences cover 25 files. No manifest entry changes."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+      "relationship": "The existing IsInstr and InstrEncoding relations connect accepted scalar tokens to the frozen grammar. Their proof work and the module validator remain credited to brilliantnodes."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/203",
+      "relationship": "The existing vector semantics and emitter are carried through #262. Our change is to the storage and reconstruction of vector immediates."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/229",
+      "relationship": "pr-229-ac4a826e9c80-7bc1d630fded by disturbing supplies the flat branch table. The planner respects those records, skipping the table’s label entries during its survey."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/66",
+      "relationship": "pr-66-aebfc0a05544-e7b4ae8e1a38 supplies uleb_prefix for indices and vector subopcodes. We retain the reader with an inlining annotation. The signed-group change is separate."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/158",
+      "relationship": "pr-158-cf44c6adbf30-386b374d1ba6 by disturbing supplies the existing float and x86 arithmetic lemmas. We retain those through #262 and claim no new float result."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/259",
+      "relationship": "pr-259-a95ec4ea9470-6263a1f16394 used typed runs in the separate validator track. This submission instead extends the token-based validator of #262 and always scores the nine workloads together."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/34",
+      "relationship": "pr-34-f65008142265-4c3ac1236905 and pr-58-01662785d17b-889fbe59bb6a by Lord-Bogdanoff show prior register reuse and guarded compiler optimizations. We study compile-time destination lookup and decoding in the later #262 architecture."
+    }
+  ],
+  "research_direction": "Reduce time spent decoding, validating and compiling ordinary modules while preserving guest execution, metering and the original proof contracts.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+        "title": "Run all nine programs in the Rattle engine with a register JIT: universal score about 2,870 (26,186 before)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Start from brilliantnodes’ complete 577-file artifact, including the register JIT, register interpreter, global and vector readers, float proofs, and the 147 proved entries. Keep its manifest byte-for-byte.",
+        "priority_evidence": "pr-262-a9073b2e2598-c4ee94a52b45 was credited on research before this change."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Extend the instruction token pipeline used for scalar validation. The new operand layout is threaded through the decoder and the proved second pass still consumes the settled stream.",
+        "priority_evidence": "pr-246-fe53c003dbc8-3bfe53304444 was credited on research before this change."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/203",
+        "title": "Prove 18 fixed-width SIMD sockets and run v128 code in the interpreter and the x86-64 JIT (100 -> 118)",
+        "authors": [
+          "Mojtabaa09"
+        ],
+        "relationship": "Change the Half and Const operands of the SIMD operation and update the interpreter, register paths and legacy lowering to recover each original 64-bit half.",
+        "priority_evidence": "pr-203-764a5bf3b655-c15fbb0ec268 was credited on research before this change."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/244",
+        "title": "Prove that a run of the live interpreter is the frozen run_metered, for validated scalar modules in flat form (s2-interp-step-engine)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Retain the scalar metering bridge to run_metered through #262 and adapt step_half in the live interpreter to reconstruct the stored half before pushing it.",
+        "priority_evidence": "pr-244-2b0f1a51b86c-070fdd7c0a22 was credited on research before this change."
+      }
+    ],
+    "discovery_basis": "We rebuilt the artifact from #262 at SHA-256 5fbd6bd2b76285e07a2e02a4f78f0512ae0a6aca23150e83e70ebb469b090d27. Profiling its compiler and successive variants identified instruction decoding, signed magnitude parsing, type checking and destination lookups. Planning and immediate emission scored 2,812. Packing vector halves and adjusting token allocation reduced that to 2,752. Direct short signed groups and the operand rule scored 2,748. Completing the longer signed cases reached 2,624. The reverse planner and integer pair changes brought it to 2,603. The eight dependency slots cover the parent and modules most directly adapted. Prior art lists the other inherited dependencies of #262. The existing wide signed reader also comes through pr-173-33a6dc902380-67d398b92365. This search covers the repository, public PRs and credited history. We make no priority claim outside that scope."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "wasm-core20-x86-64-universal-9w-v2",
+    "artifact_path": "research/artifacts/wasm-packed-tokens-signed-groups-and-write-paths.json",
+    "reproduce": "Run pnp check research/submissions/wasm-packed-tokens-signed-groups-and-write-paths.json and pnp preflight PR_NUMBER --wait. In the pinned cumulative checker overlay run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare all nine workloads to #262 with the same checker. For offset_word exercise both signs, legal padded groups, truncated tails and fifth bytes 7, 8, 119 and 120. Test the vector half split on high-bit values. Check unary at the frame base and with unknown types. For plan_write vary the assignment distance near 15, retain aliases below the operands, and put division on each side of the tree. Compare result, trap, memory, globals and fuel at every cutoff on short programs."
+  },
+  "dependencies": [
+    {
+      "id": "pr-262-a9073b2e2598-c4ee94a52b45",
+      "use": "Start from brilliantnodes’ complete 577-file artifact, including the register JIT, register interpreter, global and vector readers, float proofs, and the 147 proved entries. Keep its manifest byte-for-byte.",
+      "importance": "The 2,869 record and its exact original engine provide the comparator. The new planner relies on that engine’s scratch registers, homes, operand stack, fuel accounting and fallback paths."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Extend the instruction token pipeline used for scalar validation. The new operand layout is threaded through the decoder and the proved second pass still consumes the settled stream.",
+      "importance": "The existing token and nesting relations tie the byte cursor and instruction representation to the frozen syntax."
+    },
+    {
+      "id": "pr-152-512dde83f334-9b10fb3d6f8e",
+      "use": "Reuse SignedImmediate.signed_digit, parse_s32 and magnitude_word in DataFields. Expose the terminal and next_digit lemmas and compose them over signed groups.",
+      "importance": "These lemmas justify both polarities of the short paths and the exact cursor after a complete word."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "Change unary in typecheck.rt and extend the Steps argument in Typecheck.antt. A known, type-preserving operand can be checked in place. The general transition handles all other states.",
+      "importance": "The existing stack relation specifies the result of a pop and push even at the base of a polymorphic frame."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Extend offset_word and its DataFields proof for s32 offsets and instruction immediates. The existing bounded decoder remains the fallback for shorter windows and unhandled prefixes.",
+      "importance": "The suffix and success contracts constrain which bytes the immediate is allowed to consume and how the next field begins."
+    },
+    {
+      "id": "pr-203-764a5bf3b655-c15fbb0ec268",
+      "use": "Change the Half and Const operands of the SIMD operation and update the interpreter, register paths and legacy lowering to recover each original 64-bit half.",
+      "importance": "Mojtabaa09’s vector operations fix the lane payloads and high and low half ordering that the new two-word representation must preserve."
+    },
+    {
+      "id": "pr-244-2b0f1a51b86c-070fdd7c0a22",
+      "use": "Retain the scalar metering bridge to run_metered through #262 and adapt step_half in the live interpreter to reconstruct the stored half before pushing it.",
+      "importance": "This gives the scalar reference under its layout and validation assumptions. Vector execution and the compiler are compared by separate tests."
+    },
+    {
+      "id": "pr-204-9abf0ebf6883-3eee6e6b7190",
+      "use": "Retain the eight-byte reader and its contract for each half of a vector constant. Inline the global bit reader and convert the high half in VectorDecode using the checked split.",
+      "importance": "The byte order and returned position must agree with the grammar before the representation can change."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and subagents implemented the token layout, signed decoding paths, type rule, register planner, emitter changes and proof extensions, and built the differential cases. The original authors retain every attribution in the manifest.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, x86 builds, V8 comparisons, emitted images and Cachegrind"
+    }
+  },
+  "limitations": "The proof changes concern decoding, representation and typing. They do not prove an entire generated image equivalent to the interpreter. The scalar execution theorem has layout and validation assumptions. The inherited register JIT uses its own instruction writer, so proofs for separate lowerings do not automatically apply. In three native comparisons against the rebuilt parent we matched 137,265 emitted bytes and 24,586 calls per engine and library. These samples include fuel cutoffs, division and memory traps but cannot establish all behaviors. The plan adds one u16 per instruction before the last scalar write in each function, plus an end index and storage overhead. The fast paths assume the validated instruction order. The result uses the frozen WebAssembly subset, x86 model and pinned research toolchain. Host FFI and executable memory support remain trusted. Scores can differ between checker runs."
+}
