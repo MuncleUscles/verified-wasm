@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Pin frequently accessed scalar locals in R12 through R15 across branches and operand-cache flushes (166 to 167)",
+  "claim": "This extends the credited #278 overlay by one socket, s4-ratchet-local-reg-pinning. The manifest contains 167 proved sockets including the original four. The only modified entry records the first optimization step for local pinning. On development builds the nine-workload score went from 30409 for our replay of #278 to 30375 with pinned locals, a reduction of 34. The original socket baseline of 34,514 predates the intervening optimizations. The per-workload comparisons are int_alu_loops 20424 to 20273, call_frames_recursion 7808 to 7808, sfi_mem_streaming 24091 to 23533, blake2s_rot_spill 12244 to 12242, cfg_branch_sort 16915 to 17010, ieee754_float_kernel 38738 to 38738, simd_v128_kernel 40564 to 40564, decode_validate_compile 3678 to 3677, adversarial_wasm_torture 17835 to 17837. This entry targets proved_sockets. The nine-workload score documents the effect of this compiler change.\n\nIn the fallback compiler an eligible function has no vector locals and at least 16 references to slots 0 through 3. A leaf check covers every instruction, including the suffix beyond that threshold. After checking and initializing the frame it seeds up to four local values. In modules that use pins, fallback C entries save and restore R12 through R15 around the internal call, including callers that reach a pinned leaf through other direct calls. Functions already covered by #277 retain that compiler.",
+  "novelty": "Pinned locals and cached stack operands have different lifetimes. A local can stay resident across a loop backedge even though cached operands are flushed at control boundaries. The hot path uses a full-width register MOV in either direction after arranging the two operand slots. PinSelection proves that the range test with a valid local selects the plan entry at that index. PinBridge connects the actual appended bytes to PinMove. The 16 encodings cover both directions, both cached slots and four high registers. PinPlan connects the ordinary metered emission to its exact payload and one OutOfFuel relocation. The proofs use the frozen exec_instr equations and x86 model steps for the local transfers. PinEntry and PinExit model the saves and reverse-order return under explicit frame assumptions. The existing seven-byte store lemma ContextSteps.write remains available as a specialization of write_span.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/278",
+      "relationship": "This parent adds the session proofs and two C-ABI sockets. Its session behavior, proof code and credit history are preserved."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/277",
+      "relationship": "The parent preserves brilliantnodes' straight-run fuel compiler merged at e41ad16ae9202a7d36689fc0d28d2cc0b90af9af. This work also reuses LeImmProofs.drop_prefix from akwayi20 in #42 in PinPlan and PinBridge."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/275",
+      "relationship": "The dual entry scheme and split between known functions and the remaining compiler come from #275. This includes the smaller call-free compiler of #264. The new path covers eligible functions outside that closed set."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/271",
+      "relationship": "The top-of-stack cache restored here and the earlier leaf inlining are already present in the parent."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/267",
+      "relationship": "The original two-slot operand cache is inherited through #271. The new registers hold locals independently of the two operand slots."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+      "relationship": "ContextSteps, stack and SysV lemmas provide the basis for the new save and return proofs."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/228",
+      "relationship": "The frame and stack semantics for ordinary local operations determine the effect we need when transferring a resident local."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/276",
+      "relationship": "A concurrent union proposal also lists register pinning. We reviewed the scope of union proposals including #250, #254, #260 and #270. No code or proof from those proposals is used. We make no priority claim over them."
+    }
+  ],
+  "research_direction": "Verify local register allocation in the native fallback compiler and measure its interaction with the two-register operand cache.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/278",
+        "title": "Prove that a new instance, its start function and every later sequence of calls, compiled runs and host writes follow the frozen run_metered",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Start with the complete 740-file overlay by brilliantnodes. Preserve the session semantics and the straight-run fuel compiler of #277 inherited through this parent.",
+        "priority_evidence": "Credited record pr-278-43b06a21efa9-a8775d7d2270 merged to research at 8b6f4ebbca4d17d9ca4d59f01c3f1c3582c5b25a."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/275",
+        "title": "Prove that the JIT's x86 code for functions that call each other, over a listed integer instruction set, runs as the frozen run_metered",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Keep the direct-call compiler and its checked entry table. Add pinning after the frame check in compile_internal_func and update the fallback entry stubs.",
+        "priority_evidence": "Credited record pr-275-c77b7cc1eaf1-93266eb8160f merged to research at e6134053b4699a9e90b1a971aee3d9de90e1b490."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/271",
+        "title": "Restore the register cache of #267 and prove small leaf inlining in the live JIT (s4-ratchet-tos-reg-cache, s4-ratchet-leaf-call-inlining, 160 -> 162)",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use the restored two-operand cache that #271 carries from #267. Share form_at, waits, settle, emit_cached_tick, lower_cached_op and flush_tos_cache with that compiler. PinPlan uses the LeafBins facts about module, store and frame preservation.",
+        "priority_evidence": "Credited record pr-271-bd5f7f8e8b51-449fca564412 merged to research at 6411f1ef4d76b1e24ab6d1d9082379fb337d722b."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+        "title": "Verify structured decoding, control transfers, metered host calls and native execution",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Extend ContextSteps.write to a length-parametric write_span, retain the original seven-byte specialization and reuse CallMachine, PageCode, SysVStack and SysVStep.",
+        "priority_evidence": "Credited record pr-256-b2dd92a61629-7ed44ae9ac1b merged to research at 2f8bb35b19678f6af448076bf5c4083a5e8203a2."
+      }
+    ],
+    "discovery_basis": "The private plan and machine proofs were developed on earlier cumulative code. On #275, disabling the operand cache on pinned leaves cost more instructions and scored 32880 against a replay of 32664. Keeping both operand slots reduced that score to 32630. The private port onto #277 passed the isolated checker with 165 proved sockets. This build retains the register plan and adds its module exports alongside the session modules in #278, artifact SHA-256 b7146e8df72582305b6703c7cf9719ee1d9673bd2fbbd1e0aa0553a5d2ee7641. The direct parent replaces #277 in the eight dependency slots. Its own record cites #277. The 20 changed paths include 11 new files and one manifest update. We compared credited overlays, the live leaderboard and concurrent PRs in this repository. Prior work outside this repository may overlap. Author strings are GitHub handles. They do not imply that different historical submissions using one handle shared a wallet."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-register-locals-with-sessions.json",
+    "reproduce": "Run pnp check research/submissions/wasm-register-locals-with-sessions.json and pnp preflight PR_NUMBER --wait. In the pinned cumulative checker run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the 751-file overlay with #278. Check assign_pinned_locals, is_pinned, hot_leaf, pinned_local and move_pin in the generated obligations. Test leaves with 15 and 16 accesses, a late call, both operand registers, a fifth unpinned slot and a 256-operation boundary. Compare code, traps, fuel, globals, memory and results with the unmodified parent at each fuel cut. Check nonvolatile registers and RSP at normal and explicit trap returns."
+  },
+  "dependencies": [
+    {
+      "id": "pr-278-43b06a21efa9-a8775d7d2270",
+      "use": "Start with the complete 740-file overlay by brilliantnodes. Preserve the session semantics and the straight-run fuel compiler of #277 inherited through this parent.",
+      "importance": "This is the measured baseline and contains the existing entry selection and closed compiler. The new local representation belongs to the fallback compiler."
+    },
+    {
+      "id": "pr-275-c77b7cc1eaf1-93266eb8160f",
+      "use": "Keep the direct-call compiler and its checked entry table. Add pinning after the frame check in compile_internal_func and update the fallback entry stubs.",
+      "importance": "A public fallback entry can reach a pinned callee. The register saves therefore belong at every fallback C entry in such a module."
+    },
+    {
+      "id": "pr-256-b2dd92a61629-7ed44ae9ac1b",
+      "use": "Extend ContextSteps.write to a length-parametric write_span, retain the original seven-byte specialization and reuse CallMachine, PageCode, SysVStack and SysVStep.",
+      "importance": "These lemmas give the instruction trace, scratch reads and writes, saved slots, stack motion and final return used by the new proofs."
+    },
+    {
+      "id": "pr-228-5fa0b89aab3e-93e8e8f468f4",
+      "use": "Build on the local and operand stack implementation in vstack.rt. Reuse LocalRun, LocalAccess, DropStep and SfiMachine.load_from in the pinned get, set, tee and initialization arguments.",
+      "importance": "These proofs supply the frozen local semantics, frame facts, and the same virtual-stack push and pop convention as ordinary local access."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Reuse the FuelStep specification, FuelMachine read and write facts, FuelGoals.exact_outputs and indexed range lemmas from ExportDistinct.",
+      "importance": "The noncached emission proof needs the concrete fuel suffix and relocation. The leaf scan needs a bound for every position, including those past the hotness threshold."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "Reuse Here and one from DivRemProgram and still_user from DivRemArrive in the machine proofs.",
+      "importance": "They connect concrete instruction placement to execution in user mode with the surrounding code preserved."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "Reuse right_zero and steps from SfiMachine and the register and continuation lemmas from SfiRun.",
+      "importance": "They discharge address and register facts for aligned frame accesses and for advancing the machine through a local operation."
+    },
+    {
+      "id": "pr-271-bd5f7f8e8b51-449fca564412",
+      "use": "Use the restored two-operand cache that #271 carries from #267. Share form_at, waits, settle, emit_cached_tick, lower_cached_op and flush_tos_cache with that compiler. PinPlan uses the LeafBins facts about module, store and frame preservation.",
+      "importance": "The new path changes local transfers without disabling RAX and RCX caching. Its run boundaries still honor existing branch, division and inlining decisions."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the work. Codex and subagents implemented the new plan, leaf checks, compiler path, machine proofs and differential tests. Existing authorship, socket history and dependencies are preserved.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, x86 model, native caller and V8 comparisons, Cachegrind"
+    }
+  },
+  "limitations": "The proofs are compositional. The machine statements assume the specified code and readable frame slots. The entry and exit proofs use aligned scratch space for six saved registers and the return address. The return proof requires intact saved words and a target below 2^47 outside the generated code. We do not prove an end-to-end simulation of the compiler, the entire cached run, all recursive call trees or a global native stack bound. Four extra saves cost 32 bytes once per affected fallback C entry. The local count test measures static references. A frequently executed short loop can miss the threshold. On the development builds, each engine matched on 2,926 supported cases per library. A further 74 V8 cases use vector locals, rejected with code -1401 by both builds. A separate caller observed six nonvolatile registers and the stack pointer across 3,546 invocations including a 64-call chain. This comparison excludes signal recovery. Finite tests complement the proofs and timing varies with the build."
+}
