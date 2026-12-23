@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove which callback each Wasm import invokes and account for fuel and memory on direct calls",
+  "claim": "An embedder can supply an ordered list of deterministic callbacks to instantiate_with_bindings. Even when two imports have the same names, metered direct invocation at an imported index uses the binding supplied at that index. The proof starts with both byte strings, the function import descriptor, its declared type lookup and the signature of the chosen registry member. header_for constructs the exact function header and callback ID or rules out a matching binding. collect_headers processes balanced subranges in order. install_headers leaves the input module unchanged on failure and proves a length mismatch or a row with no valid source. Success installs a complete prefix, preserves all guest functions in order and identifies a binding and header for every index. HostInstall.linked_execution uses successful installation into the instance's module, a present index, matching declared function count, zero imported globals, empty initializer bindings and the live exec_func_metered contract. These imply activation and selection of the supplied slot. At matching arity the theorem determines the receipt, remaining fuel and entire memory effect and preserves module, globals and page limit. A funded call costs one unit. Zero fuel prevents a write. The live interpreter now dispatches eligible root imports directly. The ordinary unbound path continues to refuse unresolved imports. The package has 171 proved sockets. Its credited ancestor is #283 at 169. It retains our complete native table work from #286 at 170 and adds the host implementation. The live record of 170 belongs to the separate #276 line, whose two C boundary sockets remain open here.",
+  "novelty": "The earlier dispatcher in #256 proved the behavior of a primitive given its ID. It could not establish which binding an installed index selects. With duplicate names it matters whether the ID came from the requested slot. The new argument derives the ID, header and activation from an all-indices relation over the completed installation. It composes that result with the actual metered entry contract, down to the returned bits, type, trap, fuel fields and memory bytes. Installation is atomic even when the last binding is wrong. The construction uses a closed registry of ReadWord, WriteWord and ByteLength. We claim the link between binding installation and execution, including the new direct interpreter path. The earlier socket and primitive semantics remain attributed to #256.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/286",
+      "relationship": "Our exact native sparse call overlay at 2453d73432df is the source parent. The worker stopped it before merit review when 170 tied the live best. We carry it in full, with no second claim for that work."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/276",
+      "relationship": "gdhhfxh12-del combined the validation and instantiation boundaries with #282 to reach 170. This is the live benchmark. This artifact takes its validator from #283 and uses none of the C boundary changes in #276."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/266",
+      "relationship": "Our earlier proof package retained the primitive dispatch from #256. It stopped before merit review on an earlier tied score. We make no priority claim for the primitive."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/212",
+      "relationship": "PowerVANO authored the trap pads and machine proof in #212, included through the credited #255 union."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/134",
+      "relationship": "Original stack-branch encoders, labels and relocation field patching."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/238",
+      "relationship": "The preceding direct guard and scalar machine proofs include the fuel path used here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/281",
+      "relationship": "Preserve the pinned-local implementation. A function with a dynamic call uses the ordinary caller frame."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/284",
+      "relationship": "A separate proposal combines other changes on the table branch. We did not import its code."
+    }
+  ],
+  "research_direction": "Extend the installation theorem through instance creation and guest call frames, including a start function that calls an imported function.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/283",
+        "title": "Prove that the live validator and the frozen validate_module_cfg accept the same scalar modules, up to engine limits named in the contract",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Preserve brilliantnodes’ scalar validator and the extended-function fallback. We keep its accepted module and import representation.",
+        "priority_evidence": "Credited record pr-283-c286afc09dde-84ff28c55a27 merged to research at e0bf54b6a2ac72c57ec79eb0c0d2b7fa269ff7b2."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/282",
+        "title": "Resolve indirect Wasm calls against the last active table entry and both vectors of the function signature",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Retain the Stage 2 resolver and interpreter including lookup in ordered segments, signature comparison and indirect invocation.",
+        "priority_evidence": "Credited record pr-282-f615ca728a37-82c3beb20a4d merged to research at 97edeb8ba97a2cc0b001e061caf5ce97bf1939d1."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+        "title": "Verify structured decoding, control transfers, metered host calls and native execution",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Restore the closed ReadWord, WriteWord and ByteLength dispatcher and its memory and fuel proofs from the earlier host implementation.",
+        "priority_evidence": "Credited record pr-256-b2dd92a61629-7ed44ae9ac1b merged to research at 2f8bb35b19678f6af448076bf5c4083a5e8203a2."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/229",
+        "title": "Block, loop, branch and br_table: five sockets from typing to an x86 jump table",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Keep disturbing’s machine decoding and instruction-loading results in the inherited native selector proof.",
+        "priority_evidence": "Credited record pr-229-ac4a826e9c80-7bc1d630fded merged to research at ee004888e73def508ae7894d49c4dff6ad6b9b8e."
+      }
+    ],
+    "discovery_basis": "Edgars’ #256 already contains a closed dispatcher, typed helpers and primitive memory and fuel results. That branch was absent from the source line through #282 and brilliantnodes’ #283. We restored the primitive and developed the ordered binder, the direct root path and the installation-to-receipt theorem. The runtime entry now has a distinct branch for an eligible imported root. Private consumer tests exercise duplicated names, type failure at the final slot, memory effects and fuel exhaustion. They are excluded from the artifact. The immediate source is the 786-file #286 overlay, which retained all of #283 and added the native table proof. We add six files and change eight. The only status change against that parent is s2-host-import-trampoline. #286 has no credit and is disclosed as prior work. Its trap pads derive from PowerVANO via #212 and #255. Its relocation, frame and fuel proofs retain work through #134, #152, #166, #178, #223, #228, #238 and #256. Its compiler retains #264, #275, #277, #278 and #281. Earlier prefix and encoding lemmas include #8 and akwayi20’s #42. The research branch also holds the separately credited #276 record. Its C boundary adapters are outside this source line. We claim the new compositional proof and operational binding path."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-typed-imports-and-metered-callbacks.json",
+    "reproduce": "Run pnp check research/submissions/wasm-typed-imports-and-metered-callbacks.json and pnp preflight PR_NUMBER --wait. In the pinned workspace run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the source with #286. Inspect HostHeader, HostInstall.linked_execution and RootHost.bound_call. Decode a module with two function imports of equal names and different signatures. Bind slots in order to ReadWord and ByteLength. Resolve both exports and invoke them with zero and one unit of fuel. Reverse or truncate the slots and expect refusal. For WriteWord check a valid final word, one byte beyond, surrounding bytes, high argument bits and unchanged memory at zero fuel. Try empty fields, embedded NUL, repeated type definitions, a bad final slot, wrappers calling by index, unavailable memory and mixed non-function imports. Compare table calls with #282."
+  },
+  "dependencies": [
+    {
+      "id": "pr-283-c286afc09dde-84ff28c55a27",
+      "use": "Preserve brilliantnodes’ scalar validator and the extended-function fallback. We keep its accepted module and import representation.",
+      "importance": "This is the most recent credited ancestor of this source. We use its definitions of verified functions and modules when constructing import headers."
+    },
+    {
+      "id": "pr-282-f615ca728a37-82c3beb20a4d",
+      "use": "Retain the Stage 2 resolver and interpreter including lookup in ordered segments, signature comparison and indirect invocation.",
+      "importance": "The embedding path preserves absolute indices in the presence of the new prefix. Table calls still use this resolver."
+    },
+    {
+      "id": "pr-256-b2dd92a61629-7ed44ae9ac1b",
+      "use": "Restore the closed ReadWord, WriteWord and ByteLength dispatcher and its memory and fuel proofs from the earlier host implementation.",
+      "importance": "The new root path invokes this primitive. We establish which callback runs by deriving the ID from installation and then apply its effect contract."
+    },
+    {
+      "id": "pr-229-ac4a826e9c80-7bc1d630fded",
+      "use": "Keep disturbing’s machine decoding and instruction-loading results in the inherited native selector proof.",
+      "importance": "The retained native table guards use those lemmas to interpret immediate comparisons in the x86 step."
+    },
+    {
+      "id": "pr-255-a351a34c3519-7155890f168b",
+      "use": "Preserve PowerVANO’s trap code and pad encoding from #212 via the union in #255.",
+      "importance": "The inherited table miss returns through these existing ABI trap pads."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Retain the metered x86 tick, its fuel model and native entry sequencing.",
+      "importance": "Native selector guards still charge exactly one branch before the callee or fault. The new host receipt uses the interpreter fuel model."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "Retain the x86 execution, register, code fragment and memory lemmas in the native machine proofs.",
+      "importance": "They supply instruction boundaries and contiguous machine runs for the inherited linked selector chain."
+    },
+    {
+      "id": "pr-275-c77b7cc1eaf1-93266eb8160f",
+      "use": "Retain brilliantnodes’ direct-call and entry compiler with its original restricted proof domain and leaf return code.",
+      "importance": "The guest compiler retains this path. The opt-in callback interface uses the Rattle interpreter."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and independent subagents developed the ordered binder, the metered root path, their composition proofs and differential tests. Prior authorship and socket history remain in the overlay.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle, AnTT, Linux embedding tests, Rust projection, V8 and Cachegrind"
+    }
+  },
+  "limitations": "This is an opt-in Rattle embedding API. The registry has three deterministic callbacks with fixed signatures. It does not execute arbitrary foreign functions or support reentry. A nonempty binding list requires function-only imports. The ordinary C ABI has no binding argument. The JIT and frozen session interface remain closed to imported callbacks. The theorem uses a module after successful installation and the postcondition of the actual metered call. It does not prove that constructing an instance or executing its start function always succeeds. The exact receipt conclusion uses the callback arity. Indexed installation identifies the selected row even if other rows have identical keys. It does not establish an end-to-end simulation of arbitrary guest frames, indirect calls or the full engine. The private fixture and V8 comparisons exercise additional paths and are empirical checks. They are outside the artifact. The existing scalar validator and native table proofs retain their stated restrictions."
+}
