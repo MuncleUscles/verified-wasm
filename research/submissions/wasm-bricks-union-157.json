@@ -1,0 +1,98 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Module-validator entry and call_indirect table resolution on the complete 157-socket union (154 -> 157)",
+  "claim": "verified-wasm-bricks-180 proved_sockets 154 (credited PR256) -> 157. Complete union of every proved socket in the open bricks PRs through #257: the credited 143 plus PowerVANO's sysv prologue, trap landing pads, SIMD prefix decoder and float-constant decoder, rojinasharkar55-eng's EngineConfig gate, zruv896566's host-import metering trampoline, direct-call and branch rel32 lowering (PR251), and ezmlpbarjrej's call linker, fp-canon and globals/memory lowering and SIMD trunc-sat lanes (PR257); all original authors retained in the manifest, NO discovery credit claimed for carried sockets. The two sockets authored by jinlimen956-lgtm in this line are: (1) s1-module-validator: src/module_validator.rt decode_and_validate_module is the single end-to-end entry from module bytes to a verified module; specs/ModuleValidator.antt ModuleValidatorSound states that an accepted module is in flat form the lowering of a frozen module that validate_module accepts (TypesModule), with functions read back from the same bytes. (2) s2-tables-call-indirect: src/table_call.rt resolve_call_indirect(table, elem_idx, expected_sig) admits exactly when the element index is inside the funcref table and the entry is a function reference; every other case traps IndirectCallFault (specs/TableCall.antt TableCallExact, anchored to the frozen IndirectCallMismatch trap), and resolve_call_indirect_at additionally pins the declared type index to the expected signature. Element-segment validation and instantiation route every declared reference through these gates, so the proved resolution rule is the live one. This revision also carries PR251's signature-exact socket entries (host-import HostInvokeCharge, config-gate DecodedModule) that fix the rattle_crate_proofs build failure of the previous head. Modules using call_indirect are still refused by the validator until table contents are kept at run time; the proved part is the dynamic resolution gate itself.",
+  "novelty": "Against the credited 154 frontier (PR256; the 143 frontier of PR246 is inside this tree), the new work by this author is the named module-validator entry carrying the whole-module soundness contract anchored in the frozen validate_module via TypesModule, and the proved call_indirect resolution gates (exact admission/null/bounds equation plus signature-pinned variant) wired into element validation, instantiation and the interpreter, replacing inline index comparisons. The remaining 12 sockets above the frontier are carried from PR248-PR257 under their original authors so the cumulative tree advances in one rung; the merge itself (host-import signature repair, call-linker/lowering coexistence in jit.rt) is assembly work, not claimed as discovery.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/257",
+      "relationship": "155-socket union carried (call linker, fp-canon, globals/memory lowering, SIMD trunc-sat lanes); its sockets and authors are not claimed again."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/251",
+      "relationship": "153-socket union carried (direct-call and branch rel32 lowering, host-import/config-gate/table-call signature-exact entries); not claimed again."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+      "relationship": "Credited 143-socket frontier carried; its TypesModule validator soundness is the contract the module-validator entry composes, credited to brilliantnodes."
+    }
+  ],
+  "research_direction": "Cumulative proved-socket union: closing the module entry and table resolution sockets on the live frontier tree",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/257",
+        "title": "155-socket union on the 151-socket tree",
+        "authors": [
+          "ezmlpbarjrej"
+        ],
+        "relationship": "Four sockets carried forward; no discovery credit.",
+        "priority_evidence": "Open PR257 scanned 2026-12-23; credited frontier PR246 at 143."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/251",
+        "title": "153-socket union on the 151-socket tree",
+        "authors": [
+          "zruv896566"
+        ],
+        "relationship": "Two lowering sockets and signature-exact entry repairs carried forward; no discovery credit.",
+        "priority_evidence": "Open PR251 scanned 2026-12-23."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Credited 143-socket frontier",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Credited frontier carried inside the tree.",
+        "priority_evidence": "Credited frontier PR246 merged 2026-12-23 at 143 proved sockets."
+      }
+    ],
+    "discovery_basis": "Credited frontier 143 (PR246); open unions PR248 (146), PR250 (148), PR251 (153), PR253 (146), PR254 (147), PR255 (145), PR256 (154), PR257 (155) scanned by title and artifact manifest 2026-12-23. s1-module-validator and s2-tables-call-indirect were unclaimed before this author's PR252 line and are carried here with PR251's signature-exact entries; every other proved socket in the open PRs is included except PR254's s4-ratchet-simd-leb128-decoder and PR256's block-loop/call-indirect lowering, whose trees diverge from this union."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-bricks-union-157.json",
+    "reproduce": "Overlay the artifact's files on a checkout of main and run the hosted Open-Mathematics-Check preflight (equivalence-ratchet-v1, verified-wasm-v1 checker); theorems in proofs/TableCall.antt and proofs/ModuleValidator.antt. The previous 151 head failed rattle_crate_proofs on the host_import ensures line; this head carries PR251's HostInvokeCharge repair."
+  },
+  "dependencies": [
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Credited 143-socket frontier inside the carried tree; TypesModule contract composed by the module-validator entry.",
+      "importance": "Preserves every credited socket and attribution."
+    },
+    {
+      "id": "pr-244-2b0f1a51b86c-070fdd7c0a22",
+      "use": "Credited 138-socket frontier inside the carried tree.",
+      "importance": "Preserves every credited socket and attribution."
+    },
+    {
+      "id": "pr-238-721b3d6fc230-e12c45acc722",
+      "use": "Credited scalar encoding / call-depth sockets carried via PR246.",
+      "importance": "Frontier sockets not claimed again."
+    },
+    {
+      "id": "pr-233-de634b31e04a-2a52fbee2d52",
+      "use": "Credited guarded memory accesses and block entry inside the tree.",
+      "importance": "Frontier sockets not claimed again."
+    },
+    {
+      "id": "pr-229-ac4a826e9c80-7bc1d630fded",
+      "use": "Credited block/loop/branch and br_table sockets inside the tree.",
+      "importance": "Frontier sockets not claimed again."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x0d6979c704E3DAC45dd459dF5Dc56ab6c18c1Ed2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "jinlimen956-lgtm and Muse authored s1-module-validator (module_validator.rt, specs/ModuleValidator.antt, proofs/ModuleValidator.antt) and s2-tables-call-indirect (table_call.rt, specs/TableCall.antt, proofs/TableCall.antt, element-validation and instantiation wiring) in this submission; all carried sockets are included from PR251 under their original authors with no discovery credit claimed."
+  },
+  "limitations": "Carried sockets are not re-claimed. The module-validator entry refuses imports, bulk and call_indirect modules the frozen instruction set cannot yet run, exactly as the carried validator does; acceptance soundness is the TypesModule claim. The table resolution gate is proved and wired into element validation/instantiation, but call_indirect execution itself remains refused until table contents are kept at run time."
+}
