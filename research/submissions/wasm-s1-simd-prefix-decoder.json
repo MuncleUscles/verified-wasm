@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove `s1-instr-simd-prefix-decoder`: the `0xFD` vector prefix decodes to exactly the eight frozen `SimdOp` instructions, on every encoding the format permits",
+  "claim": "`decode_simd_opcode` reads the ULEB128 opcode that follows the `0xFD` vector prefix and returns a `WasmInstr` for exactly the eight opcodes that name a constructor of the frozen `VerifiedWasmSpec.Syntax.SimdOp`, refusing every other vector opcode rather than producing an instruction the frozen semantics cannot execute. The contract is a single equality: the decoder's answer, with its cursor read as the bytes left unread, is the frozen `decode_uleb_bounded 5 32` answer on those bytes composed with the opcode table, on every input, failure included. The opcode is read through the repository's own verified `uleb_prefix`, whose `exact` contract makes its result equal to the frozen reader's, so the non-minimal encodings the binary format permits are covered by construction: `0xCE 0x00` and `0xCE 0x80 0x80 0x80 0x00` both name `v128.and`, and a decoder that insisted on the minimal form would disagree with the frozen reader on exactly those bytes. The table is also stated against the frozen AST, one exported proof per opcode, so that neither the number nor the constructor can be read off the other: 78 `v128.and`, 80 `v128.or`, 81 `v128.xor`, 174 `i32x4.add`, 177 `i32x4.sub`, 181 `i32x4.mul`, 206 `i64x2.add`, 209 `i64x2.sub`.",
+  "novelty": "The first decoding path for the vector prefix. Every Stage-4 `v128` socket needs an instruction to execute before it can state anything, and `WasmOp` had no vector variant at all, so the family had no entry point. The three bitwise opcodes are one ULEB128 byte and the five lane-arithmetic ones are two, so the multi-byte step of the frozen reader is exercised rather than assumed.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Syntax.antt",
+      "relationship": "The frozen syntax the decoded result is compared at."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/bricks/manifest.json",
+      "relationship": "The ratchet manifest in which this socket reads open_bounty, and in which it is flipped here."
+    }
+  ],
+  "research_direction": "Stage 1 decoder: the 0xFD vector prefix and the eight opcodes that name a frozen constructor",
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s1-simd-prefix-decoder.json",
+    "reproduce": "Run pnp check on this record, then open the PR against research and run pnp preflight PR --wait for the pinned isolated verified-wasm-v1 checker.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+        "title": "VerifiedWasmSpec frozen validation and syntax surface",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The frozen definitions the contract is anchored to.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and the Dual-Kernel AnTT checker",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "The pinned verifier, checker and core library the proof is built with.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Read bricks/manifest.json on the current research tree, where s1-instr-simd-prefix-decoder reads open_bounty, and screened the socket id against the manifest of every artifact merged on research; it is open in all of them."
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "crates/verified_wasm_core/src/simd_decode.rt, specs/SimdDecode.antt and proofs/SimdDecode.antt (new files: the sealed decode_simd_opcode, its contract against the frozen vector syntax, and its proof), one registry line each in src/lib.rt, specs/Lib.antt and proofs/Lib.antt, and the 0xFD arm of the validator routed through the sealed decoder. Impl authorix.antt, lemmas/src/UnopExecOutcomeAlgebra.antt, lemmas/src/UnsignedDivRemAlgebra.antt, lemmas/src/Val64CodecAlgebra.antt, lemmas/src/ValClassifyAlgebra.antt, lemmas/src/ValTypeMatchAlgebra.antt, lemmas/src/ValidateFuncAlgebra.antt, lemmas/src/WidthValidAlgebra.antt, lemmas/src/WrapArithAlgebra.antt, lemmas/src/WrapExtendExecAlgebra.antt, lemmas/src/X86Frame.antt, lemmas/src/ZeroBytesAlgebra.antt.",
+    "agent": {
+      "harness": "claude-code"
+    }
+  },
+  "limitations": "`v128.load` and `v128.store` are not covered: they carry a memarg after the opcode and belong to `s4-simd-v128-const-mem`. Evaluation is not covered either, by design: the interpreter and the compiler both trap on the new variant, so a vector instruction decodes and type-checks but does not run until an evaluation brick lands. The lane-shuffle and relaxed opcodes are outside the frozen `SimdOp` and are refused along with every other vector opcode."
+}
