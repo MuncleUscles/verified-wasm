@@ -1,0 +1,59 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove `s1-element-section`: section 9 decodes to exactly the active funcref table initializers the frozen reader admits, and to nothing else",
+  "claim": "`decode_element_section` reads section 9 in the active, constant-offset funcref profile: a ULEB32 count, exactly that many segments, and no trailing byte. A segment is the short form `0x00 expr vec(funcidx)` on table 0, or the explicit form `0x02 tableidx expr elemkind vec(funcidx)` with table 0 and element kind funcref; every other flag, every other table and every other kind is refused. The contract is one equality per level, each comparing the decoder's answer, with its cursor read as the bytes left unread, against the frozen `decode_uleb32` composed with the shared index-vector reader, on every input and on every failure. The offset expression is `i32.const` with a signed immediate and `end`, and the immediate is read through the repository's own verified signed reader, so a negative offset is carried as its bit pattern and is never interpreted as an index into the input. The balanced traversal is proved to append exactly the decoded segments, in source order, to whatever the caller had already collected, and a failed half appends nothing observable even when it had already pushed segments.",
+  "novelty": "The first decoding path for section 9. `s2-tables-call-indirect` needs table initializers before it can state anything about an indirect call, and the section had no decoder at all. The segment grammar is the first in this crate where the element kind follows the offset expression rather than preceding it, so the two accepted forms do not share a single continuation and the exactness proof branches on the flag.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Syntax.antt",
+      "relationship": "The frozen syntax the decoded result is compared at."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/bricks/manifest.json",
+      "relationship": "The ratchet manifest in which this socket reads open_bounty, and in which it is flipped here."
+    }
+  ],
+  "research_direction": "Stage 1 decoder: section 9, the active funcref table initializers, proved exact against the frozen reader",
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s1-element-section.json",
+    "reproduce": "Run pnp check on this record, then open the PR against research and run pnp preflight PR --wait for the pinned isolated verified-wasm-v1 checker.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+        "title": "VerifiedWasmSpec frozen validation and syntax surface",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "The frozen definitions the contract is anchored to.",
+        "priority_evidence": "Frozen in the repository baseline."
+      },
+      {
+        "reference": "https://github.com/anthropics/rattle",
+        "title": "Rattle and the Dual-Kernel AnTT checker",
+        "authors": [
+          "Anthropic contributors"
+        ],
+        "relationship": "The pinned verifier, checker and core library the proof is built with.",
+        "priority_evidence": "Pinned SDK dependency."
+      }
+    ],
+    "discovery_basis": "Read bricks/manifest.json on the current research tree, where s1-element-section reads open_bounty, and screened the socket id against the manifest of every artifact merged on research; it is open in all of them."
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x9E1c7928e6f1714F29297f1daBEB1D48C46ed510",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "crates/verified_wasm_core/src/element_section.rt crates/verified_wasm_core/specs/ElementSection.antt crates/verified_wasm_core/proofs/ElementSection.antt Impl author PowerVANO. The 20% lemma royalty is declared for VerifiedWasmLemmas.SignedImmediate, VerifiedWasmLemmas.IndexVector.",
+    "agent": {
+      "harness": "claude-code"
+    }
+  },
+  "limitations": "Passive and declarative segments (flags 1 and 3) and the four expression-vector forms (flags 4 through 7) are refused, as the single-table active profile of the data-section decoder refuses passive data segments. Whether a declared function index exists, and whether the offset fits the table, are validation questions and are not decided here."
+}
