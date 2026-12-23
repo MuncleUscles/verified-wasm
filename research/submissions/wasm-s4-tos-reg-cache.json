@@ -1,0 +1,130 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove a register cache for the top two operands in the live x86-64 JIT (s4-ratchet-tos-reg-cache, 158 -> 159)",
+  "claim": "Proves one open socket, `s4-ratchet-tos-reg-cache`, on top of #265 (158 -> 159). In straight-line code the live compiler keeps up to two operands in RAX and RCX instead of writing each one to memory.\n\nProved on x86-model against the frozen semantics:\n- `lower_cached_op`: for i32 and i64 constants, add, sub, mul, and, or, xor, all comparisons, eqz, local.get, local.set, local.tee and drop, from any state with zero to two cached values that meets the hypotheses. With fuel, every finishing run ends right after the chunk in a state that holds the next frozen frame, with one unit less fuel. Without fuel it ends at the out-of-fuel exit with memory and the cached frame as they were.\n- `flush_tos_cache`: the same frame ends up wholly in memory. Only RSI and the slots of the flushed values change.\n- `lower_cached_run`, the driver: it changes nothing, or appends a chain of such instructions, each simulated from the compiler state the one before left, followed by the proved flush. Every later place in the run is marked 0xFFFFFFFF.\n\nThe manifest names `ValidTosCacheState` and `SimulatesTosCacheFlushOnX86Model`, and nothing defines them. The definitions are ours: at most two values are cached, and the flush statement above. The conventions are ours too: with two cached values RCX is the top and RAX the one below, and RSI is the next free slot.\n\nThe driver contract does not say that the instructions are the ones in the program. Tests cover that.\n\nUniversal score 32,586 on #265 to 31,508 here, on one machine. The step limit (33,823) was already met by merged work. This change also crosses the leap limit (32,443). Stage 1 rises from 3,994 to 4,134 (limit 4,167).",
+  "novelty": "To our knowledge this is the first proof in this repository of a live register cache: earlier chunks each load their operands from memory and store the result back. #266, open at the time of writing, claims the same socket. By its text it proves the flush of one or two registers, and its compiler keeps a value in RAX across chains of constants with ALU operations. We claim no priority for that flush.\n\nThe parts that took work:\n- One relation, `HoldsCached`, covers depths 0, 1 and 2. At depth 0 it is the memory form of the existing chunks, so the cached code joins them without changing them.\n- The fuel test goes through RDX, so a run that is out of fuel stops with both cached values intact.\n- The driver has a contract. Without it, a compiler that forgets the final flush would pass all proofs.\n\nKeeping the top of the stack in registers is a standard technique in interpreters and baseline compilers. The new part is this proof, for this compiler and this frozen semantics.",
+  "prior_art": [
+    {
+      "reference": "M. A. Ertl, Stack Caching for Interpreters, PLDI 1995",
+      "relationship": "Keeping the top stack items in registers, with a state for how many are cached. Known prior technique. No code or proof reused."
+    },
+    {
+      "reference": "CompCert, https://compcert.org/",
+      "relationship": "A verified compiler with proved register allocation, for its own languages. Known prior result. No code or proof reused."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/266",
+      "relationship": "Open at the time of writing and claims the same socket. Its flush uses other register and pointer conventions. Read for comparison. No code or proof reused."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/265",
+      "relationship": "The fusion of constants with ALU operations and of comparisons with br_if. Runs stop before the second pair and leave it to that code."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/223",
+      "relationship": "Credited record pr-223-5db3f2057fad-5255498b38e6: the comparisons that write 0 or 1. This work reuses its lemmas on flags."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Semantics.antt",
+      "relationship": "The frozen `step` and `exec_instr` on the other side of the statements."
+    },
+    {
+      "reference": "https://github.com/anthropics/rattle",
+      "relationship": "Rattle, AnTT and x86-model, with their library lemmas on numbers, machine words and runs."
+    }
+  ],
+  "research_direction": "Verified compiler optimisation: caching the top of the operand stack in registers in the x86-64 baseline JIT, against the frozen semantics",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/265",
+        "title": "Prove two JIT fusions: constant with ALU operation, comparison with br_if",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "The bricks artifact that this one extends, by the same wallet. Its 158 proved sockets are carried along and not claimed.",
+        "priority_evidence": "Record pr-265-5c9b50fccd1d-2afe08a4c3e5, merged as 3f9ed11f on 23 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/261",
+        "title": "Prove i32.load on fixed-size memories with no compare and no branch, in and out of bounds",
+        "authors": [
+          "Wallet 0x8562799a4d8AC66F732fd47aF5c20018FF509f8F"
+        ],
+        "relationship": "The artifact under #265, by the same wallet.",
+        "priority_evidence": "Record pr-261-fc6b4bf85111-4bed74295297, merged as 03005645 on 23 Dec 2026."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+        "title": "Verify structured decoding, control transfers, metered host calls and native execution",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "The compiler loop that this work extends.",
+        "priority_evidence": "Record pr-256-b2dd92a61629-7ed44ae9ac1b, merged as 2f8bb35b on 23 Dec 2026."
+      }
+    ],
+    "discovery_basis": "The socket was open in bricks/manifest.json of the incumbent. No systematic search was made for proofs of the same optimisation in other compilers."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-s4-tos-reg-cache.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. In crates/verified_wasm_core, code: src/tos_cache.rt, src/tos_run.rt and two lines in src/jit.rt. Statement: specs/TosCache.antt. Proofs: proofs/TosCache.antt and the eleven modules proofs/Cache*.antt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-265-5c9b50fccd1d-2afe08a4c3e5",
+      "use": "The artifact is built on its tree and carries its two sockets unchanged. They are not claimed here.",
+      "importance": "It is the merged incumbent that this pack extends by one socket. Runs leave comparisons with br_if to its `fuse_compare`."
+    },
+    {
+      "id": "pr-261-fc6b4bf85111-4bed74295297",
+      "use": "The artifact carries its socket s4-ratchet-4gib-zero-branch-sfi unchanged. That socket is not claimed here.",
+      "importance": "It is the artifact under #265. Its proofs are not imported by the new ones."
+    },
+    {
+      "id": "pr-258-e05a9fea63c2-cad5ce90519d",
+      "use": "Runs stop before a constant with an unsigned division, which goes to its `lower_i32_const_then`. Its socket is carried and not claimed.",
+      "importance": "It is one of the two pairs that the choice of runs has to respect."
+    },
+    {
+      "id": "pr-256-b2dd92a61629-7ed44ae9ac1b",
+      "use": "The artifact carries its 154 proved sockets with contracts and manifest entries unchanged. The two hook lines sit in its compiler loop.",
+      "importance": "Its operation stream and linker are what the driver works on. The proofs also use modules that reach this tree through it: LocalFrames and LocalAccess (#228), ConstPayload (#178), BranchEnc (#134), X86EncTables (#103) and LeImmProofs (#42)."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "The proofs use its FuelMachine and the statement `Reaches`.",
+      "importance": "Each cached instruction pays its own unit of fuel, by the same kind of test through another register."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "The proofs use its DivRemProgram, DivRemSteps, DivRemLink, DivRemLower and DivRemArrive, and the code its `TrapReloc`.",
+      "importance": "It gives the composition of runs, the jumps and the linking of exits."
+    },
+    {
+      "id": "pr-94-afa5d4355f99-d8d41d369146",
+      "use": "The proofs use its SfiMachine and SfiRun for the reads and writes of operand slots and locals.",
+      "importance": "It gives memory steps on x86-model together with what they leave unchanged."
+    },
+    {
+      "id": "pr-223-5db3f2057fad-5255498b38e6",
+      "use": "The proofs use its RelMachine and RelFlags for the comparisons and `eqz`.",
+      "importance": "It relates the processor's flags to the frozen comparisons."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x8562799a4d8AC66F732fd47aF5c20018FF509f8F",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "Claude Code"
+    },
+    "contributions": "src/tos_cache.rt, src/tos_run.rt, two lines in src/jit.rt, the statement in specs/TosCache.antt and the twelve proof modules proofs/TosCache.antt and proofs/Cache*.antt. Everything else in the artifact is carried from #265, apart from module lists and one manifest entry. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "Not proved:\n- The driver contract does not say that the instructions it lowers are the ones in the program. The table from Wasm operations to cached forms is proved only for its bounds on locals. A wrong variant that compiles sub as add there passes the proofs; the differential test caught it.\n- The driver gives a chain of statements about compiler states. They are not composed into one execution on x86-model.\n- The two hook lines in `jit.rt` and whole functions.\n- That the linker refuses a branch to a marked place, and that the validator never produces one, comes from reading.\n\nHypotheses: at most two cached values; as many locals as the compiler counts; a user-mode state in a sandbox that holds this image; an out-of-fuel exit after the chunk and below 2^31; an aligned context pointer at least 80 bytes below an aligned window of locals and operands in the scratch region; a frozen step that succeeds. That the live prologue sets this up is not proved. A kernel-checked example outside the artifact shows a frame with both registers in use, not all hypotheses together.\n\nTests: the generator makes no br_table, indirect calls, floats, SIMD or blocks with results. The full official checker has not run on this artifact; it passed on an earlier version on #256, before the driver had a contract.\n\nStage 1 costs 140 more and `simd_v128_kernel` 1 more than #265. The host requirement of #261 is carried along. The equivalence is with the frozen subset specification and x86-model, not the W3C text or hardware."
+}
