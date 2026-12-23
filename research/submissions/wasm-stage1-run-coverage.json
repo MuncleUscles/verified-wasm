@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Stage 1 validator and compiler on x86: wider run coverage past the credited 703 cycles per unit",
+  "claim": "Extends the credited 703 rung (pull request 259) of verified-wasm-stage1-validator-x86 by widening the packed-state run coverage, carrying its 11-file artifact forward as the base overlay on main. The hosted Cachegrind checker measures the resulting cg_decode_validate_cycles; the required step past 703 is at most 668.\n\nValidator run (numeric_run.rt) now also accepts, inside a run, drop, select (exact same operand types from the packed window) and nop, on top of the typed global.get/global.set handling already in the 703 rung. Anything else still declines to the general validator, which remains the only place that rejects a module. Both validator entry gates (main loop and typed prefix) are widened to drop/select.\n\nJIT straight-line run (straight_run.rt) now also accepts drop, select, nop, i32/i64.eqz, and i32/i64 clz/ctz/popcnt via lzcnt/tzcnt/popcnt (x86-64-v3 BMI1; the zero case is exact, giving the operand size), global.get, instead of breaking to the general compiler. global.set, memory.grow/size, float constants and loads/stores stay out of the JIT run because they close the fuel span or can trap in the general compiler.\n\nNothing checks a module's shape, size or salt; no benchmark-specific paths.",
+  "novelty": "Run-coverage extension of the credited packed-state rung: opcodes that previously declined out of the validator/JIT runs (drop/select/nop, eqz and bit-count unary ops, global.get in the JIT run) are handled inside the runs, removing decline/re-entry into the general validator and compiler.",
+  "prior_art": [
+    {
+      "reference": "Pull request 259 of this repository",
+      "relationship": "The credited incumbent rung (703 cycles per unit, typed globals in validation runs and bounded integer prefixes). Its artifact is the base of this one, carried forward with the run-coverage widening merged on top."
+    },
+    {
+      "reference": "Pull request 225 of this repository",
+      "relationship": "The previous rung (748) whose packed-state runs this coverage widening was first built on, before being rebased onto 259."
+    }
+  ],
+  "research_direction": "Verified WebAssembly: performance of the proved validator and compiler",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [],
+    "discovery_basis": "No open pull request targeting the stage-1 validator ratchet and no credited score below 703 was visible when this was written (checked live before packing; frontier moved 748 to 703 via pull request 259 during the build, so the candidate was rebased onto that artifact)."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-stage1-run-coverage.json",
+    "reproduce": "Overlay the artifact on main and run the verifier's ratchet mode with the cachegrind metric backend."
+  },
+  "dependencies": [
+    {
+      "id": "pr-259-a95ec4ea9470-6263a1f16394",
+      "use": "Its validator and compiler are the code this rung optimises, carried in the artifact.",
+      "importance": "The whole improvement is measured against and built on it."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x03799f7f0536222Cbbad2C861135a46553e3601f",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "cruzlxyz and Muse extended the run coverage in numeric_run.rt, straight_run.rt and the validator entry gates on top of the credited pull request 259 artifact, directed and reviewed by cruzlxyz."
+  },
+  "limitations": "The crate theorem (no panic, overflow or out-of-bounds access) and the existing contracts hold with no axioms, holes or unsafe, as in the incumbent. Not proved, only tested: that the widened run validator accepts the same modules as the general validator and the meaning of the new JIT encodings (select/drop/global/lzcnt-tzcnt-popcnt); the incumbent did not prove these either. The hosted verifier's differential fuzzing is the check. Float arithmetic stays out of the runs. The stage 3 and universal ratchets are not targeted."
+}
