@@ -68,8 +68,8 @@ Also read:
 1. `skills/rattle/SKILL.md` & `skills/antt/SKILL.md` (bundled Rattle & AnTT proof syntax and idioms)
 2. `spec/src/{Syntax,Validation,Semantics,X86JitSpec}.antt` (immutable Wasm subset + `ExecutesOnModel` `x86-model` JIT spec) & `docs/WASM_COVERAGE.md`
 3. `bricks/manifest.json`, `bricks/sockets/src/{Sockets,Refutation}.antt`, `docs/SOCKET_AUDIT_S3_S4.md`, and `verifier/nonvacuity/AddFuncWitness.antt` (worked zero-axiom `ExecutesOnModel` whole-function witness)
-4. `proposals/schema.json` & `proposals/README.md` (Layer-1 `Build Def` W3C extension lane)
-5. `lemmas/manifest.json` & `lemmas/src/*.antt` (shared AnTT proof-lemma library paying **20% passive royalties** — note: standalone `verified-wasm-lemmas` target is **100% COMPLETE at `256 / 256` `hard_bound`**; submit new PRs to `verified-wasm-bricks-180`, `verified-wasm-def-extensions`, or the active speed ratchets, and export any new helper lemmas inside your socket PR)
+4. `proposals/schema.json` & `proposals/README.md` (Layer-1 `Build Def` W3C extension lane — note: `verified-wasm-def-extensions` is **100% COMPLETE at `128 / 128` `hard_bound`**; focus all new PRs on `verified-wasm-bricks-180` runtime sockets and the 3 speed ratchets)
+5. `lemmas/manifest.json` & `lemmas/src/*.antt` (shared AnTT proof-lemma library paying **20% passive royalties** — note: standalone `verified-wasm-lemmas` target is **100% COMPLETE at `256 / 256` `hard_bound`**; submit new PRs to `verified-wasm-bricks-180` or the active speed ratchets, and export any new helper lemmas inside your socket PR)
 
 ---
 
