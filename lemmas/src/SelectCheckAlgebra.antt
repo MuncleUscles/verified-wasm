@@ -5,23 +5,26 @@
 -- nothing when both are unknown. Downstream proofs can assemble a
 -- success from its three pops, extract them from a success, or reject
 -- a stack by shape, without unfolding the checker again.
-from VerifiedWasmSpec.Syntax use ValType, eqValType
+from VerifiedWasmSpec.Syntax use ValType, eqValType, is_num_or_vec_type
 from VerifiedWasmSpec.Validation use StackState, check_select, empty_stack, poly_stack,
     pop_any, pop_one, push_list
 from VerifiedWasmLemmas.StackPolyAlgebra use pop_one_preserves_poly
 from X86.Init use
     Bool, List, Option, [], false, none, refl, some, true, if◌then◌else◌,
-    ◌==◌, ◌∷◌, ◌≡◌
+    ◌&&◌, ◌==◌, ◌∷◌, ◌≡◌
 
 -- Resolving popped operand types, (second, first) order: an unknown
 -- adopts its partner's type; known operands must agree.
 abbrev resolve_select : Option ValType → Option ValType → StackState → Option StackState
 resolve_select t2_opt t1_opt st3 =
     elim t2_opt [
-      | none ↦ elim t1_opt [ none ↦ some st3 | some t1 ↦ some (push_list [ t1 ] st3) ]
+      | none ↦ elim t1_opt [
+          | none ↦ some st3
+          | some t1 ↦ if is_num_or_vec_type t1 then some (push_list [ t1 ] st3) else none
+        ]
       | some t2 ↦ elim t1_opt [
-          | none ↦ some (push_list [ t2 ] st3)
-          | some t1 ↦ if t1 == t2 then some (push_list [ t1 ] st3) else none
+          | none ↦ if is_num_or_vec_type t2 then some (push_list [ t2 ] st3) else none
+          | some t1 ↦ if (t1 == t2) && is_num_or_vec_type t1 then some (push_list [ t1 ] st3) else none
         ]
     ]
 
@@ -47,18 +50,19 @@ resolve_select_both_unknown st3 = refl
 
 -- Resolution, only the first operand known: pushes that type.
 resolve_select_first_known : (t1 : ValType) (st3 : StackState) →
+    is_num_or_vec_type t1 ≡ true →
     resolve_select none (some t1) st3 ≡ some (push_list [ t1 ] st3)
-resolve_select_first_known t1 st3 = refl
+resolve_select_first_known _ _ h = rw h refl
 
--- Resolution, only the second operand known: pushes that type.
 resolve_select_second_known : (t2 : ValType) (st3 : StackState) →
+    is_num_or_vec_type t2 ≡ true →
     resolve_select (some t2) none st3 ≡ some (push_list [ t2 ] st3)
-resolve_select_second_known t2 st3 = refl
+resolve_select_second_known _ _ h = rw h refl
 
--- Resolution, known operands of one common type: pushes that type.
 pub resolve_select_agree : (t : ValType) (st3 : StackState) →
+    is_num_or_vec_type t ≡ true →
     resolve_select (some t) (some t) st3 ≡ some (push_list [ t ] st3)
-resolve_select_agree t st3 = rw (eqValType.beq_self t) refl
+resolve_select_agree t _ h = rw (eqValType.beq_self t, h) refl
 
 -- Resolution, different known types: rejects (first against second).
 pub resolve_select_disagree : (t1 t2 : ValType) (st3 : StackState) →
@@ -67,11 +71,12 @@ resolve_select_disagree t1 t2 st3 h = rw h refl
 
 -- Assembly, agreeing operands: common type pushed on third pop's state.
 pub check_select_intro_agree : (st st1 st2 st3 : StackState) (t : ValType)
+    → is_num_or_vec_type t ≡ true
     → pop_one ValType.i32 st ≡ some st1 → pop_any st1 ≡ some (some t, st2)
     → pop_any st2 ≡ some (some t, st3)
     → check_select st ≡ some (push_list [ t ] st3)
-check_select_intro_agree st st1 st2 st3 t h1 h2 h3 =
-    rw (check_select_eq st, h1, h2, h3) (resolve_select_agree t st3)
+check_select_intro_agree st _ _ st3 t hnv h1 h2 h3 =
+    rw (check_select_eq st, h1, h2, h3) (resolve_select_agree t st3 hnv)
 
 -- Assembly, mismatched operands: disagreeing pops reject.
 pub check_select_intro_disagree : (st st1 st2 st3 : StackState) (t1 t2 : ValType)
@@ -107,16 +112,17 @@ check_select_first_pop_none st st1 st2 t2_opt h1 h2 h3 = rw (check_select_eq st,
 -- Exact shape, success: i32 over two operands of a common type, any
 -- base and either flag, leaves that type over the base, flag untouched.
 pub check_select_exact_shape : (p : Bool) (t : ValType) (rest : List ValType)
+    → is_num_or_vec_type t ≡ true
     → check_select (record { poly = p; stack = ValType.i32 ∷ t ∷ t ∷ rest; })
       ≡ some (record { poly = p; stack = t ∷ rest; })
 unfolding check_select pop_one pop_any push_list
-check_select_exact_shape p t rest = rw (eqValType.beq_self t) refl
+check_select_exact_shape _ t _ hnv = rw (eqValType.beq_self t, hnv) refl
 
--- Same law over a pushed signature: push `t`, `t`, condition, select = push `t`.
 pub check_select_exact_on_push : (t : ValType) (st : StackState) →
+    is_num_or_vec_type t ≡ true →
     check_select (push_list [ t, t, ValType.i32 ] st) ≡ some (push_list [ t ] st)
 unfolding push_list
-check_select_exact_on_push t st = check_select_exact_shape st.poly t st.stack
+check_select_exact_on_push t st hnv = check_select_exact_shape st.poly t st.stack hnv
 
 -- Exact shape, mismatch: known operands of different types reject.
 pub check_select_mismatch_shape : (p : Bool) (t1 t2 : ValType) (rest : List ValType)
@@ -152,10 +158,11 @@ check_select_poly_empty = refl
 
 -- One concrete operand over a polymorphic base: its type is pushed back.
 pub check_select_poly_one_operand : (t : ValType) →
+    is_num_or_vec_type t ≡ true →
     check_select (record { poly = true; stack = ValType.i32 ∷ [ t ]; })
       ≡ some (record { poly = true; stack = [ t ]; })
 unfolding check_select pop_one pop_any push_list
-check_select_poly_one_operand t = rw (eqValType.beq_self ValType.i32) refl
+check_select_poly_one_operand _ hnv = rw hnv refl
 
 -- What a successful last stage exhibits: first-operand pop, resolution.
 abbrev first_decomp : Option ValType → StackState → StackState → Type 0
@@ -228,9 +235,9 @@ pub resolve_select_preserves_poly : (t2_opt t1_opt : Option ValType) (st3 out : 
     → resolve_select t2_opt t1_opt st3 ≡ some out → out.poly ≡ st3.poly
 unfolding push_list
 resolve_select_preserves_poly none none st3 out h = cc
-resolve_select_preserves_poly none (some t1) st3 out h = cc
-resolve_select_preserves_poly (some t2) none st3 out h = cc
-resolve_select_preserves_poly (some t2) (some t1) st3 out h = split (t1 == t2) h
+resolve_select_preserves_poly none (some t1) _ _ h = grind_qf h
+resolve_select_preserves_poly (some t2) none _ _ h = grind_qf h
+resolve_select_preserves_poly (some t2) (some t1) st3 out h = split ((t1 == t2) && is_num_or_vec_type t1) h
   where
     split : (b : Bool) → (if b then some (push_list [ t1 ] st3) else none)
         ≡ some out → out.poly ≡ st3.poly

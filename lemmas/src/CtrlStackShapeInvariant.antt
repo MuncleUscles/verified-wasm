@@ -23,7 +23,7 @@
 -- organising notion and the classification covers every instruction.
 from VerifiedWasmSpec.Semantics use
     CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, Trap, WasmVal,
-    apply_fuel, exec_instr, step, unwind_branch, unwind_return
+    apply_fuel, exec_call_indirect_on, exec_instr, exec_simd_full, step, unwind_branch, unwind_return
 from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
 from X86.Init use
     List, Nat, Option, [], addNat, inl, inr, none, refl, some, subNat, suc,
@@ -179,7 +179,7 @@ pub exec_next_ctrl_shape :
     (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
     → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
     → ctrl_shape_transition fr.ctrls fr'.ctrls
-unfolding exec_instr unwind_branch unwind_return
+unfolding exec_instr exec_call_indirect_on exec_simd_full unwind_branch unwind_return
 exec_next_ctrl_shape m Instr.nop rest s s' fr fr' code' h = inl (grind)
 exec_next_ctrl_shape m Instr.unreachable rest s s' fr fr' code' h = cc
 exec_next_ctrl_shape m Instr.drop rest s s' fr fr' code' h = inl (grind)
@@ -218,7 +218,7 @@ exec_next_ctrl_shape m (Instr.br_if l) rest s s' fr fr' code' h =
     grind (unwind_branch_ctrl_suffix l)
 exec_next_ctrl_shape m (Instr.call _) rest s s' fr fr' code' h =
     inr (inl (grind))
-exec_next_ctrl_shape m (Instr.call_indirect _) rest s s' fr fr' code' h = cc
+exec_next_ctrl_shape m (Instr.call_indirect _) rest s s' fr fr' code' h = inr (inl (grind))
 exec_next_ctrl_shape m (Instr.mem_load _ _ _) rest s s' fr fr' code' h = inl (grind)
 exec_next_ctrl_shape m (Instr.mem_store _ _ _) rest s s' fr fr' code' h = inl (grind)
 exec_next_ctrl_shape m (Instr.block _ _) rest s s' fr fr' code' h =
@@ -227,6 +227,31 @@ exec_next_ctrl_shape m (Instr.loop _ _) rest s s' fr fr' code' h =
     inr (inl (grind))
 exec_next_ctrl_shape m (Instr.if_else _ _ _) rest s s' fr fr' code' h =
     inr (inl (grind))
+exec_next_ctrl_shape m (Instr.select_typed _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.ref_null _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.ref_is_null rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.ref_func _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.sign_ext _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.f32_unop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.f32_relop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.f64_unop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.f64_relop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.float_conv _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.simd_full _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.table_get _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.table_set _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.table_init _ _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.elem_drop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.table_copy _ _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.table_grow _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.table_size _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.table_fill _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.memory_init _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.data_drop _) rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.memory_copy rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m Instr.memory_fill rest s s' fr fr' code' h = inl (grind)
+exec_next_ctrl_shape m (Instr.br_table _ _) rest s s' fr fr' code' h = grind (unwind_branch_ctrl_suffix)
+exec_next_ctrl_shape m (Instr.call_indirect_table _ _) rest s s' fr fr' code' h = inr (inl (grind))
 
 -- Length corollary of the shape law, stated for the transition relation
 -- itself so step-level consumers need not redo the case split: one

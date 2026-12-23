@@ -3,7 +3,7 @@
 -- byte, memory limits and global types before any host linking is attempted.
 from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌-◌
 from VerifiedWasmLemmas.Utf8Scan use utf8_run
-from VerifiedWasmSpec.Syntax use GlobalType, Limits, MemType, TableType, ValType
+from VerifiedWasmSpec.Syntax use GlobalType, Limits, MemType, RefType, TableType, ValType
 from VerifiedWasmSpec.Validation use decode_uleb32, limits_valid
 from X86.Base.Bits use Byte
 from X86.Init use Bool, List, Option, [], false, inl, inr, none, some, true, ◌#◌, ◌++◌, ◌∷◌, ◌⊎◌
@@ -93,7 +93,7 @@ table raw p = elim (get_elem? raw p) [
   | some tag ↦ cond (cond (eqb tag 112) true (eqb tag 111))
       (elim (bounds 4294967295 raw (p + 1)) [
         | none ↦ none
-        | some (lim, rest) ↦ some ((tag, record { limits = lim }), length raw - length rest)
+        | some (lim, rest) ↦ some ((tag, record { elem_type = cond (eqb tag 112) RefType.funcref RefType.externref; limits = lim }), length raw - length rest)
       ]) none
 ]
 

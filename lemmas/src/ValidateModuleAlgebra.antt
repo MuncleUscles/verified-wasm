@@ -1,76 +1,55 @@
--- ValidateModuleAlgebra: exact decomposition of the frozen
--- validate_module / validate_func judgments. Module validity is
--- exactly the conjunction of the at-most-one-memory bound, memory
--- limits, export validity, resolvable function signatures and
--- per-function validity; a function body is valid exactly when its
--- type resolves and its body checks to a finish_frame state.
--- Downstream consumers: module-validation and function-body sockets.
 from VerifiedWasmSpec.Syntax use FuncBody, FuncType, WasmModule
 from VerifiedWasmSpec.Validation use
-    StackState, ValCtx, check_seq, empty_stack, export_valid, finish_frame, limits_valid,
-    resolve_func_sigs, validate_func, validate_module
+    StackState, all_mems, all_tables, check_seq, empty_stack, export_names_unique, export_valid,
+    finish_frame, imported_globals, limits_valid, module_val_ctx, resolve_func_sigs,
+    resolve_import_funcs, validate_data_modes, validate_datacount, validate_func,
+    validate_global_inits, validate_module, validate_start
 from X86.Base.Prelude use compareNat, leb_iff, ◌≤ᵇ◌
-from X86.Init use Bool, List, Nat, Option, false, none, refl, some, true, [], ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+from X86.Init use List, false, none, refl, some, true, [], ◌++◌, ◌≡◌, ◌≤◌, ◌∷◌
 use X86.Std.List
 
--- Conjunction projections: each gate is necessary for module validity.
-and_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
-and_left false b h = absurd (cc only h)
-and_left true b h = refl
-
-and_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
-and_right false b h = absurd (cc only h)
-and_right true b h = h
-
-pub validate_module_mem_bound : (m : WasmModule) → validate_module m ≡ true → List.length m.mems ≤ 1
+pub validate_module_mem_bound : (m : WasmModule) → validate_module m ≡ true → List.length (all_mems m) ≤ 1
 unfolding validate_module
 validate_module_mem_bound m h =
-    let gate : (List.length m.mems ≤ᵇ 1) ≡ true = grind_qf in
-    (leb_iff (List.length m.mems) 1).0 gate
+    let gate : (List.length (all_mems m) ≤ᵇ 1) ≡ true = grind_qf h in
+    (leb_iff (List.length (all_mems m)) 1).0 gate
 
 pub validate_module_exports_valid :
     (m : WasmModule) → validate_module m ≡ true → List.all m.exports (export_valid m) ≡ true
 unfolding validate_module
-validate_module_exports_valid m h =
-    let gate : List.all m.exports (export_valid m) ≡ true = grind_qf in gate
+validate_module_exports_valid _ h = grind_qf h
 
--- Unresolvable function signatures reject the whole module, whatever
--- the other gates say.
 pub validate_module_no_sigs :
     (m : WasmModule) → resolve_func_sigs m.types m.funcs ≡ none → validate_module m ≡ false
 unfolding validate_module
-validate_module_no_sigs m h =
-    let gate : resolve_func_sigs m.types m.funcs ≡ none = h in
-    let rejected : validate_module m ≡ false = grind_qf in
-    rejected
+validate_module_no_sigs _ h = grind h
 
--- Sufficiency: all five gates together accept the module.
 pub validate_module_ok : (m : WasmModule) (sigs : List FuncType)
+    → m.imports ≡ [] → m.global_inits ≡ [] → m.start ≡ none → m.elems ≡ [] → m.data_count ≡ none → m.data_modes ≡ []
     → (List.length m.mems ≤ᵇ 1) ≡ true
     → List.all m.mems (λ mt. limits_valid 65536 mt.limits) ≡ true
+    → List.all m.tables (λ tab_ty. limits_valid 4294967295 tab_ty.limits) ≡ true
+    → export_names_unique m.exports ≡ true
     → List.all m.exports (export_valid m) ≡ true
+    → validate_datacount m ≡ true
     → resolve_func_sigs m.types m.funcs ≡ some sigs
     → List.all m.funcs (validate_func m sigs) ≡ true
     → validate_module m ≡ true
-unfolding validate_module
-validate_module_ok m sigs hmem hlim hexp hsig hfunc = rw (hmem, hlim, hexp, hsig, hfunc) refl
+unfolding validate_module all_mems all_tables imported_globals resolve_import_funcs validate_start validate_global_inits validate_data_modes ◌≤ᵇ◌ compareNat
+validate_module_ok m sigs hi hgi hst hel hdc hdm hmem hlim htab huniq hexp hdco hsig hfunc =
+    grind (hi, hgi, hst, hel, hdc, hdm, hmem, hlim, htab, huniq, hexp, hdco, hsig, hfunc)
 
 pub validate_func_bad_type : (m : WasmModule) (sigs : List FuncType) (fb : FuncBody)
     → List.get? m.types fb.type_idx ≡ none
     → validate_func m sigs fb ≡ false
 unfolding validate_func
-validate_func_bad_type m sigs fb h = rw h refl
+validate_func_bad_type _ _ _ h = rw h refl
 
 pub validate_func_ok :
     (m : WasmModule) (sigs : List FuncType) (fb : FuncBody) (ft : FuncType) (out : StackState)
     → List.get? m.types fb.type_idx ≡ some ft
     → check_seq
-        (record {
-          types = m.types;
-          funcs = sigs;
-          tables = m.tables;
-          mems = m.mems;
-          globals = m.globals;
+        (record (module_val_ctx m sigs) {
           locals = ft.params ++ fb.locals;
           labels = [ ft.results ];
           return_ty = some ft.results;
@@ -80,4 +59,4 @@ pub validate_func_ok :
     → finish_frame ft.results out ≡ true
     → validate_func m sigs fb ≡ true
 unfolding validate_func
-validate_func_ok m sigs fb ft out htype hbody hfin = rw (htype, hbody, hfin) refl
+validate_func_ok _ _ _ _ _ htype hbody hfin = rw (htype, hbody, hfin) refl

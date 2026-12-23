@@ -1,74 +1,109 @@
--- W3C WebAssembly Core 2.0 Deterministic Fuel-Metered Operational Semantics:
+-- W3C WebAssembly Core 2.0 Complete Deterministic Fuel-Metered Operational Semantics (~442 Opcodes & 12 Sections):
 --   1. Exact deterministic fuel monotonicity (`fuel == 0` -> `Trap.OutOfFuel`; every instruction `suc f -> f`)
---   2. Canonical NaN determinism (`0x7FC00000` for f32, `0x7FF8000000000000` for f64)
---   3. Linear-memory bounds safety (exact mathematical `toNat addr + offset + width <= length mem`, zero UB)
+--   2. Canonical NaN determinism (`0x7FC00000` for f32, `0x7FF8000000000000` for f64, scalar & SIMD lanes)
+--   3. Linear-memory & multi-table bounds safety (exact mathematical bounds, overlapping bulk copy, zero UB)
+--   4. Complete W3C Core 2.0 Two-Phase Instantiation, Linking & Section 8 `Start` execution
+from X86.Arith.Convert use convertFloat, floatToInt, floatToSaturated
 from X86.Arith.FloatArith use FloatOp-apply
+use X86.Arith.Ieee
 from X86.Arith.Lanes use leadingZeros, trailingZeros
-from X86.Arith.Scalar use ShiftOp-apply, negateIf
-use X86.State.Mxcsr
-from X86.Syntax.Simd use FloatOp, Precision
+from X86.Arith.Scalar use ShiftOp-apply, Sign-toInt, negateIf
 use X86.Base.Bits
 from X86.Base.Bits use Bits, Byte
-from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
 from X86.Init use
     Bool, DecidableEq, List, Nat, Option, [], addBits, addNat, divBits, divNat, eqBits, eqBool,
-    eqNat, false, modBits, modNat, mulBits, mulNat, none, ofDiscrete, refl, some, subBits, subNat,
-    suc, true, zero, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌,
-    ◌<◌, ◌==◌, ◌^^^◌, ◌^◌, ◌∷◌, ◌≡◌, ◌|||◌, ◌||◌
+    eqNat, eqOption, false, modBits, modNat, mulBits, mulNat, none, ofDiscrete, refl, some,
+    subBits, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌==◌, ◌^^^◌, ◌^◌, ◌∷◌, ◌≡◌, ◌|||◌, ◌||◌
 from X86.Proofs.Basics use by_cases
 use X86.Proofs.Unfold
+use X86.State.Mxcsr
+from X86.State.Mxcsr use FloatException, RoundMode, eqFloatException
 use X86.Std.BitVec
 use X86.Std.List
-from X86.Syntax.General use ShiftOp
+from std.Path use ap, ◌∙◌
+from X86.Syntax.General use ShiftOp, Sign
+from X86.Syntax.Simd use FloatOp, Precision
+from VerifiedWasmSpec.SimdSpec use
+    decode_simd_mem_load, eval_simd_binary_v128, eval_simd_shift, eval_simd_unary_v128,
+    extract_simd_lane_bytes, f32_cmp_bool, f32_unop_bits, f64_cmp_bool, f64_unop_bits,
+    replace_simd_lane_bytes, simd_all_true_w, simd_bitmask_w, simd_lane_bytes, simd_load_bytes
 from VerifiedWasmSpec.Syntax use
-    FloatBinOp, I32BinOp, I32RelOp, I32UnOp, I64BinOp, I64RelOp, I64UnOp,
-    Instr, InstrSeq, MemArg, MemWidth, SimdOp, U32, U64, V128, ValType, WasmModule
-from VerifiedWasmSpec.Validation use resolve_block_type
+    DataMode, DataSegment, ElemMode, ElemSegment, FloatBinOp, FloatConvOp, FloatRelOp, FloatUnOp,
+    FuncBody, FuncType, GlobalType, I32BinOp, I32RelOp, I32UnOp, I64BinOp, I64RelOp, I64UnOp,
+    Import, ImportDesc, Instr, InstrSeq, Limits, MemArg, MemType, MemWidth, RefType, SignExtOp,
+    SimdFloatShape, SimdInstr, SimdIntShape, SimdOp, TableType, U32, U64, V128, ValType,
+    WasmModule, eqRefType, eqValType
+from VerifiedWasmSpec.Validation use
+    limits_valid, resolve_block_type, validate_module, valtype_list_eq
+
+-- Complete W3C Core 2.0 Runtime Values (including opaque host `externref` & function `funcref` handles).
 pub data WasmVal : Type 0 where
   v32 : (v : U32) → WasmVal
   v64 : (v : U64) → WasmVal
   vf32 : (bits : U32) → WasmVal
   vf64 : (bits : U64) → WasmVal
   vv128 : (bits : V128) → WasmVal
+  vfuncref : (addr : Option U32) → WasmVal
+  vexternref : (addr : Option U32) → WasmVal
+
 pub data Trap : Type 0 where
   OutOfFuel Unreachable DivByZero IntegerOverflow : Trap
   OutOfBoundsMemory IndirectCallMismatch CallStackExhausted InvalidModule : Trap
 instance abbrev pub eqTrap : DecidableEq Trap
 eqTrap = ofDiscrete hlevel
+
 pub data Result (A : Type 0) : Type 0 where
   ok : (val : A) → Result A
   trap : (err : Trap) → Result A
--- ## 1. Canonical NaN Determinism (W3C Core §4.3.3 Cross-Platform Determinism)
+
+-- ## 1. Canonical NaN Determinism & Complete IEEE-754 Scalar Float Semantics (W3C Core §4.3.3)
 abbrev pub CANON_F32_NAN : U32
 CANON_F32_NAN = 0x7FC00000 # 32
 abbrev pub CANON_F64_NAN : U64
 CANON_F64_NAN = 0x7FF8000000000000 # 64
+
 unfoldable pub is_nan_f32 : U32 → Bool
 is_nan_f32 bits = (Bits.field bits 23 8 == 0xFF) && (Bits.field bits 0 23 != 0)
 unfoldable pub is_nan_f64 : U64 → Bool
 is_nan_f64 bits = (Bits.field bits 52 11 == 0x7FF) && (Bits.field bits 0 52 != 0)
+
 unfoldable pub canonicalize_f32 : U32 → U32
 canonicalize_f32 bits = if is_nan_f32 bits then CANON_F32_NAN else bits
 unfoldable pub canonicalize_f64 : U64 → U64
 canonicalize_f64 bits = if is_nan_f64 bits then CANON_F64_NAN else bits
+
 pub canonicalize_f32_nan_unique : (x : U32) → is_nan_f32 x ≡ true → canonicalize_f32 x ≡ CANON_F32_NAN
 unfolding canonicalize_f32
 canonicalize_f32_nan_unique _ h = rw h
+
 pub canonicalize_f64_nan_unique : (x : U64) → is_nan_f64 x ≡ true → canonicalize_f64 x ≡ CANON_F64_NAN
 unfolding canonicalize_f64
 canonicalize_f64_nan_unique _ h = rw h
+
 pub canon_f32_is_nan : is_nan_f32 CANON_F32_NAN ≡ true
 unfolding is_nan_f32 Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.ofNat BitVec.◌>>>◌
 canon_f32_is_nan = refl
+
 pub canon_f64_is_nan : is_nan_f64 CANON_F64_NAN ≡ true
 unfolding is_nan_f64 Bits.field BitVec.toNat Bits.slice Bits.zext BitVec.setWidth BitVec.ofNat BitVec.◌>>>◌
 canon_f64_is_nan = refl
+
 pub canonicalize_f32_idempotent : (x : U32) → canonicalize_f32 (canonicalize_f32 x) ≡ canonicalize_f32 x
 unfolding canonicalize_f32
 canonicalize_f32_idempotent x = by_cases (is_nan_f32 x) (λ h. rw (h, canon_f32_is_nan)) (λ h. rw (h, h))
+
 pub canonicalize_f64_idempotent : (x : U64) → canonicalize_f64 (canonicalize_f64 x) ≡ canonicalize_f64 x
 unfolding canonicalize_f64
 canonicalize_f64_idempotent x = by_cases (is_nan_f64 x) (λ h. rw (h, canon_f64_is_nan)) (λ h. rw (h, h))
+
+unfoldable pub eval_f32_unop : FloatUnOp → U32 → U32
+eval_f32_unop = f32_unop_bits
+
+unfoldable pub eval_f64_unop : FloatUnOp → U64 → U64
+eval_f64_unop = f64_unop_bits
+
 unfoldable pub eval_f32_binop : FloatBinOp → U32 → U32 → U32
 eval_f32_binop FloatBinOp.add a b = canonicalize_f32 (FloatOp-apply Precision.single FloatOp.add Mxcsr.initial (0 # 32) a b).value
 eval_f32_binop FloatBinOp.sub a b = canonicalize_f32 (FloatOp-apply Precision.single FloatOp.sub Mxcsr.initial (0 # 32) a b).value
@@ -83,6 +118,7 @@ eval_f32_binop FloatBinOp.max a b =
     else if ((a == 0x80000000 # 32) && (b == 0 # 32)) || ((a == 0 # 32) && (b == 0x80000000 # 32)) then 0 # 32
     else canonicalize_f32 (FloatOp-apply Precision.single FloatOp.max Mxcsr.initial (0 # 32) a b).value
 eval_f32_binop FloatBinOp.copysign a b = (a &&& (0x7FFFFFFF # 32)) ||| (b &&& (0x80000000 # 32))
+
 unfoldable pub eval_f64_binop : FloatBinOp → U64 → U64 → U64
 eval_f64_binop FloatBinOp.add a b = canonicalize_f64 (FloatOp-apply Precision.double FloatOp.add Mxcsr.initial (0 # 64) a b).value
 eval_f64_binop FloatBinOp.sub a b = canonicalize_f64 (FloatOp-apply Precision.double FloatOp.sub Mxcsr.initial (0 # 64) a b).value
@@ -97,34 +133,104 @@ eval_f64_binop FloatBinOp.max a b =
     else if ((a == 0x8000000000000000 # 64) && (b == 0 # 64)) || ((a == 0 # 64) && (b == 0x8000000000000000 # 64)) then 0 # 64
     else canonicalize_f64 (FloatOp-apply Precision.double FloatOp.max Mxcsr.initial (0 # 64) a b).value
 eval_f64_binop FloatBinOp.copysign a b = (a &&& (0x7FFFFFFFFFFFFFFF # 64)) ||| (b &&& (0x8000000000000000 # 64))
+
+unfoldable pub eval_f32_relop : FloatRelOp → U32 → U32 → U32
+eval_f32_relop op a b = Bits.ofBool 32 (f32_cmp_bool op a b)
+
+unfoldable pub eval_f64_relop : FloatRelOp → U64 → U64 → U32
+eval_f64_relop op a b = Bits.ofBool 32 (f64_cmp_bool op a b)
+
 pub f32_copysign_exact : eval_f32_binop FloatBinOp.copysign (0x3F800000 # 32) (0xC0000000 # 32) ≡ (0xBF800000 # 32)
 unfolding Unfold.all eval_f32_binop
 f32_copysign_exact = refl
+
 pub f32_add_one_plus_two : eval_f32_binop FloatBinOp.add (0x3F800000 # 32) (0x40000000 # 32) ≡ (0x40400000 # 32)
 unfolding Unfold.all eval_f32_binop canonicalize_f32 is_nan_f32
 f32_add_one_plus_two = refl
--- ## 2. Exact W3C Integer & SIMD ALU Semantics
+
+unfoldable pub trunc_f32_to_int : (m : Nat) → Sign → U32 → Result (Bits m)
+trunc_f32_to_int m sign x =
+    let r = floatToInt Ieee.single (record Mxcsr.initial { mode = RoundMode.towardZero }) m x sign in
+    if is_nan_f32 x || List.contains r.raised FloatException.invalid
+    then Result.trap Trap.IntegerOverflow
+    else Result.ok r.value
+
+unfoldable pub trunc_f64_to_int : (m : Nat) → Sign → U64 → Result (Bits m)
+trunc_f64_to_int m sign x =
+    let r = floatToInt Ieee.double (record Mxcsr.initial { mode = RoundMode.towardZero }) m x sign in
+    if is_nan_f64 x || List.contains r.raised FloatException.invalid
+    then Result.trap Trap.IntegerOverflow
+    else Result.ok r.value
+
+unfoldable pub eval_float_conv : FloatConvOp → WasmVal → Result WasmVal
+eval_float_conv FloatConvOp.i32_trunc_f32_s (WasmVal.vf32 a) = elim (trunc_f32_to_int 32 Sign.signed a) [ Result.ok v ↦ Result.ok (WasmVal.v32 v) | Result.trap t ↦ Result.trap t ]
+eval_float_conv FloatConvOp.i32_trunc_f32_u (WasmVal.vf32 a) = elim (trunc_f32_to_int 32 Sign.unsigned a) [ Result.ok v ↦ Result.ok (WasmVal.v32 v) | Result.trap t ↦ Result.trap t ]
+eval_float_conv FloatConvOp.i32_trunc_f64_s (WasmVal.vf64 a) = elim (trunc_f64_to_int 32 Sign.signed a) [ Result.ok v ↦ Result.ok (WasmVal.v32 v) | Result.trap t ↦ Result.trap t ]
+eval_float_conv FloatConvOp.i32_trunc_f64_u (WasmVal.vf64 a) = elim (trunc_f64_to_int 32 Sign.unsigned a) [ Result.ok v ↦ Result.ok (WasmVal.v32 v) | Result.trap t ↦ Result.trap t ]
+eval_float_conv FloatConvOp.i64_trunc_f32_s (WasmVal.vf32 a) = elim (trunc_f32_to_int 64 Sign.signed a) [ Result.ok v ↦ Result.ok (WasmVal.v64 v) | Result.trap t ↦ Result.trap t ]
+eval_float_conv FloatConvOp.i64_trunc_f32_u (WasmVal.vf32 a) = elim (trunc_f32_to_int 64 Sign.unsigned a) [ Result.ok v ↦ Result.ok (WasmVal.v64 v) | Result.trap t ↦ Result.trap t ]
+eval_float_conv FloatConvOp.i64_trunc_f64_s (WasmVal.vf64 a) = elim (trunc_f64_to_int 64 Sign.signed a) [ Result.ok v ↦ Result.ok (WasmVal.v64 v) | Result.trap t ↦ Result.trap t ]
+eval_float_conv FloatConvOp.i64_trunc_f64_u (WasmVal.vf64 a) = elim (trunc_f64_to_int 64 Sign.unsigned a) [ Result.ok v ↦ Result.ok (WasmVal.v64 v) | Result.trap t ↦ Result.trap t ]
+eval_float_conv FloatConvOp.i32_trunc_sat_f32_s (WasmVal.vf32 a) = Result.ok (WasmVal.v32 (floatToSaturated Ieee.single (record Mxcsr.initial { mode = RoundMode.towardZero }) 32 a Sign.signed).value)
+eval_float_conv FloatConvOp.i32_trunc_sat_f32_u (WasmVal.vf32 a) = Result.ok (WasmVal.v32 (floatToSaturated Ieee.single (record Mxcsr.initial { mode = RoundMode.towardZero }) 32 a Sign.unsigned).value)
+eval_float_conv FloatConvOp.i32_trunc_sat_f64_s (WasmVal.vf64 a) = Result.ok (WasmVal.v32 (floatToSaturated Ieee.double (record Mxcsr.initial { mode = RoundMode.towardZero }) 32 a Sign.signed).value)
+eval_float_conv FloatConvOp.i32_trunc_sat_f64_u (WasmVal.vf64 a) = Result.ok (WasmVal.v32 (floatToSaturated Ieee.double (record Mxcsr.initial { mode = RoundMode.towardZero }) 32 a Sign.unsigned).value)
+eval_float_conv FloatConvOp.i64_trunc_sat_f32_s (WasmVal.vf32 a) = Result.ok (WasmVal.v64 (floatToSaturated Ieee.single (record Mxcsr.initial { mode = RoundMode.towardZero }) 64 a Sign.signed).value)
+eval_float_conv FloatConvOp.i64_trunc_sat_f32_u (WasmVal.vf32 a) = Result.ok (WasmVal.v64 (floatToSaturated Ieee.single (record Mxcsr.initial { mode = RoundMode.towardZero }) 64 a Sign.unsigned).value)
+eval_float_conv FloatConvOp.i64_trunc_sat_f64_s (WasmVal.vf64 a) = Result.ok (WasmVal.v64 (floatToSaturated Ieee.double (record Mxcsr.initial { mode = RoundMode.towardZero }) 64 a Sign.signed).value)
+eval_float_conv FloatConvOp.i64_trunc_sat_f64_u (WasmVal.vf64 a) = Result.ok (WasmVal.v64 (floatToSaturated Ieee.double (record Mxcsr.initial { mode = RoundMode.towardZero }) 64 a Sign.unsigned).value)
+eval_float_conv FloatConvOp.f32_convert_i32_s (WasmVal.v32 a) = Result.ok (WasmVal.vf32 (canonicalize_f32 (Ieee.ofInt Ieee.single Mxcsr.initial (Sign-toInt a Sign.signed)).value))
+eval_float_conv FloatConvOp.f32_convert_i32_u (WasmVal.v32 a) = Result.ok (WasmVal.vf32 (canonicalize_f32 (Ieee.ofInt Ieee.single Mxcsr.initial (Sign-toInt a Sign.unsigned)).value))
+eval_float_conv FloatConvOp.f32_convert_i64_s (WasmVal.v64 a) = Result.ok (WasmVal.vf32 (canonicalize_f32 (Ieee.ofInt Ieee.single Mxcsr.initial (Sign-toInt a Sign.signed)).value))
+eval_float_conv FloatConvOp.f32_convert_i64_u (WasmVal.v64 a) = Result.ok (WasmVal.vf32 (canonicalize_f32 (Ieee.ofInt Ieee.single Mxcsr.initial (Sign-toInt a Sign.unsigned)).value))
+eval_float_conv FloatConvOp.f64_convert_i32_s (WasmVal.v32 a) = Result.ok (WasmVal.vf64 (canonicalize_f64 (Ieee.ofInt Ieee.double Mxcsr.initial (Sign-toInt a Sign.signed)).value))
+eval_float_conv FloatConvOp.f64_convert_i32_u (WasmVal.v32 a) = Result.ok (WasmVal.vf64 (canonicalize_f64 (Ieee.ofInt Ieee.double Mxcsr.initial (Sign-toInt a Sign.unsigned)).value))
+eval_float_conv FloatConvOp.f64_convert_i64_s (WasmVal.v64 a) = Result.ok (WasmVal.vf64 (canonicalize_f64 (Ieee.ofInt Ieee.double Mxcsr.initial (Sign-toInt a Sign.signed)).value))
+eval_float_conv FloatConvOp.f64_convert_i64_u (WasmVal.v64 a) = Result.ok (WasmVal.vf64 (canonicalize_f64 (Ieee.ofInt Ieee.double Mxcsr.initial (Sign-toInt a Sign.unsigned)).value))
+eval_float_conv FloatConvOp.f32_demote_f64 (WasmVal.vf64 a) = Result.ok (WasmVal.vf32 (canonicalize_f32 (convertFloat Precision.double Precision.single Mxcsr.initial a).value))
+eval_float_conv FloatConvOp.f64_promote_f32 (WasmVal.vf32 a) = Result.ok (WasmVal.vf64 (canonicalize_f64 (convertFloat Precision.single Precision.double Mxcsr.initial a).value))
+eval_float_conv FloatConvOp.i32_reinterpret_f32 (WasmVal.vf32 a) = Result.ok (WasmVal.v32 a)
+eval_float_conv FloatConvOp.i64_reinterpret_f64 (WasmVal.vf64 a) = Result.ok (WasmVal.v64 a)
+eval_float_conv FloatConvOp.f32_reinterpret_i32 (WasmVal.v32 a) = Result.ok (WasmVal.vf32 a)
+eval_float_conv FloatConvOp.f64_reinterpret_i64 (WasmVal.v64 a) = Result.ok (WasmVal.vf64 a)
+eval_float_conv _ _ = Result.trap Trap.InvalidModule
+
+-- ## 2. Exact W3C Integer, Sign-Extension & SIMD ALU Semantics
 unfoldable pub popcount_bits : {n : Nat} → Bits n → Nat
 popcount_bits {n} x = List.length (List.filter (Bits.bit x) (List.range n))
+
 unfoldable pub eval_i32_unop : I32UnOp → U32 → U32
 eval_i32_unop I32UnOp.clz x = Bits.ofNat 32 (leadingZeros x)
 eval_i32_unop I32UnOp.ctz x = Bits.ofNat 32 (trailingZeros x)
 eval_i32_unop I32UnOp.popcnt x = Bits.ofNat 32 (popcount_bits x)
+
 unfoldable pub eval_i64_unop : I64UnOp → U64 → U64
 eval_i64_unop I64UnOp.clz x = Bits.ofNat 64 (leadingZeros x)
 eval_i64_unop I64UnOp.ctz x = Bits.ofNat 64 (trailingZeros x)
 eval_i64_unop I64UnOp.popcnt x = Bits.ofNat 64 (popcount_bits x)
+
+unfoldable pub eval_sign_ext : SignExtOp → WasmVal → Option WasmVal
+eval_sign_ext SignExtOp.i32_extend8_s (WasmVal.v32 a) = some (WasmVal.v32 (Bits.sext 32 (Bits.zext 8 a)))
+eval_sign_ext SignExtOp.i32_extend16_s (WasmVal.v32 a) = some (WasmVal.v32 (Bits.sext 32 (Bits.zext 16 a)))
+eval_sign_ext SignExtOp.i64_extend8_s (WasmVal.v64 a) = some (WasmVal.v64 (Bits.sext 64 (Bits.zext 8 a)))
+eval_sign_ext SignExtOp.i64_extend16_s (WasmVal.v64 a) = some (WasmVal.v64 (Bits.sext 64 (Bits.zext 16 a)))
+eval_sign_ext SignExtOp.i64_extend32_s (WasmVal.v64 a) = some (WasmVal.v64 (Bits.sext 64 (Bits.zext 32 a)))
+eval_sign_ext _ _ = none
+
 unfoldable pub abs_twos_comp : {n : Nat} → Bits n → Nat
 abs_twos_comp {n} x = if Bits.msb x then 2 ^ n - Bits.toNat x else Bits.toNat x
+
 unfoldable pub wasm_sdiv : {n : Nat} (int_min neg_one a b : Bits n) → Result (Bits n)
 wasm_sdiv {n} int_min neg_one a b =
     if b == 0 # n then Result.trap Trap.DivByZero
     else if (a == int_min) && (b == neg_one) then Result.trap Trap.IntegerOverflow
     else Result.ok (negateIf (Bits.msb a != Bits.msb b) (Bits.ofNat n (abs_twos_comp a / abs_twos_comp b)))
+
 unfoldable pub wasm_srem : {n : Nat} (a b : Bits n) → Result (Bits n)
 wasm_srem {n} a b =
     if b == 0 # n then Result.trap Trap.DivByZero
     else Result.ok (negateIf (Bits.msb a) (Bits.ofNat n (abs_twos_comp a % abs_twos_comp b)))
+
 unfoldable pub eval_i32_binop : I32BinOp → U32 → U32 → Result U32
 eval_i32_binop I32BinOp.add a b = Result.ok (a + b)
 eval_i32_binop I32BinOp.sub a b = Result.ok (a - b)
@@ -141,6 +247,7 @@ eval_i32_binop I32BinOp.shr_s a b = Result.ok (ShiftOp-apply a (Bits.toNat b % 3
 eval_i32_binop I32BinOp.shr_u a b = Result.ok (ShiftOp-apply a (Bits.toNat b % 32) ShiftOp.shr)
 eval_i32_binop I32BinOp.rotl a b = Result.ok (ShiftOp-apply a (Bits.toNat b % 32) ShiftOp.rol)
 eval_i32_binop I32BinOp.rotr a b = Result.ok (ShiftOp-apply a (Bits.toNat b % 32) ShiftOp.ror)
+
 unfoldable pub eval_i64_binop : I64BinOp → U64 → U64 → Result U64
 eval_i64_binop I64BinOp.add a b = Result.ok (a + b)
 eval_i64_binop I64BinOp.sub a b = Result.ok (a - b)
@@ -157,14 +264,17 @@ eval_i64_binop I64BinOp.shr_s a b = Result.ok (ShiftOp-apply a (Bits.toNat b % 6
 eval_i64_binop I64BinOp.shr_u a b = Result.ok (ShiftOp-apply a (Bits.toNat b % 64) ShiftOp.shr)
 eval_i64_binop I64BinOp.rotl a b = Result.ok (ShiftOp-apply a (Bits.toNat b % 64) ShiftOp.rol)
 eval_i64_binop I64BinOp.rotr a b = Result.ok (ShiftOp-apply a (Bits.toNat b % 64) ShiftOp.ror)
+
 pub i32_div_s_int_min_neg1_traps :
     eval_i32_binop I32BinOp.div_s (0x80000000 # 32) (0xFFFFFFFF # 32) ≡ Result.trap Trap.IntegerOverflow
 unfolding eval_i32_binop wasm_sdiv BitVec.toNat BitVec.ofNat
 i32_div_s_int_min_neg1_traps = refl
+
 pub i32_rem_s_int_min_neg1_zero :
     eval_i32_binop I32BinOp.rem_s (0x80000000 # 32) (0xFFFFFFFF # 32) ≡ Result.ok (0 # 32)
 unfolding eval_i32_binop wasm_srem abs_twos_comp negateIf Bits.msb Bits.bit BitVec.getLsbD BitVec.◌>>>◌ BitVec.neg BitVec.toNat BitVec.ofNat
 i32_rem_s_int_min_neg1_zero = refl
+
 unfoldable pub eval_i32_relop : I32RelOp → U32 → U32 → U32
 eval_i32_relop I32RelOp.eq a b = Bits.ofBool 32 (a == b)
 eval_i32_relop I32RelOp.ne a b = Bits.ofBool 32 (a != b)
@@ -176,6 +286,7 @@ eval_i32_relop I32RelOp.le_s a b = Bits.ofBool 32 (Bits.sle a b)
 eval_i32_relop I32RelOp.le_u a b = Bits.ofBool 32 (Bits.ule a b)
 eval_i32_relop I32RelOp.ge_s a b = Bits.ofBool 32 (Bits.sle b a)
 eval_i32_relop I32RelOp.ge_u a b = Bits.ofBool 32 (Bits.ule b a)
+
 unfoldable pub eval_i64_relop : I64RelOp → U64 → U64 → U32
 eval_i64_relop I64RelOp.eq a b = Bits.ofBool 32 (a == b)
 eval_i64_relop I64RelOp.ne a b = Bits.ofBool 32 (a != b)
@@ -187,6 +298,7 @@ eval_i64_relop I64RelOp.le_s a b = Bits.ofBool 32 (Bits.sle a b)
 eval_i64_relop I64RelOp.le_u a b = Bits.ofBool 32 (Bits.ule a b)
 eval_i64_relop I64RelOp.ge_s a b = Bits.ofBool 32 (Bits.sle b a)
 eval_i64_relop I64RelOp.ge_u a b = Bits.ofBool 32 (Bits.ule b a)
+
 unfoldable pub eval_simd_binop : SimdOp → V128 → V128 → V128
 eval_simd_binop SimdOp.v128_and a b = a &&& b
 eval_simd_binop SimdOp.v128_or a b = a ||| b
@@ -196,7 +308,8 @@ eval_simd_binop SimdOp.i32x4_sub a b = Bits.ofLanes 128 32 λ i. Bits.lane a 32 
 eval_simd_binop SimdOp.i32x4_mul a b = Bits.ofLanes 128 32 λ i. Bits.lane a 32 i * Bits.lane b 32 i
 eval_simd_binop SimdOp.i64x2_add a b = Bits.ofLanes 128 64 λ i. Bits.lane a 64 i + Bits.lane b 64 i
 eval_simd_binop SimdOp.i64x2_sub a b = Bits.ofLanes 128 64 λ i. Bits.lane a 64 i - Bits.lane b 64 i
--- ## 3. Linear-Memory Bounds Safety (Zero Wraparound, Zero UB)
+
+-- ## 3. Linear-Memory & Table Bulk Bounds Safety (Zero Wraparound, Zero UB)
 unfoldable pub mem_byte_width : MemWidth → Nat
 mem_byte_width MemWidth.w8_u = 1
 mem_byte_width MemWidth.w8_s = 1
@@ -204,80 +317,135 @@ mem_byte_width MemWidth.w16_u = 2
 mem_byte_width MemWidth.w16_s = 2
 mem_byte_width MemWidth.w64 = 8
 mem_byte_width _ = 4
+
 unfoldable pub effective_addr : U32 → MemArg → Nat
 effective_addr base arg = Bits.toNat base + arg.offset
+
 unfoldable pub zero_bytes : Nat → List Byte
 zero_bytes zero = []
 zero_bytes (suc k) = (0 # 8) ∷ zero_bytes k
+
+unfoldable pub repeat_item : {A : Type 0} → Nat → A → List A
+repeat_item zero _ = []
+repeat_item (suc k) x = x ∷ repeat_item k x
+
 unfoldable pub write_bytes_at : List Byte → Nat → List Byte → List Byte
 write_bytes_at mem _ [] = mem
 write_bytes_at mem idx (b ∷ bs) = write_bytes_at (List.set mem idx b) (suc idx) bs
+
+list_set_byte_length : (xs : List Byte) (idx : Nat) (b : Byte) → List.length (List.set xs idx b) ≡ List.length xs
+list_set_byte_length [] _ _ = refl
+list_set_byte_length (_ ∷ xs) zero _ = refl
+list_set_byte_length (_ ∷ xs) (suc i) b = ap suc (list_set_byte_length xs i b)
+
+pub write_bytes_at_length : (mem : List Byte) (idx : Nat) (bs : List Byte) → List.length (write_bytes_at mem idx bs) ≡ List.length mem
+unfolding write_bytes_at
+write_bytes_at_length _ _ [] = refl
+write_bytes_at_length mem idx (b ∷ bs) =
+    write_bytes_at_length (List.set mem idx b) (suc idx) bs ∙ list_set_byte_length mem idx b
+
+unfoldable pub write_items_at : {A : Type 0} → List A → Nat → List A → List A
+write_items_at xs _ [] = xs
+write_items_at xs idx (v ∷ vs) = write_items_at (List.set xs idx v) (suc idx) vs
+
 unfoldable pub mem_load_bytes : List Byte → U32 → MemArg → (width : Nat) → Result (List Byte)
 mem_load_bytes mem base arg width =
     let ea = effective_addr base arg in
     if ea + width ≤ᵇ List.length mem
     then Result.ok (List.take width (List.drop ea mem))
     else Result.trap Trap.OutOfBoundsMemory
+
 unfoldable pub mem_store_bytes : List Byte → U32 → MemArg → List Byte → Result (List Byte)
 mem_store_bytes mem base arg payload =
     let ea = effective_addr base arg in
     if ea + List.length payload ≤ᵇ List.length mem
     then Result.ok (write_bytes_at mem ea payload)
     else Result.trap Trap.OutOfBoundsMemory
+
 pub mem_load_oob_traps :
     (mem : List Byte) (base : U32) (arg : MemArg) (width : Nat)
     → ((effective_addr base arg + width) ≤ᵇ List.length mem) ≡ false
     → mem_load_bytes mem base arg width ≡ Result.trap Trap.OutOfBoundsMemory
 unfolding mem_load_bytes
 mem_load_oob_traps _ _ _ _ oob = rw oob
+
 pub mem_wraparound_0xffffffff_plus_4_traps :
     (mem : List Byte)
     → ((4294967299 + 4) ≤ᵇ List.length mem) ≡ false
     → mem_load_bytes mem (0xFFFFFFFF # 32) (record { align = 2; offset = 4 }) 4 ≡ Result.trap Trap.OutOfBoundsMemory
 unfolding mem_load_bytes effective_addr BitVec.toNat BitVec.ofNat
 mem_wraparound_0xffffffff_plus_4_traps _ small_mem = rw small_mem
+
 pub mem_store_oob_traps :
     (mem : List Byte) (base : U32) (arg : MemArg) (payload : List Byte)
     → ((effective_addr base arg + List.length payload) ≤ᵇ List.length mem) ≡ false
     → mem_store_bytes mem base arg payload ≡ Result.trap Trap.OutOfBoundsMemory
 unfolding mem_store_bytes
 mem_store_oob_traps _ _ _ _ oob = rw oob
--- ## 4. Small-Step Fuel-Metered Operational Semantics (`step` & `run_metered`)
+
+-- ## 4. Complete Core 2.0 Store (Linear Memory, Globals, Multi-Tables, Passive Elem/Data Segments)
+pub record TableInst : Type 0 where
+  pub elem_type : RefType
+  pub max_elems : Option Nat
+  pub elems : List (Option U32)
+
 pub record Store : Type 0 where
   pub mem : List Byte
   pub max_pages : Nat
   pub globals : List WasmVal
+  pub tables : List TableInst
+  pub elems : List (List (Option U32))
+  pub datas : List (List Byte)
+
 pub data CtrlKind : Type 0 where
   block_k : (arity : Nat) → CtrlKind
   loop_k : (param_arity res_arity : Nat) (loop_body : InstrSeq) → CtrlKind
   func_k : (arity : Nat) (saved_locals : List WasmVal) → CtrlKind
+
 pub record CtrlFrame : Type 0 where
   pub kind : CtrlKind
   pub saved_stack : List WasmVal
   pub rest_code : InstrSeq
+
 pub record Frame : Type 0 where
   pub locals : List WasmVal
   pub stack : List WasmVal
   pub ctrls : List CtrlFrame
   pub call_depth : Nat
+
 pub data StepResult : Type 0 where
   Running : (rem_fuel : Nat) (store : Store) (frame : Frame) (code : InstrSeq) → StepResult
   Returned : (rem_fuel : Nat) (store : Store) (values : List WasmVal) → StepResult
   Trapped : (rem_fuel : Nat) (store : Store) (reason : Trap) → StepResult
+
 pub data InstrOutcome : Type 0 where
   Next : (store : Store) (frame : Frame) (code : InstrSeq) → InstrOutcome
   Done : (store : Store) (values : List WasmVal) → InstrOutcome
   Fail : (store : Store) (reason : Trap) → InstrOutcome
+
 unfoldable pub apply_fuel : (rem_fuel : Nat) → InstrOutcome → StepResult
 apply_fuel f (InstrOutcome.Next s fr c) = StepResult.Running f s fr c
 apply_fuel f (InstrOutcome.Done s vals) = StepResult.Returned f s vals
 apply_fuel f (InstrOutcome.Fail s err) = StepResult.Trapped f s err
+
 unfoldable pub default_val : ValType → WasmVal
 default_val ValType.i32 = WasmVal.v32 (0 # 32)
 default_val ValType.i64 = WasmVal.v64 (0 # 64)
 default_val ValType.f32 = WasmVal.vf32 (0 # 32)
 default_val ValType.f64 = WasmVal.vf64 (0 # 64)
 default_val ValType.v128 = WasmVal.vv128 (0 # 128)
+default_val ValType.funcref = WasmVal.vfuncref none
+default_val ValType.externref = WasmVal.vexternref none
+
+unfoldable pub make_ref_val : RefType → Option U32 → WasmVal
+make_ref_val RefType.funcref r = WasmVal.vfuncref r
+make_ref_val RefType.externref r = WasmVal.vexternref r
+
+unfoldable pub extract_ref_val : RefType → WasmVal → Option (Option U32)
+extract_ref_val RefType.funcref (WasmVal.vfuncref r) = some r
+extract_ref_val RefType.externref (WasmVal.vexternref r) = some r
+extract_ref_val _ _ = none
+
 unfoldable pub decode_load_val : ValType → MemWidth → List Byte → WasmVal
 decode_load_val ValType.i32 MemWidth.w8_u bs = WasmVal.v32 (Bits.zext 32 (Bits.ofBytes 8 bs))
 decode_load_val ValType.i32 MemWidth.w8_s bs = WasmVal.v32 (Bits.sext 32 (Bits.ofBytes 8 bs))
@@ -294,6 +462,9 @@ decode_load_val ValType.i64 _ bs = WasmVal.v64 (Bits.ofBytes 64 bs)
 decode_load_val ValType.f32 _ bs = WasmVal.vf32 (Bits.ofBytes 32 bs)
 decode_load_val ValType.f64 _ bs = WasmVal.vf64 (Bits.ofBytes 64 bs)
 decode_load_val ValType.v128 _ bs = WasmVal.vv128 (Bits.ofBytes 128 bs)
+decode_load_val ValType.funcref _ _ = WasmVal.vfuncref none
+decode_load_val ValType.externref _ _ = WasmVal.vexternref none
+
 unfoldable pub encode_store_val : MemWidth → WasmVal → List Byte
 encode_store_val MemWidth.w8_u (WasmVal.v32 v) = Bits.toBytes (Bits.zext 8 v)
 encode_store_val MemWidth.w8_s (WasmVal.v32 v) = Bits.toBytes (Bits.zext 8 v)
@@ -310,6 +481,9 @@ encode_store_val _ (WasmVal.v64 v) = Bits.toBytes v
 encode_store_val _ (WasmVal.vf32 v) = Bits.toBytes v
 encode_store_val _ (WasmVal.vf64 v) = Bits.toBytes v
 encode_store_val _ (WasmVal.vv128 v) = Bits.toBytes v
+encode_store_val _ (WasmVal.vfuncref _) = [ 0 # 8 ]
+encode_store_val _ (WasmVal.vexternref _) = [ 0 # 8 ]
+
 unfoldable pub unwind_branch :
     (l : Nat) → List WasmVal → List CtrlFrame → List WasmVal
     → Option (List WasmVal × List WasmVal × List CtrlFrame × InstrSeq × Nat)
@@ -325,6 +499,7 @@ unwind_branch zero stack (cf ∷ rest_cfs) locals =
     ]
 unwind_branch (suc l) stack (cf ∷ rest_cfs) locals =
     elim cf.kind [ CtrlKind.func_k _ _ ↦ none | _ ↦ unwind_branch l stack rest_cfs locals ]
+
 unfoldable pub unwind_return :
     List WasmVal → List CtrlFrame → Option (List WasmVal × List WasmVal × List CtrlFrame × InstrSeq)
 unwind_return _ [] = none
@@ -334,8 +509,201 @@ unwind_return stack (cf ∷ rest_cfs) =
           some (saved_locals, List.take arity stack ++ cf.saved_stack, rest_cfs, cf.rest_code)
       | _ ↦ unwind_return stack rest_cfs
     ]
+
 abbrev pub MAX_CALL_DEPTH : Nat
 MAX_CALL_DEPTH = 64
+
+unfoldable pub func_type_eq : FuncType → FuncType → Bool
+func_type_eq a b = valtype_list_eq a.params b.params && valtype_list_eq a.results b.results
+
+unfoldable pub exec_call_indirect_on :
+    WasmModule → (tab_idx type_idx : Nat) → InstrSeq → Store → Frame → InstrOutcome
+exec_call_indirect_on m tab_idx type_idx rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 elem_u32 ∷ tl ↦
+          elim (List.get? s.tables tab_idx) [
+            | none ↦ InstrOutcome.Fail s Trap.IndirectCallMismatch
+            | some tab ↦
+                elim (List.get? tab.elems (Bits.toNat elem_u32)) [
+                  | none ↦ InstrOutcome.Fail s Trap.IndirectCallMismatch
+                  | some none ↦ InstrOutcome.Fail s Trap.IndirectCallMismatch
+                  | some (some fidx32) ↦
+                      elim (List.get? m.types type_idx) [
+                        | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+                        | some expected_ft ↦
+                            elim (List.get? m.funcs (Bits.toNat fidx32)) [
+                              | none ↦ InstrOutcome.Fail s Trap.IndirectCallMismatch
+                              | some callee ↦
+                                  elim (List.get? m.types callee.type_idx) [
+                                    | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+                                    | some actual_ft ↦
+                                        if ! func_type_eq actual_ft expected_ft then
+                                          InstrOutcome.Fail s Trap.IndirectCallMismatch
+                                        else if MAX_CALL_DEPTH ≤ᵇ fr.call_depth then
+                                          InstrOutcome.Fail s Trap.CallStackExhausted
+                                        else
+                                          let pc = List.length actual_ft.params in
+                                          let args = List.reverse (List.take pc tl) in
+                                          let cf : CtrlFrame = record {
+                                            kind = CtrlKind.func_k (List.length actual_ft.results) fr.locals;
+                                            saved_stack = List.drop pc tl;
+                                            rest_code = rest;
+                                          } in
+                                          InstrOutcome.Next s
+                                            (record {
+                                              locals = args ++ List.map default_val callee.locals;
+                                              stack = [];
+                                              ctrls = cf ∷ fr.ctrls;
+                                              call_depth = suc fr.call_depth;
+                                            })
+                                            callee.body
+                                  ]
+                            ]
+                      ]
+                ]
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+
+unfoldable pub is_simd_unary_v128 : SimdInstr → Bool
+is_simd_unary_v128 op =
+    elim (VerifiedWasmSpec.SimdSpec.simd_type_sig true op) [
+      | some ([ ValType.v128 ], [ ValType.v128 ]) ↦ true
+      | _ ↦ false
+    ]
+
+unfoldable pub is_simd_binary_v128 : SimdInstr → Bool
+is_simd_binary_v128 op =
+    elim (VerifiedWasmSpec.SimdSpec.simd_type_sig true op) [
+      | some ([ ValType.v128, ValType.v128 ], [ ValType.v128 ]) ↦ true
+      | _ ↦ false
+    ]
+
+unfoldable pub eval_simd_all_true : SimdIntShape → V128 → U32
+eval_simd_all_true SimdIntShape.i8x16 v = simd_all_true_w 8 16 v
+eval_simd_all_true SimdIntShape.i16x8 v = simd_all_true_w 16 8 v
+eval_simd_all_true SimdIntShape.i32x4 v = simd_all_true_w 32 4 v
+eval_simd_all_true SimdIntShape.i64x2 v = simd_all_true_w 64 2 v
+
+unfoldable pub eval_simd_bitmask : SimdIntShape → V128 → U32
+eval_simd_bitmask SimdIntShape.i8x16 v = simd_bitmask_w 8 16 v
+eval_simd_bitmask SimdIntShape.i16x8 v = simd_bitmask_w 16 8 v
+eval_simd_bitmask SimdIntShape.i32x4 v = simd_bitmask_w 32 4 v
+eval_simd_bitmask SimdIntShape.i64x2 v = simd_bitmask_w 64 2 v
+
+unfoldable pub eval_simd_stack : SimdInstr → List WasmVal → Option (List WasmVal)
+eval_simd_stack (SimdInstr.int_splat SimdIntShape.i8x16) (WasmVal.v32 x ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 8 (λ _. Bits.zext 8 x)) ∷ tl)
+eval_simd_stack (SimdInstr.int_splat SimdIntShape.i16x8) (WasmVal.v32 x ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 16 (λ _. Bits.zext 16 x)) ∷ tl)
+eval_simd_stack (SimdInstr.int_splat SimdIntShape.i32x4) (WasmVal.v32 x ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 32 (λ _. x)) ∷ tl)
+eval_simd_stack (SimdInstr.int_splat SimdIntShape.i64x2) (WasmVal.v64 x ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 64 (λ _. x)) ∷ tl)
+eval_simd_stack (SimdInstr.float_splat SimdFloatShape.f32x4) (WasmVal.vf32 x ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 32 (λ _. x)) ∷ tl)
+eval_simd_stack (SimdInstr.float_splat SimdFloatShape.f64x2) (WasmVal.vf64 x ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 64 (λ _. x)) ∷ tl)
+eval_simd_stack (SimdInstr.i8x16_extract_lane_s l) (WasmVal.vv128 v ∷ tl) = some (WasmVal.v32 (Bits.sext 32 (Bits.lane v 8 l)) ∷ tl)
+eval_simd_stack (SimdInstr.i8x16_extract_lane_u l) (WasmVal.vv128 v ∷ tl) = some (WasmVal.v32 (Bits.zext 32 (Bits.lane v 8 l)) ∷ tl)
+eval_simd_stack (SimdInstr.i8x16_replace_lane l) (WasmVal.v32 x ∷ WasmVal.vv128 v ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 8 (λ i. if i == l then Bits.zext 8 x else Bits.lane v 8 i)) ∷ tl)
+eval_simd_stack (SimdInstr.i16x8_extract_lane_s l) (WasmVal.vv128 v ∷ tl) = some (WasmVal.v32 (Bits.sext 32 (Bits.lane v 16 l)) ∷ tl)
+eval_simd_stack (SimdInstr.i16x8_extract_lane_u l) (WasmVal.vv128 v ∷ tl) = some (WasmVal.v32 (Bits.zext 32 (Bits.lane v 16 l)) ∷ tl)
+eval_simd_stack (SimdInstr.i16x8_replace_lane l) (WasmVal.v32 x ∷ WasmVal.vv128 v ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 16 (λ i. if i == l then Bits.zext 16 x else Bits.lane v 16 i)) ∷ tl)
+eval_simd_stack (SimdInstr.i32x4_extract_lane l) (WasmVal.vv128 v ∷ tl) = some (WasmVal.v32 (Bits.lane v 32 l) ∷ tl)
+eval_simd_stack (SimdInstr.i32x4_replace_lane l) (WasmVal.v32 x ∷ WasmVal.vv128 v ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 32 (λ i. if i == l then x else Bits.lane v 32 i)) ∷ tl)
+eval_simd_stack (SimdInstr.i64x2_extract_lane l) (WasmVal.vv128 v ∷ tl) = some (WasmVal.v64 (Bits.lane v 64 l) ∷ tl)
+eval_simd_stack (SimdInstr.i64x2_replace_lane l) (WasmVal.v64 x ∷ WasmVal.vv128 v ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 64 (λ i. if i == l then x else Bits.lane v 64 i)) ∷ tl)
+eval_simd_stack (SimdInstr.f32x4_extract_lane l) (WasmVal.vv128 v ∷ tl) = some (WasmVal.vf32 (Bits.lane v 32 l) ∷ tl)
+eval_simd_stack (SimdInstr.f32x4_replace_lane l) (WasmVal.vf32 x ∷ WasmVal.vv128 v ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 32 (λ i. if i == l then x else Bits.lane v 32 i)) ∷ tl)
+eval_simd_stack (SimdInstr.f64x2_extract_lane l) (WasmVal.vv128 v ∷ tl) = some (WasmVal.vf64 (Bits.lane v 64 l) ∷ tl)
+eval_simd_stack (SimdInstr.f64x2_replace_lane l) (WasmVal.vf64 x ∷ WasmVal.vv128 v ∷ tl) = some (WasmVal.vv128 (Bits.ofLanes 128 64 (λ i. if i == l then x else Bits.lane v 64 i)) ∷ tl)
+eval_simd_stack SimdInstr.v128_bitselect (WasmVal.vv128 c ∷ WasmVal.vv128 v2 ∷ WasmVal.vv128 v1 ∷ tl) =
+    some (WasmVal.vv128 ((v1 &&& c) ||| (v2 &&& (Bits.ofLanes 128 64 (λ i. Bits.lane c 64 i ^^^ (0xFFFFFFFFFFFFFFFF # 64))))) ∷ tl)
+eval_simd_stack SimdInstr.v128_any_true (WasmVal.vv128 v ∷ tl) = some (WasmVal.v32 (Bits.ofBool 32 (v != (0 # 128))) ∷ tl)
+eval_simd_stack (SimdInstr.int_all_true sh) (WasmVal.vv128 v ∷ tl) = some (WasmVal.v32 (eval_simd_all_true sh v) ∷ tl)
+eval_simd_stack (SimdInstr.int_bitmask sh) (WasmVal.vv128 v ∷ tl) = some (WasmVal.v32 (eval_simd_bitmask sh v) ∷ tl)
+eval_simd_stack (SimdInstr.int_shl sh) (WasmVal.v32 amt ∷ WasmVal.vv128 a ∷ tl) = some (WasmVal.vv128 (eval_simd_shift (SimdInstr.int_shl sh) a amt) ∷ tl)
+eval_simd_stack (SimdInstr.int_shr_s sh) (WasmVal.v32 amt ∷ WasmVal.vv128 a ∷ tl) = some (WasmVal.vv128 (eval_simd_shift (SimdInstr.int_shr_s sh) a amt) ∷ tl)
+eval_simd_stack (SimdInstr.int_shr_u sh) (WasmVal.v32 amt ∷ WasmVal.vv128 a ∷ tl) = some (WasmVal.vv128 (eval_simd_shift (SimdInstr.int_shr_u sh) a amt) ∷ tl)
+eval_simd_stack op stk =
+    if is_simd_unary_v128 op then
+      elim stk [ WasmVal.vv128 a ∷ tl ↦ some (WasmVal.vv128 (eval_simd_unary_v128 op a) ∷ tl) | _ ↦ none ]
+    else if is_simd_binary_v128 op then
+      elim stk [ WasmVal.vv128 b ∷ WasmVal.vv128 a ∷ tl ↦ some (WasmVal.vv128 (eval_simd_binary_v128 op a b) ∷ tl) | _ ↦ none ]
+    else none
+
+pub eval_simd_stack_length_le :
+    (op : SimdInstr) (stk stk' : List WasmVal)
+    → eval_simd_stack op stk ≡ some stk'
+    → List.length stk' ≤ List.length stk
+unfolding eval_simd_stack
+eval_simd_stack_length_le (SimdInstr.int_splat sh) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.float_splat sh) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.i8x16_extract_lane_s _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.i8x16_extract_lane_u _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.i8x16_replace_lane _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.i16x8_extract_lane_s _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.i16x8_extract_lane_u _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.i16x8_replace_lane _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.i32x4_extract_lane _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.i32x4_replace_lane _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.i64x2_extract_lane _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.i64x2_replace_lane _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.f32x4_extract_lane _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.f32x4_replace_lane _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.f64x2_extract_lane _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.f64x2_replace_lane _) stk stk' h = grind h
+eval_simd_stack_length_le SimdInstr.v128_bitselect stk stk' h = grind h
+eval_simd_stack_length_le SimdInstr.v128_any_true stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.int_all_true _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.int_bitmask _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.int_shl _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.int_shr_s _) stk stk' h = grind h
+eval_simd_stack_length_le (SimdInstr.int_shr_u _) stk stk' h = grind h
+eval_simd_stack_length_le _ stk stk' h = grind h
+
+-- Complete 236-Opcode `0xFD` SIMD Step Evaluator (`exec_simd_full`).
+unfoldable pub exec_simd_full : SimdInstr → InstrSeq → Store → Frame → InstrOutcome
+exec_simd_full (SimdInstr.v128_mem_load op arg) rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 addr ∷ tl ↦
+          elim (mem_load_bytes s.mem addr arg (simd_load_bytes op)) [
+            | Result.ok bs ↦ InstrOutcome.Next s (record fr { stack = WasmVal.vv128 (decode_simd_mem_load op bs) ∷ tl }) rest
+            | Result.trap t ↦ InstrOutcome.Fail s t
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_simd_full (SimdInstr.v128_mem_store arg) rest s fr =
+    elim fr.stack [
+      | WasmVal.vv128 vec ∷ WasmVal.v32 addr ∷ tl ↦
+          elim (mem_store_bytes s.mem addr arg (Bits.toBytes vec)) [
+            | Result.ok nm ↦ InstrOutcome.Next (record s { mem = nm }) (record fr { stack = tl }) rest
+            | Result.trap t ↦ InstrOutcome.Fail s t
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_simd_full (SimdInstr.v128_load_lane w arg lane) rest s fr =
+    elim fr.stack [
+      | WasmVal.vv128 vec ∷ WasmVal.v32 addr ∷ tl ↦
+          elim (mem_load_bytes s.mem addr arg (simd_lane_bytes w)) [
+            | Result.ok bs ↦ InstrOutcome.Next s (record fr { stack = WasmVal.vv128 (replace_simd_lane_bytes w lane vec bs) ∷ tl }) rest
+            | Result.trap t ↦ InstrOutcome.Fail s t
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_simd_full (SimdInstr.v128_store_lane w arg lane) rest s fr =
+    elim fr.stack [
+      | WasmVal.vv128 vec ∷ WasmVal.v32 addr ∷ tl ↦
+          elim (mem_store_bytes s.mem addr arg (extract_simd_lane_bytes w lane vec)) [
+            | Result.ok nm ↦ InstrOutcome.Next (record s { mem = nm }) (record fr { stack = tl }) rest
+            | Result.trap t ↦ InstrOutcome.Fail s t
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_simd_full (SimdInstr.v128_const_op b) rest s fr =
+    InstrOutcome.Next s (record fr { stack = WasmVal.vv128 b ∷ fr.stack }) rest
+exec_simd_full op rest s fr =
+    elim (eval_simd_stack op fr.stack) [
+      | some stk ↦ InstrOutcome.Next s (record fr { stack = stk }) rest
+      | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+
+-- ## 5. Small-Step Fuel-Metered Operational Semantics (`exec_instr`, `step` & `run_metered`)
 unfoldable pub exec_instr : WasmModule → Instr → InstrSeq → Store → Frame → InstrOutcome
 exec_instr _ Instr.nop rest s fr = InstrOutcome.Next s fr rest
 exec_instr _ Instr.unreachable _ s _ = InstrOutcome.Fail s Trap.Unreachable
@@ -346,11 +714,25 @@ exec_instr _ Instr.select rest s fr =
       | WasmVal.v32 c ∷ v2 ∷ v1 ∷ tl ↦ InstrOutcome.Next s (record fr { stack = (if c != 0 # 32 then v1 else v2) ∷ tl }) rest
       | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
     ]
+exec_instr _ (Instr.select_typed _) rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 c ∷ v2 ∷ v1 ∷ tl ↦ InstrOutcome.Next s (record fr { stack = (if c != 0 # 32 then v1 else v2) ∷ tl }) rest
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
 exec_instr _ (Instr.i32_const v) rest s fr = InstrOutcome.Next s (record fr { stack = WasmVal.v32 v ∷ fr.stack }) rest
 exec_instr _ (Instr.i64_const v) rest s fr = InstrOutcome.Next s (record fr { stack = WasmVal.v64 v ∷ fr.stack }) rest
 exec_instr _ (Instr.f32_const b) rest s fr = InstrOutcome.Next s (record fr { stack = WasmVal.vf32 b ∷ fr.stack }) rest
 exec_instr _ (Instr.f64_const b) rest s fr = InstrOutcome.Next s (record fr { stack = WasmVal.vf64 b ∷ fr.stack }) rest
 exec_instr _ (Instr.v128_const b) rest s fr = InstrOutcome.Next s (record fr { stack = WasmVal.vv128 b ∷ fr.stack }) rest
+exec_instr _ (Instr.ref_null rt) rest s fr = InstrOutcome.Next s (record fr { stack = make_ref_val rt none ∷ fr.stack }) rest
+exec_instr _ Instr.ref_is_null rest s fr =
+    elim fr.stack [
+      | WasmVal.vfuncref r ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.ofBool 32 (r == none)) ∷ tl }) rest
+      | WasmVal.vexternref r ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.ofBool 32 (r == none)) ∷ tl }) rest
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.ref_func fidx) rest s fr =
+    InstrOutcome.Next s (record fr { stack = WasmVal.vfuncref (some (Bits.ofNat 32 fidx)) ∷ fr.stack }) rest
 exec_instr _ Instr.i32_eqz rest s fr =
     elim fr.stack [
       | WasmVal.v32 a ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.ofBool 32 (a == 0 # 32)) ∷ tl }) rest
@@ -405,21 +787,40 @@ exec_instr _ Instr.i64_extend_i32_s rest s fr =
     elim fr.stack [ WasmVal.v32 a ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (Bits.sext 64 a) ∷ tl }) rest | _ ↦ InstrOutcome.Fail s Trap.InvalidModule ]
 exec_instr _ Instr.i64_extend_i32_u rest s fr =
     elim fr.stack [ WasmVal.v32 a ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.v64 (Bits.zext 64 a) ∷ tl }) rest | _ ↦ InstrOutcome.Fail s Trap.InvalidModule ]
+exec_instr _ (Instr.sign_ext op) rest s fr =
+    elim fr.stack [
+      | v ∷ tl ↦ elim (eval_sign_ext op v) [ none ↦ InstrOutcome.Fail s Trap.InvalidModule | some out ↦ InstrOutcome.Next s (record fr { stack = out ∷ tl }) rest ]
+      | [] ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.f32_unop op) rest s fr =
+    elim fr.stack [ WasmVal.vf32 a ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.vf32 (eval_f32_unop op a) ∷ tl }) rest | _ ↦ InstrOutcome.Fail s Trap.InvalidModule ]
 exec_instr _ (Instr.f32_binop op) rest s fr =
     elim fr.stack [
       | WasmVal.vf32 b ∷ WasmVal.vf32 a ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.vf32 (eval_f32_binop op a b) ∷ tl }) rest
       | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
     ]
+exec_instr _ (Instr.f32_relop op) rest s fr =
+    elim fr.stack [ WasmVal.vf32 b ∷ WasmVal.vf32 a ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (eval_f32_relop op a b) ∷ tl }) rest | _ ↦ InstrOutcome.Fail s Trap.InvalidModule ]
+exec_instr _ (Instr.f64_unop op) rest s fr =
+    elim fr.stack [ WasmVal.vf64 a ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.vf64 (eval_f64_unop op a) ∷ tl }) rest | _ ↦ InstrOutcome.Fail s Trap.InvalidModule ]
 exec_instr _ (Instr.f64_binop op) rest s fr =
     elim fr.stack [
       | WasmVal.vf64 b ∷ WasmVal.vf64 a ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.vf64 (eval_f64_binop op a b) ∷ tl }) rest
       | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.f64_relop op) rest s fr =
+    elim fr.stack [ WasmVal.vf64 b ∷ WasmVal.vf64 a ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (eval_f64_relop op a b) ∷ tl }) rest | _ ↦ InstrOutcome.Fail s Trap.InvalidModule ]
+exec_instr _ (Instr.float_conv op) rest s fr =
+    elim fr.stack [
+      | v ∷ tl ↦ elim (eval_float_conv op v) [ Result.ok out ↦ InstrOutcome.Next s (record fr { stack = out ∷ tl }) rest | Result.trap t ↦ InstrOutcome.Fail s t ]
+      | [] ↦ InstrOutcome.Fail s Trap.InvalidModule
     ]
 exec_instr _ (Instr.simd_binop op) rest s fr =
     elim fr.stack [
       | WasmVal.vv128 b ∷ WasmVal.vv128 a ∷ tl ↦ InstrOutcome.Next s (record fr { stack = WasmVal.vv128 (eval_simd_binop op a b) ∷ tl }) rest
       | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
     ]
+exec_instr _ (Instr.simd_full op) rest s fr = exec_simd_full op rest s fr
 exec_instr _ (Instr.local_get idx) rest s fr =
     elim (List.get? fr.locals idx) [ none ↦ InstrOutcome.Fail s Trap.InvalidModule | some v ↦ InstrOutcome.Next s (record fr { stack = v ∷ fr.stack }) rest ]
 exec_instr _ (Instr.local_set idx) rest s fr =
@@ -430,6 +831,129 @@ exec_instr _ (Instr.global_get idx) rest s fr =
     elim (List.get? s.globals idx) [ none ↦ InstrOutcome.Fail s Trap.InvalidModule | some v ↦ InstrOutcome.Next s (record fr { stack = v ∷ fr.stack }) rest ]
 exec_instr _ (Instr.global_set idx) rest s fr =
     elim fr.stack [ v ∷ tl ↦ InstrOutcome.Next (record s { globals = List.set s.globals idx v }) (record fr { stack = tl }) rest | [] ↦ InstrOutcome.Fail s Trap.InvalidModule ]
+exec_instr _ (Instr.table_get tidx) rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 i32_idx ∷ tl ↦
+          elim (List.get? s.tables tidx) [
+            | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some tab ↦
+                elim (List.get? tab.elems (Bits.toNat i32_idx)) [
+                  | none ↦ InstrOutcome.Fail s Trap.OutOfBoundsMemory
+                  | some elem_val ↦ InstrOutcome.Next s (record fr { stack = make_ref_val tab.elem_type elem_val ∷ tl }) rest
+                ]
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.table_set tidx) rest s fr =
+    elim fr.stack [
+      | rv ∷ WasmVal.v32 i32_idx ∷ tl ↦
+          elim (List.get? s.tables tidx) [
+            | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some tab ↦
+                let idx = Bits.toNat i32_idx in
+                if idx <ᵇ List.length tab.elems then
+                  elim (extract_ref_val tab.elem_type rv) [
+                    | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+                    | some r ↦
+                        let new_tab = record tab { elems = List.set tab.elems idx r } in
+                        InstrOutcome.Next (record s { tables = List.set s.tables tidx new_tab }) (record fr { stack = tl }) rest
+                  ]
+                else InstrOutcome.Fail s Trap.OutOfBoundsMemory
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.table_size tidx) rest s fr =
+    elim (List.get? s.tables tidx) [
+      | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+      | some tab ↦ InstrOutcome.Next s (record fr { stack = WasmVal.v32 (Bits.ofNat 32 (List.length tab.elems)) ∷ fr.stack }) rest
+    ]
+exec_instr _ (Instr.table_grow tidx) rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 delta_u32 ∷ rv ∷ tl ↦
+          elim (List.get? s.tables tidx) [
+            | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some tab ↦
+                elim (extract_ref_val tab.elem_type rv) [
+                  | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+                  | some init_r ↦
+                      let cur = List.length tab.elems in
+                      let delta = Bits.toNat delta_u32 in
+                      let ok_cap = (cur + delta ≤ᵇ 4294967295) && elim tab.max_elems [ none ↦ true | some hi ↦ cur + delta ≤ᵇ hi ] in
+                      if ok_cap then
+                        (let new_tab = record tab { elems = tab.elems ++ repeat_item delta init_r } in
+                         InstrOutcome.Next (record s { tables = List.set s.tables tidx new_tab })
+                           (record fr { stack = WasmVal.v32 (Bits.ofNat 32 cur) ∷ tl }) rest)
+                      else
+                        InstrOutcome.Next s (record fr { stack = WasmVal.v32 (0xFFFFFFFF # 32) ∷ tl }) rest
+                ]
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.table_fill tidx) rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 len_u ∷ rv ∷ WasmVal.v32 dst_u ∷ tl ↦
+          elim (List.get? s.tables tidx) [
+            | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some tab ↦
+                elim (extract_ref_val tab.elem_type rv) [
+                  | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+                  | some fill_r ↦
+                      let dst = Bits.toNat dst_u in
+                      let n = Bits.toNat len_u in
+                      if dst + n ≤ᵇ List.length tab.elems then
+                        (let new_tab = record tab { elems = write_items_at tab.elems dst (repeat_item n fill_r) } in
+                         InstrOutcome.Next (record s { tables = List.set s.tables tidx new_tab }) (record fr { stack = tl }) rest)
+                      else InstrOutcome.Fail s Trap.OutOfBoundsMemory
+                ]
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.table_copy dst_t src_t) rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 len_u ∷ WasmVal.v32 src_u ∷ WasmVal.v32 dst_u ∷ tl ↦
+          elim (List.get? s.tables dst_t) [
+            | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some dtab ↦
+                elim (List.get? s.tables src_t) [
+                  | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+                  | some stab ↦
+                      let d = Bits.toNat dst_u in
+                      let sr = Bits.toNat src_u in
+                      let n = Bits.toNat len_u in
+                      if (sr + n ≤ᵇ List.length stab.elems) && (d + n ≤ᵇ List.length dtab.elems) then
+                        (let slice = List.take n (List.drop sr stab.elems) in
+                         let new_dtab = record dtab { elems = write_items_at dtab.elems d slice } in
+                         InstrOutcome.Next (record s { tables = List.set s.tables dst_t new_dtab }) (record fr { stack = tl }) rest)
+                      else InstrOutcome.Fail s Trap.OutOfBoundsMemory
+                ]
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.table_init tidx eidx) rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 len_u ∷ WasmVal.v32 src_u ∷ WasmVal.v32 dst_u ∷ tl ↦
+          elim (List.get? s.tables tidx) [
+            | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some tab ↦
+                elim (List.get? s.elems eidx) [
+                  | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+                  | some seg ↦
+                      let d = Bits.toNat dst_u in
+                      let sr = Bits.toNat src_u in
+                      let n = Bits.toNat len_u in
+                      if (sr + n ≤ᵇ List.length seg) && (d + n ≤ᵇ List.length tab.elems) then
+                        (let slice = List.take n (List.drop sr seg) in
+                         let new_tab = record tab { elems = write_items_at tab.elems d slice } in
+                         InstrOutcome.Next (record s { tables = List.set s.tables tidx new_tab }) (record fr { stack = tl }) rest)
+                      else InstrOutcome.Fail s Trap.OutOfBoundsMemory
+                ]
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.elem_drop eidx) rest s fr =
+    if eidx <ᵇ List.length s.elems
+    then InstrOutcome.Next (record s { elems = List.set s.elems eidx [] }) fr rest
+    else InstrOutcome.Fail s Trap.InvalidModule
 exec_instr _ (Instr.mem_load ty w arg) rest s fr =
     elim fr.stack [
       | WasmVal.v32 addr ∷ tl ↦
@@ -459,6 +983,49 @@ exec_instr _ Instr.memory_grow rest s fr =
             InstrOutcome.Next (record s { mem = s.mem ++ zero_bytes (delta * 65536) })
               (record fr { stack = WasmVal.v32 (Bits.ofNat 32 cur) ∷ tl }) rest
           else InstrOutcome.Next s (record fr { stack = WasmVal.v32 (0xFFFFFFFF # 32) ∷ tl }) rest
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.memory_init didx) rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 len_u ∷ WasmVal.v32 src_u ∷ WasmVal.v32 dst_u ∷ tl ↦
+          elim (List.get? s.datas didx) [
+            | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some seg ↦
+                let d = Bits.toNat dst_u in
+                let sr = Bits.toNat src_u in
+                let n = Bits.toNat len_u in
+                if (sr + n ≤ᵇ List.length seg) && (d + n ≤ᵇ List.length s.mem) then
+                  (let slice = List.take n (List.drop sr seg) in
+                   InstrOutcome.Next (record s { mem = write_bytes_at s.mem d slice }) (record fr { stack = tl }) rest)
+                else InstrOutcome.Fail s Trap.OutOfBoundsMemory
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ (Instr.data_drop didx) rest s fr =
+    if didx <ᵇ List.length s.datas
+    then InstrOutcome.Next (record s { datas = List.set s.datas didx [] }) fr rest
+    else InstrOutcome.Fail s Trap.InvalidModule
+exec_instr _ Instr.memory_copy rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 len_u ∷ WasmVal.v32 src_u ∷ WasmVal.v32 dst_u ∷ tl ↦
+          let d = Bits.toNat dst_u in
+          let sr = Bits.toNat src_u in
+          let n = Bits.toNat len_u in
+          if (sr + n ≤ᵇ List.length s.mem) && (d + n ≤ᵇ List.length s.mem) then
+            (let slice = List.take n (List.drop sr s.mem) in
+             InstrOutcome.Next (record s { mem = write_bytes_at s.mem d slice }) (record fr { stack = tl }) rest)
+          else InstrOutcome.Fail s Trap.OutOfBoundsMemory
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
+exec_instr _ Instr.memory_fill rest s fr =
+    elim fr.stack [
+      | WasmVal.v32 len_u ∷ WasmVal.v32 val_u ∷ WasmVal.v32 dst_u ∷ tl ↦
+          let d = Bits.toNat dst_u in
+          let n = Bits.toNat len_u in
+          if d + n ≤ᵇ List.length s.mem then
+            (let b : Byte = Bits.zext 8 val_u in
+             InstrOutcome.Next (record s { mem = write_bytes_at s.mem d (repeat_item n b) }) (record fr { stack = tl }) rest)
+          else InstrOutcome.Fail s Trap.OutOfBoundsMemory
       | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
     ]
 exec_instr m (Instr.block bt body) rest s fr =
@@ -506,6 +1073,17 @@ exec_instr _ (Instr.br_if l) rest s fr =
           ]
       | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
     ]
+exec_instr _ (Instr.br_table targets def_lbl) _ s fr =
+    elim fr.stack [
+      | WasmVal.v32 idx_u ∷ tl ↦
+          let lbl : Nat = elim (List.get? targets (Bits.toNat idx_u)) [ none ↦ def_lbl | some l ↦ l ] in
+          elim (unwind_branch lbl tl fr.ctrls fr.locals) [
+            | none ↦ InstrOutcome.Fail s Trap.InvalidModule
+            | some (locs, stk, cfs, nxt, p) ↦
+                InstrOutcome.Next s (record fr { locals = locs; stack = stk; ctrls = cfs; call_depth = fr.call_depth - p }) nxt
+          ]
+      | _ ↦ InstrOutcome.Fail s Trap.InvalidModule
+    ]
 exec_instr _ Instr.return_instr _ s fr =
     elim fr.ctrls [
       | [] ↦ InstrOutcome.Done s (List.reverse fr.stack)
@@ -530,7 +1108,9 @@ exec_instr m (Instr.call fidx) rest s fr =
               callee.body
       ]
     ]
-exec_instr _ (Instr.call_indirect _) _ s _ = InstrOutcome.Fail s Trap.IndirectCallMismatch
+exec_instr m (Instr.call_indirect tidx) rest s fr = exec_call_indirect_on m 0 tidx rest s fr
+exec_instr m (Instr.call_indirect_table tab_idx tidx) rest s fr = exec_call_indirect_on m tab_idx tidx rest s fr
+
 unfoldable pub step : WasmModule → (fuel : Nat) → Store → Frame → InstrSeq → StepResult
 step _ fuel store frame InstrSeq.snil =
     elim frame.ctrls [
@@ -549,30 +1129,36 @@ step _ fuel store frame InstrSeq.snil =
     ]
 step _ zero store _ (InstrSeq.scons _ _) = StepResult.Trapped zero store Trap.OutOfFuel
 step m (suc f) store frame (InstrSeq.scons ins rest) = apply_fuel f (exec_instr m ins rest store frame)
+
 pub step_zero_fuel_traps :
     (m : WasmModule) (store : Store) (frame : Frame) (ins : Instr) (rest : InstrSeq)
     → step m zero store frame (InstrSeq.scons ins rest) ≡ StepResult.Trapped zero store Trap.OutOfFuel
 unfolding step
 step_zero_fuel_traps _ _ _ _ _ = refl
+
 unfoldable pub step_rem_fuel : StepResult → Nat
 step_rem_fuel (StepResult.Running f _ _ _) = f
 step_rem_fuel (StepResult.Returned f _ _) = f
 step_rem_fuel (StepResult.Trapped f _ _) = f
+
 pub apply_fuel_rem : (f : Nat) (o : InstrOutcome) → step_rem_fuel (apply_fuel f o) ≡ f
 unfolding apply_fuel step_rem_fuel
 apply_fuel_rem _ (InstrOutcome.Next _ _ _) = refl
 apply_fuel_rem _ (InstrOutcome.Done _ _) = refl
 apply_fuel_rem _ (InstrOutcome.Fail _ _) = refl
+
 pub step_fuel_strict_monotonic :
     (m : WasmModule) (f : Nat) (store : Store) (frame : Frame) (ins : Instr) (rest : InstrSeq)
     → step_rem_fuel (step m (suc f) store frame (InstrSeq.scons ins rest)) < suc f
 unfolding step
 step_fuel_strict_monotonic m f store frame ins rest =
     rw (apply_fuel_rem f (exec_instr m ins rest store frame)) omega
+
 pub record ExecOutcome : Type 0 where
   pub result : Result (List WasmVal)
   pub store : Store
   pub rem_fuel : Nat
+
 unfoldable pub run_steps :
     (budget : Nat) → WasmModule → (fuel : Nat) → Store → Frame → InstrSeq → ExecOutcome
 run_steps zero _ fuel store _ _ = record { result = Result.trap Trap.OutOfFuel; store = store; rem_fuel = zero }
@@ -582,6 +1168,7 @@ run_steps (suc budget) m fuel store frame code =
       | StepResult.Returned rem ns vals ↦ record { result = Result.ok vals; store = ns; rem_fuel = rem }
       | StepResult.Trapped rem ns err ↦ record { result = Result.trap err; store = ns; rem_fuel = rem }
     ]
+
 unfoldable pub run_metered :
     (fuel : Nat) → WasmModule → (func_idx : Nat) → (args : List WasmVal) → Store → ExecOutcome
 run_metered fuel m func_idx args store =
@@ -595,3 +1182,227 @@ run_metered fuel m func_idx args store =
             run_steps (2 * fuel + 256) m fuel store init_frame fb.body
       ]
     ]
+
+-- ## 6. W3C Core 2.0 Two-Phase Instantiation, Linking & Section 8 `Start` (§4.5.4)
+pub data ExternVal : Type 0 where
+  ext_func : (sig : FuncType) (body : FuncBody) → ExternVal
+  ext_table : (tab : TableInst) → ExternVal
+  ext_mem : (bytes : List Byte) (max_pages : Nat) → ExternVal
+  ext_global : (ty : GlobalType) (val : WasmVal) → ExternVal
+
+unfoldable pub eval_const_instr : List WasmVal → Instr → Option WasmVal
+eval_const_instr _ (Instr.i32_const v) = some (WasmVal.v32 v)
+eval_const_instr _ (Instr.i64_const v) = some (WasmVal.v64 v)
+eval_const_instr _ (Instr.f32_const v) = some (WasmVal.vf32 v)
+eval_const_instr _ (Instr.f64_const v) = some (WasmVal.vf64 v)
+eval_const_instr _ (Instr.v128_const v) = some (WasmVal.vv128 v)
+eval_const_instr _ (Instr.simd_full (SimdInstr.v128_const_op v)) = some (WasmVal.vv128 v)
+eval_const_instr _ (Instr.ref_null rt) = some (make_ref_val rt none)
+eval_const_instr _ (Instr.ref_func idx) = some (WasmVal.vfuncref (some (Bits.ofNat 32 idx)))
+eval_const_instr gs (Instr.global_get idx) = List.get? gs idx
+eval_const_instr _ _ = none
+
+unfoldable pub eval_const_expr : List WasmVal → InstrSeq → Option WasmVal
+eval_const_expr _ InstrSeq.snil = none
+eval_const_expr gs (InstrSeq.scons ins InstrSeq.snil) = eval_const_instr gs ins
+eval_const_expr gs (InstrSeq.scons _ tail) = eval_const_expr gs tail
+
+unfoldable pub eval_defined_globals : List WasmVal → List GlobalType → List InstrSeq → Option (List WasmVal)
+eval_defined_globals _ [] _ = some []
+eval_defined_globals gs (gt ∷ rest_g) [] =
+    elim (eval_defined_globals gs rest_g []) [ none ↦ none | some tail ↦ some (default_val gt.val_type ∷ tail) ]
+eval_defined_globals gs (_ ∷ rest_g) (init ∷ rest_i) =
+    elim (eval_const_expr gs init) [
+      | none ↦ none
+      | some v ↦ elim (eval_defined_globals gs rest_g rest_i) [ none ↦ none | some tail ↦ some (v ∷ tail) ]
+    ]
+
+unfoldable pub eval_elem_refs : List WasmVal → RefType → List InstrSeq → Option (List (Option U32))
+eval_elem_refs _ _ [] = some []
+eval_elem_refs gs rt (expr ∷ rest) =
+    elim (eval_const_expr gs expr) [
+      | none ↦ none
+      | some v ↦
+          elim (extract_ref_val rt v) [
+            | none ↦ none
+            | some r ↦ elim (eval_elem_refs gs rt rest) [ none ↦ none | some tail ↦ some (r ∷ tail) ]
+          ]
+    ]
+
+unfoldable pub apply_active_elems : List WasmVal → List ElemSegment → List (List (Option U32)) → List TableInst → Result (List TableInst × List (List (Option U32)))
+apply_active_elems _ [] [] tabs = Result.ok (tabs, [])
+apply_active_elems gs (seg ∷ srest) (vals ∷ vrest) tabs =
+    elim seg.mode [
+      | ElemMode.passive ↦
+          elim (apply_active_elems gs srest vrest tabs) [
+            | Result.trap t ↦ Result.trap t
+            | Result.ok (ntabs, nsegs) ↦ Result.ok (ntabs, vals ∷ nsegs)
+          ]
+      | ElemMode.declarative ↦
+          elim (apply_active_elems gs srest vrest tabs) [
+            | Result.trap t ↦ Result.trap t
+            | Result.ok (ntabs, nsegs) ↦ Result.ok (ntabs, [] ∷ nsegs)
+          ]
+      | ElemMode.active tidx off_expr ↦
+          elim (eval_const_expr gs off_expr) [
+            | some (WasmVal.v32 off_u32) ↦
+                elim (List.get? tabs tidx) [
+                  | none ↦ Result.trap Trap.InvalidModule
+                  | some tab ↦
+                      let off = Bits.toNat off_u32 in
+                      if off + List.length vals ≤ᵇ List.length tab.elems then
+                        (let utab = record tab { elems = write_items_at tab.elems off vals } in
+                         elim (apply_active_elems gs srest vrest (List.set tabs tidx utab)) [
+                           | Result.trap t ↦ Result.trap t
+                           | Result.ok (ntabs, nsegs) ↦ Result.ok (ntabs, [] ∷ nsegs)
+                         ])
+                      else Result.trap Trap.OutOfBoundsMemory
+                ]
+            | _ ↦ Result.trap Trap.InvalidModule
+          ]
+    ]
+apply_active_elems _ _ _ _ = Result.trap Trap.InvalidModule
+
+unfoldable pub apply_active_datas : List WasmVal → List DataSegment → List DataMode → List Byte → Result (List Byte × List (List Byte))
+apply_active_datas _ [] _ mem = Result.ok (mem, [])
+apply_active_datas gs (seg ∷ srest) [] mem =
+    if seg.offset + List.length seg.init ≤ᵇ List.length mem then
+      elim (apply_active_datas gs srest [] (write_bytes_at mem seg.offset seg.init)) [
+        | Result.trap t ↦ Result.trap t
+        | Result.ok (nmem, nds) ↦ Result.ok (nmem, [] ∷ nds)
+      ]
+    else Result.trap Trap.OutOfBoundsMemory
+apply_active_datas gs (seg ∷ srest) (DataMode.passive ∷ mrest) mem =
+    elim (apply_active_datas gs srest mrest mem) [
+      | Result.trap t ↦ Result.trap t
+      | Result.ok (nmem, nds) ↦ Result.ok (nmem, seg.init ∷ nds)
+    ]
+apply_active_datas gs (seg ∷ srest) (DataMode.active _ off_expr ∷ mrest) mem =
+    elim (eval_const_expr gs off_expr) [
+      | some (WasmVal.v32 off_u32) ↦
+          let off = Bits.toNat off_u32 in
+          if off + List.length seg.init ≤ᵇ List.length mem then
+            elim (apply_active_datas gs srest mrest (write_bytes_at mem off seg.init)) [
+              | Result.trap t ↦ Result.trap t
+              | Result.ok (nmem, nds) ↦ Result.ok (nmem, [] ∷ nds)
+            ]
+          else Result.trap Trap.OutOfBoundsMemory
+      | _ ↦ Result.trap Trap.InvalidModule
+    ]
+
+unfoldable pub link_imports :
+    List FuncType → List Import → List ExternVal
+    → Option (List FuncBody × List TableInst × Option (List Byte × Nat) × List WasmVal × List GlobalType)
+link_imports _ [] [] = some ([], [], none, [], [])
+link_imports types (imp ∷ irest) (ev ∷ erest) =
+    elim (link_imports types irest erest) [
+      | none ↦ none
+      | some (fs, ts, mo, gvs, gts) ↦
+          elim imp.desc [
+            | ImportDesc.func tidx ↦
+                elim ev [
+                  | ExternVal.ext_func sig body ↦
+                      elim (List.get? types tidx) [
+                        | none ↦ none
+                        | some req ↦ if func_type_eq sig req then some (record body { type_idx = tidx } ∷ fs, ts, mo, gvs, gts) else none
+                      ]
+                  | _ ↦ none
+                ]
+            | ImportDesc.table tab_ty ↦
+                elim ev [
+                  | ExternVal.ext_table tab ↦
+                      if (tab.elem_type == tab_ty.elem_type) && (tab_ty.limits.min ≤ᵇ List.length tab.elems)
+                      then some (fs, tab ∷ ts, mo, gvs, gts) else none
+                  | _ ↦ none
+                ]
+            | ImportDesc.mem mt ↦
+                elim ev [
+                  | ExternVal.ext_mem bs maxp ↦
+                      if (mt.limits.min * 65536 ≤ᵇ List.length bs) && elim mt.limits.max [ none ↦ true | some hi ↦ maxp ≤ᵇ hi ]
+                      then some (fs, ts, some (bs, maxp), gvs, gts) else none
+                  | _ ↦ none
+                ]
+            | ImportDesc.global gt ↦
+                elim ev [
+                  | ExternVal.ext_global egt v ↦
+                      if (egt.val_type == gt.val_type) && (egt.mutable == gt.mutable)
+                      then some (fs, ts, mo, v ∷ gvs, gt ∷ gts) else none
+                  | _ ↦ none
+                ]
+          ]
+    ]
+link_imports _ _ _ = none
+
+unfoldable pub eval_all_elem_inits : List WasmVal → List ElemSegment → Option (List (List (Option U32)))
+eval_all_elem_inits _ [] = some []
+eval_all_elem_inits gs (seg ∷ rest) =
+    elim (eval_elem_refs gs seg.elem_type seg.init) [
+      | none ↦ none
+      | some vals ↦ elim (eval_all_elem_inits gs rest) [ none ↦ none | some tail ↦ some (vals ∷ tail) ]
+    ]
+
+-- Complete Two-Phase W3C Core 2.0 Instantiation (`instantiate_module`):
+-- Phase 1: Validate module, link imports, evaluate global initializers, allocate tables/memory, apply & drop active segments.
+-- Phase 2: Run Section 8 `start` function (`[] -> []`) if present.
+unfoldable pub instantiate_module :
+    (fuel : Nat) → WasmModule → List ExternVal → Result (WasmModule × Store × Nat)
+instantiate_module fuel m externs =
+    if ! validate_module m then Result.trap Trap.InvalidModule
+    else
+      elim (link_imports m.types m.imports externs) [
+        | none ↦ Result.trap Trap.InvalidModule
+        | some (imp_funcs, imp_tabs, imp_mem, imp_gvals, imp_gtys) ↦
+            elim (eval_defined_globals imp_gvals m.globals m.global_inits) [
+              | none ↦ Result.trap Trap.InvalidModule
+              | some def_gvals ↦
+                  let all_gvals = imp_gvals ++ def_gvals in
+                  let def_tabs = List.map (λ (tab_ty : TableType). record { elem_type = tab_ty.elem_type; max_elems = tab_ty.limits.max; elems = repeat_item tab_ty.limits.min none }) m.tables in
+                  let init_tabs = imp_tabs ++ def_tabs in
+                  let init_mem_pair : (List Byte × Nat) =
+                    elim imp_mem [
+                      | some (bs, mp) ↦ (bs, mp)
+                      | none ↦
+                          elim m.mems [
+                            | [] ↦ ([], 0)
+                            | mt ∷ _ ↦ (zero_bytes (mt.limits.min * 65536), elim mt.limits.max [ none ↦ 65536 | some hi ↦ hi ])
+                          ]
+                    ] in
+                  elim (eval_all_elem_inits all_gvals m.elems) [
+                    | none ↦ Result.trap Trap.InvalidModule
+                    | some raw_elems ↦
+                        elim (apply_active_elems all_gvals m.elems raw_elems init_tabs) [
+                          | Result.trap t ↦ Result.trap t
+                          | Result.ok (final_tabs, rem_elems) ↦
+                              let (init_mem, max_p) = init_mem_pair in
+                  elim (apply_active_datas all_gvals m.datas m.data_modes init_mem) [
+                                | Result.trap t ↦ Result.trap t
+                                | Result.ok (final_mem, rem_datas) ↦
+                                    let linked_mod = record m {
+                                      imports = [];
+                                      funcs = imp_funcs ++ m.funcs;
+                                      tables = List.map (λ (t : TableInst). record { elem_type = t.elem_type; limits = record { min = List.length t.elems; max = t.max_elems } }) final_tabs;
+                                      globals = imp_gtys ++ m.globals;
+                                      global_inits = [];
+                                    } in
+                                    let st0 : Store = record {
+                                      mem = final_mem;
+                                      max_pages = max_p;
+                                      globals = all_gvals;
+                                      tables = final_tabs;
+                                      elems = rem_elems;
+                                      datas = rem_datas;
+                                    } in
+                                    elim m.start [
+                                      | none ↦ Result.ok (linked_mod, st0, fuel)
+                                      | some start_idx ↦
+                                          let out = run_metered fuel linked_mod start_idx [] st0 in
+                                          elim out.result [
+                                            | Result.trap t ↦ Result.trap t
+                                            | Result.ok _ ↦ Result.ok (linked_mod, out.store, out.rem_fuel)
+                                          ]
+                                    ]
+                              ]
+                        ]
+                  ]
+            ]
+      ]

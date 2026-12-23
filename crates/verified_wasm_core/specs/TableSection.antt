@@ -4,7 +4,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
 from Rattle.verified_wasm_core.types use types-WasmTableType as Decl
 from RattleGenerated.Prelude use None, Option, Some
-from VerifiedWasmSpec.Syntax use ExportDesc, Limits, TableType, WasmModule
+from VerifiedWasmSpec.Syntax use ExportDesc, Limits, RefType, TableType, WasmModule
 from VerifiedWasmSpec.Validation use decode_uleb32, export_valid, limits_valid
 from X86.Base.Bits use Byte
 from X86.Init use Bool, List, Option as SpecOption, [], none, some, true, ◌#◌, ◌++◌, ◌∷◌
@@ -38,12 +38,12 @@ TableEntry raw start result =
       | some tag ↦ cond (cond (eqb tag 112) true (eqb tag 111))
           (elim (limits (index + 1)) [
             | none ↦ none
-            | some (lim, rest) ↦ some ((tag, record { limits = lim }), length raw - length rest)
+            | some (lim, rest) ↦ some ((tag, record { elem_type = cond (eqb tag 112) RefType.funcref RefType.externref; limits = lim }), length raw - length rest)
           ]) none
     ] in
     let project : (Decl → (ℕ × TableType)) = λ d.
         let high : SpecOption ℕ = elim d.limits.max_pages [ None ↦ none | Some n ↦ some n ] in
-        (d.tag, record { limits = record { min = d.limits.min_pages; max = high } }) in
+        (d.tag, record { elem_type = cond (eqb d.tag 112) RefType.funcref RefType.externref; limits = record { min = d.limits.min_pages; max = high } }) in
     let actual : SpecOption ((ℕ × TableType) × ℕ) = elim result [
       | None ↦ none
       | Some (d, next) ↦ some (project d, next)
@@ -75,12 +75,12 @@ AppendsTables raw start count before after result =
       | some tag ↦ cond (cond (eqb tag 112) true (eqb tag 111))
           (elim (limits (index + 1)) [
             | none ↦ none
-            | some (lim, rest) ↦ some ((tag, record { limits = lim }), length raw - length rest)
+            | some (lim, rest) ↦ some ((tag, record { elem_type = cond (eqb tag 112) RefType.funcref RefType.externref; limits = lim }), length raw - length rest)
           ]) none
     ] in
     let project : (Decl → (ℕ × TableType)) = λ d.
         let high : SpecOption ℕ = elim d.limits.max_pages [ None ↦ none | Some n ↦ some n ] in
-        (d.tag, record { limits = record { min = d.limits.min_pages; max = high } }) in
+        (d.tag, record { elem_type = cond (eqb d.tag 112) RefType.funcref RefType.externref; limits = record { min = d.limits.min_pages; max = high } }) in
     let step : (ℕ → (ℕ → SpecOption (List (ℕ × TableType) × ℕ)) → ℕ → SpecOption (List (ℕ × TableType) × ℕ)) =
           λ ignored next input. elim (entry input) [
             | none ↦ none
@@ -126,12 +126,12 @@ ExactTableSection bytes start end result =
       | some tag ↦ cond (cond (eqb tag 112) true (eqb tag 111))
           (elim (limits (index + 1)) [
             | none ↦ none
-            | some (lim, rest) ↦ some ((tag, record { limits = lim }), length raw - length rest)
+            | some (lim, rest) ↦ some ((tag, record { elem_type = cond (eqb tag 112) RefType.funcref RefType.externref; limits = lim }), length raw - length rest)
           ]) none
     ] in
     let project : (Decl → (ℕ × TableType)) = λ d.
         let high : SpecOption ℕ = elim d.limits.max_pages [ None ↦ none | Some n ↦ some n ] in
-        (d.tag, record { limits = record { min = d.limits.min_pages; max = high } }) in
+        (d.tag, record { elem_type = cond (eqb d.tag 112) RefType.funcref RefType.externref; limits = record { min = d.limits.min_pages; max = high } }) in
     let step : (ℕ → (ℕ → SpecOption (List (ℕ × TableType) × ℕ)) → ℕ → SpecOption (List (ℕ × TableType) × ℕ)) =
           λ ignored next input. elim (entry input) [
             | none ↦ none
@@ -162,6 +162,6 @@ abbrev pub MatchesTableExport : List Decl → ℕ → Bool → Type 0
 MatchesTableExport ds idx result =
     let table : (Decl → TableType) = λ d.
         let high : SpecOption ℕ = elim d.limits.max_pages [ None ↦ none | Some n ↦ some n ] in
-        record { limits = record { min = d.limits.min_pages; max = high } } in
+        record { elem_type = cond (eqb d.tag 112) RefType.funcref RefType.externref; limits = record { min = d.limits.min_pages; max = high } } in
     let observed : (WasmModule → List Byte → Bool) = λ m name. result in
-    observed ≡ (λ m name. export_valid (record m { tables = map table ds }) (record { name = name; desc = ExportDesc.table idx }))
+    observed ≡ (λ m name. export_valid (record m { imports = []; tables = map table ds }) (record { name = name; desc = ExportDesc.table idx }))

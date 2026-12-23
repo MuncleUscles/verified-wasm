@@ -1,0 +1,493 @@
+-- Complete W3C WebAssembly Core 2.0 Fixed-Width 128-Bit SIMD Specification (All 236 `0xFD` Opcodes).
+-- Anchored directly to `X86.Arith.{Convert,FloatArith,FloatCompare,FloatLane,Ieee,Lanes,Packed,Scalar,Shuffle}`
+-- with deterministic canonical-NaN lane normalization (`0x7FC00000` for f32x4, `0x7FF8000000000000` for f64x2).
+from X86.Arith.Convert use convertFloat, floatToSaturated
+from X86.Arith.FloatArith use FloatOp-apply, squareRoot
+from X86.Arith.FloatLane use roundToGrid
+use X86.Arith.Ieee
+from X86.Arith.Ieee use FloatOrder, eqFloatOrder
+from X86.Arith.Lanes use saturateSigned, saturateUnsigned
+from X86.Arith.Scalar use ShiftOp-apply, Sign-toInt, negateIf
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+from X86.Base.Prelude use compareInt, compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+from X86.Init use
+    Bool, Int, List, Nat, Option, [], addBits, addInt, addNat, divNat, eqBits, eqNat, false,
+    modNat, mulBits, mulInt, mulNat, none, some, subBits, subInt, subNat, true, !◌, if◌then◌else◌,
+    ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^^^◌, ◌^◌, ◌∷◌, ◌|||◌, ◌||◌
+use X86.State.Mxcsr
+from X86.State.Mxcsr use RoundMode
+use X86.Std.Int
+use X86.Std.List
+from X86.Syntax.General use ShiftOp, Sign
+from X86.Syntax.Simd use FloatOp, Precision
+from VerifiedWasmSpec.Syntax use
+    FloatRelOp, FloatUnOp, I32RelOp, MemArg, SimdFloatShape, SimdInstr, SimdIntShape,
+    SimdLaneWidth, SimdMemLoadOp, U32, U64, V128, ValType
+
+-- ## 1. IEEE-754 Canonical NaN & Lane Float Helpers
+abbrev pub SIMD_CANON_F32_NAN : U32
+SIMD_CANON_F32_NAN = 0x7FC00000 # 32
+abbrev pub SIMD_CANON_F64_NAN : U64
+SIMD_CANON_F64_NAN = 0x7FF8000000000000 # 64
+
+unfoldable pub simd_is_nan32 : U32 → Bool
+simd_is_nan32 bits = (Bits.field bits 23 8 == 0xFF) && (Bits.field bits 0 23 != 0)
+
+unfoldable pub simd_is_nan64 : U64 → Bool
+simd_is_nan64 bits = (Bits.field bits 52 11 == 0x7FF) && (Bits.field bits 0 52 != 0)
+
+unfoldable pub simd_canon32 : U32 → U32
+simd_canon32 bits = if simd_is_nan32 bits then SIMD_CANON_F32_NAN else bits
+
+unfoldable pub simd_canon64 : U64 → U64
+simd_canon64 bits = if simd_is_nan64 bits then SIMD_CANON_F64_NAN else bits
+
+unfoldable pub float_rel_holds : FloatRelOp → FloatOrder → Bool
+float_rel_holds FloatRelOp.eq ord = ord == FloatOrder.equal
+float_rel_holds FloatRelOp.ne ord = ord != FloatOrder.equal
+float_rel_holds FloatRelOp.lt ord = ord == FloatOrder.less
+float_rel_holds FloatRelOp.gt ord = ord == FloatOrder.greater
+float_rel_holds FloatRelOp.le ord = (ord == FloatOrder.less) || (ord == FloatOrder.equal)
+float_rel_holds FloatRelOp.ge ord = (ord == FloatOrder.greater) || (ord == FloatOrder.equal)
+
+unfoldable pub f32_cmp_bool : FloatRelOp → U32 → U32 → Bool
+f32_cmp_bool op a b =
+    float_rel_holds op (Ieee.compare (Ieee.unpack Ieee.single Mxcsr.initial a) (Ieee.unpack Ieee.single Mxcsr.initial b))
+
+unfoldable pub f64_cmp_bool : FloatRelOp → U64 → U64 → Bool
+f64_cmp_bool op a b =
+    float_rel_holds op (Ieee.compare (Ieee.unpack Ieee.double Mxcsr.initial a) (Ieee.unpack Ieee.double Mxcsr.initial b))
+
+unfoldable pub round_mode_of : FloatUnOp → RoundMode
+round_mode_of FloatUnOp.ceil = RoundMode.up
+round_mode_of FloatUnOp.floor = RoundMode.down
+round_mode_of FloatUnOp.trunc = RoundMode.towardZero
+round_mode_of _ = RoundMode.nearest
+
+unfoldable pub f32_unop_bits : FloatUnOp → U32 → U32
+f32_unop_bits FloatUnOp.abs a = a &&& (0x7FFFFFFF # 32)
+f32_unop_bits FloatUnOp.neg a = a ^^^ (0x80000000 # 32)
+f32_unop_bits FloatUnOp.sqrt a = simd_canon32 (squareRoot Precision.single Mxcsr.initial (0 # 32) (0 # 32) a).value
+f32_unop_bits op a =
+    simd_canon32 (roundToGrid Ieee.single (record Mxcsr.initial { mode = round_mode_of op }) (Ieee.one Ieee.single) a).value
+
+unfoldable pub f64_unop_bits : FloatUnOp → U64 → U64
+f64_unop_bits FloatUnOp.abs a = a &&& (0x7FFFFFFFFFFFFFFF # 64)
+f64_unop_bits FloatUnOp.neg a = a ^^^ (0x8000000000000000 # 64)
+f64_unop_bits FloatUnOp.sqrt a = simd_canon64 (squareRoot Precision.double Mxcsr.initial (0 # 64) (0 # 64) a).value
+f64_unop_bits op a =
+    simd_canon64 (roundToGrid Ieee.double (record Mxcsr.initial { mode = round_mode_of op }) (Ieee.one Ieee.double) a).value
+
+unfoldable pub f32_min_bits : U32 → U32 → U32
+f32_min_bits a b =
+    if simd_is_nan32 a || simd_is_nan32 b then SIMD_CANON_F32_NAN
+    else if ((a == 0x80000000 # 32) && (b == 0 # 32)) || ((a == 0 # 32) && (b == 0x80000000 # 32)) then 0x80000000 # 32
+    else simd_canon32 (FloatOp-apply Precision.single FloatOp.min Mxcsr.initial (0 # 32) a b).value
+
+unfoldable pub f32_max_bits : U32 → U32 → U32
+f32_max_bits a b =
+    if simd_is_nan32 a || simd_is_nan32 b then SIMD_CANON_F32_NAN
+    else if ((a == 0x80000000 # 32) && (b == 0 # 32)) || ((a == 0 # 32) && (b == 0x80000000 # 32)) then 0 # 32
+    else simd_canon32 (FloatOp-apply Precision.single FloatOp.max Mxcsr.initial (0 # 32) a b).value
+
+unfoldable pub f64_min_bits : U64 → U64 → U64
+f64_min_bits a b =
+    if simd_is_nan64 a || simd_is_nan64 b then SIMD_CANON_F64_NAN
+    else if ((a == 0x8000000000000000 # 64) && (b == 0 # 64)) || ((a == 0 # 64) && (b == 0x8000000000000000 # 64)) then 0x8000000000000000 # 64
+    else simd_canon64 (FloatOp-apply Precision.double FloatOp.min Mxcsr.initial (0 # 64) a b).value
+
+unfoldable pub f64_max_bits : U64 → U64 → U64
+f64_max_bits a b =
+    if simd_is_nan64 a || simd_is_nan64 b then SIMD_CANON_F64_NAN
+    else if ((a == 0x8000000000000000 # 64) && (b == 0 # 64)) || ((a == 0 # 64) && (b == 0x8000000000000000 # 64)) then 0 # 64
+    else simd_canon64 (FloatOp-apply Precision.double FloatOp.max Mxcsr.initial (0 # 64) a b).value
+
+-- ## 2. Exact Stack & Immediate Validation for All 236 `0xFD` SIMD Opcodes (§3.3.2)
+unfoldable pub simd_lane_count : SimdLaneWidth → Nat
+simd_lane_count SimdLaneWidth.lane8 = 16
+simd_lane_count SimdLaneWidth.lane16 = 8
+simd_lane_count SimdLaneWidth.lane32 = 4
+simd_lane_count SimdLaneWidth.lane64 = 2
+
+unfoldable pub simd_lane_align_log2 : SimdLaneWidth → Nat
+simd_lane_align_log2 SimdLaneWidth.lane8 = 0
+simd_lane_align_log2 SimdLaneWidth.lane16 = 1
+simd_lane_align_log2 SimdLaneWidth.lane32 = 2
+simd_lane_align_log2 SimdLaneWidth.lane64 = 3
+
+unfoldable pub simd_lane_bytes : SimdLaneWidth → Nat
+simd_lane_bytes SimdLaneWidth.lane8 = 1
+simd_lane_bytes SimdLaneWidth.lane16 = 2
+simd_lane_bytes SimdLaneWidth.lane32 = 4
+simd_lane_bytes SimdLaneWidth.lane64 = 8
+
+unfoldable pub simd_load_align_log2 : SimdMemLoadOp → Nat
+simd_load_align_log2 SimdMemLoadOp.load128 = 4
+simd_load_align_log2 SimdMemLoadOp.load8_splat = 0
+simd_load_align_log2 SimdMemLoadOp.load16_splat = 1
+simd_load_align_log2 SimdMemLoadOp.load32_splat = 2
+simd_load_align_log2 SimdMemLoadOp.load32_zero = 2
+simd_load_align_log2 _ = 3
+
+unfoldable pub simd_load_bytes : SimdMemLoadOp → Nat
+simd_load_bytes SimdMemLoadOp.load128 = 16
+simd_load_bytes SimdMemLoadOp.load8_splat = 1
+simd_load_bytes SimdMemLoadOp.load16_splat = 2
+simd_load_bytes SimdMemLoadOp.load32_splat = 4
+simd_load_bytes SimdMemLoadOp.load32_zero = 4
+simd_load_bytes _ = 8
+
+unfoldable pub simd_int_scalar_ty : SimdIntShape → ValType
+simd_int_scalar_ty SimdIntShape.i64x2 = ValType.i64
+simd_int_scalar_ty _ = ValType.i32
+
+unfoldable pub simd_float_scalar_ty : SimdFloatShape → ValType
+simd_float_scalar_ty SimdFloatShape.f32x4 = ValType.f32
+simd_float_scalar_ty SimdFloatShape.f64x2 = ValType.f64
+
+unfoldable pub simd_type_sig : (has_mem : Bool) → SimdInstr → Option (List ValType × List ValType)
+simd_type_sig hm (SimdInstr.v128_mem_load op arg) =
+    if hm && arg.align ≤ᵇ simd_load_align_log2 op then some ([ ValType.i32 ], [ ValType.v128 ]) else none
+simd_type_sig hm (SimdInstr.v128_mem_store arg) =
+    if hm && arg.align ≤ᵇ 4 then some ([ ValType.i32, ValType.v128 ], []) else none
+simd_type_sig hm (SimdInstr.v128_load_lane w arg lane) =
+    if hm && arg.align ≤ᵇ simd_lane_align_log2 w && lane <ᵇ simd_lane_count w
+    then some ([ ValType.i32, ValType.v128 ], [ ValType.v128 ]) else none
+simd_type_sig hm (SimdInstr.v128_store_lane w arg lane) =
+    if hm && arg.align ≤ᵇ simd_lane_align_log2 w && lane <ᵇ simd_lane_count w
+    then some ([ ValType.i32, ValType.v128 ], []) else none
+simd_type_sig _ (SimdInstr.v128_const_op _) = some ([], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i8x16_shuffle lanes) =
+    if (List.length lanes == 16) && List.all lanes (λ l. l <ᵇ 32)
+    then some ([ ValType.v128, ValType.v128 ], [ ValType.v128 ]) else none
+simd_type_sig _ SimdInstr.i8x16_swizzle = some ([ ValType.v128, ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.int_splat sh) = some ([ simd_int_scalar_ty sh ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.float_splat sh) = some ([ simd_float_scalar_ty sh ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i8x16_extract_lane_s l) = if l <ᵇ 16 then some ([ ValType.v128 ], [ ValType.i32 ]) else none
+simd_type_sig _ (SimdInstr.i8x16_extract_lane_u l) = if l <ᵇ 16 then some ([ ValType.v128 ], [ ValType.i32 ]) else none
+simd_type_sig _ (SimdInstr.i8x16_replace_lane l) = if l <ᵇ 16 then some ([ ValType.v128, ValType.i32 ], [ ValType.v128 ]) else none
+simd_type_sig _ (SimdInstr.i16x8_extract_lane_s l) = if l <ᵇ 8 then some ([ ValType.v128 ], [ ValType.i32 ]) else none
+simd_type_sig _ (SimdInstr.i16x8_extract_lane_u l) = if l <ᵇ 8 then some ([ ValType.v128 ], [ ValType.i32 ]) else none
+simd_type_sig _ (SimdInstr.i16x8_replace_lane l) = if l <ᵇ 8 then some ([ ValType.v128, ValType.i32 ], [ ValType.v128 ]) else none
+simd_type_sig _ (SimdInstr.i32x4_extract_lane l) = if l <ᵇ 4 then some ([ ValType.v128 ], [ ValType.i32 ]) else none
+simd_type_sig _ (SimdInstr.i32x4_replace_lane l) = if l <ᵇ 4 then some ([ ValType.v128, ValType.i32 ], [ ValType.v128 ]) else none
+simd_type_sig _ (SimdInstr.i64x2_extract_lane l) = if l <ᵇ 2 then some ([ ValType.v128 ], [ ValType.i64 ]) else none
+simd_type_sig _ (SimdInstr.i64x2_replace_lane l) = if l <ᵇ 2 then some ([ ValType.v128, ValType.i64 ], [ ValType.v128 ]) else none
+simd_type_sig _ (SimdInstr.f32x4_extract_lane l) = if l <ᵇ 4 then some ([ ValType.v128 ], [ ValType.f32 ]) else none
+simd_type_sig _ (SimdInstr.f32x4_replace_lane l) = if l <ᵇ 4 then some ([ ValType.v128, ValType.f32 ], [ ValType.v128 ]) else none
+simd_type_sig _ (SimdInstr.f64x2_extract_lane l) = if l <ᵇ 2 then some ([ ValType.v128 ], [ ValType.f64 ]) else none
+simd_type_sig _ (SimdInstr.f64x2_replace_lane l) = if l <ᵇ 2 then some ([ ValType.v128, ValType.f64 ], [ ValType.v128 ]) else none
+simd_type_sig _ SimdInstr.v128_bitselect = some ([ ValType.v128, ValType.v128, ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.v128_any_true = some ([ ValType.v128 ], [ ValType.i32 ])
+simd_type_sig _ (SimdInstr.int_all_true _) = some ([ ValType.v128 ], [ ValType.i32 ])
+simd_type_sig _ (SimdInstr.int_bitmask _) = some ([ ValType.v128 ], [ ValType.i32 ])
+simd_type_sig _ (SimdInstr.int_shl _) = some ([ ValType.v128, ValType.i32 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.int_shr_s _) = some ([ ValType.v128, ValType.i32 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.int_shr_u _) = some ([ ValType.v128, ValType.i32 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.v128_not = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.int_abs _) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.int_neg _) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.i8x16_popcnt = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i16x8_extend_low_i8x16_s) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i16x8_extend_high_i8x16_s) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i16x8_extend_low_i8x16_u) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i16x8_extend_high_i8x16_u) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i32x4_extend_low_i16x8_s) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i32x4_extend_high_i16x8_s) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i32x4_extend_low_i16x8_u) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i32x4_extend_high_i16x8_u) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i64x2_extend_low_i32x4_s) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i64x2_extend_high_i32x4_s) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i64x2_extend_low_i32x4_u) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.i64x2_extend_high_i32x4_u) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.i16x8_extadd_pairwise_i8x16_s = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.i16x8_extadd_pairwise_i8x16_u = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.i32x4_extadd_pairwise_i16x8_s = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.i32x4_extadd_pairwise_i16x8_u = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ (SimdInstr.float_un _ _) = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.i32x4_trunc_sat_f32x4_s = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.i32x4_trunc_sat_f32x4_u = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.f32x4_convert_i32x4_s = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.f32x4_convert_i32x4_u = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.i32x4_trunc_sat_f64x2_s_zero = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.i32x4_trunc_sat_f64x2_u_zero = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.f64x2_convert_low_i32x4_s = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.f64x2_convert_low_i32x4_u = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.f32x4_demote_f64x2_zero = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ SimdInstr.f64x2_promote_low_f32x4 = some ([ ValType.v128 ], [ ValType.v128 ])
+simd_type_sig _ _ = some ([ ValType.v128, ValType.v128 ], [ ValType.v128 ])
+
+-- ## 3. Exact Operational Semantics for All 236 `0xFD` SIMD Opcodes (§4.3.3, §4.4.3)
+unfoldable pub lane_mask : (w : Nat) → Bool → Bits w
+lane_mask w b = if b then ~~~ (0 # w) else 0 # w
+
+unfoldable pub int_rel_lane : {w : Nat} → I32RelOp → Bits w → Bits w → Bits w
+int_rel_lane {w} I32RelOp.eq a b = lane_mask w (a == b)
+int_rel_lane {w} I32RelOp.ne a b = lane_mask w (a != b)
+int_rel_lane {w} I32RelOp.lt_s a b = lane_mask w (Bits.slt a b)
+int_rel_lane {w} I32RelOp.lt_u a b = lane_mask w (Bits.ult a b)
+int_rel_lane {w} I32RelOp.gt_s a b = lane_mask w (Bits.slt b a)
+int_rel_lane {w} I32RelOp.gt_u a b = lane_mask w (Bits.ult b a)
+int_rel_lane {w} I32RelOp.le_s a b = lane_mask w (Bits.sle a b)
+int_rel_lane {w} I32RelOp.le_u a b = lane_mask w (Bits.ule a b)
+int_rel_lane {w} I32RelOp.ge_s a b = lane_mask w (Bits.sle b a)
+int_rel_lane {w} I32RelOp.ge_u a b = lane_mask w (Bits.ule b a)
+
+unfoldable pub simd_all_true_w : (w count : Nat) → V128 → U32
+simd_all_true_w w count v =
+    Bits.ofBool 32 (List.all (List.range count) (λ i. Bits.lane v w i != (0 # w)))
+
+unfoldable pub simd_bitmask_w : (w count : Nat) → V128 → U32
+simd_bitmask_w w count v =
+    List.foldl
+      (λ acc i. if Bits.msb (Bits.lane v w i) then acc ||| Bits.ofNat 32 (2 ^ i) else acc)
+      (0 # 32) (List.range count)
+
+unfoldable pub decode_simd_mem_load : SimdMemLoadOp → List Byte → V128
+decode_simd_mem_load SimdMemLoadOp.load128 bs = Bits.ofBytes 128 bs
+decode_simd_mem_load SimdMemLoadOp.load8x8_s bs =
+    let raw = Bits.ofBytes 64 bs in Bits.ofLanes 128 16 (λ i. Bits.sext 16 (Bits.lane raw 8 i))
+decode_simd_mem_load SimdMemLoadOp.load8x8_u bs =
+    let raw = Bits.ofBytes 64 bs in Bits.ofLanes 128 16 (λ i. Bits.zext 16 (Bits.lane raw 8 i))
+decode_simd_mem_load SimdMemLoadOp.load16x4_s bs =
+    let raw = Bits.ofBytes 64 bs in Bits.ofLanes 128 32 (λ i. Bits.sext 32 (Bits.lane raw 16 i))
+decode_simd_mem_load SimdMemLoadOp.load16x4_u bs =
+    let raw = Bits.ofBytes 64 bs in Bits.ofLanes 128 32 (λ i. Bits.zext 32 (Bits.lane raw 16 i))
+decode_simd_mem_load SimdMemLoadOp.load32x2_s bs =
+    let raw = Bits.ofBytes 64 bs in Bits.ofLanes 128 64 (λ i. Bits.sext 64 (Bits.lane raw 32 i))
+decode_simd_mem_load SimdMemLoadOp.load32x2_u bs =
+    let raw = Bits.ofBytes 64 bs in Bits.ofLanes 128 64 (λ i. Bits.zext 64 (Bits.lane raw 32 i))
+decode_simd_mem_load SimdMemLoadOp.load8_splat bs =
+    let e = Bits.ofBytes 8 bs in Bits.ofLanes 128 8 (λ _. e)
+decode_simd_mem_load SimdMemLoadOp.load16_splat bs =
+    let e = Bits.ofBytes 16 bs in Bits.ofLanes 128 16 (λ _. e)
+decode_simd_mem_load SimdMemLoadOp.load32_splat bs =
+    let e = Bits.ofBytes 32 bs in Bits.ofLanes 128 32 (λ _. e)
+decode_simd_mem_load SimdMemLoadOp.load64_splat bs =
+    let e = Bits.ofBytes 64 bs in Bits.ofLanes 128 64 (λ _. e)
+decode_simd_mem_load SimdMemLoadOp.load32_zero bs = Bits.zext 128 (Bits.ofBytes 32 bs)
+decode_simd_mem_load SimdMemLoadOp.load64_zero bs = Bits.zext 128 (Bits.ofBytes 64 bs)
+
+unfoldable pub replace_simd_lane_bytes : SimdLaneWidth → Nat → V128 → List Byte → V128
+replace_simd_lane_bytes SimdLaneWidth.lane8 idx v bs =
+    Bits.ofLanes 128 8 (λ i. if i == idx then Bits.ofBytes 8 bs else Bits.lane v 8 i)
+replace_simd_lane_bytes SimdLaneWidth.lane16 idx v bs =
+    Bits.ofLanes 128 16 (λ i. if i == idx then Bits.ofBytes 16 bs else Bits.lane v 16 i)
+replace_simd_lane_bytes SimdLaneWidth.lane32 idx v bs =
+    Bits.ofLanes 128 32 (λ i. if i == idx then Bits.ofBytes 32 bs else Bits.lane v 32 i)
+replace_simd_lane_bytes SimdLaneWidth.lane64 idx v bs =
+    Bits.ofLanes 128 64 (λ i. if i == idx then Bits.ofBytes 64 bs else Bits.lane v 64 i)
+
+unfoldable pub extract_simd_lane_bytes : SimdLaneWidth → Nat → V128 → List Byte
+extract_simd_lane_bytes SimdLaneWidth.lane8 idx v = Bits.toBytes (Bits.lane v 8 idx)
+extract_simd_lane_bytes SimdLaneWidth.lane16 idx v = Bits.toBytes (Bits.lane v 16 idx)
+extract_simd_lane_bytes SimdLaneWidth.lane32 idx v = Bits.toBytes (Bits.lane v 32 idx)
+extract_simd_lane_bytes SimdLaneWidth.lane64 idx v = Bits.toBytes (Bits.lane v 64 idx)
+
+unfoldable pub eval_simd_unary_v128 : SimdInstr → V128 → V128
+eval_simd_unary_v128 SimdInstr.v128_not a = ~~~ a
+eval_simd_unary_v128 (SimdInstr.int_abs SimdIntShape.i8x16) a =
+    Bits.ofLanes 128 8 (λ i. let x = Bits.lane a 8 i in negateIf (Bits.msb x) x)
+eval_simd_unary_v128 (SimdInstr.int_abs SimdIntShape.i16x8) a =
+    Bits.ofLanes 128 16 (λ i. let x = Bits.lane a 16 i in negateIf (Bits.msb x) x)
+eval_simd_unary_v128 (SimdInstr.int_abs SimdIntShape.i32x4) a =
+    Bits.ofLanes 128 32 (λ i. let x = Bits.lane a 32 i in negateIf (Bits.msb x) x)
+eval_simd_unary_v128 (SimdInstr.int_abs SimdIntShape.i64x2) a =
+    Bits.ofLanes 128 64 (λ i. let x = Bits.lane a 64 i in negateIf (Bits.msb x) x)
+eval_simd_unary_v128 (SimdInstr.int_neg SimdIntShape.i8x16) a = Bits.ofLanes 128 8 (λ i. (0 # 8) - Bits.lane a 8 i)
+eval_simd_unary_v128 (SimdInstr.int_neg SimdIntShape.i16x8) a = Bits.ofLanes 128 16 (λ i. (0 # 16) - Bits.lane a 16 i)
+eval_simd_unary_v128 (SimdInstr.int_neg SimdIntShape.i32x4) a = Bits.ofLanes 128 32 (λ i. (0 # 32) - Bits.lane a 32 i)
+eval_simd_unary_v128 (SimdInstr.int_neg SimdIntShape.i64x2) a = Bits.ofLanes 128 64 (λ i. (0 # 64) - Bits.lane a 64 i)
+eval_simd_unary_v128 SimdInstr.i8x16_popcnt a =
+    Bits.ofLanes 128 8 (λ i. let x = Bits.lane a 8 i in Bits.ofNat 8 (List.length (List.filter (Bits.bit x) (List.range 8))))
+eval_simd_unary_v128 SimdInstr.i16x8_extend_low_i8x16_s a = Bits.ofLanes 128 16 (λ i. Bits.sext 16 (Bits.lane a 8 i))
+eval_simd_unary_v128 SimdInstr.i16x8_extend_high_i8x16_s a = Bits.ofLanes 128 16 (λ i. Bits.sext 16 (Bits.lane a 8 (i + 8)))
+eval_simd_unary_v128 SimdInstr.i16x8_extend_low_i8x16_u a = Bits.ofLanes 128 16 (λ i. Bits.zext 16 (Bits.lane a 8 i))
+eval_simd_unary_v128 SimdInstr.i16x8_extend_high_i8x16_u a = Bits.ofLanes 128 16 (λ i. Bits.zext 16 (Bits.lane a 8 (i + 8)))
+eval_simd_unary_v128 SimdInstr.i32x4_extend_low_i16x8_s a = Bits.ofLanes 128 32 (λ i. Bits.sext 32 (Bits.lane a 16 i))
+eval_simd_unary_v128 SimdInstr.i32x4_extend_high_i16x8_s a = Bits.ofLanes 128 32 (λ i. Bits.sext 32 (Bits.lane a 16 (i + 4)))
+eval_simd_unary_v128 SimdInstr.i32x4_extend_low_i16x8_u a = Bits.ofLanes 128 32 (λ i. Bits.zext 32 (Bits.lane a 16 i))
+eval_simd_unary_v128 SimdInstr.i32x4_extend_high_i16x8_u a = Bits.ofLanes 128 32 (λ i. Bits.zext 32 (Bits.lane a 16 (i + 4)))
+eval_simd_unary_v128 SimdInstr.i64x2_extend_low_i32x4_s a = Bits.ofLanes 128 64 (λ i. Bits.sext 64 (Bits.lane a 32 i))
+eval_simd_unary_v128 SimdInstr.i64x2_extend_high_i32x4_s a = Bits.ofLanes 128 64 (λ i. Bits.sext 64 (Bits.lane a 32 (i + 2)))
+eval_simd_unary_v128 SimdInstr.i64x2_extend_low_i32x4_u a = Bits.ofLanes 128 64 (λ i. Bits.zext 64 (Bits.lane a 32 i))
+eval_simd_unary_v128 SimdInstr.i64x2_extend_high_i32x4_u a = Bits.ofLanes 128 64 (λ i. Bits.zext 64 (Bits.lane a 32 (i + 2)))
+eval_simd_unary_v128 SimdInstr.i16x8_extadd_pairwise_i8x16_s a =
+    Bits.ofLanes 128 16 (λ i. Bits.sext 16 (Bits.lane a 8 (2 * i)) + Bits.sext 16 (Bits.lane a 8 (2 * i + 1)))
+eval_simd_unary_v128 SimdInstr.i16x8_extadd_pairwise_i8x16_u a =
+    Bits.ofLanes 128 16 (λ i. Bits.zext 16 (Bits.lane a 8 (2 * i)) + Bits.zext 16 (Bits.lane a 8 (2 * i + 1)))
+eval_simd_unary_v128 SimdInstr.i32x4_extadd_pairwise_i16x8_s a =
+    Bits.ofLanes 128 32 (λ i. Bits.sext 32 (Bits.lane a 16 (2 * i)) + Bits.sext 32 (Bits.lane a 16 (2 * i + 1)))
+eval_simd_unary_v128 SimdInstr.i32x4_extadd_pairwise_i16x8_u a =
+    Bits.ofLanes 128 32 (λ i. Bits.zext 32 (Bits.lane a 16 (2 * i)) + Bits.zext 32 (Bits.lane a 16 (2 * i + 1)))
+eval_simd_unary_v128 (SimdInstr.float_un SimdFloatShape.f32x4 op) a =
+    Bits.ofLanes 128 32 (λ i. f32_unop_bits op (Bits.lane a 32 i))
+eval_simd_unary_v128 (SimdInstr.float_un SimdFloatShape.f64x2 op) a =
+    Bits.ofLanes 128 64 (λ i. f64_unop_bits op (Bits.lane a 64 i))
+eval_simd_unary_v128 SimdInstr.i32x4_trunc_sat_f32x4_s a =
+    let c = record Mxcsr.initial { mode = RoundMode.towardZero } in
+    Bits.ofLanes 128 32 (λ i. (floatToSaturated Ieee.single c 32 (Bits.lane a 32 i) Sign.signed).value)
+eval_simd_unary_v128 SimdInstr.i32x4_trunc_sat_f32x4_u a =
+    let c = record Mxcsr.initial { mode = RoundMode.towardZero } in
+    Bits.ofLanes 128 32 (λ i. (floatToSaturated Ieee.single c 32 (Bits.lane a 32 i) Sign.unsigned).value)
+eval_simd_unary_v128 SimdInstr.f32x4_convert_i32x4_s a =
+    Bits.ofLanes 128 32 (λ i. simd_canon32 (Ieee.ofInt Ieee.single Mxcsr.initial (Sign-toInt (Bits.lane a 32 i) Sign.signed)).value)
+eval_simd_unary_v128 SimdInstr.f32x4_convert_i32x4_u a =
+    Bits.ofLanes 128 32 (λ i. simd_canon32 (Ieee.ofInt Ieee.single Mxcsr.initial (Sign-toInt (Bits.lane a 32 i) Sign.unsigned)).value)
+eval_simd_unary_v128 SimdInstr.i32x4_trunc_sat_f64x2_s_zero a =
+    let c = record Mxcsr.initial { mode = RoundMode.towardZero } in
+    Bits.ofLanes 128 32 (λ i. if i <ᵇ 2 then (floatToSaturated Ieee.double c 32 (Bits.lane a 64 i) Sign.signed).value else 0 # 32)
+eval_simd_unary_v128 SimdInstr.i32x4_trunc_sat_f64x2_u_zero a =
+    let c = record Mxcsr.initial { mode = RoundMode.towardZero } in
+    Bits.ofLanes 128 32 (λ i. if i <ᵇ 2 then (floatToSaturated Ieee.double c 32 (Bits.lane a 64 i) Sign.unsigned).value else 0 # 32)
+eval_simd_unary_v128 SimdInstr.f64x2_convert_low_i32x4_s a =
+    Bits.ofLanes 128 64 (λ i. simd_canon64 (Ieee.ofInt Ieee.double Mxcsr.initial (Sign-toInt (Bits.lane a 32 i) Sign.signed)).value)
+eval_simd_unary_v128 SimdInstr.f64x2_convert_low_i32x4_u a =
+    Bits.ofLanes 128 64 (λ i. simd_canon64 (Ieee.ofInt Ieee.double Mxcsr.initial (Sign-toInt (Bits.lane a 32 i) Sign.unsigned)).value)
+eval_simd_unary_v128 SimdInstr.f32x4_demote_f64x2_zero a =
+    Bits.ofLanes 128 32 (λ i. if i <ᵇ 2 then simd_canon32 (convertFloat Precision.double Precision.single Mxcsr.initial (Bits.lane a 64 i)).value else 0 # 32)
+eval_simd_unary_v128 SimdInstr.f64x2_promote_low_f32x4 a =
+    Bits.ofLanes 128 64 (λ i. simd_canon64 (convertFloat Precision.single Precision.double Mxcsr.initial (Bits.lane a 32 i)).value)
+eval_simd_unary_v128 _ a = a
+
+unfoldable pub eval_simd_shift : SimdInstr → V128 → U32 → V128
+eval_simd_shift (SimdInstr.int_shl SimdIntShape.i8x16) a s = Bits.ofLanes 128 8 (λ i. ShiftOp-apply (Bits.lane a 8 i) (Bits.toNat s % 8) ShiftOp.shl)
+eval_simd_shift (SimdInstr.int_shl SimdIntShape.i16x8) a s = Bits.ofLanes 128 16 (λ i. ShiftOp-apply (Bits.lane a 16 i) (Bits.toNat s % 16) ShiftOp.shl)
+eval_simd_shift (SimdInstr.int_shl SimdIntShape.i32x4) a s = Bits.ofLanes 128 32 (λ i. ShiftOp-apply (Bits.lane a 32 i) (Bits.toNat s % 32) ShiftOp.shl)
+eval_simd_shift (SimdInstr.int_shl SimdIntShape.i64x2) a s = Bits.ofLanes 128 64 (λ i. ShiftOp-apply (Bits.lane a 64 i) (Bits.toNat s % 64) ShiftOp.shl)
+eval_simd_shift (SimdInstr.int_shr_s SimdIntShape.i8x16) a s = Bits.ofLanes 128 8 (λ i. ShiftOp-apply (Bits.lane a 8 i) (Bits.toNat s % 8) ShiftOp.sar)
+eval_simd_shift (SimdInstr.int_shr_s SimdIntShape.i16x8) a s = Bits.ofLanes 128 16 (λ i. ShiftOp-apply (Bits.lane a 16 i) (Bits.toNat s % 16) ShiftOp.sar)
+eval_simd_shift (SimdInstr.int_shr_s SimdIntShape.i32x4) a s = Bits.ofLanes 128 32 (λ i. ShiftOp-apply (Bits.lane a 32 i) (Bits.toNat s % 32) ShiftOp.sar)
+eval_simd_shift (SimdInstr.int_shr_s SimdIntShape.i64x2) a s = Bits.ofLanes 128 64 (λ i. ShiftOp-apply (Bits.lane a 64 i) (Bits.toNat s % 64) ShiftOp.sar)
+eval_simd_shift (SimdInstr.int_shr_u SimdIntShape.i8x16) a s = Bits.ofLanes 128 8 (λ i. ShiftOp-apply (Bits.lane a 8 i) (Bits.toNat s % 8) ShiftOp.shr)
+eval_simd_shift (SimdInstr.int_shr_u SimdIntShape.i16x8) a s = Bits.ofLanes 128 16 (λ i. ShiftOp-apply (Bits.lane a 16 i) (Bits.toNat s % 16) ShiftOp.shr)
+eval_simd_shift (SimdInstr.int_shr_u SimdIntShape.i32x4) a s = Bits.ofLanes 128 32 (λ i. ShiftOp-apply (Bits.lane a 32 i) (Bits.toNat s % 32) ShiftOp.shr)
+eval_simd_shift (SimdInstr.int_shr_u SimdIntShape.i64x2) a s = Bits.ofLanes 128 64 (λ i. ShiftOp-apply (Bits.lane a 64 i) (Bits.toNat s % 64) ShiftOp.shr)
+eval_simd_shift _ a _ = a
+
+unfoldable pub eval_simd_binary_v128 : SimdInstr → V128 → V128 → V128
+eval_simd_binary_v128 (SimdInstr.i8x16_shuffle lanes) a b =
+    Bits.ofLanes 128 8 (λ i.
+      let idx : Nat = elim (List.get? lanes i) [ none ↦ 0 | some l ↦ l ] in
+      if idx <ᵇ 16 then Bits.lane a 8 idx else Bits.lane b 8 (idx - 16))
+eval_simd_binary_v128 SimdInstr.i8x16_swizzle a b =
+    Bits.ofLanes 128 8 (λ i. let k = Bits.toNat (Bits.lane b 8 i) in if k <ᵇ 16 then Bits.lane a 8 k else 0 # 8)
+eval_simd_binary_v128 (SimdInstr.i8x16_rel op) a b = Bits.ofLanes 128 8 (λ i. int_rel_lane op (Bits.lane a 8 i) (Bits.lane b 8 i))
+eval_simd_binary_v128 (SimdInstr.i16x8_rel op) a b = Bits.ofLanes 128 16 (λ i. int_rel_lane op (Bits.lane a 16 i) (Bits.lane b 16 i))
+eval_simd_binary_v128 (SimdInstr.i32x4_rel op) a b = Bits.ofLanes 128 32 (λ i. int_rel_lane op (Bits.lane a 32 i) (Bits.lane b 32 i))
+eval_simd_binary_v128 SimdInstr.i64x2_eq a b = Bits.ofLanes 128 64 (λ i. lane_mask 64 (Bits.lane a 64 i == Bits.lane b 64 i))
+eval_simd_binary_v128 SimdInstr.i64x2_ne a b = Bits.ofLanes 128 64 (λ i. lane_mask 64 (Bits.lane a 64 i != Bits.lane b 64 i))
+eval_simd_binary_v128 SimdInstr.i64x2_lt_s a b = Bits.ofLanes 128 64 (λ i. lane_mask 64 (Bits.slt (Bits.lane a 64 i) (Bits.lane b 64 i)))
+eval_simd_binary_v128 SimdInstr.i64x2_gt_s a b = Bits.ofLanes 128 64 (λ i. lane_mask 64 (Bits.slt (Bits.lane b 64 i) (Bits.lane a 64 i)))
+eval_simd_binary_v128 SimdInstr.i64x2_le_s a b = Bits.ofLanes 128 64 (λ i. lane_mask 64 (Bits.sle (Bits.lane a 64 i) (Bits.lane b 64 i)))
+eval_simd_binary_v128 SimdInstr.i64x2_ge_s a b = Bits.ofLanes 128 64 (λ i. lane_mask 64 (Bits.sle (Bits.lane b 64 i) (Bits.lane a 64 i)))
+eval_simd_binary_v128 (SimdInstr.float_rel SimdFloatShape.f32x4 op) a b =
+    Bits.ofLanes 128 32 (λ i. lane_mask 32 (f32_cmp_bool op (Bits.lane a 32 i) (Bits.lane b 32 i)))
+eval_simd_binary_v128 (SimdInstr.float_rel SimdFloatShape.f64x2 op) a b =
+    Bits.ofLanes 128 64 (λ i. lane_mask 64 (f64_cmp_bool op (Bits.lane a 64 i) (Bits.lane b 64 i)))
+eval_simd_binary_v128 SimdInstr.v128_and_op a b = a &&& b
+eval_simd_binary_v128 SimdInstr.v128_andnot a b = a &&& (~~~ b)
+eval_simd_binary_v128 SimdInstr.v128_or_op a b = a ||| b
+eval_simd_binary_v128 SimdInstr.v128_xor_op a b = a ^^^ b
+eval_simd_binary_v128 (SimdInstr.int_add SimdIntShape.i8x16) a b = Bits.ofLanes 128 8 (λ i. Bits.lane a 8 i + Bits.lane b 8 i)
+eval_simd_binary_v128 (SimdInstr.int_add SimdIntShape.i16x8) a b = Bits.ofLanes 128 16 (λ i. Bits.lane a 16 i + Bits.lane b 16 i)
+eval_simd_binary_v128 (SimdInstr.int_add SimdIntShape.i32x4) a b = Bits.ofLanes 128 32 (λ i. Bits.lane a 32 i + Bits.lane b 32 i)
+eval_simd_binary_v128 (SimdInstr.int_add SimdIntShape.i64x2) a b = Bits.ofLanes 128 64 (λ i. Bits.lane a 64 i + Bits.lane b 64 i)
+eval_simd_binary_v128 (SimdInstr.int_sub SimdIntShape.i8x16) a b = Bits.ofLanes 128 8 (λ i. Bits.lane a 8 i - Bits.lane b 8 i)
+eval_simd_binary_v128 (SimdInstr.int_sub SimdIntShape.i16x8) a b = Bits.ofLanes 128 16 (λ i. Bits.lane a 16 i - Bits.lane b 16 i)
+eval_simd_binary_v128 (SimdInstr.int_sub SimdIntShape.i32x4) a b = Bits.ofLanes 128 32 (λ i. Bits.lane a 32 i - Bits.lane b 32 i)
+eval_simd_binary_v128 (SimdInstr.int_sub SimdIntShape.i64x2) a b = Bits.ofLanes 128 64 (λ i. Bits.lane a 64 i - Bits.lane b 64 i)
+eval_simd_binary_v128 SimdInstr.i16x8_mul a b = Bits.ofLanes 128 16 (λ i. Bits.lane a 16 i * Bits.lane b 16 i)
+eval_simd_binary_v128 SimdInstr.i32x4_mul_op a b = Bits.ofLanes 128 32 (λ i. Bits.lane a 32 i * Bits.lane b 32 i)
+eval_simd_binary_v128 SimdInstr.i64x2_mul a b = Bits.ofLanes 128 64 (λ i. Bits.lane a 64 i * Bits.lane b 64 i)
+eval_simd_binary_v128 SimdInstr.i16x8_q15mulr_sat_s a b =
+    Bits.ofLanes 128 16 (λ i.
+      let p = Sign-toInt (Bits.lane a 16 i) Sign.signed * Sign-toInt (Bits.lane b 16 i) Sign.signed + Int.ofNat 16384 in
+      saturateSigned 16 (Bits.toInt (Bits.slice (Bits.ofInt 32 p) 15 17)))
+eval_simd_binary_v128 SimdInstr.i32x4_dot_i16x8_s a b =
+    Bits.ofLanes 128 32 (λ i.
+      let p0 = Sign-toInt (Bits.lane a 16 (2 * i)) Sign.signed * Sign-toInt (Bits.lane b 16 (2 * i)) Sign.signed in
+      let p1 = Sign-toInt (Bits.lane a 16 (2 * i + 1)) Sign.signed * Sign-toInt (Bits.lane b 16 (2 * i + 1)) Sign.signed in
+      Bits.ofInt 32 (p0 + p1))
+eval_simd_binary_v128 SimdInstr.i8x16_add_sat_s a b =
+    Bits.ofLanes 128 8 (λ i. saturateSigned 8 (Sign-toInt (Bits.lane a 8 i) Sign.signed + Sign-toInt (Bits.lane b 8 i) Sign.signed))
+eval_simd_binary_v128 SimdInstr.i8x16_add_sat_u a b =
+    Bits.ofLanes 128 8 (λ i. saturateUnsigned 8 (Int.ofNat (Bits.toNat (Bits.lane a 8 i) + Bits.toNat (Bits.lane b 8 i))))
+eval_simd_binary_v128 SimdInstr.i8x16_sub_sat_s a b =
+    Bits.ofLanes 128 8 (λ i. saturateSigned 8 (Sign-toInt (Bits.lane a 8 i) Sign.signed - Sign-toInt (Bits.lane b 8 i) Sign.signed))
+eval_simd_binary_v128 SimdInstr.i8x16_sub_sat_u a b =
+    Bits.ofLanes 128 8 (λ i. saturateUnsigned 8 (Int.ofNat (Bits.toNat (Bits.lane a 8 i)) - Int.ofNat (Bits.toNat (Bits.lane b 8 i))))
+eval_simd_binary_v128 SimdInstr.i16x8_add_sat_s a b =
+    Bits.ofLanes 128 16 (λ i. saturateSigned 16 (Sign-toInt (Bits.lane a 16 i) Sign.signed + Sign-toInt (Bits.lane b 16 i) Sign.signed))
+eval_simd_binary_v128 SimdInstr.i16x8_add_sat_u a b =
+    Bits.ofLanes 128 16 (λ i. saturateUnsigned 16 (Int.ofNat (Bits.toNat (Bits.lane a 16 i) + Bits.toNat (Bits.lane b 16 i))))
+eval_simd_binary_v128 SimdInstr.i16x8_sub_sat_s a b =
+    Bits.ofLanes 128 16 (λ i. saturateSigned 16 (Sign-toInt (Bits.lane a 16 i) Sign.signed - Sign-toInt (Bits.lane b 16 i) Sign.signed))
+eval_simd_binary_v128 SimdInstr.i16x8_sub_sat_u a b =
+    Bits.ofLanes 128 16 (λ i. saturateUnsigned 16 (Int.ofNat (Bits.toNat (Bits.lane a 16 i)) - Int.ofNat (Bits.toNat (Bits.lane b 16 i))))
+eval_simd_binary_v128 SimdInstr.i8x16_avgr_u a b =
+    Bits.ofLanes 128 8 (λ i. Bits.ofNat 8 ((Bits.toNat (Bits.lane a 8 i) + Bits.toNat (Bits.lane b 8 i) + 1) / 2))
+eval_simd_binary_v128 SimdInstr.i16x8_avgr_u a b =
+    Bits.ofLanes 128 16 (λ i. Bits.ofNat 16 ((Bits.toNat (Bits.lane a 16 i) + Bits.toNat (Bits.lane b 16 i) + 1) / 2))
+eval_simd_binary_v128 SimdInstr.i8x16_min_s a b = Bits.ofLanes 128 8 (λ i. let x = Bits.lane a 8 i in let y = Bits.lane b 8 i in if Bits.slt x y then x else y)
+eval_simd_binary_v128 SimdInstr.i8x16_min_u a b = Bits.ofLanes 128 8 (λ i. let x = Bits.lane a 8 i in let y = Bits.lane b 8 i in if Bits.ult x y then x else y)
+eval_simd_binary_v128 SimdInstr.i8x16_max_s a b = Bits.ofLanes 128 8 (λ i. let x = Bits.lane a 8 i in let y = Bits.lane b 8 i in if Bits.slt y x then x else y)
+eval_simd_binary_v128 SimdInstr.i8x16_max_u a b = Bits.ofLanes 128 8 (λ i. let x = Bits.lane a 8 i in let y = Bits.lane b 8 i in if Bits.ult y x then x else y)
+eval_simd_binary_v128 SimdInstr.i16x8_min_s a b = Bits.ofLanes 128 16 (λ i. let x = Bits.lane a 16 i in let y = Bits.lane b 16 i in if Bits.slt x y then x else y)
+eval_simd_binary_v128 SimdInstr.i16x8_min_u a b = Bits.ofLanes 128 16 (λ i. let x = Bits.lane a 16 i in let y = Bits.lane b 16 i in if Bits.ult x y then x else y)
+eval_simd_binary_v128 SimdInstr.i16x8_max_s a b = Bits.ofLanes 128 16 (λ i. let x = Bits.lane a 16 i in let y = Bits.lane b 16 i in if Bits.slt y x then x else y)
+eval_simd_binary_v128 SimdInstr.i16x8_max_u a b = Bits.ofLanes 128 16 (λ i. let x = Bits.lane a 16 i in let y = Bits.lane b 16 i in if Bits.ult y x then x else y)
+eval_simd_binary_v128 SimdInstr.i32x4_min_s a b = Bits.ofLanes 128 32 (λ i. let x = Bits.lane a 32 i in let y = Bits.lane b 32 i in if Bits.slt x y then x else y)
+eval_simd_binary_v128 SimdInstr.i32x4_min_u a b = Bits.ofLanes 128 32 (λ i. let x = Bits.lane a 32 i in let y = Bits.lane b 32 i in if Bits.ult x y then x else y)
+eval_simd_binary_v128 SimdInstr.i32x4_max_s a b = Bits.ofLanes 128 32 (λ i. let x = Bits.lane a 32 i in let y = Bits.lane b 32 i in if Bits.slt y x then x else y)
+eval_simd_binary_v128 SimdInstr.i32x4_max_u a b = Bits.ofLanes 128 32 (λ i. let x = Bits.lane a 32 i in let y = Bits.lane b 32 i in if Bits.ult y x then x else y)
+eval_simd_binary_v128 SimdInstr.i8x16_narrow_i16x8_s a b =
+    Bits.ofLanes 128 8 (λ i. saturateSigned 8 (Sign-toInt (if i <ᵇ 8 then Bits.lane a 16 i else Bits.lane b 16 (i - 8)) Sign.signed))
+eval_simd_binary_v128 SimdInstr.i8x16_narrow_i16x8_u a b =
+    Bits.ofLanes 128 8 (λ i. saturateUnsigned 8 (Sign-toInt (if i <ᵇ 8 then Bits.lane a 16 i else Bits.lane b 16 (i - 8)) Sign.signed))
+eval_simd_binary_v128 SimdInstr.i16x8_narrow_i32x4_s a b =
+    Bits.ofLanes 128 16 (λ i. saturateSigned 16 (Sign-toInt (if i <ᵇ 4 then Bits.lane a 32 i else Bits.lane b 32 (i - 4)) Sign.signed))
+eval_simd_binary_v128 SimdInstr.i16x8_narrow_i32x4_u a b =
+    Bits.ofLanes 128 16 (λ i. saturateUnsigned 16 (Sign-toInt (if i <ᵇ 4 then Bits.lane a 32 i else Bits.lane b 32 (i - 4)) Sign.signed))
+eval_simd_binary_v128 SimdInstr.i16x8_extmul_low_i8x16_s a b = Bits.ofLanes 128 16 (λ i. Bits.sext 16 (Bits.lane a 8 i) * Bits.sext 16 (Bits.lane b 8 i))
+eval_simd_binary_v128 SimdInstr.i16x8_extmul_high_i8x16_s a b = Bits.ofLanes 128 16 (λ i. Bits.sext 16 (Bits.lane a 8 (i + 8)) * Bits.sext 16 (Bits.lane b 8 (i + 8)))
+eval_simd_binary_v128 SimdInstr.i16x8_extmul_low_i8x16_u a b = Bits.ofLanes 128 16 (λ i. Bits.zext 16 (Bits.lane a 8 i) * Bits.zext 16 (Bits.lane b 8 i))
+eval_simd_binary_v128 SimdInstr.i16x8_extmul_high_i8x16_u a b = Bits.ofLanes 128 16 (λ i. Bits.zext 16 (Bits.lane a 8 (i + 8)) * Bits.zext 16 (Bits.lane b 8 (i + 8)))
+eval_simd_binary_v128 SimdInstr.i32x4_extmul_low_i16x8_s a b = Bits.ofLanes 128 32 (λ i. Bits.sext 32 (Bits.lane a 16 i) * Bits.sext 32 (Bits.lane b 16 i))
+eval_simd_binary_v128 SimdInstr.i32x4_extmul_high_i16x8_s a b = Bits.ofLanes 128 32 (λ i. Bits.sext 32 (Bits.lane a 16 (i + 4)) * Bits.sext 32 (Bits.lane b 16 (i + 4)))
+eval_simd_binary_v128 SimdInstr.i32x4_extmul_low_i16x8_u a b = Bits.ofLanes 128 32 (λ i. Bits.zext 32 (Bits.lane a 16 i) * Bits.zext 32 (Bits.lane b 16 i))
+eval_simd_binary_v128 SimdInstr.i32x4_extmul_high_i16x8_u a b = Bits.ofLanes 128 32 (λ i. Bits.zext 32 (Bits.lane a 16 (i + 4)) * Bits.zext 32 (Bits.lane b 16 (i + 4)))
+eval_simd_binary_v128 SimdInstr.i64x2_extmul_low_i32x4_s a b = Bits.ofLanes 128 64 (λ i. Bits.sext 64 (Bits.lane a 32 i) * Bits.sext 64 (Bits.lane b 32 i))
+eval_simd_binary_v128 SimdInstr.i64x2_extmul_high_i32x4_s a b = Bits.ofLanes 128 64 (λ i. Bits.sext 64 (Bits.lane a 32 (i + 2)) * Bits.sext 64 (Bits.lane b 32 (i + 2)))
+eval_simd_binary_v128 SimdInstr.i64x2_extmul_low_i32x4_u a b = Bits.ofLanes 128 64 (λ i. Bits.zext 64 (Bits.lane a 32 i) * Bits.zext 64 (Bits.lane b 32 i))
+eval_simd_binary_v128 SimdInstr.i64x2_extmul_high_i32x4_u a b = Bits.ofLanes 128 64 (λ i. Bits.zext 64 (Bits.lane a 32 (i + 2)) * Bits.zext 64 (Bits.lane b 32 (i + 2)))
+eval_simd_binary_v128 (SimdInstr.float_add SimdFloatShape.f32x4) a b =
+    Bits.ofLanes 128 32 (λ i. simd_canon32 (FloatOp-apply Precision.single FloatOp.add Mxcsr.initial (0 # 32) (Bits.lane a 32 i) (Bits.lane b 32 i)).value)
+eval_simd_binary_v128 (SimdInstr.float_add SimdFloatShape.f64x2) a b =
+    Bits.ofLanes 128 64 (λ i. simd_canon64 (FloatOp-apply Precision.double FloatOp.add Mxcsr.initial (0 # 64) (Bits.lane a 64 i) (Bits.lane b 64 i)).value)
+eval_simd_binary_v128 (SimdInstr.float_sub SimdFloatShape.f32x4) a b =
+    Bits.ofLanes 128 32 (λ i. simd_canon32 (FloatOp-apply Precision.single FloatOp.sub Mxcsr.initial (0 # 32) (Bits.lane a 32 i) (Bits.lane b 32 i)).value)
+eval_simd_binary_v128 (SimdInstr.float_sub SimdFloatShape.f64x2) a b =
+    Bits.ofLanes 128 64 (λ i. simd_canon64 (FloatOp-apply Precision.double FloatOp.sub Mxcsr.initial (0 # 64) (Bits.lane a 64 i) (Bits.lane b 64 i)).value)
+eval_simd_binary_v128 (SimdInstr.float_mul SimdFloatShape.f32x4) a b =
+    Bits.ofLanes 128 32 (λ i. simd_canon32 (FloatOp-apply Precision.single FloatOp.mul Mxcsr.initial (0 # 32) (Bits.lane a 32 i) (Bits.lane b 32 i)).value)
+eval_simd_binary_v128 (SimdInstr.float_mul SimdFloatShape.f64x2) a b =
+    Bits.ofLanes 128 64 (λ i. simd_canon64 (FloatOp-apply Precision.double FloatOp.mul Mxcsr.initial (0 # 64) (Bits.lane a 64 i) (Bits.lane b 64 i)).value)
+eval_simd_binary_v128 (SimdInstr.float_div SimdFloatShape.f32x4) a b =
+    Bits.ofLanes 128 32 (λ i. simd_canon32 (FloatOp-apply Precision.single FloatOp.div Mxcsr.initial (0 # 32) (Bits.lane a 32 i) (Bits.lane b 32 i)).value)
+eval_simd_binary_v128 (SimdInstr.float_div SimdFloatShape.f64x2) a b =
+    Bits.ofLanes 128 64 (λ i. simd_canon64 (FloatOp-apply Precision.double FloatOp.div Mxcsr.initial (0 # 64) (Bits.lane a 64 i) (Bits.lane b 64 i)).value)
+eval_simd_binary_v128 (SimdInstr.float_min SimdFloatShape.f32x4) a b = Bits.ofLanes 128 32 (λ i. f32_min_bits (Bits.lane a 32 i) (Bits.lane b 32 i))
+eval_simd_binary_v128 (SimdInstr.float_min SimdFloatShape.f64x2) a b = Bits.ofLanes 128 64 (λ i. f64_min_bits (Bits.lane a 64 i) (Bits.lane b 64 i))
+eval_simd_binary_v128 (SimdInstr.float_max SimdFloatShape.f32x4) a b = Bits.ofLanes 128 32 (λ i. f32_max_bits (Bits.lane a 32 i) (Bits.lane b 32 i))
+eval_simd_binary_v128 (SimdInstr.float_max SimdFloatShape.f64x2) a b = Bits.ofLanes 128 64 (λ i. f64_max_bits (Bits.lane a 64 i) (Bits.lane b 64 i))
+eval_simd_binary_v128 (SimdInstr.float_pmin SimdFloatShape.f32x4) a b =
+    Bits.ofLanes 128 32 (λ i. let x = Bits.lane a 32 i in let y = Bits.lane b 32 i in if f32_cmp_bool FloatRelOp.lt y x then y else x)
+eval_simd_binary_v128 (SimdInstr.float_pmin SimdFloatShape.f64x2) a b =
+    Bits.ofLanes 128 64 (λ i. let x = Bits.lane a 64 i in let y = Bits.lane b 64 i in if f64_cmp_bool FloatRelOp.lt y x then y else x)
+eval_simd_binary_v128 (SimdInstr.float_pmax SimdFloatShape.f32x4) a b =
+    Bits.ofLanes 128 32 (λ i. let x = Bits.lane a 32 i in let y = Bits.lane b 32 i in if f32_cmp_bool FloatRelOp.lt x y then y else x)
+eval_simd_binary_v128 (SimdInstr.float_pmax SimdFloatShape.f64x2) a b =
+    Bits.ofLanes 128 64 (λ i. let x = Bits.lane a 64 i in let y = Bits.lane b 64 i in if f64_cmp_bool FloatRelOp.lt x y then y else x)
+eval_simd_binary_v128 _ a _ = a

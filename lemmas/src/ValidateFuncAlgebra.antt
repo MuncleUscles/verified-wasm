@@ -1,74 +1,54 @@
--- Shared function-validation algebra over the frozen validation
--- rules: exact decomposition of `validate_func` by type-index
--- resolution and body outcome, plus the locals-count law for the
--- constructed validation context. Stage-1 validator bricks import
--- these instead of unfolding `validate_func` per function socket
--- (20% royalty attribution).
 from VerifiedWasmSpec.Syntax use FuncBody, FuncType, ValType, WasmModule
 from VerifiedWasmSpec.Validation use
-    StackState, ValCtx, check_seq, empty_stack, finish_frame,
-    validate_func
+    StackState, check_seq, empty_stack, finish_frame, module_val_ctx, validate_func
 from X86.Init use
-    List, Nat, addNat, false, none, refl, some, [], ◌++◌, ◌+◌, ◌≡◌, ◌∷◌
+    List, addNat, false, none, refl, some, [], ◌++◌, ◌+◌, ◌≡◌, ◌∷◌
 use X86.Std.List
 
--- An out-of-range type index rejects the function outright,
--- whatever its body and the resolved signature list.
 pub validate_func_unknown_type :
     (m : WasmModule) (sigs : List FuncType) (fb : FuncBody)
     → List.get? m.types fb.type_idx ≡ none
     → validate_func m sigs fb ≡ false
 unfolding validate_func
-validate_func_unknown_type m sigs fb h = rw h refl
+validate_func_unknown_type _ _ _ h = rw h refl
 
--- With a resolved type, validation is exactly the finish-frame
--- test on the body outcome under the frozen context: locals are
--- parameters followed by declared locals, the sole label and the
--- return type are the result list.
 pub validate_func_known_type :
     (m : WasmModule) (sigs : List FuncType) (fb : FuncBody)
     (ft : FuncType) (out : StackState)
     → List.get? m.types fb.type_idx ≡ some ft
     → check_seq
-        (record {
-          types = m.types; funcs = sigs; tables = m.tables;
-          mems = m.mems; globals = m.globals;
+        (record (module_val_ctx m sigs) {
           locals = ft.params ++ fb.locals;
-          labels = [ ft.results ]; return_ty = some ft.results
+          labels = [ ft.results ];
+          return_ty = some ft.results
         })
         fb.body empty_stack
       ≡ some out
     → validate_func m sigs fb ≡ finish_frame ft.results out
 unfolding validate_func
-validate_func_known_type m sigs fb ft out h hb = rw (h, hb) refl
+validate_func_known_type _ _ _ _ _ h hb = rw (h, hb) refl
 
--- A body that fails to check rejects the function even when its
--- type index resolves.
 pub validate_func_body_rejected :
     (m : WasmModule) (sigs : List FuncType) (fb : FuncBody)
     (ft : FuncType)
     → List.get? m.types fb.type_idx ≡ some ft
     → check_seq
-        (record {
-          types = m.types; funcs = sigs; tables = m.tables;
-          mems = m.mems; globals = m.globals;
+        (record (module_val_ctx m sigs) {
           locals = ft.params ++ fb.locals;
-          labels = [ ft.results ]; return_ty = some ft.results
+          labels = [ ft.results ];
+          return_ty = some ft.results
         })
         fb.body empty_stack
       ≡ none
     → validate_func m sigs fb ≡ false
 unfolding validate_func
-validate_func_body_rejected m sigs fb ft h hb = rw (h, hb) refl
+validate_func_body_rejected _ _ _ _ h hb = rw (h, hb) refl
 
--- The validation context holds exactly parameters plus declared
--- locals, by induction over the parameter list; local indices
--- below this bound are the only ones that can resolve.
 pub validate_locals_length :
     (params locals : List ValType)
     → List.length (params ++ locals)
       ≡ List.length params + List.length locals
 unfolding List.length
 validate_locals_length [] locals = grind
-validate_locals_length (t ∷ params) locals =
+validate_locals_length (_ ∷ params) locals =
     grind (validate_locals_length params locals)

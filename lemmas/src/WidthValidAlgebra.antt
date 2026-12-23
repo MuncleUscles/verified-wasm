@@ -125,6 +125,31 @@ width_valid_v128_rejected MemWidth.w32_s = refl
 width_valid_v128_rejected MemWidth.w32 = refl
 width_valid_v128_rejected MemWidth.w64 = refl
 
+pub width_valid_funcref_rejected :
+    (w : MemWidth) → width_valid_for ValType.funcref w ≡ false
+unfolding width_valid_for
+width_valid_funcref_rejected MemWidth.w8_u = refl
+width_valid_funcref_rejected MemWidth.w8_s = refl
+width_valid_funcref_rejected MemWidth.w16_u = refl
+width_valid_funcref_rejected MemWidth.w16_s = refl
+width_valid_funcref_rejected MemWidth.w32_u = refl
+width_valid_funcref_rejected MemWidth.w32_s = refl
+width_valid_funcref_rejected MemWidth.w32 = refl
+width_valid_funcref_rejected MemWidth.w64 = refl
+
+pub width_valid_externref_rejected :
+    (w : MemWidth) → width_valid_for ValType.externref w ≡ false
+unfolding width_valid_for
+width_valid_externref_rejected MemWidth.w8_u = refl
+width_valid_externref_rejected MemWidth.w8_s = refl
+width_valid_externref_rejected MemWidth.w16_u = refl
+width_valid_externref_rejected MemWidth.w16_s = refl
+width_valid_externref_rejected MemWidth.w32_u = refl
+width_valid_externref_rejected MemWidth.w32_s = refl
+width_valid_externref_rejected MemWidth.w32 = refl
+width_valid_externref_rejected MemWidth.w64 = refl
+
+
 -- Global classification: any accepted pair is a numeric row + its width set.
 pub width_valid_true_cases :
     (ty : ValType) (w : MemWidth)
@@ -143,6 +168,10 @@ width_valid_true_cases ValType.f64 w h =
     inr (inr (inr (refl, (width_valid_f64_classified w).0 h)))
 width_valid_true_cases ValType.v128 w h =
     let bad = rw (width_valid_v128_rejected w) at h in cc
+width_valid_true_cases ValType.funcref w h =
+    let bad = rw (width_valid_funcref_rejected w) at h in cc
+width_valid_true_cases ValType.externref w h =
+    let bad = rw (width_valid_externref_rejected w) at h in cc
 
 -- Signed 32-bit widths w32_u/w32_s are accepted for i64 only.
 pub width_valid_signed32_only_i64 :
@@ -160,6 +189,8 @@ width_valid_signed32_only_i64 ValType.f64 w e h =
     elim e [ inl e ↦ cc | inr e ↦ cc ]
 width_valid_signed32_only_i64 ValType.v128 w e h =
     elim e [ inl e ↦ cc | inr e ↦ cc ]
+width_valid_signed32_only_i64 ValType.funcref _ _ h = cc
+width_valid_signed32_only_i64 ValType.externref _ _ h = cc
 
 -- Accepted i32 widths: at most 4 bytes, alignment cap 2.
 pub width_valid_i32_mem_bounds :
@@ -224,4 +255,8 @@ width_valid_mem_bounds ValType.f64 w h =
     (omega only b.0, omega only b.1)
 width_valid_mem_bounds ValType.v128 w h =
     let bad = rw (width_valid_v128_rejected w) at h in cc
+width_valid_mem_bounds ValType.funcref w h =
+    let bad = rw (width_valid_funcref_rejected w) at h in cc
+width_valid_mem_bounds ValType.externref w h =
+    let bad = rw (width_valid_externref_rejected w) at h in cc
 

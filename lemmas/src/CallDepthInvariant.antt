@@ -14,7 +14,7 @@
 -- func-frame count is at most `MAX_CALL_DEPTH`.
 from VerifiedWasmSpec.Semantics use
     CtrlFrame, CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, StepResult,
-    Store, Trap, WasmVal, apply_fuel, exec_instr, step, unwind_branch,
+    Store, Trap, WasmVal, apply_fuel, exec_call_indirect_on, exec_instr, exec_simd_full, step, unwind_branch,
     unwind_return
 from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
 from X86.Init use List, Nat, Option, [], addNat, none, refl, some, subNat, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∷◌
@@ -103,7 +103,7 @@ pub exec_next_depth_invariant :
     → depth_invariant fr
     → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
     → depth_invariant fr'
-unfolding exec_instr unwind_branch unwind_return
+unfolding exec_instr exec_call_indirect_on exec_simd_full unwind_branch unwind_return
 exec_next_depth_invariant m Instr.nop rest s s' fr fr' code' hinv h = grind
 exec_next_depth_invariant m Instr.unreachable rest s s' fr fr' code' hinv h = grind
 exec_next_depth_invariant m Instr.drop rest s s' fr fr' code' hinv h = grind
@@ -144,6 +144,31 @@ exec_next_depth_invariant m (Instr.mem_store _ _ _) rest s s' fr fr' code' hinv 
 exec_next_depth_invariant m (Instr.block _ _) rest s s' fr fr' code' hinv h = grind
 exec_next_depth_invariant m (Instr.loop _ _) rest s s' fr fr' code' hinv h = grind
 exec_next_depth_invariant m (Instr.if_else _ _ _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.select_typed _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.ref_null _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.ref_is_null rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.ref_func _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.sign_ext _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.f32_unop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.f32_relop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.f64_unop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.f64_relop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.float_conv _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.simd_full _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.table_get _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.table_set _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.table_init _ _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.elem_drop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.table_copy _ _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.table_grow _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.table_size _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.table_fill _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.memory_init _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.data_drop _) rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.memory_copy rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m Instr.memory_fill rest s s' fr fr' code' hinv h = grind
+exec_next_depth_invariant m (Instr.br_table _ _) rest s s' fr fr' code' hinv h = grind (unwind_branch_count_func)
+exec_next_depth_invariant m (Instr.call_indirect_table _ _) rest s s' fr fr' code' hinv h = grind
 
 -- A full `step` that keeps running preserves the invariant, including
 -- the `snil` frame-exit step that pops a block, loop or function frame

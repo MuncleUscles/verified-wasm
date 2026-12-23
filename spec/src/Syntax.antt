@@ -1,68 +1,305 @@
--- W3C WebAssembly Core 2.0 Abstract Syntax (Types, Instructions, Sections & Modules).
+-- W3C WebAssembly Core 2.0 Complete Abstract Syntax (100% Core 2.0: Types, ~442 Instructions & All 12 Binary Sections).
 from X86.Base.Bits use Bits, Byte
-from X86.Init use Bool, DecidableEq, List, Nat, Option, ofDiscrete
+from X86.Init use Bool, DecidableEq, List, Nat, Option, false, ofDiscrete, true
+
 abbrev pub U32 : Type 0
 U32 = Bits 32
 abbrev pub U64 : Type 0
 U64 = Bits 64
 abbrev pub V128 : Type 0
 V128 = Bits 128
--- W3C WebAssembly Core Value Types (including v128 SIMD).
+
+-- W3C WebAssembly Core 2.0 Reference Types (§2.3.3) & Value Types (§2.3.4).
+pub data RefType : Type 0 where
+  funcref externref : RefType
+instance abbrev pub eqRefType : DecidableEq RefType
+eqRefType = ofDiscrete hlevel
+
 pub data ValType : Type 0 where
-  i32 i64 f32 f64 v128 : ValType
+  i32 i64 f32 f64 v128 funcref externref : ValType
 instance abbrev pub eqValType : DecidableEq ValType
 eqValType = ofDiscrete hlevel
+
+unfoldable pub ref_to_valtype : RefType → ValType
+ref_to_valtype RefType.funcref = ValType.funcref
+ref_to_valtype RefType.externref = ValType.externref
+
+unfoldable pub is_num_or_vec_type : ValType → Bool
+is_num_or_vec_type ValType.funcref = false
+is_num_or_vec_type ValType.externref = false
+is_num_or_vec_type _ = true
+
+unfoldable pub is_ref_type : ValType → Bool
+is_ref_type ValType.funcref = true
+is_ref_type ValType.externref = true
+is_ref_type _ = false
+
+-- Arbitrary multi-value `[t1*] -> [t2*]` function & block types (§2.3.6).
 pub record FuncType : Type 0 where
   pub params : List ValType
   pub results : List ValType
+
 pub record Limits : Type 0 where
   pub min : Nat
   pub max : Option Nat
+
 pub record MemType : Type 0 where
   pub limits : Limits
+
 pub record TableType : Type 0 where
+  pub elem_type : RefType
   pub limits : Limits
+
 pub record GlobalType : Type 0 where
   pub val_type : ValType
   pub mutable : Bool
+
+-- Section 2: Import Descriptors & Imports (§2.5.11, §5.5.5).
+pub data ImportDesc : Type 0 where
+  func : (type_idx : Nat) → ImportDesc
+  table : (tt : TableType) → ImportDesc
+  mem : (mt : MemType) → ImportDesc
+  global : (gt : GlobalType) → ImportDesc
+
+pub record Import : Type 0 where
+  pub module_name : List Byte
+  pub field_name : List Byte
+  pub desc : ImportDesc
+
+-- Section 7: Export Descriptors & Exports (§2.5.10, §5.5.10).
 pub data ExportDesc : Type 0 where
   func : (idx : Nat) → ExportDesc
   table : (idx : Nat) → ExportDesc
   mem : (idx : Nat) → ExportDesc
   global : (idx : Nat) → ExportDesc
+
 pub record Export : Type 0 where
   pub name : List Byte
   pub desc : ExportDesc
+
 pub record MemArg : Type 0 where
   pub align : Nat
   pub offset : Nat
+
 pub data BlockType : Type 0 where
   empty : BlockType
   val : (t : ValType) → BlockType
   type_idx : (idx : Nat) → BlockType
+
+-- Scalar Integer, Sign-Extension & IEEE-754 Float Operators (§2.4.1).
 pub data I32UnOp : Type 0 where
   clz ctz popcnt : I32UnOp
+
 pub data I32BinOp : Type 0 where
   add sub mul div_s div_u rem_s rem_u : I32BinOp
   and or xor shl shr_s shr_u rotl rotr : I32BinOp
+
 pub data I32RelOp : Type 0 where
   eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u : I32RelOp
+
 pub data I64UnOp : Type 0 where
   clz ctz popcnt : I64UnOp
+
 pub data I64BinOp : Type 0 where
   add sub mul div_s div_u rem_s rem_u : I64BinOp
   and or xor shl shr_s shr_u rotl rotr : I64BinOp
+
 pub data I64RelOp : Type 0 where
   eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u : I64RelOp
+
+pub data SignExtOp : Type 0 where
+  i32_extend8_s i32_extend16_s : SignExtOp
+  i64_extend8_s i64_extend16_s i64_extend32_s : SignExtOp
+
+pub data FloatUnOp : Type 0 where
+  abs neg sqrt ceil floor trunc nearest : FloatUnOp
+
 pub data FloatBinOp : Type 0 where
   add sub mul div min max copysign : FloatBinOp
+
+pub data FloatRelOp : Type 0 where
+  eq ne lt gt le ge : FloatRelOp
+
+-- Trapping conversions (`0xA8..0xB1`), `0xFC 0..7` saturating `trunc_sat`, int->float, demote/promote & reinterpret.
+pub data FloatConvOp : Type 0 where
+  i32_trunc_f32_s i32_trunc_f32_u i32_trunc_f64_s i32_trunc_f64_u : FloatConvOp
+  i64_trunc_f32_s i64_trunc_f32_u i64_trunc_f64_s i64_trunc_f64_u : FloatConvOp
+  i32_trunc_sat_f32_s i32_trunc_sat_f32_u i32_trunc_sat_f64_s i32_trunc_sat_f64_u : FloatConvOp
+  i64_trunc_sat_f32_s i64_trunc_sat_f32_u i64_trunc_sat_f64_s i64_trunc_sat_f64_u : FloatConvOp
+  f32_convert_i32_s f32_convert_i32_u f32_convert_i64_s f32_convert_i64_u : FloatConvOp
+  f64_convert_i32_s f64_convert_i32_u f64_convert_i64_s f64_convert_i64_u : FloatConvOp
+  f32_demote_f64 f64_promote_f32 : FloatConvOp
+  i32_reinterpret_f32 i64_reinterpret_f64 f32_reinterpret_i32 f64_reinterpret_i64 : FloatConvOp
+
+-- Preserved Epoch-1 8-op SIMD subset enum for backward-compatible Stage-4 proofs.
 pub data SimdOp : Type 0 where
   v128_and v128_or v128_xor : SimdOp
   i32x4_add i32x4_sub i32x4_mul : SimdOp
   i64x2_add i64x2_sub : SimdOp
+
+-- Complete 236-Opcode W3C `0xFD` Fixed-Width `v128` SIMD Instruction Family (§2.4.2, §5.4.9).
+pub data SimdIntShape : Type 0 where
+  i8x16 i16x8 i32x4 i64x2 : SimdIntShape
+
+pub data SimdFloatShape : Type 0 where
+  f32x4 f64x2 : SimdFloatShape
+
+pub data SimdMemLoadOp : Type 0 where
+  load128 : SimdMemLoadOp
+  load8x8_s load8x8_u load16x4_s load16x4_u load32x2_s load32x2_u : SimdMemLoadOp
+  load8_splat load16_splat load32_splat load64_splat : SimdMemLoadOp
+  load32_zero load64_zero : SimdMemLoadOp
+
+pub data SimdLaneWidth : Type 0 where
+  lane8 lane16 lane32 lane64 : SimdLaneWidth
+
+pub data SimdInstr : Type 0 where
+  -- 1. Vector & lane memory + constant (`23` opcodes: `0x00..0x0C, 0x54..0x5D`)
+  v128_mem_load : (op : SimdMemLoadOp) (arg : MemArg) → SimdInstr
+  v128_mem_store : (arg : MemArg) → SimdInstr
+  v128_load_lane : (w : SimdLaneWidth) (arg : MemArg) (lane : Nat) → SimdInstr
+  v128_store_lane : (w : SimdLaneWidth) (arg : MemArg) (lane : Nat) → SimdInstr
+  v128_const_op : (bits : V128) → SimdInstr
+  -- 2. Shuffle & swizzle (`2` opcodes: `0x0D..0x0E`)
+  i8x16_shuffle : (lanes : List Nat) → SimdInstr
+  i8x16_swizzle : SimdInstr
+  -- 3. Splat (`6` opcodes: `0x0F..0x14`)
+  int_splat : (sh : SimdIntShape) → SimdInstr
+  float_splat : (sh : SimdFloatShape) → SimdInstr
+  -- 4. Extract & replace lane (`14` opcodes: `0x15..0x22`)
+  i8x16_extract_lane_s : (lane : Nat) → SimdInstr
+  i8x16_extract_lane_u : (lane : Nat) → SimdInstr
+  i8x16_replace_lane : (lane : Nat) → SimdInstr
+  i16x8_extract_lane_s : (lane : Nat) → SimdInstr
+  i16x8_extract_lane_u : (lane : Nat) → SimdInstr
+  i16x8_replace_lane : (lane : Nat) → SimdInstr
+  i32x4_extract_lane : (lane : Nat) → SimdInstr
+  i32x4_replace_lane : (lane : Nat) → SimdInstr
+  i64x2_extract_lane : (lane : Nat) → SimdInstr
+  i64x2_replace_lane : (lane : Nat) → SimdInstr
+  f32x4_extract_lane : (lane : Nat) → SimdInstr
+  f32x4_replace_lane : (lane : Nat) → SimdInstr
+  f64x2_extract_lane : (lane : Nat) → SimdInstr
+  f64x2_replace_lane : (lane : Nat) → SimdInstr
+  -- 5. Integer relational (`36` opcodes: `i8x16` 10, `i16x8` 10, `i32x4` 10, `i64x2` 6 signed+eq/ne)
+  i8x16_rel : (op : I32RelOp) → SimdInstr
+  i16x8_rel : (op : I32RelOp) → SimdInstr
+  i32x4_rel : (op : I32RelOp) → SimdInstr
+  i64x2_eq : SimdInstr
+  i64x2_ne : SimdInstr
+  i64x2_lt_s : SimdInstr
+  i64x2_gt_s : SimdInstr
+  i64x2_le_s : SimdInstr
+  i64x2_ge_s : SimdInstr
+  -- 6. Float relational (`12` opcodes: `f32x4` 6, `f64x2` 6)
+  float_rel : (sh : SimdFloatShape) (op : FloatRelOp) → SimdInstr
+  -- 7. v128 bitwise, bitselect & any_true (`7` opcodes: `0x4D..0x53`)
+  v128_not : SimdInstr
+  v128_and_op : SimdInstr
+  v128_andnot : SimdInstr
+  v128_or_op : SimdInstr
+  v128_xor_op : SimdInstr
+  v128_bitselect : SimdInstr
+  v128_any_true : SimdInstr
+  -- 8. Shared integer lane unary/test/shift/add/sub (`4 * 8 = 32` opcodes across i8x16, i16x8, i32x4, i64x2)
+  int_abs : (sh : SimdIntShape) → SimdInstr
+  int_neg : (sh : SimdIntShape) → SimdInstr
+  int_all_true : (sh : SimdIntShape) → SimdInstr
+  int_bitmask : (sh : SimdIntShape) → SimdInstr
+  int_shl : (sh : SimdIntShape) → SimdInstr
+  int_shr_s : (sh : SimdIntShape) → SimdInstr
+  int_shr_u : (sh : SimdIntShape) → SimdInstr
+  int_add : (sh : SimdIntShape) → SimdInstr
+  int_sub : (sh : SimdIntShape) → SimdInstr
+  -- 9. Integer mul (`3` opcodes: i16x8, i32x4, i64x2), popcnt (`1`: i8x16), q15mulr (`1`: i16x8), dot (`1`: i32x4)
+  i8x16_popcnt : SimdInstr
+  i16x8_mul : SimdInstr
+  i32x4_mul_op : SimdInstr
+  i64x2_mul : SimdInstr
+  i16x8_q15mulr_sat_s : SimdInstr
+  i32x4_dot_i16x8_s : SimdInstr
+  -- 10. Integer saturating add/sub (`8` opcodes: i8x16 & i16x8) + avgr_u (`2` opcodes: i8x16 & i16x8)
+  i8x16_add_sat_s : SimdInstr
+  i8x16_add_sat_u : SimdInstr
+  i8x16_sub_sat_s : SimdInstr
+  i8x16_sub_sat_u : SimdInstr
+  i16x8_add_sat_s : SimdInstr
+  i16x8_add_sat_u : SimdInstr
+  i16x8_sub_sat_s : SimdInstr
+  i16x8_sub_sat_u : SimdInstr
+  i8x16_avgr_u : SimdInstr
+  i16x8_avgr_u : SimdInstr
+  -- 11. Integer min/max (`12` opcodes: i8x16, i16x8, i32x4 x {min_s, min_u, max_s, max_u})
+  i8x16_min_s : SimdInstr
+  i8x16_min_u : SimdInstr
+  i8x16_max_s : SimdInstr
+  i8x16_max_u : SimdInstr
+  i16x8_min_s : SimdInstr
+  i16x8_min_u : SimdInstr
+  i16x8_max_s : SimdInstr
+  i16x8_max_u : SimdInstr
+  i32x4_min_s : SimdInstr
+  i32x4_min_u : SimdInstr
+  i32x4_max_s : SimdInstr
+  i32x4_max_u : SimdInstr
+  -- 12. Narrowing (`4`), widening extend (`12`), extadd_pairwise (`4`), extmul (`12`) (`32` opcodes)
+  i8x16_narrow_i16x8_s : SimdInstr
+  i8x16_narrow_i16x8_u : SimdInstr
+  i16x8_narrow_i32x4_s : SimdInstr
+  i16x8_narrow_i32x4_u : SimdInstr
+  i16x8_extend_low_i8x16_s : SimdInstr
+  i16x8_extend_high_i8x16_s : SimdInstr
+  i16x8_extend_low_i8x16_u : SimdInstr
+  i16x8_extend_high_i8x16_u : SimdInstr
+  i32x4_extend_low_i16x8_s : SimdInstr
+  i32x4_extend_high_i16x8_s : SimdInstr
+  i32x4_extend_low_i16x8_u : SimdInstr
+  i32x4_extend_high_i16x8_u : SimdInstr
+  i64x2_extend_low_i32x4_s : SimdInstr
+  i64x2_extend_high_i32x4_s : SimdInstr
+  i64x2_extend_low_i32x4_u : SimdInstr
+  i64x2_extend_high_i32x4_u : SimdInstr
+  i16x8_extadd_pairwise_i8x16_s : SimdInstr
+  i16x8_extadd_pairwise_i8x16_u : SimdInstr
+  i32x4_extadd_pairwise_i16x8_s : SimdInstr
+  i32x4_extadd_pairwise_i16x8_u : SimdInstr
+  i16x8_extmul_low_i8x16_s : SimdInstr
+  i16x8_extmul_high_i8x16_s : SimdInstr
+  i16x8_extmul_low_i8x16_u : SimdInstr
+  i16x8_extmul_high_i8x16_u : SimdInstr
+  i32x4_extmul_low_i16x8_s : SimdInstr
+  i32x4_extmul_high_i16x8_s : SimdInstr
+  i32x4_extmul_low_i16x8_u : SimdInstr
+  i32x4_extmul_high_i16x8_u : SimdInstr
+  i64x2_extmul_low_i32x4_s : SimdInstr
+  i64x2_extmul_high_i32x4_s : SimdInstr
+  i64x2_extmul_low_i32x4_u : SimdInstr
+  i64x2_extmul_high_i32x4_u : SimdInstr
+  -- 13. Float SIMD unary (`14`), binary (`12`), pmin/pmax (`4`), conversions/demote/promote (`10`) (`40` opcodes)
+  float_un : (sh : SimdFloatShape) (op : FloatUnOp) → SimdInstr
+  float_add : (sh : SimdFloatShape) → SimdInstr
+  float_sub : (sh : SimdFloatShape) → SimdInstr
+  float_mul : (sh : SimdFloatShape) → SimdInstr
+  float_div : (sh : SimdFloatShape) → SimdInstr
+  float_min : (sh : SimdFloatShape) → SimdInstr
+  float_max : (sh : SimdFloatShape) → SimdInstr
+  float_pmin : (sh : SimdFloatShape) → SimdInstr
+  float_pmax : (sh : SimdFloatShape) → SimdInstr
+  i32x4_trunc_sat_f32x4_s : SimdInstr
+  i32x4_trunc_sat_f32x4_u : SimdInstr
+  f32x4_convert_i32x4_s : SimdInstr
+  f32x4_convert_i32x4_u : SimdInstr
+  i32x4_trunc_sat_f64x2_s_zero : SimdInstr
+  i32x4_trunc_sat_f64x2_u_zero : SimdInstr
+  f64x2_convert_low_i32x4_s : SimdInstr
+  f64x2_convert_low_i32x4_u : SimdInstr
+  f32x4_demote_f64x2_zero : SimdInstr
+  f64x2_promote_low_f32x4 : SimdInstr
+
 pub data MemWidth : Type 0 where
   w8_u w8_s w16_u w16_s w32_u w32_s w32 w64 : MemWidth
--- Mutually inductive structured W3C WebAssembly Core Instruction & Sequence AST.
+
+-- Mutually inductive structured W3C WebAssembly Core 2.0 Instruction & Sequence AST (100% Core 2.0).
 mutual
   pub data InstrSeq : Type 0 where
     snil : InstrSeq
@@ -72,11 +309,15 @@ mutual
     unreachable : Instr
     drop : Instr
     select : Instr
+    select_typed : (tys : List ValType) → Instr
     i32_const : (v : U32) → Instr
     i64_const : (v : U64) → Instr
     f32_const : (bits : U32) → Instr
     f64_const : (bits : U64) → Instr
     v128_const : (bits : V128) → Instr
+    ref_null : (rt : RefType) → Instr
+    ref_is_null : Instr
+    ref_func : (func_idx : Nat) → Instr
     i32_eqz : Instr
     i32_unop : (op : I32UnOp) → Instr
     i32_binop : (op : I32BinOp) → Instr
@@ -88,38 +329,91 @@ mutual
     i32_wrap_i64 : Instr
     i64_extend_i32_s : Instr
     i64_extend_i32_u : Instr
+    sign_ext : (op : SignExtOp) → Instr
+    f32_unop : (op : FloatUnOp) → Instr
     f32_binop : (op : FloatBinOp) → Instr
+    f32_relop : (op : FloatRelOp) → Instr
+    f64_unop : (op : FloatUnOp) → Instr
     f64_binop : (op : FloatBinOp) → Instr
+    f64_relop : (op : FloatRelOp) → Instr
+    float_conv : (op : FloatConvOp) → Instr
     simd_binop : (op : SimdOp) → Instr
+    simd_full : (op : SimdInstr) → Instr
     local_get : (idx : Nat) → Instr
     local_set : (idx : Nat) → Instr
     local_tee : (idx : Nat) → Instr
     global_get : (idx : Nat) → Instr
     global_set : (idx : Nat) → Instr
+    table_get : (table_idx : Nat) → Instr
+    table_set : (table_idx : Nat) → Instr
+    table_init : (table_idx elem_idx : Nat) → Instr
+    elem_drop : (elem_idx : Nat) → Instr
+    table_copy : (dst_table src_table : Nat) → Instr
+    table_grow : (table_idx : Nat) → Instr
+    table_size : (table_idx : Nat) → Instr
+    table_fill : (table_idx : Nat) → Instr
     mem_load : (ty : ValType) (w : MemWidth) (arg : MemArg) → Instr
     mem_store : (ty : ValType) (w : MemWidth) (arg : MemArg) → Instr
     memory_size : Instr
     memory_grow : Instr
+    memory_init : (data_idx : Nat) → Instr
+    data_drop : (data_idx : Nat) → Instr
+    memory_copy : Instr
+    memory_fill : Instr
     block : (bt : BlockType) (body : InstrSeq) → Instr
     loop : (bt : BlockType) (body : InstrSeq) → Instr
     if_else : (bt : BlockType) (then_body else_body : InstrSeq) → Instr
     br : (label_idx : Nat) → Instr
     br_if : (label_idx : Nat) → Instr
+    br_table : (targets : List Nat) (default_label : Nat) → Instr
     return_instr : Instr
     call : (func_idx : Nat) → Instr
     call_indirect : (type_idx : Nat) → Instr
+    call_indirect_table : (table_idx type_idx : Nat) → Instr
+
+-- Section 9: Active, Passive & Declarative Element Segments (§2.5.7, §5.5.12).
+pub data ElemMode : Type 0 where
+  passive : ElemMode
+  declarative : ElemMode
+  active : (table_idx : Nat) (offset_expr : InstrSeq) → ElemMode
+
+pub record ElemSegment : Type 0 where
+  pub elem_type : RefType
+  pub mode : ElemMode
+  pub init : List InstrSeq
+
+-- Section 11: Active & Passive Data Segments (§2.5.9, §5.5.13).
+pub data DataMode : Type 0 where
+  passive : DataMode
+  active : (mem_idx : Nat) (offset_expr : InstrSeq) → DataMode
+
+pub record DataSegment : Type 0 where
+  pub offset : Nat
+  pub init : List Byte
+
+-- Section 0: Custom Sections (§5.5.3).
+pub record CustomSection : Type 0 where
+  pub name : List Byte
+  pub payload : List Byte
+
 pub record FuncBody : Type 0 where
   pub type_idx : Nat
   pub locals : List ValType
   pub body : InstrSeq
-pub record DataSegment : Type 0 where
-  pub offset : Nat
-  pub init : List Byte
+
+-- Complete 12-Section W3C WebAssembly Core 2.0 Module (§2.5, §5.5).
 pub record WasmModule : Type 0 where
+  pub custom_sections : List CustomSection
   pub types : List FuncType
+  pub imports : List Import
   pub funcs : List FuncBody
   pub tables : List TableType
   pub mems : List MemType
   pub globals : List GlobalType
+  pub global_inits : List InstrSeq
   pub exports : List Export
+  pub start : Option Nat
+  pub elems : List ElemSegment
+  pub data_count : Option Nat
   pub datas : List DataSegment
+  pub data_modes : List DataMode

@@ -17,13 +17,17 @@ from VerifiedWasmSpec.Semantics use
 from VerifiedWasmSpec.Syntax use
     I32BinOp, Instr, InstrSeq, U32, U64, ValType, WasmModule
 from VerifiedWasmSpec.Validation use
-    check_instr, check_seq, finish_frame, pop_list, pop_one, push_list,
-    resolve_func_sigs, step_sig, validate_func, validate_module
+    all_globals, all_mems, all_tables, check_instr, check_seq, collect_module_refs,
+    export_names_unique, finish_frame, imported_globals, instr_uses_data, module_val_ctx,
+    pop_list, pop_one, push_list, resolve_func_sigs, resolve_import_funcs, seq_uses_data,
+    step_sig, validate_data_modes, validate_datacount, validate_func, validate_global_inits,
+    validate_module, validate_start
 from VerifiedWasmSpec.X86JitSpec use
     AllAccessesContained, DecodeJitExit, IsUserState64, JitEntryState, MemoryAccess, ModelWp,
     ProgWp, SandboxRegions, SysVReturnPreserved, ValidSandbox, X86MachineState, bytes_to_accesses,
     decode_trap_code, decode_wasm_val64, encode_wasm_val64, fetch_decode_at_rip, flat_translate,
-    func_result_types, loc_to_accesses, read_bytes_mem, read_globals_mem, read_u64_mem,
+    count_v128_globals, func_result_types, is_v128_type, loc_to_accesses, read_bytes_mem,
+    read_datas_mem, read_elems_mem, read_globals_full_mem, read_tables_mem, read_u64_mem,
     sandbox_allows_access, val_has_type, valid_jit_call_sig, vals_match_types, x86_64_user_dialect
 from X86.Arith.Scalar use AluOp-apply, Cond-holds, addFlags, compareFlags, resultFlags, subFlags
 from X86.Base.Address use
@@ -84,7 +88,9 @@ from std.Path use ap, sym, ◌∙◌
 -- ============================================================================
 abbrev pub add_i32_module : WasmModule
 add_i32_module = record {
+  custom_sections = [];
   types = [ record { params = [ ValType.i32, ValType.i32 ]; results = [ ValType.i32 ] } ];
+  imports = [];
   funcs = [
     record {
       type_idx = 0;
@@ -98,13 +104,20 @@ add_i32_module = record {
   tables = [];
   mems = [];
   globals = [];
+  global_inits = [];
   exports = [];
+  start = none;
+  elems = [];
+  data_count = none;
   datas = [];
+  data_modes = [];
 }
 
 pub add_i32_module_valid : validate_module add_i32_module ≡ true
-unfolding validate_module resolve_func_sigs validate_func check_seq check_instr step_sig
-    pop_list pop_one push_list finish_frame
+unfolding validate_module all_mems all_tables all_globals imported_globals export_names_unique
+    validate_datacount seq_uses_data instr_uses_data resolve_import_funcs resolve_func_sigs
+    module_val_ctx collect_module_refs validate_start validate_global_inits validate_data_modes
+    validate_func check_seq check_instr step_sig pop_list pop_one push_list finish_frame
 add_i32_module_valid = refl
 
 extract_i32_val : (v : WasmVal) → val_has_type v ValType.i32 ≡ true → (x : U32) × (v ≡ WasmVal.v32 x)
@@ -114,6 +127,8 @@ extract_i32_val (WasmVal.v64 _) h = absurd (false≢true h)
 extract_i32_val (WasmVal.vf32 _) h = absurd (false≢true h)
 extract_i32_val (WasmVal.vf64 _) h = absurd (false≢true h)
 extract_i32_val (WasmVal.vv128 _) h = absurd (false≢true h)
+extract_i32_val (WasmVal.vfuncref _) h = absurd (false≢true h)
+extract_i32_val (WasmVal.vexternref _) h = absurd (false≢true h)
 
 extract_two_i32_args :
     (args : List WasmVal)
@@ -122,17 +137,15 @@ extract_two_i32_args :
 unfolding valid_jit_call_sig vals_match_types val_has_type
 extract_two_i32_args [] h = absurd (false≢true h)
 extract_two_i32_args (v0 ∷ []) h =
-    let h_rest = and_right (val_has_type v0 ValType.i32) false (and_left _ true h) in
+    let h_rest = and_right (val_has_type v0 ValType.i32) false h in
     absurd (false≢true h_rest)
 extract_two_i32_args (v0 ∷ v1 ∷ []) h =
-    let m01 = and_left _ true h in
-    let (a, ha) = extract_i32_val v0 (and_left _ _ m01) in
-    let m1 = and_right (val_has_type v0 ValType.i32) _ m01 in
+    let (a, ha) = extract_i32_val v0 (and_left _ _ h) in
+    let m1 = and_right (val_has_type v0 ValType.i32) _ h in
     let (b, hb) = extract_i32_val v1 (and_left _ true m1) in
     (a, b, ap (λ x. x ∷ [ v1 ]) ha ∙ ap (λ y. WasmVal.v32 a ∷ [ y ]) hb)
 extract_two_i32_args (v0 ∷ v1 ∷ _ ∷ _) h =
-    let m01 = and_left _ true h in
-    let m1 = and_right (val_has_type v0 ValType.i32) _ m01 in
+    let m1 = and_right (val_has_type v0 ValType.i32) _ h in
     let m2 = and_right (val_has_type v1 ValType.i32) false m1 in
     absurd (false≢true m2)
 
@@ -918,7 +931,7 @@ decode_exit_lt3 :
     → get final.regs.gpr Gpr.rax ≡ 2 # 64
     → DecodeJitExit add_i32_module 0 sb entry final
       ≡ record { result = Result.trap Trap.OutOfFuel; store = init_store; rem_fuel = 0 }
-unfolding DecodeJitExit decode_trap_code func_result_types read_globals_mem BitVec.ofNat BitVec.toNat Bits.zext BitVec.setWidth
+unfolding DecodeJitExit decode_trap_code func_result_types read_globals_full_mem count_v128_globals read_tables_mem read_elems_mem read_datas_mem BitVec.ofNat BitVec.toNat Bits.zext BitVec.setWidth
 decode_exit_lt3 sb _ _ _ _ init_store entry final jent h_mem h_rax =
     let vsb = jent.valid_sandbox in
     let ctx = jent.ctx_addr in
@@ -951,8 +964,11 @@ decode_exit_lt3 sb _ _ _ _ init_store entry final jent h_mem h_rax =
       ∙ jent.linear_mem_holds_store in
     let h_glob_empty : init_store.globals ≡ [] =
       extract_empty_globals init_store.globals jent.globals_typed in
-    let store_eq : record { mem = init_store.mem; max_pages = init_store.max_pages; globals = [] } ≡ init_store =
-      ap (λ gs. record { mem = init_store.mem; max_pages = init_store.max_pages; globals = gs }) (sym h_glob_empty) in
+    let h_tab_empty : [] ≡ init_store.tables = jent.tables_in_mem in
+    let h_el_empty : [] ≡ init_store.elems = jent.elems_in_mem in
+    let h_da_empty : [] ≡ init_store.datas = jent.datas_in_mem in
+    let store_eq : record { mem = init_store.mem; max_pages = init_store.max_pages; globals = []; tables = []; elems = []; datas = [] } ≡ init_store =
+      rw (sym h_glob_empty, h_tab_empty, h_el_empty, h_da_empty) refl in
     rw (h_ctx_nat, h_mem, h_rax, r_len, h_len_nat, r_fuel, r_max, h_max_nat, r_bytes)
       (ap (λ s. record { result = Result.trap Trap.OutOfFuel; store = s; rem_fuel = 0 }) store_eq)
 
@@ -967,7 +983,7 @@ decode_exit_ge3 :
     → get final.regs.gpr Gpr.rax ≡ 0 # 64
     → DecodeJitExit add_i32_module 0 sb entry final
       ≡ record { result = Result.ok [ WasmVal.v32 (a + b) ]; store = init_store; rem_fuel = rem }
-unfolding DecodeJitExit decode_trap_code func_result_types decode_wasm_val64 read_globals_mem BitVec.ofNat BitVec.toNat Bits.zext BitVec.setWidth
+unfolding DecodeJitExit decode_trap_code func_result_types is_v128_type decode_wasm_val64 read_globals_full_mem count_v128_globals read_tables_mem read_elems_mem read_datas_mem BitVec.ofNat BitVec.toNat Bits.zext BitVec.setWidth
 decode_exit_ge3 sb _ rem a b init_store entry final jent h_mem h_rax =
     let vsb = jent.valid_sandbox in
     let ctx = jent.ctx_addr in
@@ -1025,8 +1041,11 @@ decode_exit_ge3 sb _ rem a b init_store entry final jent h_mem h_rax =
       ∙ jent.linear_mem_holds_store in
     let h_glob_empty : init_store.globals ≡ [] =
       extract_empty_globals init_store.globals jent.globals_typed in
-    let store_eq : record { mem = init_store.mem; max_pages = init_store.max_pages; globals = [] } ≡ init_store =
-      ap (λ gs. record { mem = init_store.mem; max_pages = init_store.max_pages; globals = gs }) (sym h_glob_empty) in
+    let h_tab_empty : [] ≡ init_store.tables = jent.tables_in_mem in
+    let h_el_empty : [] ≡ init_store.elems = jent.elems_in_mem in
+    let h_da_empty : [] ≡ init_store.datas = jent.datas_in_mem in
+    let store_eq : record { mem = init_store.mem; max_pages = init_store.max_pages; globals = []; tables = []; elems = []; datas = [] } ≡ init_store =
+      rw (sym h_glob_empty, h_tab_empty, h_el_empty, h_da_empty) refl in
     rw (h_ctx_nat, h_mem, h_rax, r_len, h_len_nat, r_fuel, h_rem_nat, r_ret, low_sum, r_trap, r_max, h_max_nat, r_bytes)
       (ap (λ s. record { result = Result.ok [ WasmVal.v32 (a + b) ]; store = s; rem_fuel = rem }) store_eq)
 

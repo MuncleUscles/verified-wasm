@@ -7,7 +7,7 @@
 from VerifiedWasmSpec.Semantics use WasmVal, default_val
 from VerifiedWasmSpec.Syntax use U32, U64, V128, ValType
 from VerifiedWasmSpec.X86JitSpec use
-    decode_wasm_val64, encode_wasm_val64, val_has_type
+    decode_encode_decode_ref_slot, decode_encode_ref_slot, decode_wasm_val64, encode_ref_slot, encode_wasm_val64, val_has_type
 use X86.Base.Bits
 from X86.Init use false, true, ◌#◌, ◌≡◌
 use X86.Std.BitVec
@@ -36,6 +36,8 @@ decode_wasm_val64_has_type ValType.i64 raw = grind_qf
 decode_wasm_val64_has_type ValType.f32 raw = grind_qf
 decode_wasm_val64_has_type ValType.f64 raw = grind_qf
 decode_wasm_val64_has_type ValType.v128 raw = grind_qf
+decode_wasm_val64_has_type ValType.funcref raw = grind_qf
+decode_wasm_val64_has_type ValType.externref raw = grind_qf
 
 -- A value's type is unique: no value can simultaneously check at two
 -- different value types, so a typed slot reading is unambiguous.
@@ -48,6 +50,8 @@ codec_val_has_type_unique (WasmVal.v64 x) t1 t2 h1 h2 = grind_qf (h1, h2)
 codec_val_has_type_unique (WasmVal.vf32 x) t1 t2 h1 h2 = grind_qf (h1, h2)
 codec_val_has_type_unique (WasmVal.vf64 x) t1 t2 h1 h2 = grind_qf (h1, h2)
 codec_val_has_type_unique (WasmVal.vv128 x) t1 t2 h1 h2 = grind_qf (h1, h2)
+codec_val_has_type_unique (WasmVal.vfuncref x) t1 t2 h1 h2 = grind_qf (h1, h2)
+codec_val_has_type_unique (WasmVal.vexternref x) t1 t2 h1 h2 = grind_qf (h1, h2)
 
 -- Encode-then-decode roundtrip: every typed value that is not a v128
 -- survives the 64-bit slot exactly, at its own type. The 32-bit
@@ -82,6 +86,9 @@ decode_encode_wasm_val64_roundtrip (WasmVal.vf64 x) ValType.f32 h hn = cc
 decode_encode_wasm_val64_roundtrip (WasmVal.vf64 x) ValType.f64 h hn = grind_qf
 decode_encode_wasm_val64_roundtrip (WasmVal.vf64 x) ValType.v128 h hn = cc
 decode_encode_wasm_val64_roundtrip (WasmVal.vv128 x) t h hn = cc
+decode_encode_wasm_val64_roundtrip (WasmVal.vfuncref r) ValType.funcref _ _ = ap WasmVal.vfuncref (decode_encode_ref_slot r)
+decode_encode_wasm_val64_roundtrip (WasmVal.vexternref r) ValType.externref _ _ = ap WasmVal.vexternref (decode_encode_ref_slot r)
+decode_encode_wasm_val64_roundtrip _ _ h _ = cc
 
 -- The lossy case, exactly: a v128 pushed through the slot keeps
 -- precisely its low 64 bits (zero-extended back to 128 on decode),
@@ -116,6 +123,8 @@ decode_encode_decode_wasm_val64 ValType.f32 raw =
 decode_encode_decode_wasm_val64 ValType.f64 raw = grind_qf
 decode_encode_decode_wasm_val64 ValType.v128 raw =
     ap WasmVal.vv128 (ap (Bits.zext 128) (low64 raw))
+decode_encode_decode_wasm_val64 ValType.funcref raw = ap WasmVal.vfuncref (decode_encode_decode_ref_slot raw)
+decode_encode_decode_wasm_val64 ValType.externref raw = ap WasmVal.vexternref (decode_encode_decode_ref_slot raw)
 
 -- Encoding a decoded i32 slot clears exactly the high half: the
 -- resulting slot is the zero-extension of the raw low word, and
@@ -139,17 +148,21 @@ codec_default_val_has_type ValType.i64 = grind_qf
 codec_default_val_has_type ValType.f32 = grind_qf
 codec_default_val_has_type ValType.f64 = grind_qf
 codec_default_val_has_type ValType.v128 = grind_qf
+codec_default_val_has_type ValType.funcref = grind_qf
+codec_default_val_has_type ValType.externref = grind_qf
 
 -- The default value of every type encodes to the all-zero slot, so a
 -- zero-initialised globals/locals region reads back as defaults.
 pub encode_wasm_val64_default_val :
     (t : ValType) → encode_wasm_val64 (default_val t) ≡ 0 # 64
-unfolding default_val encode_wasm_val64 BitVec.ofNat Bits.zext BitVec.setWidth BitVec.toNat
+unfolding default_val encode_wasm_val64 encode_ref_slot BitVec.ofNat Bits.zext BitVec.setWidth BitVec.toNat
 encode_wasm_val64_default_val ValType.i32 = grind
 encode_wasm_val64_default_val ValType.i64 = grind
 encode_wasm_val64_default_val ValType.f32 = grind
 encode_wasm_val64_default_val ValType.f64 = grind
 encode_wasm_val64_default_val ValType.v128 = grind
+encode_wasm_val64_default_val ValType.funcref = grind
+encode_wasm_val64_default_val ValType.externref = grind
 
 -- Encoding is injective on 32-bit integer values: distinct i32s
 -- never collide in the slot, despite the zero-extension.

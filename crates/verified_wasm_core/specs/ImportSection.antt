@@ -4,7 +4,7 @@ from Prim.Native.Nat use ℕ, ◌-◌
 from Rattle.verified_wasm_core.types use
     import_section-ImportDesc as Desc, import_section-WasmImport as Decl, types-ValType as LiveType, types-MemLimits as Bounds
 from RattleGenerated.Prelude use None, Some, Option
-from VerifiedWasmSpec.Syntax use GlobalType, ValType, Limits, MemType, TableType
+from VerifiedWasmSpec.Syntax use GlobalType, ValType, Limits, MemType, RefType, TableType
 from VerifiedWasmSpec.Validation use decode_uleb32
 from X86.Init use List, Option as SpecOption, inl, inr, none, some, ◌#◌, ◌++◌, ◌⊎◌
 from native.Bool use eqb
@@ -26,7 +26,7 @@ ExactImportDesc parse raw start result =
       record { min = lim.min_pages; max = high } in
     let payload : (Desc → (ℕ ⊎ ((ℕ × TableType) ⊎ (MemType ⊎ GlobalType)))) = elim [
       | Desc.Func ti ↦ inl ti
-      | Desc.Table tab ↦ inr (inl (tab.tag, record { limits = to_limits tab.limits }))
+      | Desc.Table tab ↦ inr (inl (tab.tag, record { elem_type = cond (eqb tab.tag 112) RefType.funcref RefType.externref; limits = to_limits tab.limits }))
       | Desc.Mem lim ↦ inr (inr (inl (record { limits = to_limits lim })))
       | Desc.Global ty flag ↦ inr (inr (inr (record { val_type = to_type ty; mutable = flag })))
     ] in
@@ -49,7 +49,7 @@ ImportEntry parse raw start result =
       record { min = lim.min_pages; max = high } in
     let payload : (Desc → (ℕ ⊎ ((ℕ × TableType) ⊎ (MemType ⊎ GlobalType)))) = elim [
       | Desc.Func ti ↦ inl ti
-      | Desc.Table tab ↦ inr (inl (tab.tag, record { limits = to_limits tab.limits }))
+      | Desc.Table tab ↦ inr (inl (tab.tag, record { elem_type = cond (eqb tab.tag 112) RefType.funcref RefType.externref; limits = to_limits tab.limits }))
       | Desc.Mem lim ↦ inr (inr (inl (record { limits = to_limits lim })))
       | Desc.Global ty flag ↦ inr (inr (inr (record { val_type = to_type ty; mutable = flag })))
     ] in
@@ -74,7 +74,7 @@ AppendsImports imports raw start count before after result =
       record { min = lim.min_pages; max = high } in
     let payload : (Desc → (ℕ ⊎ ((ℕ × TableType) ⊎ (MemType ⊎ GlobalType)))) = elim [
       | Desc.Func ti ↦ inl ti
-      | Desc.Table tab ↦ inr (inl (tab.tag, record { limits = to_limits tab.limits }))
+      | Desc.Table tab ↦ inr (inl (tab.tag, record { elem_type = cond (eqb tab.tag 112) RefType.funcref RefType.externref; limits = to_limits tab.limits }))
       | Desc.Mem lim ↦ inr (inr (inl (record { limits = to_limits lim })))
       | Desc.Global ty flag ↦ inr (inr (inr (record { val_type = to_type ty; mutable = flag })))
     ] in
@@ -102,7 +102,7 @@ ExactImportBody imports raw result =
       record { min = lim.min_pages; max = high } in
     let payload : (Desc → (ℕ ⊎ ((ℕ × TableType) ⊎ (MemType ⊎ GlobalType)))) = elim [
       | Desc.Func ti ↦ inl ti
-      | Desc.Table tab ↦ inr (inl (tab.tag, record { limits = to_limits tab.limits }))
+      | Desc.Table tab ↦ inr (inl (tab.tag, record { elem_type = cond (eqb tab.tag 112) RefType.funcref RefType.externref; limits = to_limits tab.limits }))
       | Desc.Mem lim ↦ inr (inr (inl (record { limits = to_limits lim })))
       | Desc.Global ty flag ↦ inr (inr (inr (record { val_type = to_type ty; mutable = flag })))
     ] in

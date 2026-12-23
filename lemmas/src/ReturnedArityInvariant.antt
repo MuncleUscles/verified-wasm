@@ -11,7 +11,9 @@
 -- StepClassification/TrapUnwind state no returned length;
 -- LabelArity counts values retained into a caller, not this list.
 from VerifiedWasmSpec.Semantics use CtrlFrame, CtrlKind, Frame, InstrOutcome, Result, StepResult, Store,
-    WasmVal, apply_fuel, default_val, exec_instr, run_metered, run_steps, step, unwind_branch, unwind_return
+    WasmVal, apply_fuel, default_val, exec_call_indirect_on, exec_instr, exec_simd_full, run_metered, run_steps, step, unwind_branch, unwind_return
+use X86.Base.Bits
+use X86.Std.BitVec
 from VerifiedWasmSpec.Syntax use FuncBody, FuncType, Instr, InstrSeq, WasmModule
 from X86.Init use List, Nat, Option, [], addNat, inl, inr, mulNat, none, refl, some, subNat, suc, zero,
     ◌++◌, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌∷◌
@@ -159,7 +161,7 @@ pub exec_done_only_return_arity :
     → exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals
     → (ins ≡ Instr.return_instr) × (s' ≡ s) × (vals ≡ List.reverse fr.stack)
       × (List.length vals ≡ List.length fr.stack) × (unwind_return fr.stack fr.ctrls ≡ none)
-unfolding exec_instr unwind_return
+unfolding exec_instr exec_call_indirect_on exec_simd_full unwind_return
 exec_done_only_return_arity m ins rest s s' fr vals h =
     grind (h, length_reverse_vals fr.stack)
 
@@ -230,7 +232,7 @@ exec_br_if_ctrls_cases : (m : WasmModule) (l : Nat) (rest : InstrSeq) (s s' : St
     (code' : InstrSeq) (stk : List WasmVal) → fr.stack ≡ stk
     → exec_instr m (Instr.br_if l) rest s fr ≡ InstrOutcome.Next s' fr' code'
     → next_ctrls_cases fr fr' code'
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 exec_br_if_ctrls_cases m l rest s s' fr fr' code' [] hstk h =
     grind (hstk, h)
 exec_br_if_ctrls_cases m l rest s s' fr fr' code' (WasmVal.v32 c ∷ tl) hstk h =
@@ -247,11 +249,35 @@ exec_br_if_ctrls_cases m l rest s s' fr fr' code' (WasmVal.v32 c ∷ tl) hstk h 
 exec_br_if_ctrls_cases m l rest s s' fr fr' code' (_ ∷ tl) hstk h =
     grind (hstk, h)
 
+exec_br_table_ctrls_cases : (m : WasmModule) (targets : List Nat) (def_lbl : Nat) (rest : InstrSeq) (s s' : Store) (fr fr' : Frame)
+    (code' : InstrSeq) (stk : List WasmVal) → fr.stack ≡ stk
+    → exec_instr m (Instr.br_table targets def_lbl) rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → next_ctrls_cases fr fr' code'
+unfolding exec_instr exec_call_indirect_on exec_simd_full
+exec_br_table_ctrls_cases m targets def_lbl rest s s' fr fr' code' [] hstk h =
+    grind (hstk, h)
+exec_br_table_ctrls_cases m targets def_lbl rest s s' fr fr' code' (WasmVal.v32 idx_u ∷ tl) hstk h =
+    let lbl : Nat = elim (List.get? targets (Bits.toNat idx_u)) [ none ↦ def_lbl | some l ↦ l ] in
+    go lbl refl (unwind_branch lbl tl fr.ctrls fr.locals) refl h
+  where
+    go : (lbl : Nat) → (elim (List.get? targets (Bits.toNat idx_u)) [ none ↦ def_lbl | some l ↦ l ]) ≡ lbl
+        → (r : Option (List WasmVal × List WasmVal × List CtrlFrame × InstrSeq × Nat))
+        → unwind_branch lbl tl fr.ctrls fr.locals ≡ r
+        → exec_instr m (Instr.br_table targets def_lbl) rest s fr ≡ InstrOutcome.Next s' fr' code'
+        → next_ctrls_cases fr fr' code'
+    go lbl hlbl none hr h =
+        grind (hstk, hlbl, hr, h)
+    go lbl hlbl (some (locs, stk', cfs, nxt, charge)) hr h =
+        inr (inr (inl (lbl, tl, locs, stk', cfs, nxt, charge, hr,
+          grind (hstk, hlbl, hr, h), grind (hstk, hlbl, hr, h), grind (hstk, hlbl, hr, h))))
+exec_br_table_ctrls_cases m targets def_lbl rest s s' fr fr' code' (_ ∷ tl) hstk h =
+    grind (hstk, h)
+
 -- Continuing-instruction control-stack classification.
 exec_next_ctrls_cases : (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store) (fr fr' : Frame)
     (code' : InstrSeq) → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
     → next_ctrls_cases fr fr' code'
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 exec_next_ctrls_cases m (Instr.br l) rest s s' fr fr' code' h =
     go (unwind_branch l fr.stack fr.ctrls fr.locals) refl h
   where
@@ -266,6 +292,8 @@ exec_next_ctrls_cases m (Instr.br l) rest s s' fr fr' code' h =
           grind (hr, h), grind (hr, h), grind (hr, h))))
 exec_next_ctrls_cases m (Instr.br_if l) rest s s' fr fr' code' h =
     exec_br_if_ctrls_cases m l rest s s' fr fr' code' fr.stack refl h
+exec_next_ctrls_cases m (Instr.br_table targets def_lbl) rest s s' fr fr' code' h =
+    exec_br_table_ctrls_cases m targets def_lbl rest s s' fr fr' code' fr.stack refl h
 exec_next_ctrls_cases m Instr.return_instr rest s s' fr fr' code' h =
     go (unwind_return fr.stack fr.ctrls) refl h
   where

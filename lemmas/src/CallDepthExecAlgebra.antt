@@ -6,7 +6,8 @@ from VerifiedWasmSpec.Semantics use
     Frame, InstrOutcome, MAX_CALL_DEPTH, Store, Trap, exec_instr
 from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
 from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
-from X86.Init use Nat, refl, true, ◌≤◌, ◌≡◌
+from X86.Init use [], Nat, refl, true, ◌≤◌, ◌≡◌, ◌∷◌
+from VerifiedWasmSpec.Semantics use exec_call_indirect_on, WasmVal
 
 pub exec_call_at_depth_64_traps :
     (m : WasmModule) (fidx : Nat) (rest : InstrSeq) (s : Store)
@@ -28,10 +29,12 @@ exec_call_at_max_depth_traps m fidx rest s fr h = grind only (h, MAX_CALL_DEPTH)
 
 pub exec_call_indirect_always_traps :
     (m : WasmModule) (tidx : Nat) (rest : InstrSeq) (s : Store)
-    (fr : Frame)
+    (fr : Frame) (idx32 : VerifiedWasmSpec.Syntax.U32)
+    → s.tables ≡ []
+    → fr.stack ≡ [ WasmVal.v32 idx32 ]
     → (exec_instr m (Instr.call_indirect tidx) rest s fr
         ≡ InstrOutcome.Fail s Trap.IndirectCallMismatch)
       × (exec_instr m Instr.unreachable rest s fr
         ≡ InstrOutcome.Fail s Trap.Unreachable)
-unfolding exec_instr
-exec_call_indirect_always_traps m tidx rest s fr = (refl, refl)
+unfolding exec_instr exec_call_indirect_on
+exec_call_indirect_always_traps _ _ _ _ _ _ htab hstk = (rw (hstk, htab) refl, refl)

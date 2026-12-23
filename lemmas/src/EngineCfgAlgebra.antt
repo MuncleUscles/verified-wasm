@@ -6,7 +6,7 @@
 -- composed with ModuleValidAlgebra / LimitsAlgebra.
 from VerifiedWasmSpec.Syntax use MemType, WasmModule
 from VerifiedWasmSpec.Validation use
-    EngineConfig, limits_valid, validate_module,
+    EngineConfig, all_mems, limits_valid, validate_module,
     validate_module_cfg
 from VerifiedWasmLemmas.LimitsAlgebra use limits_valid_bound_mono
 from X86.Base.Prelude use ◌≤ᵇ◌
@@ -34,7 +34,7 @@ validate_module_cfg_cap_le cfg m h = grind_qf h
 pub validate_module_cfg_mem_limits_all :
     (cfg : EngineConfig) (m : WasmModule)
     → validate_module_cfg cfg m ≡ true
-    → List.all m.mems (λ mt. limits_valid cfg.max_memory_pages mt.limits) ≡ true
+    → List.all (all_mems m) (λ mt. limits_valid cfg.max_memory_pages mt.limits) ≡ true
 unfolding validate_module_cfg
 validate_module_cfg_mem_limits_all cfg m h = grind_qf h
 
@@ -67,7 +67,7 @@ pub validate_module_cfg_cap_mono :
     → validate_module_cfg (record { wasm_floats_enabled = fl; max_memory_pages = cap' }) m ≡ true
 unfolding validate_module_cfg
 validate_module_cfg_cap_mono fl cap cap' m hle hcap h =
-    let mems_h : List.all m.mems (λ mt. limits_valid cap mt.limits) ≡ true = grind_qf h in
-    let mems' : List.all m.mems (λ mt. limits_valid cap' mt.limits) ≡ true =
-        all_mem_limits_mono cap cap' m.mems hle mems_h in
+    let mems_h : List.all (all_mems m) (λ mt. limits_valid cap mt.limits) ≡ true = grind_qf h in
+    let mems' : List.all (all_mems m) (λ mt. limits_valid cap' mt.limits) ≡ true =
+        all_mem_limits_mono cap cap' (all_mems m) hle mems_h in
     grind_qf (h, hcap, mems')

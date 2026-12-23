@@ -26,6 +26,8 @@ spec_valtype_byte FrozenType.i64 = 126
 spec_valtype_byte FrozenType.f32 = 125
 spec_valtype_byte FrozenType.f64 = 124
 spec_valtype_byte FrozenType.v128 = 123
+spec_valtype_byte FrozenType.funcref = 112
+spec_valtype_byte FrozenType.externref = 111
 
 abbrev pub spec_valtype : ℕ → SpecOption FrozenType
 spec_valtype b =
@@ -64,12 +66,12 @@ supported_type_exact b floats (Some LiveType.F32) exact = exact (spec_valtype b)
 supported_type_exact b floats (Some LiveType.F64) exact = exact (spec_valtype b) refl
 supported_type_exact b floats (Some LiveType.V128) exact = exact (spec_valtype b) refl
 
-pub decode_encoded_valtype : (ty : FrozenType) → spec_valtype (spec_valtype_byte ty) ≡ some ty
-decode_encoded_valtype FrozenType.i32 = refl
-decode_encoded_valtype FrozenType.i64 = refl
-decode_encoded_valtype FrozenType.f32 = refl
-decode_encoded_valtype FrozenType.f64 = refl
-decode_encoded_valtype FrozenType.v128 = refl
+pub decode_encoded_valtype : (ty : LiveType) → spec_valtype (spec_valtype_byte (to_spec_valtype ty)) ≡ some (to_spec_valtype ty)
+decode_encoded_valtype LiveType.I32 = refl
+decode_encoded_valtype LiveType.I64 = refl
+decode_encoded_valtype LiveType.F32 = refl
+decode_encoded_valtype LiveType.F64 = refl
+decode_encoded_valtype LiveType.V128 = refl
 
 pub decoded_valtype_byte : (b : ℕ) (ty : FrozenType) → spec_valtype b ≡ some ty → b ≡ spec_valtype_byte ty
 decoded_valtype_byte b FrozenType.i32 exact = grind_qf only exact
@@ -77,15 +79,63 @@ decoded_valtype_byte b FrozenType.i64 exact = grind_qf only exact
 decoded_valtype_byte b FrozenType.f32 exact = grind_qf only exact
 decoded_valtype_byte b FrozenType.f64 exact = grind_qf only exact
 decoded_valtype_byte b FrozenType.v128 exact = grind_qf only exact
+decoded_valtype_byte b FrozenType.funcref exact = grind_qf only exact
+decoded_valtype_byte b FrozenType.externref exact = grind_qf only exact
 
 pub decoded_live_valtype_byte : (b : ℕ) (ty : LiveType)
     → MatchesSpecValType b (Some ty) → b ≡ spec_valtype_byte (to_spec_valtype ty)
 decoded_live_valtype_byte b ty exact = decoded_valtype_byte b (to_spec_valtype ty) (sym (decoded_type_exact b (Some ty) exact))
 
 pub valtype_byte_injective : (a b : FrozenType) → spec_valtype_byte a ≡ spec_valtype_byte b → a ≡ b
-valtype_byte_injective a b equal =
-    let decoded = sym (decode_encoded_valtype a) ∙ ap spec_valtype equal ∙ decode_encoded_valtype b in
-    ap (λ value. elim value [ none ↦ a | some ty ↦ ty ]) decoded
+valtype_byte_injective FrozenType.i32 FrozenType.i32 _ = refl
+valtype_byte_injective FrozenType.i32 FrozenType.i64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i32 FrozenType.f32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i32 FrozenType.f64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i32 FrozenType.v128 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i32 FrozenType.funcref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i32 FrozenType.externref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i64 FrozenType.i32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i64 FrozenType.i64 _ = refl
+valtype_byte_injective FrozenType.i64 FrozenType.f32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i64 FrozenType.f64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i64 FrozenType.v128 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i64 FrozenType.funcref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.i64 FrozenType.externref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f32 FrozenType.i32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f32 FrozenType.i64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f32 FrozenType.f32 _ = refl
+valtype_byte_injective FrozenType.f32 FrozenType.f64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f32 FrozenType.v128 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f32 FrozenType.funcref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f32 FrozenType.externref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f64 FrozenType.i32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f64 FrozenType.i64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f64 FrozenType.f32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f64 FrozenType.f64 _ = refl
+valtype_byte_injective FrozenType.f64 FrozenType.v128 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f64 FrozenType.funcref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.f64 FrozenType.externref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.v128 FrozenType.i32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.v128 FrozenType.i64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.v128 FrozenType.f32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.v128 FrozenType.f64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.v128 FrozenType.v128 _ = refl
+valtype_byte_injective FrozenType.v128 FrozenType.funcref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.v128 FrozenType.externref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.funcref FrozenType.i32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.funcref FrozenType.i64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.funcref FrozenType.f32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.funcref FrozenType.f64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.funcref FrozenType.v128 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.funcref FrozenType.funcref _ = refl
+valtype_byte_injective FrozenType.funcref FrozenType.externref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.externref FrozenType.i32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.externref FrozenType.i64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.externref FrozenType.f32 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.externref FrozenType.f64 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.externref FrozenType.v128 equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.externref FrozenType.funcref equal = absurd (omega only equal)
+valtype_byte_injective FrozenType.externref FrozenType.externref _ = refl
 
 pub value_type-decode_valtype-returns : needs.value_type-decode_valtype-returns-goal
 value_type-decode_valtype-returns it =

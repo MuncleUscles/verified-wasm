@@ -10,11 +10,11 @@
 -- cite these outcomes instead of re-unfolding exec_instr.
 from VerifiedWasmSpec.Semantics use
     CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, Store, Trap,
-    default_val, exec_instr
+    WasmVal, default_val, exec_call_indirect_on, exec_instr
 from VerifiedWasmSpec.Syntax use
-    FuncBody, FuncType, Instr, InstrSeq, WasmModule
+    FuncBody, FuncType, Instr, InstrSeq, U32, WasmModule
 from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
-from X86.Init use Nat, [], false, none, some, suc, true, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Init use List, Nat, [], false, none, some, suc, true, ◌++◌, ◌∷◌, ◌≡◌
 use X86.Std.List
 
 -- Depth gate first: at or above the cap, call traps
@@ -111,24 +111,19 @@ exec_call_some m fidx rest s fr callee ft hdepth hfunc htype =
 -- frozen spec: no module, stack, or type index changes the verdict.
 pub exec_call_indirect_always :
     (m : WasmModule) (tidx : Nat) (rest : InstrSeq)
-    (s : Store) (fr : Frame)
+    (s : Store) (fr : Frame) (idx32 : U32) (tl : List WasmVal)
+    → s.tables ≡ []
+    → fr.stack ≡ WasmVal.v32 idx32 ∷ tl
     → exec_instr m (Instr.call_indirect tidx) rest s fr
       ≡ InstrOutcome.Fail s Trap.IndirectCallMismatch
-unfolding exec_instr
-exec_call_indirect_always m tidx rest s fr =
-    let step : exec_instr m (Instr.call_indirect tidx) rest s fr
-        ≡ InstrOutcome.Fail s Trap.IndirectCallMismatch = grind in
-    step
+unfolding exec_instr exec_call_indirect_on
+exec_call_indirect_always _ _ _ _ _ _ _ htab hstk = grind (htab, hstk)
 
--- The call_indirect verdict is module- and continuation-blind: two
--- executions differing only in module and rest code agree.
 pub exec_call_indirect_irrel :
     (m1 m2 : WasmModule) (tidx : Nat) (rest1 rest2 : InstrSeq)
     (s : Store) (fr : Frame)
+    → s.tables ≡ []
     → exec_instr m1 (Instr.call_indirect tidx) rest1 s fr
       ≡ exec_instr m2 (Instr.call_indirect tidx) rest2 s fr
-unfolding exec_instr
-exec_call_indirect_irrel m1 m2 tidx rest1 rest2 s fr =
-    let step : exec_instr m1 (Instr.call_indirect tidx) rest1 s fr
-        ≡ exec_instr m2 (Instr.call_indirect tidx) rest2 s fr = grind in
-    step
+unfolding exec_instr exec_call_indirect_on
+exec_call_indirect_irrel _ _ _ _ _ _ _ htab = grind htab

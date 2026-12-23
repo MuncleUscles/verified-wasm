@@ -8,7 +8,7 @@
 from VerifiedWasmSpec.Semantics use WasmVal
 from VerifiedWasmSpec.Syntax use GlobalType, U32, U64, ValType
 from VerifiedWasmSpec.X86JitSpec use
-    HasSlotVals, decode_wasm_val64, encode_wasm_val64, read_bytes_mem,
+    HasSlotVals, decode_wasm_val64, encode_decode_encode_ref_slot, encode_wasm_val64, read_bytes_mem,
     read_globals_mem, read_u64_mem, val_has_type, vals_match_types
 from X86.Base.Address use Contents
 use X86.Base.Bits
@@ -41,6 +41,8 @@ decode_has_type ValType.i64 raw = grind_qf
 decode_has_type ValType.f32 raw = grind_qf
 decode_has_type ValType.f64 raw = grind_qf
 decode_has_type ValType.v128 raw = grind_qf
+decode_has_type ValType.funcref raw = grind_qf
+decode_has_type ValType.externref raw = grind_qf
 
 -- Encoding, decoding at the value's own type, and re-encoding
 -- reproduces the original slot bits for every typed value, v128
@@ -79,6 +81,9 @@ encode_decode_encode_of_has_type (WasmVal.vv128 x) ValType.f32 h = cc
 encode_decode_encode_of_has_type (WasmVal.vv128 x) ValType.f64 h = cc
 encode_decode_encode_of_has_type (WasmVal.vv128 x) ValType.v128 h =
     low64 (Bits.zext 64 x)
+encode_decode_encode_of_has_type (WasmVal.vfuncref r) ValType.funcref _ = encode_decode_encode_ref_slot r
+encode_decode_encode_of_has_type (WasmVal.vexternref r) ValType.externref _ = encode_decode_encode_ref_slot r
+encode_decode_encode_of_has_type _ _ h = cc
 
 -- Reading the globals region yields exactly one value per declared
 -- global: no global is dropped, duplicated, or invented, whatever

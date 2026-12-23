@@ -38,7 +38,7 @@
 -- test (`ctx.mems` nonempty is already implied by acceptance).
 from VerifiedWasmSpec.Syntax use
     GlobalType, I32BinOp, I64BinOp, Instr, InstrSeq, MemArg,
-    MemWidth, ValType, WasmModule
+    MemWidth, ValType, WasmModule, is_num_or_vec_type
 from VerifiedWasmSpec.Validation use
     StackState, ValCtx, check_instr, check_select, check_seq, pop_any,
     pop_list,
@@ -62,6 +62,8 @@ val_type_of (WasmVal.v64 _) = ValType.i64
 val_type_of (WasmVal.vf32 _) = ValType.f32
 val_type_of (WasmVal.vf64 _) = ValType.f64
 val_type_of (WasmVal.vv128 _) = ValType.v128
+val_type_of (WasmVal.vfuncref _) = ValType.funcref
+val_type_of (WasmVal.vexternref _) = ValType.externref
 
 -- A list of runtime values (operand stack or locals, head = top / first
 -- local) is typed by a list of value types when the types line up
@@ -240,7 +242,7 @@ pub typed_straight_line_sound :
            × (fr'.call_depth ≡ fr.call_depth)
            × (code' ≡ rest))
 unfolding straight_line check_instr exec_instr step_sig pop_list pop_one
-    pop_any push_list check_select val_type_of
+    pop_any push_list check_select val_type_of is_num_or_vec_type
 typed_straight_line_sound ctx m Instr.nop rest s fr st st' hsl htyped hcheck =
     grind
 typed_straight_line_sound ctx m Instr.unreachable rest s fr st st' hsl htyped hcheck =
@@ -321,6 +323,7 @@ typed_straight_line_sound ctx m (Instr.call f) rest s fr st st' hsl htyped hchec
     grind
 typed_straight_line_sound ctx m (Instr.call_indirect t) rest s fr st st' hsl htyped hcheck =
     grind
+typed_straight_line_sound ctx m _ rest s fr st st' hsl htyped hcheck = grind
 
 -- Consumer corollary, stated the way interpreter/JIT proofs cite it:
 -- validated straight-line code never reaches `InvalidModule`.

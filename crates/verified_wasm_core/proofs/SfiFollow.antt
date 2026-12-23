@@ -178,6 +178,8 @@ module _ (size : Access) (zero_offset : Bool) (offset align : Nat) (none : zero_
   load_count m s fr rest (WasmVal.vf32 _) tl next = absurd (next_not_fail (sym next))
   load_count m s fr rest (WasmVal.vf64 _) tl next = absurd (next_not_fail (sym next))
   load_count m s fr rest (WasmVal.vv128 _) tl next = absurd (next_not_fail (sym next))
+  load_count m s fr rest (WasmVal.vfuncref _) tl next = absurd (next_not_fail (sym next))
+  load_count m s fr rest (WasmVal.vexternref _) tl next = absurd (next_not_fail (sym next))
 
   store_count : (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq) (x : WasmVal) (y : WasmVal) (tl : List WasmVal)
       {s' : Store} {fr' : Frame} {rest' : InstrSeq} →
@@ -189,6 +191,8 @@ module _ (size : Access) (zero_offset : Bool) (offset align : Nat) (none : zero_
   store_count m s fr rest (WasmVal.vf32 _) y tl next = absurd (next_not_fail (sym next))
   store_count m s fr rest (WasmVal.vf64 _) y tl next = absurd (next_not_fail (sym next))
   store_count m s fr rest (WasmVal.vv128 _) y tl next = absurd (next_not_fail (sym next))
+  store_count m s fr rest (WasmVal.vfuncref _) y tl next = absurd (next_not_fail (sym next))
+  store_count m s fr rest (WasmVal.vexternref _) y tl next = absurd (next_not_fail (sym next))
 
   module _ (m : WasmModule) (s : Store) (fr : Frame) (rest : InstrSeq) (tl : List WasmVal)
       (sb : SandboxRegions) (before after : List Byte) (exits : TrapPadKind → Nat) (entry : X86MachineState) where
@@ -203,6 +207,8 @@ module _ (size : Access) (zero_offset : Bool) (offset align : Nat) (none : zero_
     load_runs (WasmVal.vf32 _) y placed = not_typed _ _ _ _ exits _ _ _ _ _ s
     load_runs (WasmVal.vf64 _) y placed = not_typed _ _ _ _ exits _ _ _ _ _ s
     load_runs (WasmVal.vv128 _) y placed = not_typed _ _ _ _ exits _ _ _ _ _ s
+    load_runs (WasmVal.vfuncref _) y placed = not_typed _ _ _ _ exits _ _ _ _ _ s
+    load_runs (WasmVal.vexternref _) y placed = not_typed _ _ _ _ exits _ _ _ _ _ s
 
     store_runs : (x y : WasmVal) → val_has_type y (access_type size) ≡ true →
         Placed zero_offset offset (access_width size) none small (write_suffix size) before after exits →
@@ -218,6 +224,8 @@ module _ (size : Access) (zero_offset : Bool) (offset align : Nat) (none : zero_
     store_runs (WasmVal.vf32 _) y typed placed = not_typed _ _ _ _ exits _ _ _ _ _ s
     store_runs (WasmVal.vf64 _) y typed placed = not_typed _ _ _ _ exits _ _ _ _ _ s
     store_runs (WasmVal.vv128 _) y typed placed = not_typed _ _ _ _ exits _ _ _ _ _ s
+    store_runs (WasmVal.vfuncref _) y typed placed = not_typed _ _ _ _ exits _ _ _ _ _ s
+    store_runs (WasmVal.vexternref _) y typed placed = not_typed _ _ _ _ exits _ _ _ _ _ s
 
   pub load_simulates : (old new : JitFuncState) → new ≡ record {
           code = old.code ++ load_code size zero_offset offset; traps = old.traps ++ trap_at zero_offset (List.length old.code); sp = old.sp } →

@@ -11,7 +11,7 @@
 from VerifiedWasmSpec.Semantics use WasmVal
 from VerifiedWasmSpec.Syntax use ValType
 from VerifiedWasmSpec.X86JitSpec use
-    decode_wasm_val64, encode_wasm_val64, val_has_type, vals_match_types
+    decode_encode_ref_slot, decode_wasm_val64, encode_wasm_val64, val_has_type, vals_match_types
 use X86.Base.Bits
 from X86.Base.Bits use Bits
 from X86.Init use List, [], inl, inr, refl, suc, true, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
@@ -35,6 +35,8 @@ val_has_type_unique (WasmVal.v64 _) ValType.i64 ValType.i64 _ _ = refl
 val_has_type_unique (WasmVal.vf32 _) ValType.f32 ValType.f32 _ _ = refl
 val_has_type_unique (WasmVal.vf64 _) ValType.f64 ValType.f64 _ _ = refl
 val_has_type_unique (WasmVal.vv128 _) ValType.v128 ValType.v128 _ _ = refl
+val_has_type_unique (WasmVal.vfuncref _) ValType.funcref ValType.funcref _ _ = refl
+val_has_type_unique (WasmVal.vexternref _) ValType.externref ValType.externref _ _ = refl
 val_has_type_unique _ _ _ h1 h2 = grind (h1, h2)
 
 -- A value has at least one type.  With `val_has_type_unique`, the
@@ -46,6 +48,8 @@ val_has_type_exists (WasmVal.v64 _) = (ValType.i64, refl)
 val_has_type_exists (WasmVal.vf32 _) = (ValType.f32, refl)
 val_has_type_exists (WasmVal.vf64 _) = (ValType.f64, refl)
 val_has_type_exists (WasmVal.vv128 _) = (ValType.v128, refl)
+val_has_type_exists (WasmVal.vfuncref _) = (ValType.funcref, refl)
+val_has_type_exists (WasmVal.vexternref _) = (ValType.externref, refl)
 
 -- Pointwise typing fixes the length: a value list matching a type
 -- list has exactly as many values as the type list has types, so
@@ -87,6 +91,8 @@ decode_encode_val64 (WasmVal.v64 _) ValType.i64 _ = inl refl
 decode_encode_val64 (WasmVal.vf32 x) ValType.f32 _ = inl (ap WasmVal.vf32 (zext32_zext64 x))
 decode_encode_val64 (WasmVal.vf64 _) ValType.f64 _ = inl refl
 decode_encode_val64 (WasmVal.vv128 _) ValType.v128 _ = inr refl
+decode_encode_val64 (WasmVal.vfuncref r) ValType.funcref _ = inl (ap WasmVal.vfuncref (decode_encode_ref_slot r))
+decode_encode_val64 (WasmVal.vexternref r) ValType.externref _ = inl (ap WasmVal.vexternref (decode_encode_ref_slot r))
 decode_encode_val64 _ _ h = grind h
 
 -- Slot encoding is injective at a fixed type, again with `v128`

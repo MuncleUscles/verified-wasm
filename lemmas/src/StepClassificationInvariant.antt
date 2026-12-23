@@ -24,8 +24,9 @@
 -- produce a continuation from empty code.
 from VerifiedWasmSpec.Semantics use
     CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, Trap,
-    WasmVal, apply_fuel, eval_i32_binop, eval_i64_binop, exec_instr,
-    mem_load_bytes, mem_store_bytes, step, unwind_branch, unwind_return,
+    WasmVal, apply_fuel, eval_float_conv, eval_i32_binop, eval_i64_binop,
+    exec_call_indirect_on, exec_instr, exec_simd_full, mem_load_bytes, mem_store_bytes,
+    step, trunc_f32_to_int, trunc_f64_to_int, unwind_branch, unwind_return,
     wasm_sdiv, wasm_srem
 from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
 from X86.Init use
@@ -209,7 +210,8 @@ pub step_out_of_fuel_iff :
       ↔ ((ins : Instr) × (rest : InstrSeq)
           × (fuel ≡ zero) × (code ≡ InstrSeq.scons ins rest)
           × (rem ≡ zero) × (s' ≡ s))
-unfolding step apply_fuel exec_instr eval_i32_binop eval_i64_binop
+unfolding step apply_fuel exec_instr exec_call_indirect_on exec_simd_full
+    eval_float_conv trunc_f32_to_int trunc_f64_to_int eval_i32_binop eval_i64_binop
     wasm_sdiv wasm_srem mem_load_bytes mem_store_bytes
     unwind_branch unwind_return
 step_out_of_fuel_iff m zero s fr InstrSeq.snil rem s' = grind
@@ -255,3 +257,28 @@ step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.br_if _) rest) rem s'
 step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.return_instr rest) rem s' = grind
 step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.call _) rest) rem s' = grind
 step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.call_indirect _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.select_typed _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.ref_null _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.ref_is_null rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.ref_func _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.sign_ext _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.f32_unop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.f32_relop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.f64_unop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.f64_relop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.float_conv _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.simd_full _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.table_get _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.table_set _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.table_init _ _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.elem_drop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.table_copy _ _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.table_grow _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.table_size _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.table_fill _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.memory_init _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.data_drop _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.memory_copy rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons Instr.memory_fill rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.br_table _ _) rest) rem s' = grind
+step_out_of_fuel_iff m (suc f) s fr (InstrSeq.scons (Instr.call_indirect_table _ _) rest) rem s' = grind

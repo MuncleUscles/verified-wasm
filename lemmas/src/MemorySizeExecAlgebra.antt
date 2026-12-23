@@ -84,11 +84,11 @@ pub memory_size_exec_concrete :
     (gl loc stk : List WasmVal) (ctrls : List CtrlFrame)
     (depth : Nat) (mem : List Byte)
     → (exec_instr m Instr.memory_size rest
-         (record { mem = []; max_pages = mp; globals = gl })
+         (record { mem = []; max_pages = mp; globals = gl; tables = []; elems = []; datas = [] })
          (record { locals = loc; stack = stk;
                    ctrls = ctrls; call_depth = depth })
        ≡ InstrOutcome.Next
-           (record { mem = []; max_pages = mp; globals = gl })
+           (record { mem = []; max_pages = mp; globals = gl; tables = []; elems = []; datas = [] })
            (record { locals = loc;
                      stack = WasmVal.v32 (0 # 32) ∷ stk;
                      ctrls = ctrls; call_depth = depth })
@@ -96,27 +96,27 @@ pub memory_size_exec_concrete :
       × (List.length mem ≡ 65536
          → exec_instr m Instr.memory_size rest
              (record { mem = mem; max_pages = mp;
-                       globals = gl })
+                       globals = gl; tables = []; elems = []; datas = [] })
              (record { locals = loc; stack = stk;
                        ctrls = ctrls; call_depth = depth })
            ≡ InstrOutcome.Next
                (record { mem = mem; max_pages = mp;
-                         globals = gl })
+                         globals = gl; tables = []; elems = []; datas = [] })
                (record { locals = loc;
                          stack = WasmVal.v32 (1 # 32) ∷ stk;
                          ctrls = ctrls; call_depth = depth })
                rest)
 memory_size_exec_concrete m rest mp gl loc stk ctrls depth mem =
     ((memory_size_exec m rest
-        (record { mem = []; max_pages = mp; globals = gl })
+        (record { mem = []; max_pages = mp; globals = gl; tables = []; elems = []; datas = [] })
         loc stk ctrls depth).0,
      λ h. (memory_size_exec m rest
              (record { mem = mem; max_pages = mp;
-                       globals = gl })
+                       globals = gl; tables = []; elems = []; datas = [] })
              loc stk ctrls depth).0
        ∙ ap (λ n. InstrOutcome.Next
               (record { mem = mem; max_pages = mp;
-                        globals = gl })
+                        globals = gl; tables = []; elems = []; datas = [] })
               (record { locals = loc;
                         stack = WasmVal.v32
                           (Bits.ofNat 32 (n / 65536)) ∷ stk;

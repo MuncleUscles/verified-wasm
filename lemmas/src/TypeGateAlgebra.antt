@@ -17,17 +17,21 @@ type_allowed_gate_open ValType.i64 = refl
 type_allowed_gate_open ValType.f32 = refl
 type_allowed_gate_open ValType.f64 = refl
 type_allowed_gate_open ValType.v128 = refl
+type_allowed_gate_open ValType.funcref = refl
+type_allowed_gate_open ValType.externref = refl
 
 pub type_allowed_gate_closed_nonfloat :
     (ty : ValType)
     → type_allowed false ty ≡ true
-    → (ty ≡ ValType.i32) ⊎ (ty ≡ ValType.i64) ⊎ (ty ≡ ValType.v128)
+    → (ty ≡ ValType.i32) ⊎ (ty ≡ ValType.i64) ⊎ (ty ≡ ValType.v128) ⊎ (ty ≡ ValType.funcref) ⊎ (ty ≡ ValType.externref)
 unfolding type_allowed
 type_allowed_gate_closed_nonfloat ValType.i32 h = inl refl
 type_allowed_gate_closed_nonfloat ValType.i64 h = inr (inl refl)
 type_allowed_gate_closed_nonfloat ValType.f32 h = cc
 type_allowed_gate_closed_nonfloat ValType.f64 h = cc
-type_allowed_gate_closed_nonfloat ValType.v128 h = inr (inr refl)
+type_allowed_gate_closed_nonfloat ValType.v128 h = inr (inr (inl refl))
+type_allowed_gate_closed_nonfloat ValType.funcref h = inr (inr (inr (inl refl)))
+type_allowed_gate_closed_nonfloat ValType.externref h = inr (inr (inr (inr refl)))
 
 pub bt_allowed_empty_and_index :
     (fl : Bool) (idx : Nat)
@@ -45,6 +49,8 @@ bt_allowed_val_matches_type fl ValType.i64 = refl
 bt_allowed_val_matches_type fl ValType.f32 = refl
 bt_allowed_val_matches_type fl ValType.f64 = refl
 bt_allowed_val_matches_type fl ValType.v128 = refl
+bt_allowed_val_matches_type fl ValType.funcref = refl
+bt_allowed_val_matches_type fl ValType.externref = refl
 
 abbrev pub count_allowed : Bool → List ValType → Nat
 count_allowed fl [] = zero
@@ -76,6 +82,10 @@ count_allowed_le_length false (ValType.f64 ∷ tys) =
     omega (count_allowed_le_length false tys)
 count_allowed_le_length false (ValType.v128 ∷ tys) =
     omega (count_allowed_le_length false tys)
+count_allowed_le_length true (ValType.funcref ∷ tys) = omega (count_allowed_le_length true tys)
+count_allowed_le_length true (ValType.externref ∷ tys) = omega (count_allowed_le_length true tys)
+count_allowed_le_length false (ValType.funcref ∷ tys) = omega (count_allowed_le_length false tys)
+count_allowed_le_length false (ValType.externref ∷ tys) = omega (count_allowed_le_length false tys)
 
 pub count_allowed_gate_open_all :
     (tys : List ValType)

@@ -5,7 +5,7 @@
 from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, ValType
 from VerifiedWasmSpec.Validation use
     bt_allowed, instr_floats_ok, seq_floats_ok, type_allowed
-from X86.Init use Bool, false, refl, true, ◌&&◌, ◌≡◌
+from X86.Init use Bool, false, refl, true, ◌&&◌, ◌≡◌, ◌∷◌
 
 pub type_allowed_mono :
     (fl : Bool) (t : ValType)
@@ -16,6 +16,8 @@ type_allowed_mono fl ValType.i64 h = refl
 type_allowed_mono fl ValType.f32 h = grind only (h, fl)
 type_allowed_mono fl ValType.f64 h = grind only (h, fl)
 type_allowed_mono fl ValType.v128 h = refl
+type_allowed_mono fl ValType.funcref h = refl
+type_allowed_mono fl ValType.externref h = refl
 
 pub bt_allowed_mono :
     (fl : Bool) (bt : BlockType)
@@ -41,6 +43,7 @@ mutual
       grind only (h, type_allowed_mono fl ty)
   instr_floats_ok_mono fl (Instr.mem_store ty w arg) h =
       grind only (h, type_allowed_mono fl ty)
+  instr_floats_ok_mono fl (Instr.select_typed (ty ∷ _)) h = type_allowed_mono fl ty h
   instr_floats_ok_mono fl ins h = grind only (h, fl)
 
   pub seq_floats_ok_mono :

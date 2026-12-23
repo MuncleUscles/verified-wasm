@@ -5,7 +5,7 @@
 -- instruction anywhere in a sequence rejects the whole sequence.
 from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, ValType
 from VerifiedWasmSpec.Validation use bt_allowed, instr_floats_ok, seq_floats_ok, type_allowed
-from X86.Init use Bool, Nat, false, refl, true, ◌&&◌, ◌≡◌
+from X86.Init use ◌∷◌, Bool, Nat, false, refl, true, ◌&&◌, ◌≡◌
 
 -- Value-type gate: float types pass exactly when floats are enabled,
 -- every other type passes unconditionally.
@@ -49,6 +49,8 @@ type_allowed_enabled ValType.i64 = refl
 type_allowed_enabled ValType.f32 = refl
 type_allowed_enabled ValType.f64 = refl
 type_allowed_enabled ValType.v128 = refl
+type_allowed_enabled ValType.funcref = refl
+type_allowed_enabled ValType.externref = refl
 
 bt_allowed_enabled : (bt : BlockType) → bt_allowed true bt ≡ true
 unfolding bt_allowed type_allowed
@@ -66,6 +68,7 @@ mutual
       rw (bt_allowed_enabled bt, seq_floats_ok_enabled body) refl
   instr_floats_ok_enabled (Instr.if_else bt tb eb) =
       rw (bt_allowed_enabled bt, seq_floats_ok_enabled tb, seq_floats_ok_enabled eb) refl
+  instr_floats_ok_enabled (Instr.select_typed (ty ∷ _)) = type_allowed_enabled ty
   instr_floats_ok_enabled _ = grind_qf
   pub seq_floats_ok_enabled :
       (s : InstrSeq) → seq_floats_ok true s ≡ true

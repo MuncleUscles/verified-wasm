@@ -1,4 +1,4 @@
--- x86-64 Baseline JIT Execution, Calling Convention & SFI Sandbox Containment Specification.
+-- x86-64 Baseline & Optimizing JIT Execution, Calling Convention & SFI Sandbox Containment Specification (Core 2.0).
 -- Anchored directly to Anthropic Rattle `x86-model` (`X86.Decode.Decoder.decode`, `X86.Insn.Instr.dispatch`,
 -- `X86.Machine.Prog.Prog`, `X86.Machine.Request.Req`, and `X86.Base.Address.Contents`).
 from X86.Base.Address use Bytes, Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-place
@@ -12,14 +12,14 @@ from X86.Config.Config use CpuModel
 from X86.Decode.Decoder use decode
 from X86.Decode.Head use Dialect
 from X86.Init use
-    Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqNat, false, mulNat, none,
-    some, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
-    ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌, ◌⊎◌, modNat
+    Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqNat, false, modNat, mulNat, none,
+    refl, some, subBits, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌, ◌⊎◌
 from X86.Insn.Instr use dispatch
 from X86.Machine.Memory use Fence, RmwKind, StoreKind
 from X86.Machine.Prog use Prog
 from X86.Machine.Request use Req
-from X86.Proofs.Basics use by_cases
+from X86.Proofs.Basics use by_cases, eq_of_beq
 from X86.Proofs.Encode.Feed use Parser-feed
 from X86.State.Mode use
     Mode, Regs-ignoresTags, Regs-inUserMode, Regs-mode, Regs-shadowActive, Regs-tracking,
@@ -30,10 +30,13 @@ from X86.State.Translation use
     Access, Access-isShadow, Access-isUser, AccessKind, PageFaultCause, Translation
 use X86.Std.BitVec
 use X86.Std.List
+from std.Path use ap, ◌∙◌
 from X86.Syntax.Instr use Instr as X86Instr
 from VerifiedWasmSpec.Semantics use
-    ExecOutcome, Frame, Result, StepResult, Store, Trap, WasmVal, run_metered
-from VerifiedWasmSpec.Syntax use GlobalType, InstrSeq, U32, U64, ValType, WasmModule
+    ExecOutcome, Frame, Result, StepResult, Store, TableInst, Trap, WasmVal, run_metered
+from VerifiedWasmSpec.Syntax use
+    DataSegment, ElemSegment, GlobalType, InstrSeq, TableType, U32, U64, V128, ValType,
+    WasmModule, eqRefType, eqValType
 from VerifiedWasmSpec.Validation use validate_module
 
 -- ## 1. Sandbox Regions, W^X Disjointness & 64-Bit SFI Effective-Address Arithmetic
@@ -298,42 +301,222 @@ ModelWp (suc k) cpu sb bytes stop_rip st Post =
           ]
     ]
 
--- ## 4. Spec-Owned JIT Entry Convention (`JitEntryState`) & Exit Decoder (`DecodeJitExit`)
+-- ## 4. Spec-Owned Core 2.0 JIT Entry Convention (`JitEntryState`) & Multi-Value Exit Decoder (`DecodeJitExit`)
 unfoldable pub read_u64_mem : Contents → (addr : Nat) → U64
 read_u64_mem mem addr = Contents-read mem 64 (List.range' addr 8)
+unfoldable pub read_u128_mem : Contents → (addr : Nat) → V128
+read_u128_mem mem addr = Contents-read mem 128 (List.range' addr 16)
 unfoldable pub read_bytes_mem : Contents → (addr len : Nat) → List Byte
 read_bytes_mem mem addr len = List.map (Table.get mem) (List.range' addr len)
+
+unfoldable pub encode_ref_slot : Option U32 → U64
+encode_ref_slot none = 0 # 64
+encode_ref_slot (some x) = Bits.zext 64 x + 1 # 64
+
+unfoldable pub decode_ref_slot : U64 → Option U32
+decode_ref_slot raw = if raw == 0 # 64 then none else some (Bits.zext 32 (raw - 1 # 64))
+
+encode_ref_some_tonat : (x : U32) → Bits.toNat (encode_ref_slot (some x)) ≡ Bits.toNat x + 1
+unfolding encode_ref_slot Bits.zext BitVec.setWidth BitVec.add
+encode_ref_some_tonat x =
+    let hx = BitVec.toNat_lt x in simp BitVec.toNat_ofNat (omega only hx)
+
+encode_ref_some_sub1 : (x : U32) → Bits.zext 32 (encode_ref_slot (some x) - 1 # 64) ≡ x
+unfolding Bits.zext BitVec.setWidth BitVec.sub
+encode_ref_some_sub1 x =
+    let hx = BitVec.toNat_lt x in
+    let he = encode_ref_some_tonat x in
+    BitVec.ext _ x (simp BitVec.toNat_ofNat (omega only (hx, he)))
+
+encode_ref_none_eq : (encode_ref_slot none == 0 # 64) ≡ true
+unfolding encode_ref_slot BitVec.toNat BitVec.ofNat
+encode_ref_none_eq = refl
+
+bits64_zero_tonat : Bits.toNat (0 # 64) ≡ 0
+unfolding BitVec.toNat BitVec.ofNat
+bits64_zero_tonat = refl
+
+pub decode_encode_ref_slot : (r : Option U32) → decode_ref_slot (encode_ref_slot r) ≡ r
+unfolding decode_ref_slot
+decode_encode_ref_slot none = rw encode_ref_none_eq refl
+decode_encode_ref_slot (some x) =
+    by_cases (encode_ref_slot (some x) == 0 # 64)
+      (λ hz.
+        let h_eq : encode_ref_slot (some x) ≡ 0 # 64 = eq_of_beq (encode_ref_slot (some x)) (0 # 64) hz in
+        let h0 : Bits.toNat {n = 64} (encode_ref_slot (some x)) ≡ Bits.toNat {n = 64} (0 # 64) = ap (Bits.toNat {n = 64}) h_eq in
+        absurd (omega only (encode_ref_some_tonat x, h0, bits64_zero_tonat)))
+      (λ hnz. rw hnz (ap some (encode_ref_some_sub1 x)))
+
+pub decode_encode_decode_ref_slot : (raw : U64) → decode_ref_slot (encode_ref_slot (decode_ref_slot raw)) ≡ decode_ref_slot raw
+decode_encode_decode_ref_slot raw = decode_encode_ref_slot (decode_ref_slot raw)
+
+pub encode_decode_encode_ref_slot : (r : Option U32) → encode_ref_slot (decode_ref_slot (encode_ref_slot r)) ≡ encode_ref_slot r
+encode_decode_encode_ref_slot r = ap encode_ref_slot (decode_encode_ref_slot r)
+
 unfoldable pub encode_wasm_val64 : WasmVal → U64
 encode_wasm_val64 (WasmVal.v32 v) = Bits.zext 64 v
 encode_wasm_val64 (WasmVal.v64 v) = v
 encode_wasm_val64 (WasmVal.vf32 b) = Bits.zext 64 b
 encode_wasm_val64 (WasmVal.vf64 b) = b
 encode_wasm_val64 (WasmVal.vv128 b) = Bits.zext 64 b
+encode_wasm_val64 (WasmVal.vfuncref r) = encode_ref_slot r
+encode_wasm_val64 (WasmVal.vexternref r) = encode_ref_slot r
+
 unfoldable pub decode_wasm_val64 : ValType → U64 → WasmVal
 decode_wasm_val64 ValType.i32 raw = WasmVal.v32 (Bits.zext 32 raw)
 decode_wasm_val64 ValType.i64 raw = WasmVal.v64 raw
 decode_wasm_val64 ValType.f32 raw = WasmVal.vf32 (Bits.zext 32 raw)
 decode_wasm_val64 ValType.f64 raw = WasmVal.vf64 raw
 decode_wasm_val64 ValType.v128 raw = WasmVal.vv128 (Bits.zext 128 raw)
+decode_wasm_val64 ValType.funcref raw = WasmVal.vfuncref (decode_ref_slot raw)
+decode_wasm_val64 ValType.externref raw = WasmVal.vexternref (decode_ref_slot raw)
+
 unfoldable pub val_has_type : WasmVal → ValType → Bool
 val_has_type (WasmVal.v32 _) ValType.i32 = true
 val_has_type (WasmVal.v64 _) ValType.i64 = true
 val_has_type (WasmVal.vf32 _) ValType.f32 = true
 val_has_type (WasmVal.vf64 _) ValType.f64 = true
 val_has_type (WasmVal.vv128 _) ValType.v128 = true
+val_has_type (WasmVal.vfuncref _) ValType.funcref = true
+val_has_type (WasmVal.vexternref _) ValType.externref = true
 val_has_type _ _ = false
+
 unfoldable pub vals_match_types : List WasmVal → List ValType → Bool
 vals_match_types [] [] = true
 vals_match_types (v ∷ vs) (t ∷ ts) = val_has_type v t && vals_match_types vs ts
 vals_match_types _ _ = false
+
 abbrev pub HasSlotVals : Contents → (base : Nat) → List WasmVal → Type 0
 HasSlotVals _ _ [] = Unit {0}
 HasSlotVals mem base (v ∷ rest) =
     (read_u64_mem mem base ≡ encode_wasm_val64 v) × HasSlotVals mem (base + 8) rest
+
+unfoldable pub count_v128_globals : List GlobalType → Nat
+count_v128_globals [] = 0
+count_v128_globals (gt ∷ rest) =
+    if gt.val_type == ValType.v128 then suc (count_v128_globals rest) else count_v128_globals rest
+
+abbrev pub HasV128ArgHighs : Contents → (hi_base : Nat) → List WasmVal → Type 0
+HasV128ArgHighs _ _ [] = Unit {0}
+HasV128ArgHighs mem hi_base (WasmVal.vv128 b ∷ rest) =
+    (read_u64_mem mem hi_base ≡ Bits.lane b 64 1) × HasV128ArgHighs mem (hi_base + 8) rest
+HasV128ArgHighs mem hi_base (_ ∷ rest) = HasV128ArgHighs mem hi_base rest
+
+unfoldable pub is_v128_type : ValType → Bool
+is_v128_type ValType.v128 = true
+is_v128_type _ = false
+
+abbrev pub HasV128GlobalHighs : Contents → (hi_base : Nat) → List GlobalType → List WasmVal → Type 0
+HasV128GlobalHighs _ _ [] _ = Unit {0}
+HasV128GlobalHighs _ _ (_ ∷ _) [] = Unit {0}
+HasV128GlobalHighs mem hi_base (gt ∷ gts) (v ∷ vs) =
+    elim (is_v128_type gt.val_type) [
+      | true ↦
+          (elim v [ WasmVal.vv128 b ↦ (read_u64_mem mem hi_base ≡ Bits.lane b 64 1) | _ ↦ ⊥ ])
+          × HasV128GlobalHighs mem (hi_base + 8) gts vs
+      | false ↦ HasV128GlobalHighs mem hi_base gts vs
+    ]
+
 unfoldable pub read_globals_mem : Contents → (base : Nat) → List GlobalType → List WasmVal
 read_globals_mem _ _ [] = []
 read_globals_mem mem base (gt ∷ rest) =
     decode_wasm_val64 gt.val_type (read_u64_mem mem base) ∷ read_globals_mem mem (base + 8) rest
+
+unfoldable pub read_globals_full_mem : Contents → (low_base hi_base : Nat) → List GlobalType → List WasmVal
+read_globals_full_mem _ _ _ [] = []
+read_globals_full_mem mem low_base hi_base (gt ∷ rest) =
+    if is_v128_type gt.val_type then
+      (let lo = read_u64_mem mem low_base in
+       let hi = read_u64_mem mem hi_base in
+       WasmVal.vv128 (Bits.ofLanes 128 64 (λ i. if i == 0 then lo else hi))
+         ∷ read_globals_full_mem mem (low_base + 8) (hi_base + 8) rest)
+    else
+      decode_wasm_val64 gt.val_type (read_u64_mem mem low_base)
+        ∷ read_globals_full_mem mem (low_base + 8) hi_base rest
+
+pub read_globals_full_mem_length :
+    (mem : Contents) (low_base hi_base : Nat) (gts : List GlobalType)
+    → List.length (read_globals_full_mem mem low_base hi_base gts) ≡ List.length gts
+unfolding read_globals_full_mem
+read_globals_full_mem_length _ _ _ [] = refl
+read_globals_full_mem_length mem lo hi (gt ∷ rest) =
+    by_cases (is_v128_type gt.val_type)
+      (λ ht. rw ht (ap suc (read_globals_full_mem_length mem (lo + 8) (hi + 8) rest)))
+      (λ hf. rw hf (ap suc (read_globals_full_mem_length mem (lo + 8) hi rest)))
+
+decode_val64_typed_spec : (t : ValType) (raw : U64) → val_has_type (decode_wasm_val64 t raw) t ≡ true
+unfolding decode_wasm_val64 val_has_type
+decode_val64_typed_spec ValType.i32 _ = refl
+decode_val64_typed_spec ValType.i64 _ = refl
+decode_val64_typed_spec ValType.f32 _ = refl
+decode_val64_typed_spec ValType.f64 _ = refl
+decode_val64_typed_spec ValType.v128 _ = refl
+decode_val64_typed_spec ValType.funcref _ = refl
+decode_val64_typed_spec ValType.externref _ = refl
+
+pub read_globals_full_mem_typed :
+    (mem : Contents) (low_base hi_base : Nat) (gts : List GlobalType)
+    → vals_match_types (read_globals_full_mem mem low_base hi_base gts) (List.map (λ g. g.val_type) gts) ≡ true
+unfolding read_globals_full_mem vals_match_types is_v128_type val_has_type decode_wasm_val64
+read_globals_full_mem_typed _ _ _ [] = refl
+read_globals_full_mem_typed mem lo hi (gt ∷ rest) =
+    elim gt.val_type as (λ t. vals_match_types (read_globals_full_mem mem lo hi (record gt { val_type = t } ∷ rest)) (t ∷ List.map (λ g. g.val_type) rest) ≡ true) [
+      | ValType.i32 ↦ read_globals_full_mem_typed mem (lo + 8) hi rest
+      | ValType.i64 ↦ read_globals_full_mem_typed mem (lo + 8) hi rest
+      | ValType.f32 ↦ read_globals_full_mem_typed mem (lo + 8) hi rest
+      | ValType.f64 ↦ read_globals_full_mem_typed mem (lo + 8) hi rest
+      | ValType.v128 ↦ read_globals_full_mem_typed mem (lo + 8) (hi + 8) rest
+      | ValType.funcref ↦ read_globals_full_mem_typed mem (lo + 8) hi rest
+      | ValType.externref ↦ read_globals_full_mem_typed mem (lo + 8) hi rest
+    ]
+
+unfoldable pub read_results_mem : Contents → (base : Nat) → List ValType → List WasmVal
+read_results_mem _ _ [] = []
+read_results_mem mem base (rt ∷ rest) =
+    if is_v128_type rt then
+      WasmVal.vv128 (read_u128_mem mem base) ∷ read_results_mem mem (base + 16) rest
+    else
+      decode_wasm_val64 rt (read_u64_mem mem base) ∷ read_results_mem mem (base + 8) rest
+
+unfoldable pub read_ref_slots_mem : Contents → (base count : Nat) → List (Option U32)
+read_ref_slots_mem _ _ zero = []
+read_ref_slots_mem mem base (suc k) =
+    decode_ref_slot (read_u64_mem mem base) ∷ read_ref_slots_mem mem (base + 8) k
+
+unfoldable pub decode_opt_max64 : U64 → Option Nat
+decode_opt_max64 raw = if raw == 0xFFFFFFFFFFFFFFFF # 64 then none else some (Bits.toNat raw)
+
+unfoldable pub read_tables_mem : Contents → (dir_addr : Nat) → List TableType → List TableInst
+read_tables_mem _ _ [] = []
+read_tables_mem mem dir_addr (tab_ty ∷ rest) =
+    let ptr = Bits.toNat (read_u64_mem mem dir_addr) in
+    let len = Bits.toNat (read_u64_mem mem (dir_addr + 8)) in
+    let max_raw = read_u64_mem mem (dir_addr + 16) in
+    record {
+      elem_type = tab_ty.elem_type;
+      max_elems = decode_opt_max64 max_raw;
+      elems = read_ref_slots_mem mem ptr len;
+    } ∷ read_tables_mem mem (dir_addr + 24) rest
+
+unfoldable pub read_elems_mem : Contents → (dir_addr : Nat) → List ElemSegment → List (List (Option U32))
+read_elems_mem _ _ [] = []
+read_elems_mem mem dir_addr (_ ∷ rest) =
+    let ptr = Bits.toNat (read_u64_mem mem dir_addr) in
+    let len = Bits.toNat (read_u64_mem mem (dir_addr + 8)) in
+    read_ref_slots_mem mem ptr len ∷ read_elems_mem mem (dir_addr + 16) rest
+
+unfoldable pub read_datas_mem : Contents → (dir_addr : Nat) → List DataSegment → List (List Byte)
+read_datas_mem _ _ [] = []
+read_datas_mem mem dir_addr (_ ∷ rest) =
+    let ptr = Bits.toNat (read_u64_mem mem dir_addr) in
+    let len = Bits.toNat (read_u64_mem mem (dir_addr + 8)) in
+    read_bytes_mem mem ptr len ∷ read_datas_mem mem (dir_addr + 16) rest
+
+unfoldable pub tables_match_types : List TableInst → List TableType → Bool
+tables_match_types [] [] = true
+tables_match_types (tab ∷ ts) (tab_ty ∷ tts) = (tab.elem_type == tab_ty.elem_type) && tables_match_types ts tts
+tables_match_types _ _ = false
+
 unfoldable pub decode_trap_code : Nat → Option Trap
 decode_trap_code n =
     if n == 0 then none
@@ -345,22 +528,26 @@ decode_trap_code n =
     else if n == 6 then some Trap.CallStackExhausted
     else if n == 7 then some Trap.IndirectCallMismatch
     else some Trap.InvalidModule
+
 unfoldable pub func_result_types : WasmModule → (func_idx : Nat) → Option (List ValType)
 func_result_types m func_idx =
     elim (List.get? m.funcs func_idx) [
       | none ↦ none
       | some fb ↦ elim (List.get? m.types fb.type_idx) [ none ↦ none | some ft ↦ some ft.results ]
     ]
+
+-- Arbitrary W3C Core 2.0 multi-value `[t1*] -> [t2*]` signature gate (lifting Epoch-1 `results.length <= 1`).
 unfoldable pub valid_jit_call_sig : WasmModule → (func_idx : Nat) → List WasmVal → Bool
 valid_jit_call_sig m func_idx args =
     elim (List.get? m.funcs func_idx) [
       | none ↦ false
       | some fb ↦ elim (List.get? m.types fb.type_idx) [
         | none ↦ false
-        | some ft ↦ vals_match_types args ft.params && (List.length ft.results ≤ᵇ 1)
+        | some ft ↦ vals_match_types args ft.params
       ]
     ]
--- Spec-owned System V AMD64 `extern "C" fn(ctx: *mut JitVmCtx) -> u32` entry convention.
+
+-- Spec-owned System V AMD64 `extern "C" fn(ctx: *mut JitVmCtx) -> u32` entry convention (Core 2.0).
 pub record JitEntryState
     (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions) (bytes : List Byte)
     (ret_rip : U64) (fuel : Nat) (args : List WasmVal) (init_store : Store)
@@ -410,12 +597,34 @@ pub record JitEntryState
   pub args_in_frame0 : HasSlotVals entry.mem frames_addr args
   pub globals_in_mem : HasSlotVals entry.mem globals_addr init_store.globals
   pub linear_mem_holds_store : read_bytes_mem entry.mem sb.mem_base sb.mem_len ≡ init_store.mem
--- Spec-owned exit convention deterministically reading `ExecOutcome` at `rip == ret_rip`.
+  pub tables_typed : tables_match_types init_store.tables m.tables ≡ true
+  pub elems_bounded : List.length init_store.elems ≡ List.length m.elems
+  pub datas_bounded : List.length init_store.datas ≡ List.length m.datas
+  pub args_v128_highs : HasV128ArgHighs entry.mem (frames_addr + 8 * List.length args) args
+  pub globals_v128_highs : HasV128GlobalHighs entry.mem (globals_addr + 8 * List.length m.globals) m.globals init_store.globals
+  pub tables_in_mem :
+      read_tables_mem entry.mem
+        (globals_addr + 8 * List.length m.globals + 8 * count_v128_globals m.globals)
+        m.tables
+      ≡ init_store.tables
+  pub elems_in_mem :
+      read_elems_mem entry.mem
+        (globals_addr + 8 * List.length m.globals + 8 * count_v128_globals m.globals + 24 * List.length m.tables)
+        m.elems
+      ≡ init_store.elems
+  pub datas_in_mem :
+      read_datas_mem entry.mem
+        (globals_addr + 8 * List.length m.globals + 8 * count_v128_globals m.globals + 24 * List.length m.tables + 16 * List.length m.elems)
+        m.datas
+      ≡ init_store.datas
+
+-- Spec-owned Core 2.0 exit convention deterministically reading `ExecOutcome` (including multi-value, `v128`, tables, elems, datas) at `rip == ret_rip`.
 unfoldable pub DecodeJitExit :
     WasmModule → (func_idx : Nat) → SandboxRegions → (entry final : X86MachineState) → ExecOutcome
 DecodeJitExit m func_idx sb entry final =
     let ctx_addr = Bits.toNat (get entry.regs.gpr Gpr.rdi) in
     let cur_mem_len = Bits.toNat (read_u64_mem final.mem (ctx_addr + 8)) in
+    let frames_addr = Bits.toNat (read_u64_mem final.mem (ctx_addr + 16)) in
     let rem_fuel = Bits.toNat (read_u64_mem final.mem (ctx_addr + 24)) in
     let ret_bits = read_u64_mem final.mem (ctx_addr + 40) in
     let trap_ctx = Bits.toNat (read_u64_mem final.mem (ctx_addr + 48)) in
@@ -423,10 +632,17 @@ DecodeJitExit m func_idx sb entry final =
     let trap_num = if trap_rax == 0 then trap_ctx else trap_rax in
     let globals_addr = Bits.toNat (read_u64_mem final.mem (ctx_addr + 56)) in
     let max_pages = Bits.toNat (read_u64_mem final.mem (ctx_addr + 72)) in
+    let globals_hi_addr = globals_addr + 8 * List.length m.globals in
+    let tables_dir_addr = globals_hi_addr + 8 * count_v128_globals m.globals in
+    let elems_dir_addr = tables_dir_addr + 24 * List.length m.tables in
+    let datas_dir_addr = elems_dir_addr + 16 * List.length m.elems in
     let out_store : Store = record {
       mem = read_bytes_mem final.mem sb.mem_base cur_mem_len;
       max_pages = max_pages;
-      globals = read_globals_mem final.mem globals_addr m.globals;
+      globals = read_globals_full_mem final.mem globals_addr globals_hi_addr m.globals;
+      tables = read_tables_mem final.mem tables_dir_addr m.tables;
+      elems = read_elems_mem final.mem elems_dir_addr m.elems;
+      datas = read_datas_mem final.mem datas_dir_addr m.datas;
     } in
     let out_res : Result (List WasmVal) =
       elim (decode_trap_code trap_num) [
@@ -435,8 +651,10 @@ DecodeJitExit m func_idx sb entry final =
             elim (func_result_types m func_idx) [
               | none ↦ Result.trap Trap.InvalidModule
               | some [] ↦ Result.ok []
-              | some (rt ∷ []) ↦ Result.ok [ decode_wasm_val64 rt ret_bits ]
-              | some (_ ∷ _ ∷ _) ↦ Result.trap Trap.InvalidModule
+              | some (rt ∷ []) ↦
+                  if is_v128_type rt then Result.ok [ WasmVal.vv128 (read_u128_mem final.mem frames_addr) ]
+                  else Result.ok [ decode_wasm_val64 rt ret_bits ]
+              | some (rt1 ∷ rt2 ∷ rest) ↦ Result.ok (read_results_mem final.mem frames_addr (rt1 ∷ rt2 ∷ rest))
             ]
       ] in
     record { result = out_res; store = out_store; rem_fuel = rem_fuel }

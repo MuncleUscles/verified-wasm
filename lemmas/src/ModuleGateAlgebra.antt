@@ -1,53 +1,43 @@
--- Decomposition of the module-level validation gates: what a passing
--- `validate_module` / `validate_module_cfg` verdict guarantees about
--- memory count, exports, limits and the engine cap, stated once for
--- downstream module-assembly and engine-configuration sockets.
 from VerifiedWasmSpec.Syntax use WasmModule
 from VerifiedWasmSpec.Validation use
-    EngineConfig, export_valid, limits_valid, validate_module, validate_module_cfg
+    EngineConfig, all_mems, export_valid, limits_valid, validate_module, validate_module_cfg
 from X86.Base.Prelude use compareNat
 from X86.Init use true, ◌≤◌, ◌≡◌
 use X86.Std.List
 
--- A valid module declares at most one memory.
 pub validate_module_mems_le :
     (m : WasmModule) → validate_module m ≡ true
-    → List.length m.mems ≤ 1
+    → List.length (all_mems m) ≤ 1
 unfolding validate_module
-validate_module_mems_le m h = grind only (h, m.mems)
+validate_module_mems_le m h = grind only (h, all_mems m)
 
--- Every export of a valid module is in range.
 pub validate_module_exports :
     (m : WasmModule) → validate_module m ≡ true
     → List.all m.exports (export_valid m) ≡ true
 unfolding validate_module
 validate_module_exports m h = grind only (h, m.exports)
 
--- Every memory of a valid module satisfies the 65536-page limit bound.
 pub validate_module_mem_limits :
     (m : WasmModule) → validate_module m ≡ true
-    → List.all m.mems (λ mt. limits_valid 65536 mt.limits) ≡ true
+    → List.all (all_mems m) (λ mt. limits_valid 65536 mt.limits) ≡ true
 unfolding validate_module
-validate_module_mem_limits m h = grind only (h, m.mems)
+validate_module_mem_limits m h = grind only (h, all_mems m)
 
--- Engine-configured validation is at least as strong as plain validation.
 pub validate_module_cfg_module :
     (cfg : EngineConfig) (m : WasmModule)
     → validate_module_cfg cfg m ≡ true → validate_module m ≡ true
 unfolding validate_module_cfg
-validate_module_cfg_module cfg m h = grind only (h, cfg.max_memory_pages)
+validate_module_cfg_module cfg _ h = grind only (h, cfg.max_memory_pages)
 
--- A passing configured validation bounds the engine memory cap.
 pub validate_module_cfg_cap :
     (cfg : EngineConfig) (m : WasmModule)
     → validate_module_cfg cfg m ≡ true → cfg.max_memory_pages ≤ 65536
 unfolding validate_module_cfg
-validate_module_cfg_cap cfg m h = grind only (h, cfg.max_memory_pages)
+validate_module_cfg_cap cfg _ h = grind only (h, cfg.max_memory_pages)
 
--- A passing configured validation bounds every declared memory by the cap.
 pub validate_module_cfg_mem_limits :
     (cfg : EngineConfig) (m : WasmModule)
     → validate_module_cfg cfg m ≡ true
-    → List.all m.mems (λ mt. limits_valid cfg.max_memory_pages mt.limits) ≡ true
+    → List.all (all_mems m) (λ mt. limits_valid cfg.max_memory_pages mt.limits) ≡ true
 unfolding validate_module_cfg
-validate_module_cfg_mem_limits cfg m h = grind only (h, cfg.max_memory_pages, m.mems)
+validate_module_cfg_mem_limits cfg m h = grind only (h, cfg.max_memory_pages, all_mems m)

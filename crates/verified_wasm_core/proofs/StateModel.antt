@@ -4,7 +4,7 @@ from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌
 from RattleX86Words.Proofs.Words use ofNat-toNat, toNat-ofNat_of_lt, toNat-zext_wider
 from VerifiedWasmSpec.Semantics use WasmVal, default_val, zero_bytes
 from VerifiedWasmSpec.Syntax use ValType, eqValType
-from VerifiedWasmSpec.X86JitSpec use encode_wasm_val64, val_has_type, vals_match_types
+from VerifiedWasmSpec.X86JitSpec use encode_ref_slot, encode_wasm_val64, val_has_type, vals_match_types
 from X86.Base.Bits use Bits, toNat
 use X86.Base.Bits
 from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
@@ -28,6 +28,8 @@ slot (WasmVal.v64 v) = some (toNat (encode_wasm_val64 (WasmVal.v64 v)))
 slot (WasmVal.vf32 v) = some (toNat (encode_wasm_val64 (WasmVal.vf32 v)))
 slot (WasmVal.vf64 v) = some (toNat (encode_wasm_val64 (WasmVal.vf64 v)))
 slot (WasmVal.vv128 _) = none
+slot (WasmVal.vfuncref r) = some (toNat (encode_wasm_val64 (WasmVal.vfuncref r)))
+slot (WasmVal.vexternref r) = some (toNat (encode_wasm_val64 (WasmVal.vexternref r)))
 
 abbrev pub Slots : List ℕ → List WasmVal → Type 0
 Slots [] [] = Unit {0}
@@ -145,6 +147,8 @@ of_equation (x ∷ xs) (WasmVal.v64 v ∷ vs) h = (cc only h, of_equation xs vs 
 of_equation (x ∷ xs) (WasmVal.vf32 v ∷ vs) h = (cc only h, of_equation xs vs (cc only h))
 of_equation (x ∷ xs) (WasmVal.vf64 v ∷ vs) h = (cc only h, of_equation xs vs (cc only h))
 of_equation (x ∷ xs) (WasmVal.vv128 v ∷ vs) h = (cc only h, of_equation xs vs (cc only h))
+of_equation (x ∷ xs) (WasmVal.vfuncref r ∷ vs) h = (cc only h, of_equation xs vs (cc only h))
+of_equation (x ∷ xs) (WasmVal.vexternref r ∷ vs) h = (cc only h, of_equation xs vs (cc only h))
 
 pub to_equation : (xs : List ℕ) (vs : List WasmVal) → Slots xs vs
     → map some xs ≡ map (λ v. elim v [ WasmVal.vv128 _ ↦ none | x ↦ some (toNat (encode_wasm_val64 x)) ]) vs
@@ -156,6 +160,8 @@ to_equation (x ∷ xs) (WasmVal.v64 v ∷ vs) (e, h) = cc only (e, to_equation x
 to_equation (x ∷ xs) (WasmVal.vf32 v ∷ vs) (e, h) = cc only (e, to_equation xs vs h)
 to_equation (x ∷ xs) (WasmVal.vf64 v ∷ vs) (e, h) = cc only (e, to_equation xs vs h)
 to_equation (x ∷ xs) (WasmVal.vv128 v ∷ vs) (e, h) = absurd (cc only e)
+to_equation (x ∷ xs) (WasmVal.vfuncref r ∷ vs) (e, h) = cc only (e, to_equation xs vs h)
+to_equation (x ∷ xs) (WasmVal.vexternref r ∷ vs) (e, h) = cc only (e, to_equation xs vs h)
 
 -- The part of an arena from `b` on.
 abbrev pub From : ℕ → List ℕ → List WasmVal → Type 0
@@ -192,13 +198,15 @@ put_from b xs vs i x v (low, h) e =
 -- Values that validation admits as locals start as zero slots.
 pub zero_slots : (ts : List ValType) → List.all ts (λ t. ! (t == ValType.v128)) ≡ true
     → Slots (replicate (length ts) 0) (map default_val ts)
-unfolding replicate default_val encode_wasm_val64 Bits.zext BitVec.setWidth BitVec.toNat BitVec.ofNat
+unfolding replicate default_val encode_wasm_val64 encode_ref_slot Bits.zext BitVec.setWidth BitVec.toNat BitVec.ofNat
 zero_slots [] _ = tt
 zero_slots (ValType.i32 ∷ ts) h = (refl, zero_slots ts h)
 zero_slots (ValType.i64 ∷ ts) h = (refl, zero_slots ts h)
 zero_slots (ValType.f32 ∷ ts) h = (refl, zero_slots ts h)
 zero_slots (ValType.f64 ∷ ts) h = (refl, zero_slots ts h)
 zero_slots (ValType.v128 ∷ ts) h = absurd (cc only h)
+zero_slots (ValType.funcref ∷ ts) h = (refl, zero_slots ts h)
+zero_slots (ValType.externref ∷ ts) h = (refl, zero_slots ts h)
 
 pub extended_from : (b : ℕ) (xs ys : List ℕ) (vs ws : List WasmVal) → From b xs vs → Slots ys ws → From b (xs ++ ys) (vs ++ ws)
 extended_from b xs ys vs ws (low, h) k =
@@ -238,6 +246,8 @@ typed_32 (WasmVal.v64 _) h = absurd (cc only h)
 typed_32 (WasmVal.vf32 _) h = absurd (cc only h)
 typed_32 (WasmVal.vf64 _) h = absurd (cc only h)
 typed_32 (WasmVal.vv128 _) h = absurd (cc only h)
+typed_32 (WasmVal.vfuncref _) h = absurd (cc only h)
+typed_32 (WasmVal.vexternref _) h = absurd (cc only h)
 
 pub is_nonzero : (x : ℕ) → x < 2 ^ 32 → ¬ (x ≡ 0) → ((x # 32) != (0 # 32)) ≡ true
 is_nonzero x small h = grind_qf only (toNat-ofNat_of_lt 32 x small, toNat-ofNat_of_lt 32 0 omega, h)

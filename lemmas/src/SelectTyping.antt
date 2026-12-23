@@ -3,9 +3,9 @@
 -- condition-first operand order, equal-operand acceptance, mismatch and
 -- bad-condition rejection, stack-polymorphic bottom absorption after
 -- `unreachable`, and preservation of the polymorphism flag.
-from VerifiedWasmSpec.Syntax use ValType, eqValType
+from VerifiedWasmSpec.Syntax use ValType, eqValType, is_num_or_vec_type
 from VerifiedWasmSpec.Validation use StackState, check_select, pop_any, pop_one, push_list
-from X86.Init use Bool, List, [], false, none, refl, some, true, if◌then◌else◌, ◌∷◌, ◌≡◌, ◌==◌
+from X86.Init use Bool, List, [], false, none, refl, some, true, if◌then◌else◌, ◌&&◌, ◌∷◌, ◌≡◌, ◌==◌
 from std.Logic use ◌≢◌
 from std.Path use sym
 
@@ -22,10 +22,11 @@ beq_false_of_ne a b h = split (a == b) refl
 -- and the polymorphism flag exactly.
 pub select_typed_frame :
     (p : Bool) (t : ValType) (rest : List ValType)
+    → is_num_or_vec_type t ≡ true
     → check_select (record { poly = p; stack = ValType.i32 ∷ t ∷ t ∷ rest })
       ≡ some (record { poly = p; stack = t ∷ rest })
 unfolding check_select pop_one pop_any push_list
-select_typed_frame p t rest = rw (eqValType.beq_self t) refl
+select_typed_frame _ t _ hnv = rw (eqValType.beq_self t, hnv) refl
 
 -- Two concrete operands of different types are rejected outright,
 -- whatever frame or polymorphism flag sits below them.
@@ -67,15 +68,16 @@ select_empty_iff_poly p = split p
 -- Without polymorphism the identical stack is too short and rejected.
 pub select_one_known_iff_poly :
     (p : Bool) (t : ValType)
+    → is_num_or_vec_type t ≡ true
     → check_select (record { poly = p; stack = ValType.i32 ∷ t ∷ [] })
       ≡ (if p then some (record { poly = p; stack = t ∷ [] }) else none)
 unfolding check_select pop_one pop_any push_list
-select_one_known_iff_poly p t = split p
+select_one_known_iff_poly p t hnv = split p
   where
     split : (q : Bool)
         → check_select (record { poly = q; stack = ValType.i32 ∷ t ∷ [] })
           ≡ (if q then some (record { poly = q; stack = t ∷ [] }) else none)
-    split true = refl
+    split true = rw hnv refl
     split false = refl
 
 -- `select` never changes the polymorphism flag: an accepted select

@@ -1,13 +1,8 @@
--- Exact JIT entry-signature resolution: result types come from the
--- callee's declared function type, unknown functions/types reject,
--- and a valid entry call has matching argument types with at most
--- one result. Entry-convention sockets cite these directly.
 from VerifiedWasmSpec.Semantics use WasmVal
 from VerifiedWasmSpec.Syntax use FuncBody, FuncType, WasmModule
 from VerifiedWasmSpec.X86JitSpec use
     func_result_types, valid_jit_call_sig, vals_match_types
-from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
-from X86.Init use List, Nat, false, none, refl, some, true, ◌≤◌, ◌&&◌, ◌≡◌
+from X86.Init use List, Nat, false, none, refl, some, true, ◌≤◌, ◌≡◌
 use X86.Std.List
 
 pub func_result_types_some :
@@ -16,14 +11,14 @@ pub func_result_types_some :
     → List.get? m.types fb.type_idx ≡ some ft
     → func_result_types m idx ≡ some ft.results
 unfolding func_result_types
-func_result_types_some m idx fb ft hf ht = rw (hf, ht) refl
+func_result_types_some _ _ _ _ hf ht = rw (hf, ht) refl
 
 pub func_result_types_no_func :
     (m : WasmModule) (idx : Nat)
     → List.get? m.funcs idx ≡ none
     → func_result_types m idx ≡ none
 unfolding func_result_types
-func_result_types_no_func m idx hf = rw hf refl
+func_result_types_no_func _ _ hf = rw hf refl
 
 pub func_result_types_no_type :
     (m : WasmModule) (idx : Nat) (fb : FuncBody)
@@ -31,33 +26,30 @@ pub func_result_types_no_type :
     → List.get? m.types fb.type_idx ≡ none
     → func_result_types m idx ≡ none
 unfolding func_result_types
-func_result_types_no_type m idx fb hf ht = rw (hf, ht) refl
+func_result_types_no_type _ _ _ hf ht = rw (hf, ht) refl
 
 pub valid_jit_call_sig_no_func :
     (m : WasmModule) (idx : Nat) (args : List WasmVal)
     → List.get? m.funcs idx ≡ none
     → valid_jit_call_sig m idx args ≡ false
 unfolding valid_jit_call_sig
-valid_jit_call_sig_no_func m idx args hf = rw hf refl
+valid_jit_call_sig_no_func _ _ _ hf = rw hf refl
 
 pub valid_jit_call_sig_exact :
     (m : WasmModule) (idx : Nat) (fb : FuncBody) (ft : FuncType)
     (args : List WasmVal)
     → List.get? m.funcs idx ≡ some fb
     → List.get? m.types fb.type_idx ≡ some ft
-    → valid_jit_call_sig m idx args
-      ≡ (vals_match_types args ft.params && (List.length ft.results ≤ᵇ 1))
+    → valid_jit_call_sig m idx args ≡ vals_match_types args ft.params
 unfolding valid_jit_call_sig
-valid_jit_call_sig_exact m idx fb ft args hf ht = rw (hf, ht) refl
+valid_jit_call_sig_exact _ _ _ _ _ hf ht = rw (hf, ht) refl
 
--- A valid entry call returns at most one value.
 pub valid_jit_call_sig_results_le :
     (m : WasmModule) (idx : Nat) (fb : FuncBody) (ft : FuncType)
     (args : List WasmVal)
     → List.get? m.funcs idx ≡ some fb
     → List.get? m.types fb.type_idx ≡ some ft
     → valid_jit_call_sig m idx args ≡ true
-    → List.length ft.results ≤ 1
-unfolding valid_jit_call_sig
+    → vals_match_types args ft.params ≡ true
 valid_jit_call_sig_results_le m idx fb ft args hf ht hv =
     grind only (hv, valid_jit_call_sig_exact m idx fb ft args hf ht)

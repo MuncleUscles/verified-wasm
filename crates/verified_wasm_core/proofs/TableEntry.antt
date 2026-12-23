@@ -12,7 +12,7 @@ from Rattle.verified_wasm_core.specs.Prefix use ValidSpecLimits
 from Rattle.verified_wasm_core.specs.TableSection use TableEntry as Exact
 from Rattle.verified_wasm_core.types use types-WasmTableType as Decl, types-MemLimits as Bounds
 from RattleGenerated.Prelude use None, Some
-from VerifiedWasmSpec.Syntax use Limits, TableType
+from VerifiedWasmSpec.Syntax use Limits, RefType, TableType
 from VerifiedWasmSpec.Validation use decode_uleb32, limits_valid
 from X86.Base.Bits use Byte
 from X86.Init use Bool, List, Option as SpecOption, false, none, some, true
@@ -27,7 +27,7 @@ Row = ℕ × TableType
 abbrev pub project : Decl → Row
 project = λ d.
         let high : SpecOption ℕ = elim d.limits.max_pages [ None ↦ none | Some n ↦ some n ] in
-        (d.tag, record { limits = record { min = d.limits.min_pages; max = high } })
+        (d.tag, record { elem_type = cond (eqb d.tag 112) RefType.funcref RefType.externref; limits = record { min = d.limits.min_pages; max = high } })
 
 abbrev pub parse_entry : List ℕ → ℕ → SpecOption (Row × ℕ)
 parse_entry raw index =
@@ -53,7 +53,7 @@ parse_entry raw index =
       | some tag ↦ cond (cond (eqb tag 112) true (eqb tag 111))
           (elim (limits (index + 1)) [
             | none ↦ none
-            | some (lim, rest) ↦ some ((tag, record { limits = lim }), length raw - length rest)
+            | some (lim, rest) ↦ some ((tag, record { elem_type = cond (eqb tag 112) RefType.funcref RefType.externref; limits = lim }), length raw - length rest)
           ]) none
     ]
 

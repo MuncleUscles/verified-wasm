@@ -24,7 +24,7 @@ from VerifiedWasmSpec.Semantics use Trap
 from VerifiedWasmSpec.Syntax use GlobalType, ValType, WasmModule
 from VerifiedWasmSpec.X86JitSpec use
     DecodeJitExit, SandboxRegions, X86MachineState, decode_trap_code,
-    decode_wasm_val64, read_bytes_mem, read_globals_mem, read_u64_mem,
+    decode_wasm_val64, read_bytes_mem, read_globals_full_mem_length, read_globals_full_mem_typed, read_globals_mem, read_u64_mem,
     val_has_type, vals_match_types
 from X86.Base.Address use Contents
 use X86.Base.Bits
@@ -68,6 +68,8 @@ decode_wasm_val64_has_type ValType.i64 _ = refl
 decode_wasm_val64_has_type ValType.f32 _ = refl
 decode_wasm_val64_has_type ValType.f64 _ = refl
 decode_wasm_val64_has_type ValType.v128 _ = refl
+decode_wasm_val64_has_type ValType.funcref _ = refl
+decode_wasm_val64_has_type ValType.externref _ = refl
 
 -- Hence the decoded globals are pointwise correctly typed against
 -- the declared global types -- the exit store satisfies the same
@@ -136,7 +138,7 @@ pub decode_jit_exit_store_globals_length :
       ≡ List.length m.globals
 unfolding DecodeJitExit
 decode_jit_exit_store_globals_length m _ _ _ final =
-    read_globals_mem_length final.mem _ m.globals
+    read_globals_full_mem_length final.mem _ _ m.globals
 
 pub decode_jit_exit_store_globals_typed :
     (m : WasmModule) (func_idx : Nat) (sb : SandboxRegions)
@@ -145,7 +147,7 @@ pub decode_jit_exit_store_globals_typed :
         (List.map (λ g. g.val_type) m.globals) ≡ true
 unfolding DecodeJitExit
 decode_jit_exit_store_globals_typed m _ _ _ final =
-    read_globals_mem_typed final.mem _ m.globals
+    read_globals_full_mem_typed final.mem _ _ m.globals
 
 -- Exit outcome, remaining fuel: it is read back from its VM-context
 -- slot (offset 24), so the outcome's fuel accounting is exactly

@@ -6,7 +6,9 @@ from Rattle.verified_wasm_core.crate.proofs.TypeViews {𝓁} use vector_view
 from Rattle.verified_wasm_core.types use
     import_section-ImportDesc as Desc, import_section-WasmImport as Decl, types-MemLimits as Bounds
 from RattleGenerated.Prelude use None, Some
-from VerifiedWasmSpec.Syntax use GlobalType, Limits, MemType, TableType
+from VerifiedWasmSpec.Syntax use GlobalType, Limits, MemType, RefType, TableType
+from native.Bool use eqb
+from std.Bool use cond
 from X86.Init use List, Option as SpecOption, inl, inr, none, some, ◌⊎◌
 
 abbrev pub to_limits : Bounds → Limits
@@ -17,7 +19,7 @@ to_limits lim =
 abbrev pub payload : Desc → (ℕ ⊎ ((ℕ × TableType) ⊎ (MemType ⊎ GlobalType)))
 payload = elim [
   | Desc.Func ti ↦ inl ti
-  | Desc.Table tab ↦ inr (inl (tab.tag, record { limits = to_limits tab.limits }))
+  | Desc.Table tab ↦ inr (inl (tab.tag, record { elem_type = cond (eqb tab.tag 112) RefType.funcref RefType.externref; limits = to_limits tab.limits }))
   | Desc.Mem lim ↦ inr (inr (inl (record { limits = to_limits lim })))
   | Desc.Global ty flag ↦ inr (inr (inr (record { val_type = vector_view ty; mutable = flag })))
 ]

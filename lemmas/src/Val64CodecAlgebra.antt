@@ -14,7 +14,7 @@
 from VerifiedWasmSpec.Semantics use WasmVal
 from VerifiedWasmSpec.Syntax use U32, U64, V128, ValType
 from VerifiedWasmSpec.X86JitSpec use
-    decode_wasm_val64, encode_wasm_val64, val_has_type,
+    decode_encode_decode_ref_slot, decode_wasm_val64, encode_wasm_val64, val_has_type,
     vals_match_types
 use X86.Base.Bits
 from X86.Base.Bits use Bits
@@ -143,6 +143,8 @@ decode_val_has_type ValType.i64 raw = (refl, refl)
 decode_val_has_type ValType.f32 raw = (refl, refl)
 decode_val_has_type ValType.f64 raw = (refl, refl)
 decode_val_has_type ValType.v128 raw = (refl, refl)
+decode_val_has_type ValType.funcref raw = (refl, refl)
+decode_val_has_type ValType.externref raw = (refl, refl)
 
 -- The v128 truncation, characterised exactly: encoding a
 -- v128 keeps only its low 64 bits, decoding that slot gives
@@ -191,6 +193,8 @@ decode_encode_decode_idempotent ValType.v128 raw =
     ap WasmVal.vv128
       (ap (λ w. Bits.zext 128 w)
           (zext64_zext128 raw))
+decode_encode_decode_idempotent ValType.funcref raw = ap WasmVal.vfuncref (decode_encode_decode_ref_slot raw)
+decode_encode_decode_idempotent ValType.externref raw = ap WasmVal.vexternref (decode_encode_decode_ref_slot raw)
 
 -- Decoding one raw slot at each type of a type list yields
 -- a value list that pointwise matches that type list, with

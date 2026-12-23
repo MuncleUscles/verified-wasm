@@ -17,7 +17,7 @@
 -- value; `LocalAccessInvariant` is get/set/tee surface only.
 from VerifiedWasmSpec.Semantics use
     CtrlFrame, CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, StepResult, Store, WasmVal,
-    apply_fuel, default_val, exec_instr, step, unwind_branch, unwind_return
+    apply_fuel, default_val, exec_call_indirect_on, exec_instr, exec_simd_full, step, unwind_branch, unwind_return
 from VerifiedWasmSpec.Syntax use FuncBody, FuncType, Instr, InstrSeq, WasmModule
 from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
 from X86.Init use
@@ -36,6 +36,9 @@ buried_saved (cf ∷ rest) = elim cf.kind [
 -- Instructions that cannot push or pop a buried list.
 abbrev pub slr_keeps_buried : Instr → Bool
 slr_keeps_buried (Instr.call _) = false
+slr_keeps_buried (Instr.call_indirect _) = false
+slr_keeps_buried (Instr.call_indirect_table _ _) = false
+slr_keeps_buried (Instr.br_table _ _) = false
 slr_keeps_buried (Instr.br _) = false
 slr_keeps_buried (Instr.br_if _) = false
 slr_keeps_buried Instr.return_instr = false
@@ -51,6 +54,8 @@ slr_plain_instr (Instr.br_if _) = false
 slr_plain_instr Instr.return_instr = false
 slr_plain_instr (Instr.call _) = false
 slr_plain_instr (Instr.call_indirect _) = false
+slr_plain_instr (Instr.call_indirect_table _ _) = false
+slr_plain_instr (Instr.br_table _ _) = false
 slr_plain_instr _ = true
 
 abbrev pub slr_ret_value : List WasmVal → List CtrlFrame → List WasmVal → List WasmVal → List CtrlFrame → InstrSeq → Type 0
@@ -255,6 +260,19 @@ slr_exec_br_if_saved m l rest s s' fr fr' code' h =
     let hu_fact = slr_unwind_branch_saved l in
     grind (h, hu_fact)
 
+pub slr_exec_br_table_saved : (m : WasmModule) (targets : List Nat) (def_lbl : Nat) (rest : InstrSeq)
+    (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.br_table targets def_lbl) rest s fr ≡ InstrOutcome.Next s' fr' code' → (s' ≡ s) × (((fr'.locals ≡ fr.locals)
+          × (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × (fr'.call_depth ≡ fr.call_depth))
+        ⊎ ((arity : Nat) × (saved ss : List WasmVal) × (pre : List CtrlFrame) × (rc : InstrSeq) × (fr.ctrls ≡ pre
+            ++ (record { kind = CtrlKind.func_k arity saved; saved_stack = ss;
+                rest_code = rc }) ∷ fr'.ctrls) × (fr'.locals ≡ saved) × (code' ≡ rc) × (buried_saved pre ≡ [])
+          × (buried_saved fr.ctrls ≡ saved ∷ buried_saved fr'.ctrls) × (fr'.call_depth ≡ fr.call_depth - 1)))
+unfolding exec_instr
+slr_exec_br_table_saved m targets def_lbl rest s s' fr fr' code' h =
+    let hu_fact = slr_unwind_branch_saved in
+    grind (h, hu_fact)
+
 snil_value_aux : (m : WasmModule) (fuel rem : Nat) (s s' : Store)
     (fr fr' : Frame) (code' : InstrSeq) → step m fuel s fr InstrSeq.snil ≡ StepResult.Running rem s' fr' code'
     → (s' ≡ s) × (rem ≡ fuel) × slr_snil_value fr fr' code'
@@ -314,7 +332,7 @@ pub slr_exec_next_saved_cases : (m : WasmModule) (ins : Instr) (rest : InstrSeq)
     → (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls)
       ⊎ (buried_saved fr'.ctrls ≡ fr.locals ∷ buried_saved fr.ctrls) ⊎ ((saved : List WasmVal)
         × (buried_saved fr.ctrls ≡ saved ∷ buried_saved fr'.ctrls) × (fr'.locals ≡ saved))
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 slr_exec_next_saved_cases m (Instr.br l) rest s s' fr fr' code' h =
     let hb = slr_exec_br_saved m l rest s s' fr fr' code' h in
     grind hb
@@ -324,7 +342,18 @@ slr_exec_next_saved_cases m (Instr.br_if l) rest s s' fr fr' code' h =
 slr_exec_next_saved_cases m Instr.return_instr rest s s' fr fr' code' h =
     let hr = slr_exec_return_saved m rest s s' fr fr' code' h in
     grind hr
+slr_exec_next_saved_cases m (Instr.br_table targets def_lbl) rest s s' fr fr' code' h =
+    let hb = slr_exec_br_table_saved m targets def_lbl rest s s' fr fr' code' h in
+    grind hb
 slr_exec_next_saved_cases m (Instr.call fidx) rest s s' fr fr' code' h =
+    let key_fact : buried_saved fr'.ctrls ≡ fr.locals ∷ buried_saved fr.ctrls =
+        grind h in
+    inr (inl key_fact)
+slr_exec_next_saved_cases m (Instr.call_indirect tidx) rest s s' fr fr' code' h =
+    let key_fact : buried_saved fr'.ctrls ≡ fr.locals ∷ buried_saved fr.ctrls =
+        grind h in
+    inr (inl key_fact)
+slr_exec_next_saved_cases m (Instr.call_indirect_table tab_idx tidx) rest s s' fr fr' code' h =
     let key_fact : buried_saved fr'.ctrls ≡ fr.locals ∷ buried_saved fr.ctrls =
         grind h in
     inr (inl key_fact)
@@ -350,7 +379,7 @@ pub slr_keeps_buried_next_exact : (m : WasmModule) (ins : Instr) (rest : InstrSe
     → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
     → (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × ((fr'.locals ≡ fr.locals)
         ⊎ ((idx : Nat) × (v : WasmVal) × (fr'.locals ≡ List.set fr.locals idx v))) × (fr'.call_depth ≡ fr.call_depth)
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 slr_keeps_buried_next_exact m ins rest s s' fr fr' code' hk h =
     let key_fact : slr_keeps_buried ins ≡ true = hk in
     grind (key_fact, h)
@@ -360,7 +389,7 @@ pub slr_plain_next_ctrls_exact : (m : WasmModule) (ins : Instr) (rest : InstrSeq
     (s s' : Store) (fr fr' : Frame) (code' : InstrSeq) → slr_plain_instr ins ≡ true
     → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code' → (fr'.ctrls ≡ fr.ctrls)
       × (buried_saved fr'.ctrls ≡ buried_saved fr.ctrls) × (fr'.call_depth ≡ fr.call_depth)
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 slr_plain_next_ctrls_exact m ins rest s s' fr fr' code' hp h =
     let key_fact : slr_plain_instr ins ≡ true = hp in
     grind (key_fact, h)

@@ -22,6 +22,8 @@ val_tag (WasmVal.v64 _) = 1
 val_tag (WasmVal.vf32 _) = 2
 val_tag (WasmVal.vf64 _) = 3
 val_tag (WasmVal.vv128 _) = 4
+val_tag (WasmVal.vfuncref _) = 5
+val_tag (WasmVal.vexternref _) = 6
 
 -- Constructor tag of a value type, in the same numbering as val_tag.
 abbrev pub type_tag : ValType → Nat
@@ -30,19 +32,23 @@ type_tag ValType.i64 = 1
 type_tag ValType.f32 = 2
 type_tag ValType.f64 = 3
 type_tag ValType.v128 = 4
+type_tag ValType.funcref = 5
+type_tag ValType.externref = 6
 
 -- The default value's constructor tag is determined by the type alone
 -- and distinct types give distinct tags, so shape checks on locals are
 -- exact: no two declared types share a default-value constructor.
 pub default_val_tags_distinct :
     (ty : ValType)
-    → (val_tag (default_val ty) ≤ 4) × (type_tag ty ≤ 4)
+    → (val_tag (default_val ty) ≤ 6) × (type_tag ty ≤ 6)
 unfolding default_val
 default_val_tags_distinct ValType.i32 = (omega, omega)
 default_val_tags_distinct ValType.i64 = (omega, omega)
 default_val_tags_distinct ValType.f32 = (omega, omega)
 default_val_tags_distinct ValType.f64 = (omega, omega)
 default_val_tags_distinct ValType.v128 = (omega, omega)
+default_val_tags_distinct ValType.funcref = (omega, omega)
+default_val_tags_distinct ValType.externref = (omega, omega)
 
 -- For an arbitrary type, default_val's constructor always matches the
 -- type: locals initialised from declared types are well-typed by shape.
@@ -54,6 +60,8 @@ default_val_tag_matches_type ValType.i64 = refl
 default_val_tag_matches_type ValType.f32 = refl
 default_val_tag_matches_type ValType.f64 = refl
 default_val_tag_matches_type ValType.v128 = refl
+default_val_tag_matches_type ValType.funcref = refl
+default_val_tag_matches_type ValType.externref = refl
 
 -- Initialising a locals list from declared types preserves length and
 -- every initialised local has the declared type's constructor shape,
@@ -115,6 +123,8 @@ decode_load_val_tag_matches_type ValType.v128 MemWidth.w32_u bs = refl
 decode_load_val_tag_matches_type ValType.v128 MemWidth.w32_s bs = refl
 decode_load_val_tag_matches_type ValType.v128 MemWidth.w32 bs = refl
 decode_load_val_tag_matches_type ValType.v128 MemWidth.w64 bs = refl
+decode_load_val_tag_matches_type ValType.funcref _ _ = refl
+decode_load_val_tag_matches_type ValType.externref _ _ = refl
 
 -- apply_fuel maps each instruction outcome to the matching step result
 -- constructor, carrying store, frame/code or values and trap unchanged.

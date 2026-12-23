@@ -7,10 +7,11 @@
 -- appended payloads, earlier disjoint segments, and the total
 -- payload of a whole segment list.
 from VerifiedWasmSpec.Syntax use DataSegment, WasmModule
-from VerifiedWasmSpec.Validation use export_valid, validate_func, validate_module
+from VerifiedWasmSpec.Validation use all_globals, all_mems, all_tables, collect_module_refs, export_valid, module_val_ctx, resolve_func_sigs, total_funcs_len, validate_data_modes, validate_datacount, validate_func, validate_global_inits, validate_module
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
 from X86.Base.Bits use Byte
 from X86.Init use
-    List, Nat, [], addNat, false, refl, some, subNat, suc, true, zero,
+    List, Nat, [], addNat, false, none, refl, some, subNat, suc, true, zero,
     ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
 use X86.Std.List
 from native.Nat use suc-add, zero-add
@@ -108,8 +109,12 @@ segment_length_le_total (_ ∷ ds) (suc i) seg h = omega (segment_length_le_tota
 -- does rejection, between any two replacements).  Segment bounds
 -- therefore have to be enforced outside `validate_module` --
 -- exactly the gap `segment_fits` above is for.
+zero_leb : (n : Nat) → (zero ≤ᵇ n) ≡ true
+zero_leb n = grind
+
 pub validate_module_datas_irrelevant :
     (m : WasmModule) (ds es : List DataSegment)
+    → m.data_count ≡ none → m.data_modes ≡ [] → m.funcs ≡ [] → m.elems ≡ [] → m.global_inits ≡ []
     → (validate_module (record m { datas = ds }) ≡ validate_module m)
     × (validate_module (record m { datas = ds })
         ≡ validate_module (record m { datas = es }))
@@ -119,12 +124,12 @@ pub validate_module_datas_irrelevant :
         → validate_module (record m { datas = ds }) ≡ true)
     × ((validate_module (record m { datas = ds }) ≡ false)
         → validate_module (record m { datas = es }) ≡ false)
-unfolding validate_module export_valid validate_func
-validate_module_datas_irrelevant m ds es =
+unfolding validate_module export_valid validate_func validate_datacount module_val_ctx all_mems all_tables all_globals total_funcs_len collect_module_refs resolve_func_sigs validate_global_inits validate_data_modes
+validate_module_datas_irrelevant m ds es hdc hdm hfn hel hgi =
     let eq_ds : validate_module (record m { datas = ds }) ≡ validate_module m =
-        refl in
+        grind (hdc, hdm, hfn, hel, hgi, zero_leb) in
     let eq_es : validate_module (record m { datas = es }) ≡ validate_module m =
-        refl in
+        grind (hdc, hdm, hfn, hel, hgi, zero_leb) in
     let eq_rel : validate_module (record m { datas = ds })
             ≡ validate_module (record m { datas = es }) =
         eq_ds ∙ sym eq_es in

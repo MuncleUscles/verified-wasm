@@ -36,8 +36,8 @@
 -- store-shape invariant that does exist.
 from VerifiedWasmLemmas.MemGrowBounds use grow_length_exact, store_ok_length_preserved
 from VerifiedWasmSpec.Semantics use
-    Frame, InstrOutcome, StepResult, Store, Trap, WasmVal, apply_fuel, exec_instr, run_metered,
-    run_steps, step, zero_bytes
+    Frame, InstrOutcome, StepResult, Store, Trap, WasmVal, apply_fuel, exec_call_indirect_on,
+    exec_instr, exec_simd_full, run_metered, run_steps, step, write_bytes_at_length, zero_bytes
 from VerifiedWasmSpec.Syntax use Instr, InstrSeq, U32, WasmModule
 use X86.Base.Bits
 from X86.Base.Bits use Byte
@@ -111,9 +111,9 @@ pub exec_next_mem_page_shape :
     → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
     → (List.length s'.mem ≡ (List.length s'.mem / 65536) * 65536)
       × (List.length s'.mem / 65536 ≤ s'.max_pages)
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 exec_next_mem_page_shape m ins rest s s' fr fr' code' hshape h =
-    grind (hshape, h, grow_length_exact, store_ok_length_preserved, div_page_add, ble_true_elim)
+    grind (hshape, h, grow_length_exact, store_ok_length_preserved, write_bytes_at_length, div_page_add, ble_true_elim)
 
 -- A finishing instruction carries the input store out untouched (the
 -- only `Done` arm is a top-level return), so the shape is preserved
@@ -127,7 +127,7 @@ pub exec_done_mem_page_shape :
     → (s' ≡ s)
       × (List.length s'.mem ≡ (List.length s'.mem / 65536) * 65536)
       × (List.length s'.mem / 65536 ≤ s'.max_pages)
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 exec_done_mem_page_shape m ins rest s s' fr vals hshape h = grind (hshape, h)
 
 -- A failing instruction likewise carries the input store out
@@ -141,7 +141,7 @@ pub exec_fail_mem_page_shape :
     → (s' ≡ s)
       × (List.length s'.mem ≡ (List.length s'.mem / 65536) * 65536)
       × (List.length s'.mem / 65536 ≤ s'.max_pages)
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 exec_fail_mem_page_shape m ins rest s s' fr e hshape h = grind (hshape, h)
 
 -- One `step` that keeps running preserves the page shape, including
@@ -199,7 +199,7 @@ pub run_steps_mem_page_shape :
       × (List.length (run_steps budget m fuel s fr code).store.mem / 65536
           ≤ (run_steps budget m fuel s fr code).store.max_pages)
       × ((run_steps budget m fuel s fr code).store.max_pages ≡ s.max_pages)
-unfolding run_steps step apply_fuel exec_instr
+unfolding run_steps step apply_fuel exec_instr exec_call_indirect_on exec_simd_full
 run_steps_mem_page_shape zero m fuel s fr code hshape = grind hshape
 run_steps_mem_page_shape (suc budget) m fuel s fr code hshape = grind (hshape,
     run_steps_mem_page_shape budget m, step_running_mem_page_shape m,

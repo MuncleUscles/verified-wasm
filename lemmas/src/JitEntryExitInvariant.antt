@@ -36,7 +36,7 @@ from VerifiedWasmSpec.Syntax use GlobalType, U64, ValType, WasmModule
 from VerifiedWasmSpec.X86JitSpec use
     DecodeJitExit, IsUserState64, JitEntryState, SandboxRegions,
     ValidSandbox, X86MachineState, decode_trap_code, read_bytes_mem,
-    read_globals_mem, read_u64_mem, vals_match_types
+    read_globals_full_mem_length, read_globals_mem, read_u64_mem, vals_match_types
 from X86.Base.Address use Contents
 use X86.Base.Bits
 from X86.Base.Bits use Byte
@@ -238,8 +238,9 @@ jit_entry_exit_roundtrip {m = m} {func_idx = func_idx} {sb = sb}
     let hglobals : List.length
                      (DecodeJitExit m func_idx sb entry entry).store.globals
                    ≡ List.length init_store.globals =
-        grind (read_globals_length entry.mem (Bits.toNat (read_u64_mem entry.mem
+        grind (read_globals_full_mem_length entry.mem (Bits.toNat (read_u64_mem entry.mem
                                 (Bits.toNat (get entry.regs.gpr Gpr.rdi) + 56)))
+                 (Bits.toNat (read_u64_mem entry.mem (Bits.toNat (get entry.regs.gpr Gpr.rdi) + 56)) + 8 * List.length m.globals)
                  m.globals, vals_match_length init_store.globals
                  (List.map (λ g. g.val_type) m.globals) h.globals_typed,
                length_map (λ g. g.val_type) m.globals) in

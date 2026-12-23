@@ -21,7 +21,7 @@
 -- gives one default-locals length in isolation.
 from VerifiedWasmSpec.Semantics use
     CtrlFrame, CtrlKind, Frame, InstrOutcome, MAX_CALL_DEPTH, StepResult, Store, Trap, WasmVal,
-    apply_fuel, default_val, exec_instr, step, unwind_branch, unwind_return
+    apply_fuel, default_val, exec_call_indirect_on, exec_instr, exec_simd_full, step, unwind_branch, unwind_return
 from VerifiedWasmSpec.Syntax use FuncBody, FuncType, Instr, InstrSeq, ValType, WasmModule
 from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
 from X86.Init use
@@ -49,6 +49,9 @@ locals_depths fr = List.length fr.locals ∷ saved_locals_lengths fr.ctrls
 -- `call` (pushes), `br` / `br_if` (may pop across a function frame)
 abbrev pub keeps_activation : Instr → Bool
 keeps_activation (Instr.call _) = false
+keeps_activation (Instr.call_indirect _) = false
+keeps_activation (Instr.call_indirect_table _ _) = false
+keeps_activation (Instr.br_table _ _) = false
 keeps_activation (Instr.br _) = false
 keeps_activation (Instr.br_if _) = false
 keeps_activation Instr.return_instr = false
@@ -202,6 +205,14 @@ exec_return_locals_depths_cases m rest s s' fr fr' code' h =
 
 -- The headline transition classification: every continuing instruction
 -- leaves the activation stack unchanged, pushes exactly one new
+exec_br_table_locals_depths_cases :
+    (m : WasmModule) (targets : List Nat) (def_lbl : Nat) (rest : InstrSeq) (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
+    → exec_instr m (Instr.br_table targets def_lbl) rest s fr ≡ InstrOutcome.Next s' fr' code'
+    → (locals_depths fr' ≡ locals_depths fr) ⊎ (locals_depths fr' ≡ List.drop 1 (locals_depths fr))
+unfolding exec_instr
+exec_br_table_locals_depths_cases m targets def_lbl rest s s' fr fr' code' h =
+    grind (h, unwind_branch_locals_depths)
+
 pub exec_next_locals_depths_cases :
     (m : WasmModule) (ins : Instr) (rest : InstrSeq) (s s' : Store) (fr fr' : Frame)
     (code' : InstrSeq)
@@ -209,7 +220,7 @@ pub exec_next_locals_depths_cases :
     → (locals_depths fr' ≡ locals_depths fr)
       ⊎ ((n : Nat) × locals_depths fr' ≡ n ∷ locals_depths fr)
       ⊎ (locals_depths fr' ≡ List.drop 1 (locals_depths fr))
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 exec_next_locals_depths_cases m Instr.nop rest s s' fr fr' code' h = grind h
 exec_next_locals_depths_cases m Instr.unreachable rest s s' fr fr' code' h = grind h
 exec_next_locals_depths_cases m Instr.drop rest s s' fr fr' code' h = grind h
@@ -250,6 +261,31 @@ exec_next_locals_depths_cases m (Instr.if_else _ _ _) rest s s' fr fr' code' h =
 exec_next_locals_depths_cases m (Instr.br l) rest s s' fr fr' code' h = grind (exec_br_locals_depths_cases m l rest s s' fr fr' code' h)
 exec_next_locals_depths_cases m (Instr.br_if l) rest s s' fr fr' code' h = grind (exec_br_if_locals_depths_cases m l rest s s' fr fr' code' h)
 exec_next_locals_depths_cases m Instr.return_instr rest s s' fr fr' code' h = grind (exec_return_locals_depths_cases m rest s s' fr fr' code' h)
+exec_next_locals_depths_cases m (Instr.select_typed _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.ref_null _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m Instr.ref_is_null rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.ref_func _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.sign_ext _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.f32_unop _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.f32_relop _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.f64_unop _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.f64_relop _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.float_conv _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.simd_full _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.table_get _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.table_set _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.table_init _ _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.elem_drop _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.table_copy _ _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.table_grow _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.table_size _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.table_fill _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.memory_init _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.data_drop _) rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m Instr.memory_copy rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m Instr.memory_fill rest s s' fr fr' code' h = grind h
+exec_next_locals_depths_cases m (Instr.br_table targets def_lbl) rest s s' fr fr' code' h = grind (exec_br_table_locals_depths_cases m targets def_lbl rest s s' fr fr' code' h)
+exec_next_locals_depths_cases m (Instr.call_indirect_table _ _) rest s s' fr fr' code' h = grind h
 
 -- Activation-keeping instructions preserve the current locals length
 -- and the whole activation stack exactly: block/loop/if entry pushes
@@ -259,7 +295,7 @@ pub exec_next_locals_length_of_keeps_activation :
     → keeps_activation ins ≡ true
     → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
     → (List.length fr'.locals ≡ List.length fr.locals) × (locals_depths fr' ≡ locals_depths fr)
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 exec_next_locals_length_of_keeps_activation m ins rest s s' fr fr' code' hk h =
     grind (hk, h, length_set_locals)
 

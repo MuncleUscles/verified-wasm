@@ -29,8 +29,8 @@
 -- consumers never re-derive it per opcode or per loop iteration.
 from VerifiedWasmSpec.Semantics use
     Frame, InstrOutcome, StepResult, Store, Trap, WasmVal, apply_fuel,
-    exec_instr,
-    run_metered, run_steps, step
+    exec_call_indirect_on, exec_instr, exec_simd_full,
+    run_metered, run_steps, step, write_bytes_at_length
 from VerifiedWasmSpec.Syntax use Instr, InstrSeq, WasmModule
 from VerifiedWasmLemmas.MemGrowBounds use
     grow_length_exact, store_ok_length_preserved
@@ -95,9 +95,9 @@ pub exec_next_store_shape :
     (s s' : Store) (fr fr' : Frame) (code' : InstrSeq)
     → exec_instr m ins rest s fr ≡ InstrOutcome.Next s' fr' code'
     → store_shape_le s s'
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 exec_next_store_shape m ins rest s s' fr fr' code' h =
-    grind (length_set_globals, grow_length_exact, store_ok_length_preserved)
+    grind (length_set_globals, grow_length_exact, store_ok_length_preserved, write_bytes_at_length)
 
 -- A finishing instruction does better than shape preservation: the
 -- only `Done` arm is a top-level return, which carries the input store
@@ -107,7 +107,7 @@ pub exec_done_store_shape :
     (s s' : Store) (fr : Frame) (vals : List WasmVal)
     → exec_instr m ins rest s fr ≡ InstrOutcome.Done s' vals
     → (s' ≡ s) × store_shape_le s s'
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 exec_done_store_shape m Instr.nop rest s s' fr vals h = grind
 exec_done_store_shape m Instr.unreachable rest s s' fr vals h = grind
 exec_done_store_shape m Instr.drop rest s s' fr vals h = grind
@@ -148,6 +148,31 @@ exec_done_store_shape m (Instr.mem_store _ _ _) rest s s' fr vals h = grind
 exec_done_store_shape m (Instr.block _ _) rest s s' fr vals h = grind
 exec_done_store_shape m (Instr.loop _ _) rest s s' fr vals h = grind
 exec_done_store_shape m (Instr.if_else _ _ _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.select_typed _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.ref_null _) rest s s' fr vals h = grind
+exec_done_store_shape m Instr.ref_is_null rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.ref_func _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.sign_ext _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.f32_unop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.f32_relop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.f64_unop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.f64_relop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.float_conv _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.simd_full _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.table_get _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.table_set _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.table_init _ _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.elem_drop _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.table_copy _ _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.table_grow _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.table_size _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.table_fill _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.memory_init _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.data_drop _) rest s s' fr vals h = grind
+exec_done_store_shape m Instr.memory_copy rest s s' fr vals h = grind
+exec_done_store_shape m Instr.memory_fill rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.br_table _ _) rest s s' fr vals h = grind
+exec_done_store_shape m (Instr.call_indirect_table _ _) rest s s' fr vals h = grind
 
 -- A failing instruction likewise carries the input store out untouched
 -- (the shape half of trap-store invariance, stated here so the `step`
@@ -158,7 +183,7 @@ pub exec_fail_store_shape :
     (s s' : Store) (fr : Frame) (e : Trap)
     → exec_instr m ins rest s fr ≡ InstrOutcome.Fail s' e
     → (s' ≡ s) × store_shape_le s s'
-unfolding exec_instr
+unfolding exec_instr exec_call_indirect_on exec_simd_full
 exec_fail_store_shape m Instr.nop rest s s' fr e h = grind
 exec_fail_store_shape m Instr.unreachable rest s s' fr e h = grind
 exec_fail_store_shape m Instr.drop rest s s' fr e h = grind
@@ -199,6 +224,31 @@ exec_fail_store_shape m (Instr.mem_store _ _ _) rest s s' fr e h = grind
 exec_fail_store_shape m (Instr.block _ _) rest s s' fr e h = grind
 exec_fail_store_shape m (Instr.loop _ _) rest s s' fr e h = grind
 exec_fail_store_shape m (Instr.if_else _ _ _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.select_typed _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.ref_null _) rest s s' fr e h = grind
+exec_fail_store_shape m Instr.ref_is_null rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.ref_func _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.sign_ext _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.f32_unop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.f32_relop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.f64_unop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.f64_relop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.float_conv _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.simd_full _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.table_get _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.table_set _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.table_init _ _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.elem_drop _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.table_copy _ _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.table_grow _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.table_size _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.table_fill _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.memory_init _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.data_drop _) rest s s' fr e h = grind
+exec_fail_store_shape m Instr.memory_copy rest s s' fr e h = grind
+exec_fail_store_shape m Instr.memory_fill rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.br_table _ _) rest s s' fr e h = grind
+exec_fail_store_shape m (Instr.call_indirect_table _ _) rest s s' fr e h = grind
 
 -- One `step` that keeps running preserves the store shape, including
 -- the administrative `snil` frame-exit step, which pops a control
@@ -208,9 +258,9 @@ pub step_running_store_shape :
     (fr fr' : Frame) (code code' : InstrSeq)
     → step m fuel s fr code ≡ StepResult.Running rem s' fr' code'
     → store_shape_le s s'
-unfolding step apply_fuel exec_instr
+unfolding step apply_fuel
 step_running_store_shape m fuel rem s s' fr fr' code code' h =
-    grind (length_set_globals, grow_length_exact, store_ok_length_preserved)
+    grind (h, exec_next_store_shape m)
 
 -- One `step` that returns preserves the store shape (the store is in
 -- fact unchanged: both the `snil` exit and the finishing instruction
@@ -220,11 +270,11 @@ pub step_returned_store_shape :
     (fr : Frame) (code : InstrSeq) (vals : List WasmVal)
     → step m fuel s fr code ≡ StepResult.Returned rem s' vals
     → store_shape_le s s'
-unfolding step apply_fuel exec_instr
+unfolding step apply_fuel
 step_returned_store_shape m zero rem s s' fr InstrSeq.snil vals h = grind
 step_returned_store_shape m zero rem s s' fr (InstrSeq.scons ins rest) vals h = grind
 step_returned_store_shape m (suc f) rem s s' fr InstrSeq.snil vals h = grind
-step_returned_store_shape m (suc f) rem s s' fr (InstrSeq.scons ins rest) vals h = grind
+step_returned_store_shape m (suc f) rem s s' fr (InstrSeq.scons ins rest) vals h = grind (exec_done_store_shape m ins rest s s' fr vals)
 
 -- One `step` that traps preserves the store shape, including the
 -- zero-fuel trap, which reports the input store.
@@ -233,11 +283,11 @@ pub step_trapped_store_shape :
     (fr : Frame) (code : InstrSeq) (e : Trap)
     → step m fuel s fr code ≡ StepResult.Trapped rem s' e
     → store_shape_le s s'
-unfolding step apply_fuel exec_instr
+unfolding step apply_fuel
 step_trapped_store_shape m zero rem s s' fr InstrSeq.snil e h = grind
 step_trapped_store_shape m zero rem s s' fr (InstrSeq.scons ins rest) e h = grind
 step_trapped_store_shape m (suc f) rem s s' fr InstrSeq.snil e h = grind
-step_trapped_store_shape m (suc f) rem s s' fr (InstrSeq.scons ins rest) e h = grind
+step_trapped_store_shape m (suc f) rem s s' fr (InstrSeq.scons ins rest) e h = grind (exec_fail_store_shape m ins rest s s' fr e)
 
 -- The headline invariant: for every step budget, the store a
 -- `run_steps` execution ends in -- whether it returns, traps, or runs

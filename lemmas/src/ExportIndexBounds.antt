@@ -1,152 +1,114 @@
--- Export index-bound algebra for the frozen validation spec: exact
--- per-kind characterization of `export_valid`, failure frontier, and
--- append monotonicity for every index space, so downstream module
--- validation and export-section bricks can cite these laws instead
--- of re-unfolding the spec definition.
 from Prim.Native.Nat use ◌<◌, ◌≤◌
 from VerifiedWasmSpec.Syntax use
     DataSegment, Export, ExportDesc, FuncBody, FuncType, GlobalType, MemType,
     TableType, WasmModule
-from VerifiedWasmSpec.Validation use export_valid
+from VerifiedWasmSpec.Validation use all_globals, all_mems, all_tables, export_valid, total_funcs_len
 from X86.Base.Prelude use ltb_iff
-from X86.Init use List, Nat, false, true, ◌++◌, ◌≡◌
+from X86.Init use List, Nat, [], false, true, ◌++◌, ◌≡◌
 from native.List use length, length-append
 from std.Logic use ◌⊎◌
 
--- Exact characterization, one law per export kind: validity is
--- precisely the index lying below that index space's length.
 pub export_func_valid_iff :
     (m : WasmModule) → (name : List X86.Base.Bits.Byte) → (idx : Nat)
     → (export_valid m (record { name = name; desc = ExportDesc.func idx }) ≡ true)
-      × (idx < length m.funcs)
+      × (idx < total_funcs_len m)
       ⊎ (export_valid m (record { name = name; desc = ExportDesc.func idx }) ≡ false)
-        × (length m.funcs ≤ idx)
+        × (total_funcs_len m ≤ idx)
 unfolding export_valid
-export_func_valid_iff m name idx =
-    let key_fact = (ltb_iff idx (length m.funcs)) in
-    grind key_fact
+export_func_valid_iff m _ idx = grind (ltb_iff idx (total_funcs_len m))
 
 pub export_table_valid_iff :
     (m : WasmModule) → (name : List X86.Base.Bits.Byte) → (idx : Nat)
     → (export_valid m (record { name = name; desc = ExportDesc.table idx }) ≡ true)
-      × (idx < length m.tables)
+      × (idx < length (all_tables m))
       ⊎ (export_valid m (record { name = name; desc = ExportDesc.table idx }) ≡ false)
-        × (length m.tables ≤ idx)
+        × (length (all_tables m) ≤ idx)
 unfolding export_valid
-export_table_valid_iff m name idx =
-    let key_fact = (ltb_iff idx (length m.tables)) in
-    grind key_fact
+export_table_valid_iff m _ idx = grind (ltb_iff idx (length (all_tables m)))
 
 pub export_mem_valid_iff :
     (m : WasmModule) → (name : List X86.Base.Bits.Byte) → (idx : Nat)
     → (export_valid m (record { name = name; desc = ExportDesc.mem idx }) ≡ true)
-      × (idx < length m.mems)
+      × (idx < length (all_mems m))
       ⊎ (export_valid m (record { name = name; desc = ExportDesc.mem idx }) ≡ false)
-        × (length m.mems ≤ idx)
+        × (length (all_mems m) ≤ idx)
 unfolding export_valid
-export_mem_valid_iff m name idx =
-    let key_fact = (ltb_iff idx (length m.mems)) in
-    grind key_fact
+export_mem_valid_iff m _ idx = grind (ltb_iff idx (length (all_mems m)))
 
 pub export_global_valid_iff :
     (m : WasmModule) → (name : List X86.Base.Bits.Byte) → (idx : Nat)
     → (export_valid m (record { name = name; desc = ExportDesc.global idx }) ≡ true)
-      × (idx < length m.globals)
+      × (idx < length (all_globals m))
       ⊎ (export_valid m (record { name = name; desc = ExportDesc.global idx }) ≡ false)
-        × (length m.globals ≤ idx)
+        × (length (all_globals m) ≤ idx)
 unfolding export_valid
-export_global_valid_iff m name idx =
-    let key_fact = (ltb_iff idx (length m.globals)) in
-    grind key_fact
+export_global_valid_iff m _ idx = grind (ltb_iff idx (length (all_globals m)))
 
--- The export name is irrelevant to validity: only the descriptor
--- and the module's index spaces matter.
 pub export_valid_name_irrel :
     (m : WasmModule) → (n1 n2 : List X86.Base.Bits.Byte) → (d : ExportDesc)
     → export_valid m (record { name = n1; desc = d })
       ≡ export_valid m (record { name = n2; desc = d })
 unfolding export_valid
-export_valid_name_irrel m n1 n2 d =
-    let step : export_valid m (record { name = n1; desc = d })
-        ≡ export_valid m (record { name = n2; desc = d }) = grind in
-    step
+export_valid_name_irrel _ _ _ _ = grind
 
--- Append monotonicity: growing any index space (linking more
--- definitions into the module) never invalidates an export that
--- was valid, for each of the four kinds.
 pub export_func_append_mono :
     (m : WasmModule) → (name : List X86.Base.Bits.Byte) → (idx : Nat)
     (extra : List FuncBody)
+    → m.imports ≡ []
     → export_valid m (record { name = name; desc = ExportDesc.func idx }) ≡ true
     → export_valid (record m { funcs = m.funcs ++ extra })
         (record { name = name; desc = ExportDesc.func idx }) ≡ true
-unfolding export_valid
-export_func_append_mono m name idx extra h =
-    grind (ltb_iff idx (length m.funcs),
-           ltb_iff idx (length (m.funcs ++ extra)),
-           length-append m.funcs extra)
+unfolding export_valid total_funcs_len
+export_func_append_mono m _ idx extra himp h =
+    grind (himp, h, ltb_iff idx (length m.funcs), ltb_iff idx (length (m.funcs ++ extra)), length-append m.funcs extra)
 
 pub export_table_append_mono :
     (m : WasmModule) → (name : List X86.Base.Bits.Byte) → (idx : Nat)
     (extra : List TableType)
+    → m.imports ≡ []
     → export_valid m (record { name = name; desc = ExportDesc.table idx }) ≡ true
     → export_valid (record m { tables = m.tables ++ extra })
         (record { name = name; desc = ExportDesc.table idx }) ≡ true
-unfolding export_valid
-export_table_append_mono m name idx extra h =
-    grind (ltb_iff idx (length m.tables),
-           ltb_iff idx (length (m.tables ++ extra)),
-           length-append m.tables extra)
+unfolding export_valid all_tables
+export_table_append_mono m _ idx extra himp h =
+    grind (himp, h, ltb_iff idx (length m.tables), ltb_iff idx (length (m.tables ++ extra)), length-append m.tables extra)
 
 pub export_mem_append_mono :
     (m : WasmModule) → (name : List X86.Base.Bits.Byte) → (idx : Nat)
     (extra : List MemType)
+    → m.imports ≡ []
     → export_valid m (record { name = name; desc = ExportDesc.mem idx }) ≡ true
     → export_valid (record m { mems = m.mems ++ extra })
         (record { name = name; desc = ExportDesc.mem idx }) ≡ true
-unfolding export_valid
-export_mem_append_mono m name idx extra h =
-    grind (ltb_iff idx (length m.mems),
-           ltb_iff idx (length (m.mems ++ extra)),
-           length-append m.mems extra)
+unfolding export_valid all_mems
+export_mem_append_mono m _ idx extra himp h =
+    grind (himp, h, ltb_iff idx (length m.mems), ltb_iff idx (length (m.mems ++ extra)), length-append m.mems extra)
 
 pub export_global_append_mono :
     (m : WasmModule) → (name : List X86.Base.Bits.Byte) → (idx : Nat)
     (extra : List GlobalType)
+    → m.imports ≡ []
     → export_valid m (record { name = name; desc = ExportDesc.global idx }) ≡ true
     → export_valid (record m { globals = m.globals ++ extra })
         (record { name = name; desc = ExportDesc.global idx }) ≡ true
-unfolding export_valid
-export_global_append_mono m name idx extra h =
-    grind (ltb_iff idx (length m.globals),
-           ltb_iff idx (length (m.globals ++ extra)),
-           length-append m.globals extra)
+unfolding export_valid all_globals
+export_global_append_mono m _ idx extra himp h =
+    grind (himp, h, ltb_iff idx (length m.globals), ltb_iff idx (length (m.globals ++ extra)), length-append m.globals extra)
 
--- Validity depends only on the relevant index space: replacing the
--- type, data, or export sections leaves every export verdict fixed.
 pub export_valid_types_irrel :
     (m : WasmModule) → (e : Export) → (types : List FuncType)
     → export_valid (record m { types = types }) e ≡ export_valid m e
-unfolding export_valid
-export_valid_types_irrel m e types =
-    let step : export_valid (record m { types = types }) e
-        ≡ export_valid m e = grind in
-    step
+unfolding export_valid total_funcs_len all_tables all_mems all_globals
+export_valid_types_irrel _ _ _ = grind
 
 pub export_valid_datas_irrel :
     (m : WasmModule) → (e : Export) → (datas : List DataSegment)
     → export_valid (record m { datas = datas }) e ≡ export_valid m e
-unfolding export_valid
-export_valid_datas_irrel m e datas =
-    let step : export_valid (record m { datas = datas }) e
-        ≡ export_valid m e = grind in
-    step
+unfolding export_valid total_funcs_len all_tables all_mems all_globals
+export_valid_datas_irrel _ _ _ = grind
 
 pub export_valid_exports_irrel :
     (m : WasmModule) → (e : Export) → (exports : List Export)
     → export_valid (record m { exports = exports }) e ≡ export_valid m e
-unfolding export_valid
-export_valid_exports_irrel m e exports =
-    let step : export_valid (record m { exports = exports }) e
-        ≡ export_valid m e = grind in
-    step
+unfolding export_valid total_funcs_len all_tables all_mems all_globals
+export_valid_exports_irrel _ _ _ = grind

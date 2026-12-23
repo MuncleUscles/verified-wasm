@@ -1,13 +1,13 @@
 -- What the frozen `check_instr` says of an instruction that it accepts on an operand stack without unknown types: which
 -- operands are there, and which the instruction leaves.
 from Prim.Native.Nat use suc, zero, ℕ
-from VerifiedWasmSpec.Syntax use GlobalType, Instr, ValType, eqValType
+from VerifiedWasmSpec.Syntax use GlobalType, Instr, ValType, eqValType, is_num_or_vec_type
 from VerifiedWasmSpec.Validation use
     StackState, ValCtx, check_instr, check_select, pop_any, pop_list, pop_one, push_list, step_sig
-from X86.Proofs.Basics use by_cases, eq_of_beq
+from X86.Proofs.Basics use and_left, by_cases, eq_of_beq
 use X86.Std.List
-from X86.Init use List, [], none, some, !◌, if◌then◌else◌, ◌==◌, ◌∷◌
-from std.Bool use false
+from X86.Init use List, [], none, some, !◌, if◌then◌else◌, ◌&&◌, ◌==◌, ◌∷◌
+from std.Bool use false, true
 from std.List use map
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -45,10 +45,11 @@ select_is C (c ∷ t ∷ []) after h =
     absurd (by_cases (c == ValType.i32) (λ e. impossible (rw e at h)) (λ e. impossible (rw e at h)))
 select_is C (c ∷ t ∷ u ∷ ts) after h =
     by_cases (c == ValType.i32)
-      (λ e. by_cases (u == t)
-        (λ same.
+      (λ e. by_cases ((u == t) && is_num_or_vec_type u)
+        (λ ok.
+          let same : (u == t) ≡ true = and_left _ _ ok in
           let u_is = eq_of_beq u t same in
-          (t, ts, rw (eq_of_beq c ValType.i32 e, u_is) refl, sym (injected (rw (e, same) at h)) ∙ ap (λ v. plain (v ∷ ts)) u_is))
+          (t, ts, rw (eq_of_beq c ValType.i32 e, u_is) refl, sym (injected (rw (e, ok) at h)) ∙ ap (λ v. plain (v ∷ ts)) u_is))
         (λ differs. absurd (impossible (rw (e, differs) at h))))
       (λ e. absurd (impossible (rw e at h)))
 

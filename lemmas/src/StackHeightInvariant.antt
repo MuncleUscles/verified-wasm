@@ -15,7 +15,7 @@
 -- laws; CallDepthInvariant counts function frames; CtrlUnwindAlgebra bounds
 -- frame counts. None relates runtime stack length to saved stacks.
 from VerifiedWasmSpec.Semantics use
-    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, WasmVal, exec_instr, step,
+    CtrlFrame, CtrlKind, Frame, InstrOutcome, StepResult, Store, WasmVal, eval_simd_stack_length_le, exec_call_indirect_on, exec_instr, exec_simd_full, step,
     unwind_branch, unwind_return
 from VerifiedWasmSpec.Syntax use BlockType, Instr, InstrSeq, WasmModule
 from X86.Init use
@@ -352,7 +352,7 @@ pub exec_next_height_bound :
     (code' : InstrSeq)
     → exec_instr m ins rest_code s fr ≡ InstrOutcome.Next s' fr' code'
     → frame_height fr' ≤ suc (frame_height fr) + saved_height fr.ctrls
-unfolding exec_instr unwind_branch unwind_return
+unfolding exec_instr exec_call_indirect_on exec_simd_full unwind_branch unwind_return
 exec_next_height_bound m ins rest_code s s' fr fr' code' h =
     grind (unwind_branch_height_accounting,
-    unwind_return_height_accounting, entry_split_height_exact, saved_height_append)
+    unwind_return_height_accounting, entry_split_height_exact, saved_height_append, eval_simd_stack_length_le)
