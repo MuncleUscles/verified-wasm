@@ -1,0 +1,107 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Union the 143-socket frontier with SysV prologue, trap pads, SIMD decoder and AVX2 lowering (143 -> 147)",
+  "claim": "verified-wasm-bricks-180 proved_sockets 143 (credited frontier) -> 147. The package carries the complete 143-socket tree of open PR246 (brilliantnodes: s1-typecheck-control-calls and s1-instr-core-decoder new there, plus s3-x86-enc-sse-avx2-scalar and s3-call-depth-guard-lowering from PR241 and s2-float-int-conversions, all carried with original authors retained and NO discovery credit claimed for them) and adds three sockets that were proved as minimal deltas but could not be filed alone against the cumulative metric: s3-sysv-prologue-epilogue (PR196, PowerVANO; its preflight failed only on metric 5 vs live best 100), s3-trap-landing-pads (PR212, PowerVANO, withdrawn unsigned for the same filing-shape reason) and s1-instr-simd-prefix-decoder (PR207, PowerVANO; its delta lacked the prefix/typecheck modules and failed to build). Integration work in this submission: emit_entry_prologue now emits the JIT entry trampoline prologue in place of the uncontracted emit_sysv_prologue (identical bytes push rbx; push rbp; mov rbx, rdi); emit_trap_epilogues replaces the six inline per-function trap pads in compile_internal_func (byte-identical fifteen-byte pads in trap-code order, pad offsets base+15k, abort pad kept after them, TrapReloc list converted to TrapPatch); decode_simd_opcode is adapted to the frontier types (WasmInstr.block, WasmOp::Simd(SimdOp::Plain{op,lane:0})) in code, spec and proof, and wired as the validator's 0xFD fast path for the eight frozen binary vector instructions (v128.and/or/xor, i32x4.add/sub/mul, i64x2.add/sub: pop two v128, push v128, same lowering as the general SIMD checker), with every other vector opcode falling through to check_simd unchanged. The three remaining UnverifiedStubSocket(401) fallbacks are removed (the v128 value type is accepted; unsupported SIMD opcodes refuse with InvalidTypeByte). Manifest lifecycle/royalty entries for the three sockets name PowerVANO as impl author. Integration also aligns the value-type policy with the frozen spec (type_allowed admits v128): supported_type and the local/signature policy predicates no longer reject v128 locals/params, so the SIMD kernel's v128 locals validate in strict mode. It also proves s4-simd-x86-avx2-jit-lowering for the eight frozen vector instructions: lower_v128_simd_instr emits movdqu loads of both two-slot operands, sub rsi,16, the packed SSE instruction (pand/por/pxor/paddd/psubd/pmulld/paddq/psubq) and the movdqu store, refusing every other opcode, under an exact added-bytes contract anchored to the frozen SimdOp constructors; jit.rt routes those eight opcodes through it. Integration also gives v128 locals two arena slots (validator expands local get/set/tee to the scalar ops on both halves, slot-counted total_locals) so strict SIMD execution is correct, and implements the float/integer lane conversions 248-255 through the proved scalar casts so the decoder probe validates.",
+  "novelty": "The obstacle was filing shape, not proof: the ratchet metric counts only bricks the artifact itself carries, so a single-socket delta scores a handful against a three-digit frontier and cannot clear the step, however complete its proof. Three proved sockets were stranded that way. This submission does the integration they needed to count: joining their contracts and proofs to the 143-socket frontier tree, adapting the SIMD decoder to the frontier's instruction representation (a different WasmInstr shape and SimdOp enum than the delta was written against, in the decoder, its spec predicate and its proof), and replacing the live inline prologue and trap-pad emission with the proved emitters so the contracts govern the bytes the JIT actually produces, rather than sitting beside them. The validator fast path is likewise behaviour-preserving by construction: the eight frozen opcodes are exactly the plain [v128, v128] -> v128 entries of the general checker, and refusal of every other opcode is unchanged.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+      "relationship": "The 143-socket frontier tree carried here; its two new sockets and its carried PR241 sockets are not claimed again."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/196",
+      "relationship": "PowerVANO's s3-sysv-prologue-epilogue delta: sysv_frame.rt, specs/SysVFrame.antt, proofs/SysVFrame.antt carried; wired into the entry trampoline here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/212",
+      "relationship": "PowerVANO's s3-trap-landing-pads delta: trap_pads.rt, specs/TrapPads.antt, proofs/TrapPads.antt carried; replaces the inline pads here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/207",
+      "relationship": "PowerVANO's s1-instr-simd-prefix-decoder delta: simd_decode.rt, specs/SimdOpcode.antt, proofs/SimdOpcode.antt carried and adapted to frontier types here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/244",
+      "relationship": "Credited 138-socket frontier (pr-244-2b0f1a51b86c-070fdd7c0a22) inside the carried tree."
+    }
+  ],
+  "research_direction": "Cumulative proved-socket union: integrating stranded single-socket proofs into the live frontier tree",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "143-socket tree carried forward; no discovery credit for its sockets.",
+        "priority_evidence": "Open PR246, provisionally accepted 2026-12-23; credited frontier before it is PR244 at 138."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/196",
+        "title": "verified-wasm: prove s3-sysv-prologue-epilogue, the System V entry prologue",
+        "authors": [
+          "PowerVANO"
+        ],
+        "relationship": "Prologue contract and proof carried; impl author retained in the manifest.",
+        "priority_evidence": "PR196 preflight failed only on ratchet metric 5 vs live best 100, proof build passed."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/212",
+        "title": "File s3-trap-landing-pads: six pads, each decoding as its four instructions",
+        "authors": [
+          "PowerVANO"
+        ],
+        "relationship": "Trap-pad contract and proof carried; impl author retained in the manifest.",
+        "priority_evidence": "PR212 withdrawn unsigned: delta filing shape cannot clear the cumulative step."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/207",
+        "title": "verified-wasm: prove s1-instr-simd-prefix-decoder, the 0xFD vector prefix",
+        "authors": [
+          "PowerVANO"
+        ],
+        "relationship": "SIMD prefix decoder contract and proof carried and adapted; impl author retained in the manifest.",
+        "priority_evidence": "PR207 preflight failed on missing prefix/typecheck modules in the delta; both exist in the frontier tree."
+      }
+    ],
+    "discovery_basis": "Scanned credited frontier 138 (PR244), open PR246 at 143, and closed single-socket delta PRs for sockets outside the frontier tree; exactly three such sockets (sysv prologue, trap pads, simd prefix) had complete contracts and proofs. No other open or closed delta added a socket outside the 143."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-bricks-union-146.json",
+    "reproduce": "Overlay the artifact's files on a checkout of main and run the hosted Open-Mathematics-Check preflight (equivalence-ratchet-v1, verified-wasm-v1 checker); locally verifier/verify_submission.py --mode static-and-antt on the overlay shows no new static errors beyond the cumulative tree's pre-existing envelope/transition entries."
+  },
+  "dependencies": [
+    {
+      "id": "pr-244-2b0f1a51b86c-070fdd7c0a22",
+      "use": "Credited 138-socket frontier inside the carried tree.",
+      "importance": "Preserves every credited socket and attribution."
+    },
+    {
+      "id": "pr-238-721b3d6fc230-e12c45acc722",
+      "use": "Credited scalar encoding / call-depth sockets carried via PR246.",
+      "importance": "Frontier sockets not claimed again."
+    },
+    {
+      "id": "pr-233-de634b31e04a-2a52fbee2d52",
+      "use": "Credited guarded memory accesses and block entry inside the tree.",
+      "importance": "Frontier sockets not claimed again."
+    },
+    {
+      "id": "pr-229-ac4a826e9c80-7bc1d630fded",
+      "use": "Credited block/loop/branch and br_table sockets inside the tree.",
+      "importance": "Frontier sockets not claimed again."
+    }
+  ],
+  "attribution": {
+    "wallet": "0xA7C8C87ce00157B89F81A7F1a40aa44023991d89",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "williamscarried0-netizen: union/integration of the PR246 143-socket tree with PR196/PR212/PR207 delta sockets, frontier-type adaptation of the SIMD prefix decoder (code, spec, proof), live wiring of emit_entry_prologue and emit_trap_epilogues into jit.rt, validator 0xFD fast path, removal of UnverifiedStubSocket(401) fallbacks, manifest flips retaining PowerVANO as impl author. Carried sockets keep their original authors; no discovery credit claimed for them."
+  },
+  "limitations": "The three added sockets are PowerVANO's proofs, integrated and adapted here, not new socket designs. The SIMD decoder accepts exactly the eight frozen binary vector instructions; all other vector opcodes still go through the general checker, and unsupported SIMD opcodes refuse with InvalidTypeByte instead of the 401 stub code, and the v128 value type is accepted. The trap-pad contract covers the six trap-code pads; the abort pad after them is unchanged inline emission. Carried PR246 sockets were provisionally accepted but not yet credited when this was written."
+}
