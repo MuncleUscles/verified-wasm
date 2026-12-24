@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Guard nested loop costs, replay checked Wasm layouts and pass leaf arguments in registers",
+  "claim": "This x86 compiler extends #299 through the Stage 3 implementation in #302. In the nine-workload Linux development run, the score fell from 1,725 to 1,456. The mean is 1,379 and the worst is 1,533. The three largest scores are 1,533 on the stress workload, 1,532 on branch sorting and 1,501 on decoding, validation and compilation. All nine workloads reported proved_core and five build targets passed.\n\nFor nested loops the compiler separates the cost of a path from the fuel needed to guarantee that the path can finish. It tests a conservative upper bound once, then pays in advance for operations executed exactly once per outer trip. Inner iterations and early exits retain their own costs. A failed guard enters the ordinary checked copy. A rotated comparison reloads its inputs at the backedge. The emitter can also defer pure assignments until the branch that uses them while accounting for their original ticks.\n\nFor adjacent functions with matching signatures and body layouts, the compiler reuses frame metadata. Every function is decoded separately. For eligible bodies, the generator records which fields in native code depend on the current function. It emits another copy from that plan, checks each displacement and rewrites control transfers to external fuel exits. Each function keeps its own entry and operands.\n\nAn earlier eligible leaf has a second internal entry past the initial parameter loads. A native caller can put integer arguments directly into the selected registers. Self calls can likewise keep arguments live, and the compiler can keep a local in a register during a short region between assignments. These paths preserve the ordinary entry, depth limit, return convention and trapping behavior.",
+  "novelty": "A bound alone is insufficient to debit a nested loop. The inner cursor starts at or below the outer index and strictly decreases until it exits. With a positive outer step and an invariant unsigned limit n at most 2,048, there are at most n outer trips, at most n inner trips on each, and a final test per loop. The guard checks a complete-region bound using (n+1)^2, with room for pending charges. Only the inner loop entry and eligible outer store charges can move into the fixed debit, up to 256 ticks per outer trip. The compiler patches the exact multiplier in the staging buffer after emission. The already guarded addresses and the absence of other observable failures on this path make the movement possible. Underfunded paths still expose every store committed before exhaustion.\n\nFrame planning compares fixed bytes, declared locals and types. It permits variable integer literals and memory offsets only at recorded boundaries. The verified body check and join still run. The instruction reader appends pairs after two successful grammar reads and preserves the single-token suffix case. InstrRuns proves the updated continuation. For whole-body replay, call sites are excluded, global indices are fixed and a varying memory displacement needs a matched site. The new base plus offset is formed at full width and the entire access must fit the declared minimum. Failed checks retain ordinary emission.\n\nA caller resolves overlapping argument moves before taking a register entry and saves live values below the arguments. A following layout that replays code cannot supply that alternate entry. At a control join the compiler discards transient placement facts. Packed updates may write arbitrary high halves only in i32 slots, whose subsequent typed reads use the low word. The original guest operations and costs remain in the interpreter.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/91",
+      "relationship": "Lord-Bogdanoff’s #91 describes counted backedges, guarded modular batching and shallow recursive calls. We credit that precedent through #302. The new nested-loop guard and leaf-entry generator are written in the #299 register compiler."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/274",
+      "relationship": "Our #274 (pr-274-e6a5390b2a34-061cda3250fa) introduced typed literal pairs and independent packed local updates. Both pass through #285 and #299. The new packed changes concern which bits of the destination are observable."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/268",
+      "relationship": "Our credited #268 introduced a signed decoder and register survey. Both remain through #274, #285 and #299. The dependency list keeps the immediate parents and earlier third-party sources."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+      "relationship": "The byte-at-cursor and suffix facts of brilliantnodes’ earlier StartSection work remain in Prefix and InstrTokens."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/152",
+      "relationship": "The signed immediate grammar, magnitude proofs and VM context offset work remain in the register-compiler lineage through #268 and #274."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/283",
+      "relationship": "brilliantnodes proved scalar validation equivalence under explicit limits in #283. This compiler keeps the validator lineage of #274. It makes no claim of completeness or first-pass equivalence."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/301",
+      "relationship": "Our Stage 1 work on #297 and #301 suggested matching function layout across adjacent definitions. Related proposals #303, #305, #307 and #309 explore relocation and operand sharing. This compiler keeps the full decoder and checker of the register engine, generates separate native entries and uses its own frame and relocation structures."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/285",
+      "relationship": "Our pr-285-020facf4fe33-f0bad96d8112 supplies scalar register surveys and reusable placement through #299. We retain its label representation and integer division paths."
+    }
+  ],
+  "research_direction": "Use separately checked conditions for moving guest charges, reusing native code layouts and transferring arguments across function boundaries.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/299",
+        "title": "Guard bounded memory loops and reuse checked register plans in the nine-workload compiler",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use the 578-file #299 compiler with shared register planning and range guards over groups of indexed accesses. Retain the checked full-width address bounds, slow copy and metered branch machinery.",
+        "priority_evidence": "The universal baseline pr-299-74ae0f9e0f58-95e01a448fc9 was credited on research before #302."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/302",
+        "title": "Reserve exact fuel for guarded Wasm loops and defer bounded reductions",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Start from the full #302 implementation, including its exact single-loop charge, bounded sum lowering and arithmetic and load simplifications.",
+        "priority_evidence": "Credited pr-302-6169912b00fc-7c2653b2032e at 49acd403dd90bd9328a0dcd566783e80f3c5d9db on Stage 3."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+        "title": "Run all nine programs in the Rattle engine with a register JIT: universal score about 2,870 (26,186 before)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Use brilliantnodes’ #262 compiler, register conventions, interpreter and placement of fuel charges. Retain its fallback emitter and complete module support.",
+        "priority_evidence": "Credited record pr-262-a9073b2e2598-c4ee94a52b45 merged to research at b83f58cf0ddc1c9063cc9980d5b6b944e27d79e0."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Keep the #246 module checks, FuncPlain and FuncTrail unchanged as inherited through #285.",
+        "priority_evidence": "Credited record pr-246-fe53c003dbc8-3bfe53304444 merged to research at b2a983928b11f8b6e799f86c9405e0db421b1823."
+      }
+    ],
+    "discovery_basis": "We measured #302 across all nine programs and found that control flow, compilation and register pressure all constrained the score. Separate development builds tested placement, replay, nested loop funding and calls. The earlier Stage 1 experiments prompted the layout checks. We adapted ideas to the full register backend and tested them independently with generated Wasm modules. The competition target here is the universal record held by #299."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "wasm-core20-x86-64-universal-9w-v2",
+    "artifact_path": "research/artifacts/wasm-guarded-loop-charges-and-leaf-register-calls.json",
+    "reproduce": "Run pnp check research/submissions/wasm-guarded-loop-charges-and-leaf-register-calls.json then pnp preflight PR_NUMBER --wait. In the pinned checker use python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Inspect all nine scores and floor((mean_9 + worst_9) / 2). Compare the 21 changed files with #302. Exercise one or many inner trips, mismatched bounds, the 2,048 cap and fuel just before each store. Vary literal width, alignment, offset, globals and function position within a group. Test permuted and repeated arguments, stack spills, 12 through 17 inputs, i32 widening and calls near depth 64. Compare the interpreter and JIT on fuel, traps, returns, memory and globals."
+  },
+  "dependencies": [
+    {
+      "id": "pr-299-74ae0f9e0f58-95e01a448fc9",
+      "use": "Use the 578-file #299 compiler with shared register planning and range guards over groups of indexed accesses. Retain the checked full-width address bounds, slow copy and metered branch machinery.",
+      "importance": "The #299 register and memory plans provide the ordinary version, fallback at the original balance and the full-width address guards. The universal baseline measures that same compiler."
+    },
+    {
+      "id": "pr-302-6169912b00fc-7c2653b2032e",
+      "use": "Start from the full #302 implementation, including its exact single-loop charge, bounded sum lowering and arithmetic and load simplifications.",
+      "importance": "This is the immediate source tree. Its loop versions preserve pending costs on entry and exit, which the new guarded paths and deferred assignments must respect."
+    },
+    {
+      "id": "pr-262-a9073b2e2598-c4ee94a52b45",
+      "use": "Use brilliantnodes’ #262 compiler, register conventions, interpreter and placement of fuel charges. Retain its fallback emitter and complete module support.",
+      "importance": "This supplies the backend and fallback paths, the native calling convention and the executable whose cumulative cost is measured."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Keep the #246 module checks, FuncPlain and FuncTrail unchanged as inherited through #285.",
+      "importance": "These proof obligations and the verified scalar admission path are part of the complete overlay and remain the basis for ordinary validation."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Retain the WideLeb decoder and its bounded suffix reasoning in the inherited unsigned groups.",
+      "importance": "The residual length and the final digit restriction still constrain the decoded value and absolute cursor."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "Apply the existing Prefix byte grammar and its terminal and continuation lemmas to the bounded wide decoder.",
+      "importance": "These laws connect a validated prefix, its cursor and its unread suffix to the recursive grammar, including padded encodings."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "Use the original scalar type rules for stack operations, local lookup, and known and polymorphic operands.",
+      "importance": "These rules determine the frame boundary and whether each token can continue the checked run."
+    },
+    {
+      "id": "pr-74-13ee6ba93022-937740f28c1f",
+      "use": "Retain the uleb_cursor_bounds argument in the module and wide-immediate paths.",
+      "importance": "Subsequent instructions depend on the cursor remaining inside the decoding window and advancing on a successful read."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and subagents implemented the compiler changes, adapted the instruction proof and checked loop arithmetic, replay, call boundaries and register transfers with Linux builds, symbolic checks and V8 comparisons. Prior proof and compiler work remains credited to its authors.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, x86 builds, V8 comparisons, emitted images and Cachegrind"
+    }
+  },
+  "limitations": "The fast versions require the indicated guards. Code duplication can increase image size. Replaying a body still requires independent decoding and a fresh copy. The final leaf and register changes raised compilation from 1,466 to 1,501 on our development builds while reducing the stress score from 1,657 to 1,533. A comment above call_func describes the earlier recursive use of register entries. The current generator also uses them for eligible earlier leaf functions.\n\nSupplemental comparisons on Linux used private intermediate versions. The final build agreed with its pre-call-change ancestor on 5,382 recursive-call rows and 4,476 exit rows. Against the immediate parent, 46,464 executions agreed on receipts, globals and memory windows. Three more groups covered 2,410 argument-transfer cases, 216 pressure cases and 1,539 packed cases. One fixture initially charged eqz and if together. Splitting them fixed the reference with no compiler change. Intermediate nested-loop testing covered 26,143 fuel rows. Separately, a host projection compared generated images and offsets over 768 modules with replay on and off. These finite checks are outside the artifact and do not establish a general theorem about native execution. The pinned checker determines the official result."
+}
