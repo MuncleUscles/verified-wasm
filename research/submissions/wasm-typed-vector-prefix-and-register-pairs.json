@@ -1,0 +1,147 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Decode fixed-width Wasm SIMD prefixes and carry typed vector pairs through calls",
+  "claim": "This extends the credited 176-socket implementation in #296 to 177. The only additional manifest entry is s1-instr-simd-prefix-decoder. The validator calls decode_simd_opcode with the cursor following 0xfd. Its result specifies the subopcode, payload position, optional memory argument, lane and next byte. ValidSimdOpcode checks these fields against the frozen unsigned reader and the immediate grammar in VerifiedWasmLemmas.SimdOpcode. The cursor proof gives strict progress and the full window for a constant or shuffle. The type checker consumes the decoded row. Feature and memory policy remain separate from parsing.\n\nThe decoder distinguishes the 236 defined fixed-width slots from the 20 reserved ones. The grammar checks each shuffle index, lane bound, natural alignment and offset. A literal preserves all 16 bytes. A new lemma connects the payload reader to the absolute position in the original byte sequence. The executable parser, successful typing path and rejection classifier run in the same Rattle implementation.\n\nA logical vector occupies two physical words. The implementation preserves both halves through locals, globals, branches, typed calls, host bindings and guest returns. A scalar wrapper can call a vector-valued helper. The scalar host API rejects a vector signature before executing its body. The separate packed API checks the entire physical row. The entry and callback checks use logical types so two scalar words cannot stand in for one declared vector.",
+  "novelty": "The implementation in #296 already contained vector instruction bodies and lane operations. It lacked an admitted fixed-width prefix and a consistent typed route through the module and its entry points. This change carries one decoded row from the byte cursor into validation, resolves the distinct local and global word layouts, and connects vector argument and result counts to direct, indirect and imported calls. A complete row is checked at each public boundary. The prefix proof and its supporting grammar are independent of any particular module.\n\nThe first complete decoder and interpreter passed the kernel checks but exceeded the startup budget when the reference interpreter executed vector leaves. The register interpreter had vector operators and its translator refused every vector instruction. The new lowering keeps adjacent registers for each live pair, materializes aliases before a local changes, and accounts for both halves without billing the low-half marker as another instruction. A leaf outside the supported subset falls back before execution. The measured first-run SIMD instruction count fell from 132,350,892 to 16,454,223 against a 20,501,944 ceiling.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/296",
+      "relationship": "Extend our credited #296 directly. All 823 paths are present, including its validation, guest, host and native paths. The implementation adds three files and changes 47."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/203",
+      "relationship": "Mojtabaa09's 18 SIMD sockets, lane contracts and vector execution support are carried by #296. These are the starting point for the decoded row, validation and typed entry work."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+      "relationship": "brilliantnodes' register interpreter and scalar compiler supply pair moves, arithmetic and memory operations. We extend the translator for the supported decoded vector instructions."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/257",
+      "relationship": "ezmlpbarjrej proposed a full union including a SIMD prefix. This is a related submission. We use the #296 tree and a separate parser and proof."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/298",
+      "relationship": "zruv896566 also proposed a complete union with SIMD. Our submission changes one socket, preserving the existing compiler and host lifecycle entries."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/304",
+      "relationship": "zruv896566 separately proposed a SIMD prefix on a single-pass union. We used the public proposal for comparison. No streaming implementation or additional ratchet claim is included here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/300",
+      "relationship": "jinlimen956-lgtm proposed streaming on #296. It is an alternative extension of the same parent and is not included here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/292",
+      "relationship": "lten033700473 proposed a related native entry union. We retain the image and entry boundaries of #296."
+    }
+  ],
+  "research_direction": "Connect more fixed-width operations to the frozen semantics and extend the verified native return convention beyond scalar results.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/296",
+        "title": "Prove the initialized image, page permissions and entry offsets for the typed Wasm compiler",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Extend our credited #296 directly. All 823 paths are present, including its validation, guest, host and native paths. The implementation adds three files and changes 47.",
+        "priority_evidence": "Credited PnP submission pr-296-5c6c61db7f94-43033ddcc878 and its public research-branch revision."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/203",
+        "title": "Prove 18 fixed-width SIMD sockets and run v128 code in the interpreter and the x86-64 JIT (100 -> 118)",
+        "authors": [
+          "Mojtabaa09"
+        ],
+        "relationship": "Mojtabaa09's 18 SIMD sockets, lane contracts and vector execution support are carried by #296. These are the starting point for the decoded row, validation and typed entry work.",
+        "priority_evidence": "Credited PnP submission pr-203-764a5bf3b655-c15fbb0ec268 and its public research-branch revision."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+        "title": "Run all nine programs in the Rattle engine with a register JIT",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "brilliantnodes' register interpreter and scalar compiler supply pair moves, arithmetic and memory operations. We extend the translator for the supported decoded vector instructions.",
+        "priority_evidence": "Credited PnP submission pr-262-a9073b2e2598-c4ee94a52b45 and its public research-branch revision."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/284",
+        "title": "Config gate, module validator and C-ABI validate+instantiate on the credited 168 frontier (168 -> 172)",
+        "authors": [
+          "williamscarried0-netizen",
+          "jinlimen956-lgtm",
+          "ezmlpbarjrej",
+          "zruv896566"
+        ],
+        "relationship": "Adapt the module and safe validation and startup contracts carried by williamscarried0-netizen, from jinlimen956-lgtm, ezmlpbarjrej and zruv896566 respectively.",
+        "priority_evidence": "Credited record pr-284-8be7f2afbf4b-8c087ddfefef merged to research at 49bd5881d7caa56dd858a9b35786e09ba0ec792e."
+      }
+    ],
+    "discovery_basis": "We started with our #296 artifact and the frozen prefix socket, then compared the physical word counts needed at the validator, interpreter and host boundaries. Kernel diagnostics and independent negative tests led to separate entry checks for guest calls and scalar exports. The measured startup regression motivated register lowering. The related proposals are cited as prior work and no priority over their public descriptions is asserted.\n\nThe eight dependencies prioritize the implementation parent, lane operations, host, validation, execution, indirect lookup and wire proofs. Our CodeFrame from pr-228-5fa0b89aab3e-93e8e8f468f4 and brilliantnodes' native call theorem from pr-275-c77b7cc1eaf1-93266eb8160f remain inherited through #296. The same parent preserves #290, #287, #266, #270 by jinlimen956-lgtm, and the original manifest ownership. Other inherited work includes #277, #256, #80, #166, PowerVANO's #212 via #255, disturbing's #229, #134, #152, #178, #223, #238, #264, #278, #281, #8 and akwayi20's #42."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-typed-vector-prefix-and-register-pairs.json",
+    "reproduce": "Run pnp check research/submissions/wasm-typed-vector-prefix-and-register-pairs.json and pnp preflight PR_NUMBER --wait. In the extracted tree run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the 50 changed files to #296. Inspect SimdOpcode.antt, SimdPrefix.antt, SimdImmediate.antt, decode_simd_opcode, check_simd, scalar_entry, vector_header and reg_lower.rt. Try every byte-sized subopcode, overlong unsigned forms, short payloads, shuffle index 16, every lane boundary and one past it. Compare metered results and memory for a vector leaf with a leading nop and an equivalent empty block. Test aliased locals, global mutation across a call and a vector signature paired with a scalar host function."
+  },
+  "dependencies": [
+    {
+      "id": "pr-296-5c6c61db7f94-43033ddcc878",
+      "use": "Extend our credited #296 directly. All 823 paths are present, including its validation, guest, host and native paths. The implementation adds three files and changes 47.",
+      "importance": "The combined parser, linker, module proofs and all earlier socket implementations come from this precise credited parent."
+    },
+    {
+      "id": "pr-203-764a5bf3b655-c15fbb0ec268",
+      "use": "Mojtabaa09's 18 SIMD sockets, lane contracts and vector execution support are carried by #296. These are the starting point for the decoded row, validation and typed entry work.",
+      "importance": "The 128-bit value representation and the proved lane operations give the new decoder real operations and testable outcomes."
+    },
+    {
+      "id": "pr-284-8be7f2afbf4b-8c087ddfefef",
+      "use": "Adapt the module and safe validation and startup contracts carried by williamscarried0-netizen, from jinlimen956-lgtm, ezmlpbarjrej and zruv896566 respectively.",
+      "importance": "The frozen-language entry and wire predicates establish the prior scope. We keep all three original author records and the caller-driven admission and startup paths from #296."
+    },
+    {
+      "id": "pr-283-c286afc09dde-84ff28c55a27",
+      "use": "Use brilliantnodes’ TypesModule, scalar validation equivalence and extended-function branch. Retain the configured policy implementation in validator.rt.",
+      "importance": "The scalar equivalence proof stays on the strict path. Decoded SIMD rows must reach the extended path without being misrepresented as members of the frozen subset."
+    },
+    {
+      "id": "pr-262-a9073b2e2598-c4ee94a52b45",
+      "use": "brilliantnodes' register interpreter and scalar compiler supply pair moves, arithmetic and memory operations. We extend the translator for the supported decoded vector instructions.",
+      "importance": "The interpreter runs these programs inside the Rattle engine and keeps the entry path within the measured startup limits."
+    },
+    {
+      "id": "pr-285-020facf4fe33-f0bad96d8112",
+      "use": "Port the metered register optimizations and survey machinery from our credited speed work, with subsequent private register changes.",
+      "importance": "The pair translator runs alongside this register and metering logic. Values, fuel and traps must agree when a leaf is ineligible for register execution."
+    },
+    {
+      "id": "pr-282-f615ca728a37-82c3beb20a4d",
+      "use": "Reuse our table resolver, ordered segment lookup and signature comparison.",
+      "importance": "The resolver must compare logical function signatures before a callee receives its physical word array. Equal physical widths do not establish type equality."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Extend brilliantnodes’ ModuleBytes proof and apply CodeBodies.frame_goes_on from #246.",
+      "importance": "The outer code table still bounds each body span. The prefix decoder must stay inside that span even when its immediate is cut short."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and independent subagents developed the prefix grammar and proofs, vector call and entry support, global initialization, register translation and differential tests. Existing lane semantics, compiler operations, register machinery and other implementation credits remain with their original authors.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle, dual AnTT kernels, x86 Linux builds, V8 comparisons and Cachegrind"
+    }
+  },
+  "limitations": "The frozen simulation theorem retains its original scope. The prefix contract proves decoding and cursor behavior. It does not by itself prove the complete SIMD language, all host effects or arbitrary x86 execution. Relaxed SIMD is out of scope. The scalar C API cannot express vector values. Imported functions need matching bindings through the typed API. The current native compiler declines functions with multiword results. The register interpreter covers a subset of leaves and can reserve extra space for fully packed vector parameters.\n\nPrivate checks on the final library compared the stack and register paths across 420 modules and 8,211 paired fuel and state tests. V8 supplied 517 independent comparisons. A second suite checked 38 diagnostics, 188 receipts and 848 refused calls. Earlier private fixtures exercised all 256 subopcode slots, malformed immediates, typed guest entry, mismatched callback bindings and linked mutable globals. Those fixtures are outside the artifact. Development ran all five proof targets and nine workloads. No separate speed rung is claimed."
+}
