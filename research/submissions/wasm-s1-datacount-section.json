@@ -1,0 +1,37 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Decode DataCount (Section 12) and validate data references cross-section (s1-datacount-section, proved_sockets 23 -> 24)",
+  "claim": "For s1-datacount-section, the slice decoder returns Some(n) exactly when decode_uleb32 consumes that entire slice and returns n. The module path checks the declaration against the Data vector and checks data indices before the bulk-data fallback.",
+  "novelty": "DataCount is the first proved brick whose correctness is a cross-section consistency property rather than a single-section decode: the Section 12 declaration must agree with the actual Data vector length, passive segments count toward the declaration without initializing memory, and data.drop/memory.init indices in the code section must be validated against the declared count even though bulk-memory execution itself still falls back. The subtle obligation is ordering — validation must keep scanning after encountering a pending bulk operation so a later out-of-range index is still rejected, instead of the fallback masking an invalid module. The exact-payload decoder (decode_uleb32 consuming the whole slice, no suffix) is only the local half; no previously proved brick relates a declaration in one section to references in another.",
+  "prior_art": [
+    {
+      "reference": "s1-start-section (proved_swarm)",
+      "relationship": "Supplies the exact no-suffix ULEB32 payload decoder reused locally; it proves nothing about cross-section agreement or code-section index validation, which are the new obligations here."
+    },
+    {
+      "reference": "spec/src/Validation.antt decode_uleb32",
+      "relationship": "Frozen bounded decoder (five bytes, 32 bits) that ExactDataCount requires to leave no suffix."
+    }
+  ],
+  "research_direction": "VerifiedWasm impl verification and x86-64-v3 JIT optimization on verified-wasm-bricks-180 (s1-datacount-section)",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [],
+    "discovery_basis": "Inspected VerifiedWasm code-only relay (`./pnp-wasm relay`), `bricks/manifest.json`, open PRs on `MuncleUscles/verified-wasm`, and live Studionet `ResearchV6` standings for `verified-wasm-bricks-180`."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s1-datacount-section.json",
+    "reproduce": "./pnp-wasm pack wasm-s1-datacount-section --target verified-wasm-bricks-180 packs your VerifiedWasm edits into research/artifacts/wasm-s1-datacount-section.json; pnp check research/submissions/wasm-s1-datacount-section.json runs the <5ms static Rattle/AnTT anti-slop gate; pnp preflight PR_NUMBER --wait runs the pinned isolated VerifiedWasm 5-gate verifier (Bazel Rattle + antt-core --kernel both + W3C .wast + 10k wasm-smith vs wasmtime + 9-workload Cachegrind).",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xCD9EF000DfB722CB541477c578F1E854F1d35a4E",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Authored and packed `impl` changes in bricks/manifest.json, crates/verified_wasm_core/proofs/Arith32.antt, crates/verified_wasm_core/proofs/BitOps32.antt, crates/verified_wasm_core/proofs/BitOps64.antt, crates/verified_wasm_core/proofs/Compare.antt... for `verified-wasm-bricks-180` (s1-datacount-section) (`sha256:8c65b59e93ebc09a`)."
+  },
+  "limitations": "Scoped to DataCount decoding, declaration-vs-vector agreement, and data-index validation before the bulk-data fallback; passive-segment initialization and memory.init execution remain fallback. Full 5-gate verifier passed on GitHub Actions run 51026525042."
+}
