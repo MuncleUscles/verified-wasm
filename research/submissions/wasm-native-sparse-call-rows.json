@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Lower immutable table calls through metered x86 selector rows with sparse coverage and a checked fault return",
+  "claim": "This extends #283 from 169 to 170 sockets by restoring s3-lower-call-indirect with a different lowering and proof. #256 previously proved this socket on the 154-socket branch. The live JIT binds the requested table and type to each indexed site, pops the i32 selector into ECX, and leaves parameters in the ordinary virtual stack. For each installed key the compiler invokes table_target on the full module. DispatchPlan witnesses the actual key list, output bytes and four relocation lists. Any selector missing from that list must resolve to IndirectCallFault for an existing requested type. Under explicit layout and register hypotheses, a successful link_branch patch places the comparison and skip in its actual output image. Both branches of that guard are proved on the frozen x86 model. Given an ordered chain of exact linked guard windows, selects_first_guard proves execution reaches the first match or default before charging the selected arm. It preserves memory and all general-purpose registers except RAX. A matching target uses the existing checked direct call and a proved return jump. A selector mismatch skips to the next guard or default. A selected fault row or the default emits the fuel tick and fault path. Under its scratch, saved return and separation hypotheses the paid suffix writes trap 7, preserves the paid fuel word, clears RAX, advances RSP by eight and returns to the saved caller. Indexed callers stay out of leaf pinning. Direct-only images retain the existing ABI.",
+  "novelty": "The runtime in #256 already walked multiple active segments, newest first. Its machine proof covered one supplied window. It left run order and the full default case open. That lowering is absent from #283. Here the JIT uses #282’s resolver across the complete initial table without a table-sized allocation. Repeated keys consult the final image including later null overwrites. An induction over segments connects every selector absent from the actual plan to the default fault, even on empty tables. Each guard, direct adapter, continuation, failed arm and fallthrough has explicit byte and relocation boundaries. A wrapper theorem relates the real rel32 patch result to both guard outcomes. The chain theorem composes any number of these windows in one machine execution, including repeated keys. A separate machine theorem executes the paid fault return within its containing image.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/212",
+      "relationship": "PowerVANO authored the trap pads and machine proof in #212, included through the credited #255 union."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/134",
+      "relationship": "Original stack-branch encoders, labels and relocation field patching."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/238",
+      "relationship": "The preceding direct guard and scalar machine proofs include the fuel path used here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/264",
+      "relationship": "The initial leaf compiler, x86 context and return path predate this change."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/178",
+      "relationship": "Use the checked register move and constant encoding rules in the miss suffix."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/94",
+      "relationship": "Earlier contiguous machine-run and memory frame lemmas, carried forward through #228."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/281",
+      "relationship": "Preserve the pinned-local implementation. A function with a dynamic call uses the ordinary caller frame."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/254",
+      "relationship": "At 3e03aaaf0ab1, this parallel union retained #283 and listed s3-lower-call-indirect as open. We share its credited parent and used no code from the proposed union."
+    }
+  ],
+  "research_direction": "Connect sparse immutable table selection to metered x86 call sequences. A next step is to derive the guard windows from the final relocation pass.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/283",
+        "title": "Prove that the live validator and the frozen validate_module_cfg accept the same scalar modules, up to engine limits named in the contract",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Retain the complete scalar validator by brilliantnodes, including its first-pass replacement and its existing extended-function path.",
+        "priority_evidence": "Credited record pr-283-c286afc09dde-84ff28c55a27 merged to research at e0bf54b6a2ac72c57ec79eb0c0d2b7fa269ff7b2."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/282",
+        "title": "Resolve indirect Wasm calls against the last active table entry and both vectors of the function signature",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Preserve the complete Stage 2 resolver and interpreter. Every emitted row queries table_target with the original requested function type and table.",
+        "priority_evidence": "Credited record pr-282-f615ca728a37-82c3beb20a4d merged to research at 97edeb8ba97a2cc0b001e061caf5ce97bf1939d1."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+        "title": "Verify structured decoding, control transfers, metered host calls and native execution",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Credit the earlier reverse-order traversal of table segments and the proof for one supplied window. Reuse lower_direct_call, VM context and linker, and the direct-call, trap and System V rules.",
+        "priority_evidence": "Credited record pr-256-b2dd92a61629-7ed44ae9ac1b merged to research at 2f8bb35b19678f6af448076bf5c4083a5e8203a2."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/229",
+        "title": "Block, loop, branch and br_table: five sockets from typing to an x86 jump table",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Use disturbing’s BrTableMachine instruction-loading and slot-decoding results on the new selector guards.",
+        "priority_evidence": "Credited record pr-229-ac4a826e9c80-7bc1d630fded merged to research at ee004888e73def508ae7894d49c4dff6ad6b9b8e."
+      }
+    ],
+    "discovery_basis": "The immediate parent is brilliantnodes’ #283, which extends the Stage 2 resolver in #282. We retained its entire validator. The native changes are independent of its new proof. This native lowering was developed privately from d5e5acc98656cc4843d59251627cb23798dbaf9f before that submission settled. The earlier window implementation is public in #256 (credited at 154) and retained by #266 (stopped at 159 before merit review). A private experiment at 5bf04f66 informed comparison. The new path uses the live resolver, an explicit key coverage proof, a linked selector-chain theorem and a separate fault-return theorem. We compared credited overlays to trace reused modules and reviewed concurrent submissions. The trap proof originates with PowerVANO in #212, first included in the credited union #255. StartSection.past comes through #8 and LeImmProofs through akwayi20’s #42. The guard uses cmp32 from RelMachine in #223. The earlier linker, frame, fuel, scalar and instruction proofs come through #134, #152, #166, #178, #228, #238 and #256. The session, pin and straight-run work through #264, #275, #277, #278 and #281 remains present. The claim is the stronger lowering on the current cumulative parent. The earlier dissolution itself is not new. Proposals #257 and #260 also describe table support and #284 discusses validator coverage for indexed callers. We used no code from those proposals. All 778 parent files are retained, with 8 added files and 9 changed files including the manifest. No priority claim is made for sparse dispatch as a general technique."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-native-sparse-call-rows.json",
+    "reproduce": "Run pnp check research/submissions/wasm-native-sparse-call-rows.json and pnp preflight PR_NUMBER --wait. In the pinned workspace run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Diff #283. Inspect emit_plan, IndirectCoverage, IndirectRows, IndirectMachine, selects_first_guard, link_branch and IndirectMissTail. Vary fuel across the selector, charge, callee entry and return. Exercise sparse and empty tables, overlapped nulls, other table indices, equal signatures with distinct indices, type mismatches, recursion at the depth limit, two tables with a scalar callee, FP payload transport, a pinned callee and internal argument counts at 512, 513, 4095 and 4096. At 4097 check declared-function refusal and type-only deferral. Compare interpreter and JIT results, fuel, globals and memory. Verify skips, calls and return destinations on linked images."
+  },
+  "dependencies": [
+    {
+      "id": "pr-283-c286afc09dde-84ff28c55a27",
+      "use": "Retain the complete scalar validator by brilliantnodes, including its first-pass replacement and its existing extended-function path.",
+      "importance": "This is the credited cumulative parent. Scalar callees reached by table dispatch can use this validator. The indexed caller itself uses the extended path."
+    },
+    {
+      "id": "pr-282-f615ca728a37-82c3beb20a4d",
+      "use": "Preserve the complete Stage 2 resolver and interpreter. Every emitted row queries table_target with the original requested function type and table.",
+      "importance": "It fixes the active image, structural signature check, explicit null overwrites and the exact target or indirect fault."
+    },
+    {
+      "id": "pr-256-b2dd92a61629-7ed44ae9ac1b",
+      "use": "Credit the earlier reverse-order traversal of table segments and the proof for one supplied window. Reuse lower_direct_call, VM context and linker, and the direct-call, trap and System V rules.",
+      "importance": "These direct paths supply the call and trap sequences behind a successful guard. Our selector coverage and paid miss proof replace the old window construction."
+    },
+    {
+      "id": "pr-229-ac4a826e9c80-7bc1d630fded",
+      "use": "Use disturbing’s BrTableMachine instruction-loading and slot-decoding results on the new selector guards.",
+      "importance": "These facts anchor the immediate comparison to the frozen x86 step."
+    },
+    {
+      "id": "pr-255-a351a34c3519-7155890f168b",
+      "use": "Reuse PowerVANO’s trap code and pad encoding from #212 as integrated by lten033700473. Expose store_trap_code for unfolding without changing its definition.",
+      "importance": "The metered miss writes the existing trap word and returns through the existing ABI."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Reuse the metered x86 tick and its fuel model, carried forward through the later direct calls.",
+      "importance": "Exactly one matching arm or the default emits the charge before entry or fault."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "Reuse the earlier x86 execution, register, code fragment and memory lemmas in the DivRem family.",
+      "importance": "These facts support composition of signed displacements, instruction boundaries and contiguous machine runs."
+    },
+    {
+      "id": "pr-275-c77b7cc1eaf1-93266eb8160f",
+      "use": "Retain brilliantnodes’ direct-call and entry compiler with its original restricted proof domain and leaf return code.",
+      "importance": "The native table path belongs to the residual compiler, and uses the established ABI between compiled functions."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the work. Codex and independent subagents built the native sparse dispatch, key coverage proof, machine proofs and differential tests. Existing authorship and socket history remain in the overlay.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, frozen semantics, native ABI checks against V8, Cachegrind"
+    }
+  },
+  "limitations": "Initial immutable funcref tables in the supported import-free profile. At most 4096 internal parameters and one optional result, subject to image and stack limits. Exported C calls accept at most 128 arguments. An unused oversized type can prevent native compilation. Repeated keys use repeated guards. Time and code size at one call grow with active payloads. Compiling a row may scan all segments and compare both type vectors. The frozen store has no table and its indirect equation faults. Successful selection uses the explicit #282 table extension and the direct-call model. The guard assumes a valid sandbox, exact layout, a forward destination below 2^31 and a zero-extended i32 selector in RCX. sp=1 in the emitter describes that selector. Proofs cover emission and the stated machine fragments under placement and frame conditions. Chain traversal assumes a LinkedGuards witness for the image. Deriving it across subsequent relocations remains open. The selector pop, callee and full linked invocation are outside these theorems. The exact validator theorem in #283 excludes the indexed caller. Whole-run and session domains stay restricted. No speed claim."
+}
