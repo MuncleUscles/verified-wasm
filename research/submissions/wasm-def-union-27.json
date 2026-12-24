@@ -1,0 +1,101 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Define memory64 grow, custom-page copy-fill and tail-call indirect on complete 24-definition union (14 -> 27)",
+  "claim": "verified-wasm-def-extensions 14 (credited) -> 27: complete public union of the 24 existing definitions (the 14 credited definitions merged on research through the union-14 package, plus the 9 further definitions in open PR #188's 23-definition union, plus the tail-call step definition in open PR #189; all carried byte for byte under their original def.json authors, NO discovery credit for those 24) + 3 NEW own sockets by williamscarried0-netizen. NEW s2-ext-memory64-grow Stage2Memory64GrowExtSocket: memory64 memory.grow/memory.size at i64 width over the frozen MemType, success exactly when limits_valid holds at the 2^48-page bound and old+delta fits the declared maximum (or 2^48 pages with no maximum), returning the old page count and installing the grown size; failure returns -1 atomically, zero delta succeeds within cap, huge delta fails without wrapping, 16 declarations. NEW s2-ext-custom-page-sizes-copy-fill Stage2CustomPageCopyFillExtSocket: memory.copy/memory.fill ranges checked against pages * page_size for page size 1 or 65536 with i32 indices, zero-length ranges flush at the byte capacity accepted and past it rejected, growth preserves accepted ranges, 15 declarations. NEW s2-ext-tail-call-indirect Stage2TailCallIndirectExtSocket: return_call_indirect resolution through a table of optional function indices against the frozen WasmModule, resolving exactly when the slot is present, non-null, names a declared function, and its type_idx equals the expected type index; out-of-bounds, null, undeclared and type-mismatch each trap, 13 declarations. Own three contracts antt-check admitted with socket_witness (0 rejected/holes); WAST oracles are single-feature wasmtime probes (memory64, custom-page-sizes, tail-call) verified locally against wasmtime.",
+  "novelty": "New increment is only the 3 sockets above. Carried memory64 sockets check scalar accesses and i64 copy/fill bounds, not grow/size result and atomicity at the 2^48-page bound. Carried custom-page sockets validate limits/module types and define growth, not copy/fill range checks against pages * page_size (on one-byte pages capacity is the page count itself). Carried tail-call sockets define direct dispatch, direct activation replacement, fuel and validation typing, not return_call_indirect table resolution with its null/bounds/type trap distinction. Dedup 2026-12-23: the three brick ids, socket records and rattle signatures are absent from the credited 14, the open def PRs #83-#86, #180, #185, #186, #188, #189, #190 and merged research. Union disclosure: 24 carried definitions are original authors' work included unchanged so the cumulative package advances 14 -> 27; credit only the 3 new sockets plus union assembly/verification.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/WebAssembly/memory64/blob/main/proposals/memory64/Overview.md",
+      "relationship": "Memory64 fixes i64-indexed memories, memory.size and memory.grow returning the old size or -1; formalized here at the 2^48-page bound."
+    },
+    {
+      "reference": "https://github.com/WebAssembly/custom-page-sizes/blob/main/proposals/custom-page-sizes/Overview.md",
+      "relationship": "Custom page sizes fixes 1-byte and 65536-byte pages; copy/fill byte capacity pages * page_size is formalized here."
+    },
+    {
+      "reference": "https://github.com/WebAssembly/tail-call/blob/main/proposals/tail-call/Overview.md",
+      "relationship": "Tail call fixes return_call_indirect table resolution and type checking before activation replacement; formalized here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/188",
+      "relationship": "Open 23-definition complete union carried byte for byte, authors retained; none of its sockets states these three judgments."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/189",
+      "relationship": "Open tail-call step definition carried byte for byte; it replaces the activation for a direct call, not indirect table resolution."
+    }
+  ],
+  "research_direction": "Memory64 grow, custom-page copy-fill and tail-call indirect Layer-1 definitions",
+  "provenance": {
+    "mode": "formalization",
+    "discovery_basis": "Scanned the credited 14-definition frontier on research and open definition PRs through #190 against the 7 W3C proposals. Memory64 had access and bulk-range sockets but no grow semantics; custom page sizes had validation and growth but no bulk range check at pages * page_size; tail-call had direct dispatch/step/fuel/validation but no indirect table resolution. All three new sockets anchor to frozen VerifiedWasmSpec; the 24 existing definitions are unioned unchanged.",
+    "sources": [
+      {
+        "authors": [
+          "WebAssembly Community Group"
+        ],
+        "title": "Memory64 proposal overview",
+        "reference": "https://github.com/WebAssembly/memory64/blob/main/proposals/memory64/Overview.md",
+        "relationship": "Fixes i64 memory.grow/size semantics formalized here.",
+        "priority_evidence": "Public proposal predates this formalization."
+      },
+      {
+        "authors": [
+          "WebAssembly Community Group"
+        ],
+        "title": "Custom Page Sizes proposal overview",
+        "reference": "https://github.com/WebAssembly/custom-page-sizes/blob/main/proposals/custom-page-sizes/Overview.md",
+        "relationship": "Fixes the permitted page sizes whose byte capacity is formalized here.",
+        "priority_evidence": "Public proposal predates this formalization."
+      },
+      {
+        "authors": [
+          "WebAssembly Community Group"
+        ],
+        "title": "Tail Call proposal overview",
+        "reference": "https://github.com/WebAssembly/tail-call/blob/main/proposals/tail-call/Overview.md",
+        "relationship": "Fixes return_call_indirect resolution formalized here.",
+        "priority_evidence": "Public proposal predates this formalization."
+      }
+    ]
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-def-union-27.json",
+    "ratchet": "verified-wasm-def-extensions",
+    "reproduce": "pnp check research/submissions/wasm-def-union-27.json; hosted preflight isolates each of the 27 proposals; locally the three new contracts antt-check admitted (16+15+13 declarations, 0 rejected/holes) and their wast oracles pass single-feature wasmtime (memory64, custom-page-sizes, tail-call)."
+  },
+  "dependencies": [
+    {
+      "id": "pr-177-d6746eef749b-3a287a6aea9b",
+      "importance": "Preserves a credited extension and its attribution inside the cumulative union.",
+      "use": "Carry the credited multi-memory validation definition forward byte for byte."
+    },
+    {
+      "id": "pr-161-5c7b7eb6fc5d-3c0834c15e10",
+      "importance": "Keeps a credited extension and its single-feature check intact.",
+      "use": "Carry the credited relaxed lane-selection definition forward byte for byte."
+    },
+    {
+      "id": "pr-82-7078db8b9ece-2def278a75c5",
+      "importance": "Keeps a credited extension and its attribution intact.",
+      "use": "Retain the custom page-size definition, construction and oracle unchanged."
+    },
+    {
+      "id": "pr-32-b311c43e1a2b-c59a6b33750e",
+      "importance": "Keeps a credited extension and its attribution intact.",
+      "use": "Retain the tail-call dispatch specification, constructive proof and oracle unchanged."
+    }
+  ],
+  "attribution": {
+    "wallet": "0xA7C8C87ce00157B89F81A7F1a40aa44023991d89",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "williamscarried0-netizen and Muse authored s2-ext-memory64-grow, s2-ext-custom-page-sizes-copy-fill and s2-ext-tail-call-indirect (contracts, witnesses, proofs, WAST oracles) in this submission; the other 24 definitions are carried byte for byte under their original def.json authors with no discovery credit claimed."
+  },
+  "limitations": "Layer-1 definitions only: runtime stubs stay, no implementation claimed. Memory64 grow models page counts and the -1 failure return, not byte-level zero-fill contents. Custom-page copy-fill states range validity, not the copied bytes. Tail-call indirect states table resolution and trap distinction, not the subsequent activation replacement (carried step socket)."
+}
