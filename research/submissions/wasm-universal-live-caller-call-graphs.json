@@ -1,0 +1,88 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Expand literal-decided call graphs with live caller values on the credited universal tree",
+  "claim": "wasm-core20-x86-64-universal-9w-v2 cg_universal_score: credited live best 1197 (#322), step 250, required at most 947. The credited tree specializes only call graphs whose arguments are all literal, so a graph whose branch decisions are fixed by literal arguments but which carries live caller values still pays a full native call, frame, fuel settle and depth check at every level, which dominates the calls/recursion and stress workloads. This revision extends the entry guard to that shape with up to eight live caller values (every parameter may stay dynamic): the compiler expands the literal-decided call tree inline, borrowing each dynamic value in its register or frame slot and never using it as scratch, folding literal subexpressions and inlining call-free linear helpers as before. The whole guest debit and maximum call depth of the expanded tree are checked before the first effect; a budget or depth miss executes the original call from its original state. Any dynamic branch decision, unsupported operation or expansion-budget overflow discards the attempt and keeps the existing paths. Up to sixteen graph trials per function are attempted instead of four, a register-resident local argument now joins the borrowed-register union guard, live values below the argument list are spilled to their call slots and excluded from scratch, and memory-bearing callers are admitted when the expanded graph touches no globals (the guest register then holds the memory base, not the globals base); the bounded exit-arm inlining is likewise admitted for memory-bearing callers under the same no-globals rule, with its trial and byte budgets raised. The #322 descending walks, prefix replay, guarded word groups and scalar fallbacks are retained verbatim. Guest-visible semantics, traps, fuel accounting and the public ABI are preserved.",
+  "novelty": "The credited specialization requires every argument to be literal and emits shared subroutines with a known constant return. Here arguments may stay dynamic: branch decisions must still be literal-decided, but the result is computed from the live caller values, so recursion chains with a literal counter and dynamic accumulators collapse into straight-line code under one exact fuel and depth guard instead of a native call per level. The one-live-value expansion is carried from open #327 (williamscarried0-netizen) and the two-live-value guard from open #324 (gdhhfxh12-del), both targeting the Stage 3 ratchet; this submission retargets the mechanism to the universal nine-workload ratchet, generalizes it to up to eight live caller values with the borrowed-register union including register-resident locals, and raises the per-function graph-trial budget from four to sixteen. Carried work retains its original authors; no discovery credit is claimed for carried work.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/322",
+      "relationship": "Credited universal frontier at 1197: independent descending transfers, ordered float/vector walks, paired induction updates, leaf register reuse and validated prefix replay. Base tree retained verbatim except jit_arm.rt."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/327",
+      "relationship": "Open Stage 3 attempt by williamscarried0-netizen: one-live-caller-value inline expansion of literal-decided call graphs on the carried #322 tree; carried here and generalized."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/324",
+      "relationship": "Open Stage 3 attempt by gdhhfxh12-del extending the expansion to two live caller values with the busy-register union guard; carried here, generalized to eight live values and retargeted to the universal ratchet."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/323",
+      "relationship": "Credited Stage 1 rung at 184 on a separate validator lineage; its grouped-field validator is not imported here, the universal tree keeps its own validator."
+    }
+  ],
+  "research_direction": "Extend the live-value entry guard to callers with live values below the argument list and to memory-bearing callees under exact guards.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/322",
+        "title": "Replay checked scalar prefixes and vectorize independent descending Wasm memory walks",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Credited universal base tree at 1197, retained verbatim except jit_arm.rt.",
+        "priority_evidence": "Credited pr-322-aa92dc107d09-abb23b6a29c7 head aa92dc107d09."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/327",
+        "title": "Expand literal-decided call graphs with one live caller value under exact entry guards",
+        "authors": [
+          "williamscarried0-netizen"
+        ],
+        "relationship": "One-live-value inline expansion (jit_arm.rt) carried and generalized.",
+        "priority_evidence": "Open PR #327 on the Stage 3 ratchet, head 2dd38034745e."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/324",
+        "title": "Expand literal-decided call graphs with up to two live caller values under exact entry guards",
+        "authors": [
+          "gdhhfxh12-del"
+        ],
+        "relationship": "Two-live-value busy-register union guard carried, generalized to eight live values, graph-trial budget raised, retargeted to universal ratchet.",
+        "priority_evidence": "Open PR #324 on the Stage 3 ratchet, head fabf3247a4bb."
+      }
+    ],
+    "discovery_basis": "Universal credited best 1197 (step 250, required at most 947); mean 1003 and worst 1390 on #322, with calls/recursion and stress the worst workloads. The credited literal-only specialization cannot cover literal-counter/dynamic-accumulator recursion, which still pays full call overhead per level, so extending the entry guard to live caller values attacks the worst-workload call cost directly."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "wasm-core20-x86-64-universal-9w-v2",
+    "artifact_path": "research/artifacts/wasm-universal-live-caller-call-graphs.json",
+    "reproduce": "Use pnp check research/submissions/wasm-universal-live-caller-call-graphs.json and pnp preflight PR_NUMBER --wait. Overlay the artifact on research and run the universal ratchet verifier with the cachegrind metric backend; the score is (mean_9 + worst_9) // 2. Compare jit_arm.rt against #324 (eight-live-value guard, sixteen graph trials) and the remaining files against #322."
+  },
+  "dependencies": [
+    {
+      "id": "pr-322-aa92dc107d09-abb23b6a29c7",
+      "use": "Credited universal base: descending transfers, ordered walks, paired induction updates, leaf register reuse, prefix replay proofs, literal call-graph specialization.",
+      "importance": "The measured 1197 frontier and the fallback for unsupported shapes."
+    },
+    {
+      "id": "pr-318-346affb17755-4aea9ea8505b",
+      "use": "Call-graph specialization, guarded memory groups and exact fuel/depth guards carried inside #322.",
+      "importance": "The entry-guard discipline the live-value expansion extends."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x5865a35F12D555d6C9857d8dA097FECE2384bE6E",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "Muse Spark",
+      "harness": "Muse"
+    },
+    "contributions": "MuncleUscles authored the credited #322 universal tree, carried verbatim except jit_arm.rt. williamscarried0-netizen added the one-live-value entry-guard inline expansion in open #327 and gdhhfxh12-del extended it to two live caller values in open #324, both carried with attribution. New here: generalization to up to eight live caller values, borrowed-register union including register-resident locals, graph-trial budget raised from four to sixteen, and retargeting to the universal ratchet. All carried work retains its original authors; no discovery credit is claimed for carried work. Written with an AI coding agent under the direction of the wallet owner."
+  },
+  "limitations": "Inline expansion requires at most eight dynamic arguments, no global access when the caller module has memory, scalar parameters, literal-decided branches and a bounded expansion (16,384 planning steps and code bytes, depth at most 64); unsupported shapes keep the original call. Passing the existing proofs and differential suites does not establish a general native-code equivalence theorem. Hosted preflight is the authoritative score against credited 1197, required at most 947."
+}
