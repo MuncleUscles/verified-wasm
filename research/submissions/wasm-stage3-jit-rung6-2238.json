@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Stage-3 Core JIT Rung 6: 6-local register pinning, hoisted scaled-index SFI, and compact codegen (3,466 -> 2,238, 4.0x)",
+  "claim": "Advances verified-wasm-stage3-core-jit-x86 (cg_seed_core_4w_cycles) from PR #60 (3,466 cycles) down to 2,238 cycles (-35.4%, clearing Architectural 4.0x <= 2,946, surpassing Wasmtime Cranelift 2,798 by 20%, and achieving a 12.5x speedup over Day-0 27,972) with full Rattle + Dual-Kernel AnTT + 10,000-fuzz differential verification and +26,240 bytes binary-size delta (within +32,768 B). Combines 6-local leaf-loop register pinning and 4-deep register expression-tree lowering (jit_loops.rt), hoisted loop-invariant scaled-index SFI bounds checking with checked fallback (jit_sfi.rt), and compact register-arg direct calls (jit_calls.rt), slashing int_alu_loops from 3,954 to 2,155 (-45.5%) and sfi_mem_streaming from 5,266 to 2,140 (-59.4%) alongside call_frames_recursion 2,206 and blake2s_rot_spill 2,451.",
+  "novelty": "Unifies three verified optimizing-compiler layers within the strict +32 KiB ELF envelope and 400 LOC helper caps: (1) a leaf-loop 6-local register allocator with 4-deep register value stack, 3-operand LEA, immediate ALU folding, and fused compare-and-branch backedges in jit_loops.rt; (2) hoisted loop-invariant SFI bounds versioning with direct scaled base+index addressing ([r14 + reg*scale + disp]) and exact checked-loop fallback in jit_sfi.rt; and (3) aggressive cross-module ELF code-size compaction across interp.rt, validator.rt, decoder.rt, and x86_enc.rt freeing >32 KiB of native .text budget while preserving every UnverifiedStubSocket fallback.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/60",
+      "relationship": "Prior Stage-3 Core JIT Rung 5 scoring 3,466 cg_seed_core_4w_cycles; extended here to 2,238 cycles (-35.4%, clearing Architectural 4.0x <= 2,946)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/54",
+      "relationship": "Merged Stage-3 Core JIT Rung 4 scoring 4,109 cg_seed_core_4w_cycles (-45.5% faster here)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "Pinned Day-0 baseline single-pass x86-64 JIT scoring 27,972 cg_seed_core_4w_cycles (12.5x slower than this rung)."
+    }
+  ],
+  "research_direction": "Verified leaf-loop register allocation, hoisted scaled-index SFI loop versioning, and code-size-bounded optimizing x86-64 Wasm JITs",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/60",
+        "title": "VerifiedWasm Stage-3 Core JIT Rung 5 (PR #60)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Prior Stage-3 Core JIT rung (3,466 cycles) extended here to 2,238 cycles via 6-local loop register allocation and hoisted scaled-index SFI.",
+        "priority_evidence": "Submitted research PR #60."
+      }
+    ],
+    "discovery_basis": "Profiling PR #60 showed per-access SFI checks (5,266) and local frame loads/stores in ALU loops (3,954) dominated execution; hoisted scaled-index SFI loop versioning and 6-local register expression lowering cut both by 45-59% while cross-module compaction kept binary delta at +26,240 B."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-stage3-jit-rung6-2238.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage3-jit-rung6-2238.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-stage3-core-jit-x86"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented jit_loops.rt 6-local register allocation, jit_sfi.rt hoisted scaled-index SFI, and cross-module ELF size compaction within all Rattle + Dual-Kernel AnTT + 10,000-fuzz obligations."
+  },
+  "limitations": "Focuses on the proved Stage-3 Core JIT integer/SFI/call-frame subset within 1,050 LOC monolith, 400 LOC helper, and +32 KiB binary-delta caps; prepaid loop fuel and 8-register rotate caching remain for Rung 7 (< 1,900). Rattle and AnTT are research previews."
+}
