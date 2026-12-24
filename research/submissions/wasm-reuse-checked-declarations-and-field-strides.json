@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Reuse Wasm local declarations, checked call signatures and field strides during validation",
+  "claim": "The validator can reuse the previous function's declaration range after matching its complete declaration bytes. It still checks the current function type, and accounts for its own parameter prefix. For a typed run, a direct call now transforms the local type window in place. A later call may reuse that transformation only after resolving a valid function index and matching both the signature index and the entire input window.\n\nThe Linux development score for decode, validation and compilation moved from 332 to 295. All five proof targets and all nine development workloads passed. The verdict executable is 258,104 bytes and the library is 371,536 bytes.",
+  "novelty": "Keep repeated declarations as ranges instead of expanding a new local vector per function. Move the direct-call stack effect into the typed numeric reader, retaining each actual callee in the operation tape. A fresh check consumes parameters in reverse order. A transfer that cannot fit the window returns to general validation.\n\nThe field plan now records the full distance across the prefix, integer and optional second operand. A zero trailer shift denotes an unpaired value. The possible paired shifts are 33, 25, 17, 9 and 1. A width change resumes the ordinary reader at the payload. On a long signed integer the ninth continuation bit selects whether the tenth byte participates. The packed image writer appends four full words per group, preserving the existing little-endian rows.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/76",
+      "relationship": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+      "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation. Its record credits earlier work from pr-28-dd24cf860c6c-e5669d34c5f4, pr-34-f65008142265-4c3ac1236905, pr-35-8f1f9e59d414-8df65c9fffa9, pr-57-afcd397eaac4-bdfd84814562, pr-65-170741adff0a-42af52d38345."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/293",
+      "relationship": "Build directly on #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/297",
+      "relationship": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/301",
+      "relationship": "Keep #301's typed layout checks, validator and native emitter as carried by #303. The decoder now uses one validated operation array for matching functions."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/305",
+      "relationship": "Retain the shared operations, frame cache and sparse per-function values introduced in #305. Use the same positions to generate loads from an immutable native row."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/307",
+      "relationship": "Use the checked widths from #307 to advance over whole fields, including any pair tail. Reuse its fallback readers on unpredicted lengths and refine long signed terminal decoding."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/309",
+      "relationship": "Retain the typed native bodies and private entry rows from #309. Append the words of a compatible row in groups without changing image layout."
+    }
+  ],
+  "research_direction": "Extend typed call transfers to multiple results and avoid repeated checks of fixed bytes in neighboring functions.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+        "title": "Packed validation and straight-line lowering",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+        "priority_evidence": "Credited as pr-225-fe3b10a8a09e-008d3a1db32e before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/305",
+        "title": "Share validated Wasm operations across functions with independent operands",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use #305's shared checked operations, sparse operand table, frame cache and native relocation inputs. Read variable-width integers into exactly that representation.",
+        "priority_evidence": "Public parent revision 0ca41e7431a8a1f5aebcdcfd050abac47aca9b62 and PnP record pr-305-0ca41e7431a8-104e3888ac12."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/307",
+        "title": "Check Wasm integer widths and paired operands with reusable byte masks",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Keep #307’s checked scalar and paired field readers as the input path. Its independent operand values now drive per-function entries into one body.",
+        "priority_evidence": "Public parent revision 96fad2b09ca987b68ad338100b8efb2fe4d93df5 and PnP record pr-307-96fad2b09ca9-4a6405e7d50e."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/309",
+        "title": "Compile a single native body for Wasm functions with matching checked layouts",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Retain the typed native bodies and private entry rows from #309. Append the words of a compatible row in groups without changing image layout.",
+        "priority_evidence": "Public parent revision 938bf71a0fcf78319e5923360dff04537f06b38d and PnP record pr-309-938bf71a0fcf-f0928f00b81a."
+      }
+    ],
+    "discovery_basis": "Direct calls, local declaration expansion and field traversal still repeated work in the previous shared-body build. We checked physical row identity across compiler versions and separately tested type signatures, invalid calls and signed terminal combinations. The shared-body compiler carries https://github.com/MuncleUscles/verified-wasm/pull/303 and all earlier relocation work. Decoder origins include https://github.com/MuncleUscles/verified-wasm/pull/259 through #293. Related scanner and compiler descriptions at https://github.com/MuncleUscles/verified-wasm/pull/280 and https://github.com/MuncleUscles/verified-wasm/pull/299 are background. No files came from those two proposals."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-reuse-checked-declarations-and-field-strides.json",
+    "reproduce": "Run pnp check research/submissions/wasm-reuse-checked-declarations-and-field-strides.json and pnp preflight PR_NUMBER --wait. In the extracted tree run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the eight changed files against #309. Vary adjacent declaration encodings, result arity, call signatures, the input stack below the arguments, local counts and overlong terminal groups. Compare actual callees, code images, execution, memory, traps and fuel to the original shared-body build."
+  },
+  "dependencies": [
+    {
+      "id": "pr-76-88a2a617e22a-e1605214b952",
+      "use": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225.",
+      "importance": "The packed path must rejoin the ordinary validator with its exact stack, cursor, local and control-frame conventions."
+    },
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+      "importance": "These are the active validation and code-generation paths. They provide the two stack representations, charge boundaries and fallbacks used by this optimization."
+    },
+    {
+      "id": "pr-293-8b9214ddacfa-df197628011d",
+      "use": "Build directly on #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form.",
+      "importance": "The validation plan must reconstruct all of these typed operations with independent current values, the original type effects and the same guest fuel accounting."
+    },
+    {
+      "id": "pr-297-48a63d1e8db6-5595a7be0cac",
+      "use": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation.",
+      "importance": "The downstream emitter relies on this complete validation match to fix record positions and operator choices, including the two positions of a paired instruction."
+    },
+    {
+      "id": "pr-301-de12b2a0b1df-2378ff2b6146",
+      "use": "Use #301's typed layout match, validator, operation representation and native emitter. Replace its numeric span plan with a whole internal function and separate address, trap and call records.",
+      "importance": "The complete match fixes the sequence of operations, local indices, branch structure and callees. That lets us move a body after checking the remaining variable-width memory encodings."
+    },
+    {
+      "id": "pr-305-0ca41e7431a8-104e3888ac12",
+      "use": "Retain the shared operations, frame cache and sparse per-function values introduced in #305. Use the same positions to generate loads from an immutable native row.",
+      "importance": "Independent validated values let two functions with the same checked operations have different entry data."
+    },
+    {
+      "id": "pr-307-96fad2b09ca9-4a6405e7d50e",
+      "use": "Use the checked widths from #307 to advance over whole fields, including any pair tail. Reuse its fallback readers on unpredicted lengths and refine long signed terminal decoding.",
+      "importance": "The existing continuation and sign checks define when a matched width may supply a value. The precomputed stride must agree with the exact field endpoint."
+    },
+    {
+      "id": "pr-309-938bf71a0fcf-f0928f00b81a",
+      "use": "Retain the typed native bodies and private entry rows from #309. Append the words of a compatible row in groups without changing image layout.",
+      "importance": "The entry and its operand row fix the exact order, byte count and relative addresses that the new grouped emitter must preserve."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and independent subagents developed declaration ranges, call transfer, stride and sign logic, grouped word emission and differential tests. Prior decoder, compiler, validation and interpreter contributions retain their original credits.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle, x86 Linux builds, differential tests, V8 and Cachegrind"
+    }
+  },
+  "limitations": "Only neighboring declarations can share a range. Bodies over 4,096 bytes stay on the ordinary path. The call transfer is local to one typed run and a multi-result signature still requires the general path. This change targets compilation. Several execution scores varied slightly, including an increase from 5,961 to 5,963 on the adversarial workload.\n\nThe new build matched #309 on 204 native images and 58,640 invocations across 1,748 functions, plus 117,280 global reads and 21,168 page checks. A second panel compared 5,184 floating-point receipts with exact payload bits. Direct-call tests matched V8 on 54 valid modules, declined 53 malformed inputs and compared 20,832 metered pairs. A separate comparison against #307 on six memory growth modules added 4,544 checks across 1,136 fuel cases, including failure and trap paths. The private checks supplement the pinned checker."
+}
