@@ -1,0 +1,103 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Carry checked local expressions into the interpreter and x86 compiler",
+  "claim": "Stage 1 now checks a short, typed local expression once, then stores it as one operation for both execution paths. The validator retains the temporary stack peak, including the slot occupied by a consumed literal. Unmatched instructions return to ordinary parsing. The compact record contains either a local and literal operation, two consecutive i32 literal operations on that local, or an extending local used on the right of an i64 operation. No record crosses a branch, call or store. The interpreter and native emitter charge the three or five guest instructions represented by each record. Trapping arithmetic, including a separate following division, retains its own operation. The aim is to reduce decode, validation and compilation work on verified-wasm-stage1-validator-x86.",
+  "novelty": "A scanner can recognize these patterns and still have to append, reload and inspect every individual instruction. Here the index, operation kinds and validated constants survive in a single typed record. Control targets still name records while fuel counts guest instructions. The interpreter handles the pure prefix and uses the ordinary final arithmetic operation. The native compiler carries the value in a register where possible. Its entry bound leaves room for a five-tick expression in a positive signed-byte fuel span. The rule representation shares operation kinds between scalar validation and packet construction. A second arithmetic consumer or local write can be checked immediately without merging its PC or fuel into the record. Sharing less frequent encoder helpers and allowing the compiler to inline short register moves keeps both generated binaries inside their limits.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/76",
+      "relationship": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+      "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation. Its record credits earlier work from pr-28-dd24cf860c6c-e5669d34c5f4, pr-34-f65008142265-4c3ac1236905, pr-35-8f1f9e59d414-8df65c9fffa9, pr-57-afcd397eaac4-bdfd84814562, pr-65-170741adff0a-42af52d38345."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/259",
+      "relationship": "Use our credited #259 decoder and validator, typed globals, bounded signed and unsigned reads, checked operand window and cached local code generation as the exact implementation baseline."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/280",
+      "relationship": "The public description of #280 identifies overlapping local, literal, extension and binary patterns with a following local write in the scanner. We acknowledge that precedent. We used that description when exploring the patterns and implemented the new record format, scanner, interpreter and compiler changes directly on #259. No #280 source was copied."
+    }
+  ],
+  "research_direction": "Reduce the number of intermediate validation records and preserve precise guest fuel and stack accounting as those records pass through compilation.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/76",
+        "title": "Validator and module layout",
+        "authors": [
+          "Lord-Bogdanoff"
+        ],
+        "relationship": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225.",
+        "priority_evidence": "Credited as pr-76-88a2a617e22a-e1605214b952 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+        "title": "Packed validation and straight-line lowering",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+        "priority_evidence": "Credited as pr-225-fe3b10a8a09e-008d3a1db32e before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/259",
+        "title": "Keep typed global operations in validation runs and reuse bounded integer prefixes",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use our credited #259 decoder and validator, typed globals, bounded signed and unsigned reads, checked operand window and cached local code generation as the exact implementation baseline.",
+        "priority_evidence": "Credited as pr-259-a95ec4ea9470-6263a1f16394 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/280",
+        "title": "Fuse local, constant and binary sequences in the Stage 1 validator run",
+        "authors": [
+          "TJC-66"
+        ],
+        "relationship": "The public description of #280 identifies overlapping local, literal, extension and binary patterns with a following local write in the scanner. We acknowledge that precedent. We used that description when exploring the patterns and implemented the new record format, scanner, interpreter and compiler changes directly on #259. No #280 source was copied.",
+        "priority_evidence": "Public PR description from 2026-12-23T17:33:29Z before this submission."
+      }
+    ],
+    "discovery_basis": "The credited #259 record documents our earlier discarded experiment combining an adjacent local and numeric consumer. We later read #280’s public account of specific patterns. We replayed all eleven files from #259, checked the exact base digest, and measured alternative representations on pop. Our first local-expression version returned 673 and exceeded both size limits. Sharing too many helpers regressed startup. Separating cold paths from register operations restored startup performance. The smaller rule representation and direct handling of the next consumer reached 669. Allowing inline register moves and hinting the immediate reader for inlining then gave 667. A further variant reached 664 but exceeded both size limits and was discarded. We measured the same nine workloads and compared both engines against #259 using ordinary validation tests, exact image checks, fuel boundaries and state observations."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-checked-local-expressions.json",
+    "reproduce": "Run pnp check research/submissions/wasm-checked-local-expressions.json and pnp preflight PR_NUMBER --wait. In the extracted tree run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000. Compare decode_validate_compile and the verdict and library byte counts with verifier/locks.json. Compare types.rt, numeric_run.rt, validator.rt, interp.rt, jit.rt, straight_run.rt and x86_enc.rt with #259. Check small and wide locals, sign extension, temporary stack peaks, mismatched operand types and fuel at the 123-tick span boundary."
+  },
+  "dependencies": [
+    {
+      "id": "pr-76-88a2a617e22a-e1605214b952",
+      "use": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225.",
+      "importance": "The packed path must rejoin the ordinary validator with its exact stack, cursor, local and control-frame conventions."
+    },
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+      "importance": "These are the active validation and code-generation paths. They provide the two stack representations, charge boundaries and fallbacks used by this optimization."
+    },
+    {
+      "id": "pr-259-a95ec4ea9470-6263a1f16394",
+      "use": "Use our credited #259 decoder and validator, typed globals, bounded signed and unsigned reads, checked operand window and cached local code generation as the exact implementation baseline.",
+      "importance": "The compact records must preserve this validator’s diagnostics, typed local and global conventions, peak stack accounting and precise native charges for guest instructions."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and subagents implemented the compact local records and their consumers, revised the rule representation and measured and compared the native builds. Earlier implementation and proof credits remain with their authors.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle, x86 Linux builds, differential tests, V8 and Cachegrind"
+    }
+  },
+  "limitations": "This submission concerns the Stage 1 speed metric. It makes no new theorem or socket claim. Generated machine code can differ from #259, including the placement of prepaid fuel checks and spills. An older private test requiring identical images across both revisions fails on 18 of 169 valid span cases. We retained that test and compared each build against its own expected bytes, checking results, fuel, traps, memory and globals for 20,557 calls per engine and library. A separate set of 184 changed configurations covered 25,942 calls per engine and library. The unchanged generic suite compared 976 images and executions exactly. These finite supplemental tests are outside the artifact. Other program distributions can run more slowly."
+}
