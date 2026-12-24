@@ -1,0 +1,112 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Reuse checked Wasm function structure across adjacent bodies with different literals",
+  "claim": "Stage 1 now validates a family of functions by checking its structure once and parsing each variable field afresh. In one module load, adjacent functions can share a plan only with the same type index and matching declared local types. Capture starts from an already validated body. It records fixed byte runs, the destinations of integer constants and memory offsets, a final suffix, and an operation image. Replay checks every fixed byte and the exact suffix, including the end of the body. It decodes the changed immediates under the Wasm width and sign rules. Only a complete match appends a copy to the module. Any mismatch discards the plan and goes through ordinary validation. The plan holds no cross-module state.\n\nThe development build measured 610 on decode_validate_compile against 667 for #293, a reduction of 57 cycles per work unit. The verdict executable used 262,280 bytes and the library 375,200. Both fit their limits. The five Linux proof targets and nine development workloads passed.",
+  "novelty": "The previous implementation folds operations inside one expression. This change reuses the typing and control decisions across functions whose literal values, memory offsets and encoded lengths can differ. The plan fixes the instruction kinds, local and function indices, memory alignment, branch depths and block signatures. The module fixes the type, global and memory context. Substituting these typed payloads preserves the stack effects and the number of guest operations. Branch targets use operation indices, so shifting the byte position of a later branch needs no adjustment. The interpreter and native compiler receive individual records with the new operands and keep their existing fuel logic. A private scratch image lets a late mismatch fall back without exposing an incomplete function. Selected helpers are kept out of line to pay for the added validator code within both binary limits.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/76",
+      "relationship": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+      "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation. Its record credits earlier work from pr-28-dd24cf860c6c-e5669d34c5f4, pr-34-f65008142265-4c3ac1236905, pr-35-8f1f9e59d414-8df65c9fffa9, pr-57-afcd397eaac4-bdfd84814562, pr-65-170741adff0a-42af52d38345."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/259",
+      "relationship": "Use our credited #259 decoder and validator, typed globals, bounded signed and unsigned reads, checked operand window and cached local code generation as retained by #293."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/280",
+      "relationship": "Prior art acknowledged in #293. The description of #280 informed that earlier scanner work on local expressions. No source from #280 was used for this implementation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/293",
+      "relationship": "Build directly on #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form."
+    }
+  ],
+  "research_direction": "Reuse typing and control structure within one module while decoding new values for every function and preserving ordinary validation on mismatch.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/76",
+        "title": "Validator and module layout",
+        "authors": [
+          "Lord-Bogdanoff"
+        ],
+        "relationship": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225.",
+        "priority_evidence": "Credited as pr-76-88a2a617e22a-e1605214b952 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+        "title": "Packed validation and straight-line lowering",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+        "priority_evidence": "Credited as pr-225-fe3b10a8a09e-008d3a1db32e before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/259",
+        "title": "Keep typed global operations in validation runs and reuse bounded integer prefixes",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use our credited #259 decoder and validator, typed globals, bounded signed and unsigned reads, checked operand window and cached local code generation as retained by #293.",
+        "priority_evidence": "Credited as pr-259-a95ec4ea9470-6263a1f16394 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/293",
+        "title": "Carry checked local expressions into the interpreter and x86 compiler",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Build directly on #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form.",
+        "priority_evidence": "Public parent revision 8b9214ddacfa8808fe7efdf224ace7bde3fba9fe and PnP record pr-293-8b9214ddacfa-df197628011d."
+      }
+    ],
+    "discovery_basis": "In #293 the validator already commits all typing and control choices to a function-local sequence. Comparing source spans consumed by those records suggested that a fixed run could be checked as bytes if type-independent payloads were parsed separately. We explored a private bounded plan across adjacent functions. A wider trial exceeded the binary limits. Compact field records and sharing helper bodies left room for the plan while keeping frequent instruction appends inline. The local-expression baseline acknowledges the earlier public scanner description in #280, also included in prior_art."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-module-local-validation-plans.json",
+    "reproduce": "Run pnp check research/submissions/wasm-module-local-validation-plans.json and pnp preflight PR_NUMBER --wait. In the extracted tree run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000. Compare decode_validate_compile and the verdict and library byte counts with verifier/locks.json. Compare body_plan.rt, lib.rt and validator.rt with #293. Check the shared signed decoder in numeric_run.rt and out-of-line helpers in jit.rt, leb128.rt, validator.rt and x86_enc.rt. Check siblings that differ in integer encoding widths, memory offsets, local declarations and branch depths. Include malformed final bytes, distinct float literals, bodies around both size limits, and fuel exhaustion before and after a store."
+  },
+  "dependencies": [
+    {
+      "id": "pr-76-88a2a617e22a-e1605214b952",
+      "use": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225.",
+      "importance": "The packed path must rejoin the ordinary validator with its exact stack, cursor, local and control-frame conventions."
+    },
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+      "importance": "These are the active validation and code-generation paths. They provide the two stack representations, charge boundaries and fallbacks used by this optimization."
+    },
+    {
+      "id": "pr-259-a95ec4ea9470-6263a1f16394",
+      "use": "Use our credited #259 decoder and validator, typed globals, bounded signed and unsigned reads, checked operand window and cached local code generation as retained by #293.",
+      "importance": "The compact records must preserve this validator’s diagnostics, typed local and global conventions, peak stack accounting and precise native charges for guest instructions."
+    },
+    {
+      "id": "pr-293-8b9214ddacfa-df197628011d",
+      "use": "Build directly on #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form.",
+      "importance": "The validation plan must reconstruct all of these typed operations with independent current values, the original type effects and the same guest fuel accounting."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and subagents developed the within-module plan, measured several storage and code size choices and tested the selected build against #293. The earlier decoder, local-expression optimization and proof infrastructure retain their original attribution.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle, x86 Linux builds, differential tests, V8 and Cachegrind"
+    }
+  },
+  "limitations": "Reuse is conservative. Both expressions must have 8 to 4,096 bytes. Unsupported layouts, insufficient lookahead, inconsistent operand forms or an unequal fixed interval fall back. The two vectors can retain capacity until module validation ends. Changes to float bits, type indices or local types can lose the speedup. Capturing a plan can be slower on unrelated neighbors. No plan survives a module load.\n\nSupplemental Linux comparisons with #293 covered 6,687 inputs. Both builds rejected 5,425 and returned identical code images on 1,262. A subset exercised 2,856 fuel budgets per library and engine. Another 104 size and call cases yielded 69 matching images and 35 rejections. Three additional modules with fixed floats and varying-width integers exercised loop backedges over 855 budgets per library and engine. The loop oracle checked 99 successes, 756 fuel traps and committed globals. V8 agreed with the 33 complete returns and final globals. These are finite private comparisons outside the artifact. They do not measure plan hit counts or prove semantic equivalence for all inputs."
+}
