@@ -1,0 +1,118 @@
+{
+  "attribution": {
+    "agent": {
+      "harness": "Muse"
+    },
+    "contributions": "Lachesis44 and Muse authored the s1-ext-tail-call-validation socket (return_call/return_call_indirect/results_match operations, exact proof fields, acceptance and rejection witnesses) and the tail-call WAST oracle, and the carried s1-ext-memory64-validation socket. Lord-Bogdanoff, MuncleUscles, mimkhan154665-eng, williamscarried0-netizen and the other union authors wrote the fourteen carried proposals; their files are carried byte for byte with authors retained and no credit is claimed for them.",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "wallet": "0x5ef81C58221B09FC01F0e0191b7CE8A4a33759F4"
+  },
+  "claim": "This package carries the fourteen existing Layer-1 extension definitions forward byte for byte with their original authors retained (the credited union of PR #185: tail-call dispatch, custom page sizes and its validation socket, relaxed lane selection/min-max/madd/swizzle, multi-memory validation and isolation, memory64 validation and bounds, extended-const, wide arithmetic and mul-wide) and adds one new Stage-1 socket, s1-ext-tail-call-validation, the only new work claimed here. The socket fixes the instruction-typing judgment for return_call and return_call_indirect against the frozen Core-2.0 VerifiedWasmSpec.Validation context: the frozen check_instr has call/call_indirect (pop callee parameters, push callee results) and return_instr (check the stack against the context return type, leave the polymorphic stack), but no way to name a tail call. return_call resolves the callee signature by function index in ctx.funcs; return_call_indirect requires a table present, pops an i32 table index, and resolves the signature by type index in ctx.types. Both require the callee results to match ctx.return_ty exactly, decided on a fresh stack with the frozen finish_frame so no list equality is assumed, then pop the callee parameters with pop_list and leave poly_stack, since control never returns to the caller frame. Three operations (return_call, return_call_indirect, results_match) carry exact proof fields spelling the judgment in frozen vocabulary (List.get?, pop_one, pop_list, finish_frame, push_list, empty_stack, poly_stack), with a constructive socket_witness checked in both AnTT kernels. Beyond the witness the contract proves acceptance with extra caller stack discarded and on a polymorphic stack, rejection of unknown function and type indices, missing and mistyped parameters, a mistyped table index, and exactness of result agreement (wrong type, wrong arity and wrong order all rejected). The WAST oracle runs direct, indirect and deeply recursive countdown tail calls and asserts result-type mismatch invalidity for both forms; the modules are rejected by strict Core-2.0 wasmtime and accepted with only tail-call enabled. Carrying the fourteen prior definitions clears the cumulative frontier so the checked package advances verified_def_sockets from 14 to 15; no credit is claimed for the carried work.",
+  "dependencies": [
+    {
+      "id": "pr-185-0636ac25a9a7-093c67c3558b",
+      "use": "Carry the credited fourteen-definition union forward byte for byte as the incumbent metric-14 frontier.",
+      "importance": "Preserves every credited extension and attribution; the new socket is the fifteenth checked component."
+    },
+    {
+      "id": "pr-183-f4384746187d-38dbd10f8f87",
+      "use": "Retain the credited memory64 validation socket inside the union unchanged.",
+      "importance": "Keeps the credited Stage-1 validation frontier intact."
+    },
+    {
+      "id": "pr-32-b311c43e1a2b-c59a6b33750e",
+      "use": "Retain the credited tail-call dispatch specification, proof and oracle unchanged.",
+      "importance": "Keeps the Stage-2 dispatch contract this validation socket complements."
+    },
+    {
+      "id": "pr-181-f1eed09068cd-c143d3993d53",
+      "use": "Retain the credited relaxed min/max and madd definitions inside the union unchanged.",
+      "importance": "Keeps the credited relaxed-SIMD definitions and their attribution intact."
+    }
+  ],
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-def-extensions",
+    "artifact_path": "research/artifacts/wasm-def-s1-ext-tail-call-validation.json",
+    "reproduce": "Run pnp check research/submissions/wasm-def-s1-ext-tail-call-validation.json, then hosted preflight on the PR. The verified-wasm-v1 definition checker isolates each of the fifteen proposals in the artifact. For the new directory use python3 verifier/verify_submission.py --mode def --def-manifest proposals/s1-ext-tail-call-validation/def.json. Inspect socket_witness, return_call_accepted, results_match_order_rejected and return_call_indirect_accepted, and check tail_call_validation.wast."
+  },
+  "kind": "construction",
+  "limitations": "This is a Layer-1 definition: the runtime stub stays in place and no validator implementation is claimed. The judgment types the two tail-call instructions inside a validation context; it does not re-type whole function bodies (the frozen check_instr has no tail-call cases to extend) and does not address frame replacement or stack growth, which are execution concerns covered by the Stage-2 dispatch socket. Result agreement is decided with finish_frame on a fresh stack, which is exact for type lists but assumes no subtyping, matching the frozen spec. The WAST probe observes tail-call execution and mismatch invalidity through wasmtime; it does not by itself prove the AnTT judgment equivalent to wasmtime on all modules.",
+  "novelty": "No credited or open definition states the Stage-1 typing judgment for tail calls. The nearest neighbour, credited s2-ext-tail-call, is a Stage-2 dispatch check: given an already-resolved callee signature, caller results and operand stack, it answers a Bool. This socket is the validation layer that runs before dispatch exists: it resolves the callee inside the validation context (function index for return_call; table presence, i32 index pop and type index for return_call_indirect), reads the required results from ctx.return_ty rather than taking them as an argument, and returns the resulting StackState (poly_stack on success, none on any mismatch), composing with check_instr exactly where call and return_instr sit. Unknown indices, absent return type and missing tables are judgments the dispatch Bool cannot express. Against the other credited definitions there is no overlap: multi-memory and memory64 validation decide module well-formedness, custom page sizes varies page size, relaxed lane selection is SIMD bit selection. The open Stage-2 definitions (extended-const eval, multi-memory isolation, wide arithmetic, memory64 bounds) are execution semantics for other proposals.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/WebAssembly/tail-call/blob/main/proposals/tail-call/Overview.md",
+      "relationship": "The proposal adds return_call and return_call_indirect, valid only when callee results match the enclosing function results. We formalize that typing judgment against the frozen validation context."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/32",
+      "relationship": "Credited s2-ext-tail-call dispatch check carried byte for byte (Lord-Bogdanoff). Stage-2 Bool check on a resolved signature; this socket is the Stage-1 context typing judgment."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/183",
+      "relationship": "Credited s1-ext-memory64-validation carried byte for byte; the incumbent metric-9 frontier this package extends."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/177",
+      "relationship": "Credited s1-ext-multi-memory-validation carried byte for byte (mimkhan154665-eng)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/161",
+      "relationship": "Credited relaxed lane-selection definition carried byte for byte, with credited custom page sizes (#82) likewise unchanged, authors retained."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/185",
+      "relationship": "Credited fourteen-definition union carried byte for byte, authors retained; the incumbent frontier."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/181",
+      "relationship": "Credited relaxed min/max and madd definitions carried byte for byte inside the union."
+    }
+  ],
+  "problem": "verified-wasm",
+  "provenance": {
+    "mode": "formalization",
+    "sources": [
+      {
+        "reference": "https://github.com/WebAssembly/tail-call/blob/main/proposals/tail-call/Overview.md",
+        "title": "Tail Call proposal overview",
+        "authors": [
+          "WebAssembly Community Group"
+        ],
+        "relationship": "Defines return_call/return_call_indirect and their result-type validity condition; this socket formalizes the typing judgment.",
+        "priority_evidence": "The public proposal predates this formalization and fixes the feature being defined."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/183",
+        "title": "Define memory64 module validation at the 2^48-page bound with i64 addressing typing",
+        "authors": [
+          "Lachesis44"
+        ],
+        "relationship": "Credited memory64 validation socket carried byte for byte inside the incumbent union.",
+        "priority_evidence": "Previously credited in pr-183-f4384746187d-38dbd10f8f87."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/32",
+        "title": "Tail-call dispatch socket",
+        "authors": [
+          "Lord-Bogdanoff"
+        ],
+        "relationship": "Credited Stage-2 dispatch check carried unchanged; the complementary execution-side contract.",
+        "priority_evidence": "Previously credited in pr-32-b311c43e1a2b-c59a6b33750e."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/185",
+        "title": "Define wide mul_wide_u/s and custom-page-sizes validation on the union-12 frontier",
+        "authors": [
+          "williamscarried0-netizen"
+        ],
+        "relationship": "Carried byte for byte as the incumbent metric-14 frontier package.",
+        "priority_evidence": "Previously credited in pr-185-0636ac25a9a7-093c67c3558b."
+      }
+    ],
+    "discovery_basis": "We scanned every credited def-extensions submission (frontier 14 after PR #185), and checked the frozen Validation spec. The credited tail-call socket checks dispatch on a resolved signature; nothing types return_call or return_call_indirect inside the validation context, where index resolution, table presence, the i32 index pop and the context return type all live. Composing the frozen call and return_instr shapes gives a judgment whose acceptance and rejection cases are proved in the contract."
+  },
+  "research_direction": "Exact Stage-1 typing contract for return_call and return_call_indirect, for Layer-2 validators to prove against.",
+  "schema_version": 3,
+  "title": "Type return_call and return_call_indirect against the validation context return type"
+}
