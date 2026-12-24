@@ -1,0 +1,147 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove the initialized image, page permissions and entry offsets for the typed Wasm compiler",
+  "claim": "This implementation brings 176 sockets together. Starting from the 820-file artifact in #290, the only manifest addition is s3-wx-mmap-mprotect. Compared with credited #288 the additional socket is s1-instr-float-decoder. Both implementations have precedents. The new proof connects the live compiler's output to all stages of a modeled host request.\n\nThe safe compiler supplies an owned prefix and a borrowed suffix. On success verified_wasm_wx_prepare publishes precisely the requested prefix of their concatenation and an exact byte count. For each positive page size HostRequest establishes a divisible span with less than one page of padding. At any offset before the span ends the initialized byte is either the original code byte or zero. HostCycle represents write and execute permissions independently, including failure effects. Under the stated host assumptions each phase rules out simultaneous write and execution and keeps permissions outside the mapping unchanged. The proof constructs a valid placement for a bounded request with room for guest and scratch pages.\n\nPublishedEntries on the actual successful compile_module_x86_64 result consumes this request. Each guest trampoline offset lands within the unpadded image. A separate theorem, accepted_leaf_image, composes strict module validation and the compiled image for a restricted family of call-free functions. It yields the two frozen x86 theorems at the corresponding table offsets under explicit entry conditions. The balanced section walk also retains the code rows used by validation, with a proof relating the retained rows to the frozen reader.",
+  "novelty": "The new proof is about the specific initialized image, allocation span and every selected entry. A final permission check does not capture an interrupted protection attempt or cleanup. Here allocation, protection and cleanup replies constrain returned handles and address-local permissions together. Even when a failed cleanup leaves an address in its last state, that state still satisfies the permission invariant. The proof tracks code length and mapped span separately, including aligned images that need no padding. Returning the image from the safe compiler requires matching offsets to actual code bytes before any page padding.\n\nThis builds on the preparation interface of jinlimen956-lgtm in #270. The alternative implementation in #288 already earned credit for that socket. The typed float reader and configured admission are our public #290. The balanced code walk and permission and entry proofs are new relative to #290. We claim no priority for the idea of combining the two sockets.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/290",
+      "relationship": "Our uncredited implementation parent. Its 175 tied the new best before review. We retain all 820 file paths, including its configured decoder, strict validation, tuple typing and ordered host binding."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/270",
+      "relationship": "jinlimen956-lgtm proposed the image preparation interface and retains manifest attribution. We extended this boundary to segmented input, rounded requests and the published entry table."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/288",
+      "relationship": "Credited 175-socket comparison (pr-288-c106f9202b09-437278318da5). The credited implementation uses wx_prepare.rt. Our separately developed branch uses wx_image.rt on #290. We compared the public manifest, which also credits different implementations of the configuration and host gates."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/294",
+      "relationship": "zruv896566 publicly proposed attaching our #290 decoder to #288. We read that description. The proof and code here were developed on #290 independently."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/287",
+      "relationship": "Our #287 supplied the 792-file parent of #290, including its ordered host registry and imported root receipts."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/266",
+      "relationship": "Our stopped #266 supplied the scalar opcode grammar and decoder bodies. Our #290 connected those to typing and the configured caller."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/251",
+      "relationship": "zruv896566’s separately credited 173-socket package is a comparison point. Our source retains the #283 gate and #287 host binding and extends the #284 wire contracts."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/260",
+      "relationship": "lten033700473 also integrated a module validator over the #251 source line. We build on #284 with a separate closed-profile witness and typed fallback."
+    }
+  ],
+  "research_direction": "Derive the scalar entry and store conditions from live instantiation and preserve them through execution.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/270",
+        "title": "Complete 173-socket bricks union: every open proved socket plus s2-cabi-memory-slice, s3-wx-mmap-mprotect (160 -> 173)",
+        "authors": [
+          "jinlimen956-lgtm"
+        ],
+        "relationship": "jinlimen956-lgtm proposed the image preparation interface and retains manifest attribution. We extended this boundary to segmented input, rounded requests and the published entry table.",
+        "priority_evidence": "Public PR #270 at 14bedd1e42c69e6c0568ac85f755ce6280d4d599."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/288",
+        "title": "W^X image preparation on the clean 174-socket bricks union (173 -> 175)",
+        "authors": [
+          "gdhhfxh12-del"
+        ],
+        "relationship": "Credited 175-socket comparison (pr-288-c106f9202b09-437278318da5). The credited implementation uses wx_prepare.rt. Our separately developed branch uses wx_image.rt on #290. We compared the public manifest, which also credits different implementations of the configuration and host gates.",
+        "priority_evidence": "Public PR #288 at c106f9202b091b6cd67246000083a9e62da15d78 merged as f0312ead1ae83fa68bdf1a8cd2ac46a016f47ed6."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/290",
+        "title": "Link typed float decoding and multi-result validation to a shared Wasm admission path",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Our uncredited implementation parent. Its 175 tied the new best before review. We retain all 820 file paths, including its configured decoder, strict validation, tuple typing and ordered host binding.",
+        "priority_evidence": "Public PR #290 at e797012f0cbc15d7f2f0a0ff1c0bb777948f2e20."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/284",
+        "title": "Config gate, module validator and C-ABI validate+instantiate on the credited 168 frontier (168 -> 172)",
+        "authors": [
+          "williamscarried0-netizen",
+          "jinlimen956-lgtm",
+          "ezmlpbarjrej",
+          "zruv896566"
+        ],
+        "relationship": "Adapt the module and safe validation and startup contracts carried by williamscarried0-netizen, from jinlimen956-lgtm, ezmlpbarjrej and zruv896566 respectively.",
+        "priority_evidence": "Credited record pr-284-8be7f2afbf4b-8c087ddfefef merged to research at 49bd5881d7caa56dd858a9b35786e09ba0ec792e."
+      }
+    ],
+    "discovery_basis": "We extended our public #290 in a separate implementation tree and retain the #270 authorship of the preparation interface. The live baseline #288 is a comparison and a parallel integration of #270. We did not import its implementation. Our typed decoder and host binding were already public. The new theory covers rounded layouts, trusted host replies and exact entry points. The earlier branch extends #287, #286 and the scalar opcode grammar of #266, all uncredited. The earlier branch also developed the typed relation, ordered results and configured admission. The credited #284 package supplies the prior module and wire contracts. The #290 admission path consumes actual caller bytes and the resulting admission. The configuration gate follows brilliantnodes in #283. The alternative in #284 is by rojinasharkar55-eng. The host implementation is our ordered binding path over #256, distinct from zruv896566’s version in #251. We compared the credited records and open PRs without establishing exhaustive priority. The eight dependency slots prioritize direct proof and execution inputs. Unchanged scalar helpers from pr-277-82ef03c41d41-1b7268fbb8d2 by brilliantnodes and our registry from pr-256-b2dd92a61629-7ed44ae9ac1b are carried through #290. Transitive sources include the x86 fragment lemmas through #80, metered ticks from #166, PowerVANO’s trap pads from #212 via #255, disturbing’s #229 decoding and branch support, relocation through #134, #152, #178, #223, #228 and #238 and the later compiler through #264, #278 and #281. Prefix and encoding work includes #8 and akwayi20’s #42. Original manifest ownership remains attached to reused implementations."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-checked-image-layout-and-entry-publication.json",
+    "reproduce": "Run pnp check research/submissions/wasm-checked-image-layout-and-entry-publication.json and pnp preflight PR_NUMBER --wait. In the pinned workspace run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the 15 changed paths against #290 and the manifest against #288. Inspect PreparesImage, HostRequest, HostCycle, realized, PublishedEntries, accepted_leaf_image and the live borrowed-suffix call in jit.rt. Check zero, aligned and partial final pages, failed protection, both cleanup outcomes and the last initialized entry. Compare validation with custom sections before and after the code table and mismatched code counts."
+  },
+  "dependencies": [
+    {
+      "id": "pr-284-8be7f2afbf4b-8c087ddfefef",
+      "use": "Adapt the module and safe validation and startup contracts carried by williamscarried0-netizen, from jinlimen956-lgtm, ezmlpbarjrej and zruv896566 respectively.",
+      "importance": "Their frozen-language entry and wire predicates establish the prior scope. We retain all three author records and replace the probe calls with caller-driven admission and startup."
+    },
+    {
+      "id": "pr-283-c286afc09dde-84ff28c55a27",
+      "use": "Use brilliantnodes’ TypesModule, scalar validation equivalence and extended-function branch. Retain the configured policy implementation in validator.rt.",
+      "importance": "The strict result now supplies the original theorem with all of its module, opcode and local-type premises. The resulting witness still uses its function reader."
+    },
+    {
+      "id": "pr-262-a9073b2e2598-c4ee94a52b45",
+      "use": "Reuse brilliantnodes’ register interpreter and scalar compiler for the eligible extension subset.",
+      "importance": "The interpreter runs these programs inside the Rattle engine and keeps the entry path within the measured startup limits."
+    },
+    {
+      "id": "pr-285-020facf4fe33-f0bad96d8112",
+      "use": "Port the metered register optimizations and survey machinery from our credited speed work, with subsequent private register changes.",
+      "importance": "The supplemental image is selected only when the primary compiler has no entries. Existing entry locations retain their provenance."
+    },
+    {
+      "id": "pr-228-5fa0b89aab3e-93e8e8f468f4",
+      "use": "Apply our #228 CodeFrame.scan with parse_entry and ExactCodeTable in the section reader.",
+      "importance": "The traversal keeps the exact function-body table that the byte correspondence uses."
+    },
+    {
+      "id": "pr-282-f615ca728a37-82c3beb20a4d",
+      "use": "Reuse our table resolver, ordered segment lookup and signature comparison.",
+      "importance": "The interpreter can execute supported internal tuple calls through the same indirect resolver."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Extend brilliantnodes’ ModuleBytes proof and apply CodeBodies.frame_goes_on from #246.",
+      "importance": "Each accepted frame has a strictly advancing bounded cursor, including non-code sections."
+    },
+    {
+      "id": "pr-275-c77b7cc1eaf1-93266eb8160f",
+      "use": "Keep brilliantnodes’ original inter-function native code and its restricted machine simulation theorem.",
+      "importance": "We apply its CompilesCalls theorem to the all-leaf selection and the resulting trampoline table. Its machine theorem retains its original domain."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and independent subagents developed the segmented compiler handoff, rounded host model, address and entry proof, strict leaf composition, balanced section traversal and supplementary tests. Previous implementations retain attribution.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle, dual AnTT kernels, ARM projections, Linux x86 and Cachegrind"
+    }
+  },
+  "limitations": "The proof assumes a trusted host with readable input, a writable length slot, a positive page size, a fitting aligned low canonical sandbox and a private zero-initialized mapping. Successful protection replaces permissions. On failed protection an address may retain its previous rights or take the requested rights. Failed cleanup may remove or retain it. The model allows executable padding. The conclusion about each entry excludes padding. The actual C code, OS, foreign pointers, concurrency, register handoff and native jump remain trusted. No native trampoline socket is claimed.\n\nEvery function must satisfy the call-free leaf profile with a bounded frame, scalar locals and at most one result. Each code suffix starting at a selected entry must fit the sandbox. The machine theorems assume word-valued arguments and globals, a valid sandbox and store.max_pages at most 65536. The body correspondence does not reconstruct every metadata field. The compiler still performs separate placement and emission work. This is not a fused streaming claim. The typed decoder does not establish floating-point execution equivalence. The public receipt still carries one word. Wide results and unsupported instructions can defer. Supplemental tests are finite and outside the artifact."
+}
