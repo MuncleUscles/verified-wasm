@@ -1,0 +1,53 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add 2 VerifiedWasmLemmas modules NumericCheckAlgebra + ConstExecAlgebra on credited frontier (191 -> 193)",
+  "claim": "Advances verified-wasm-lemmas 191 (PR #153 credited 150 pts) -> 193. 191 credited modules carried verbatim from wasm-lemma-invariant-191.json, original authors; no open/uncredited module, no credit for carry-forward. Increment=two new rojinasharkar55-eng modules, 21 pub theorems, exact statements below. S(x)=record{poly=false;stack=x}.\nNumericCheckAlgebra (11 exports; anchors Validation.check_instr/step_sig/pop_list/pop_one/push_list/poly_stack). Each arm theorem is the 3-face conjunction: check_instr ctx instr S(ins++tl)=some S(out::tl) AND S(under)=none AND S(wrong++tl)=none, instantiated:\ncheck_i32_unop_exact: i32_unop op, ins=[i32],out=i32,under=[],wrong=[i64]. check_i32_binop_exact: i32_binop op,[i32,i32],i32,[i32],[i64,i32]. check_i32_relop_exact: i32_relop op,[i32,i32],i32,[i32],[i32,i64]. check_i64_unop_exact: i64_unop op,[i64],i64,[],[i32]. check_i64_binop_exact: i64_binop op,[i64,i64],i64,[i64],[i64,i32]. check_i64_relop_exact: i64_relop op,[i64,i64],out=i32 (width-changing arm),[i64],[i32,i64]. check_f32_binop_exact: f32_binop op,[f32,f32],f32,[f32],[f64,f32]. check_f64_binop_exact: f64_binop op,[f64,f64],f64,[f64],[f64,f32]. check_simd_binop_exact: simd_binop op,[v128,v128],v128,[v128],[i64,v128].\ncheck_numeric_op_independent: forall ctx st a b:I32BinOp c d:I64RelOp e f:SimdOp, check_instr ctx (i32_binop a) st=check_instr ctx (i32_binop b) st, same for i64_relop c/d, simd_binop e/f. check_numeric_poly_stack: (i32_binop a) poly_stack=some{poly=true,[i32]}, (i64_relop b)=some{true,[i32]}, (f64_binop c)=some{true,[f64]}, (simd_binop d)=some{true,[v128]}.\nConstExecAlgebra (10 exports; anchors Semantics.exec_instr/step/step_rem_fuel, X86JitSpec.val_has_type). F(loc,stk,ctrls,d)=frame record. Five width theorems: fr=F(loc,stk,ctrls,d) -> exec_instr m instr rest s fr=Next(s,F(loc,val::stk,ctrls,d),rest) AND val_has_type val ty=true AND val_has_type val other=false, instantiated: i32_const_exec_exact instr=i32_const v,val=v32 v,ty=i32,other=i64; i64_const_exec_exact i64_const w,v64 w,i64,i32; f32_const_exec_exact f32_const b,vf32 b (raw bits, no NaN canonicalisation),f32,f64; f64_const_exec_exact f64_const b,vf64 b raw,f64,f32; v128_const_exec_exact v128_const b,vv128 b,v128,i64. Frame/store/rest preserved.\nconst_exec_never_fail: exec (i32_const v)!=Fail s t, (f64_const w)!=Fail s t, (v128_const b)!=Done s vals, all m,s,fr,t,vals. const_exec_values_distinct: v!=w->v32 v!=v32 w, v32 v!=vf32 v, v64 x!=vf64 x. const_exec_two_stacked: exec (i64_const w) on F(loc,v32 v::stk,ctrls,d)=Next(s,F(loc,v64 w::v32 v::stk,ctrls,d),rest) with both typed. const_step_exact: step m (suc f) s F(loc,stk,ctrls,d) (scons (i32_const v) rest)=Running f s F(loc,v32 v::stk,ctrls,d) rest AND step_rem_fuel(result)=f. const_val_type_classify: val_has_type (v32 v) i32=true,(vf32 v) i32=false,(v64 w) f64=false,(vf64 w) f64=true,(vv128 b) v128=true.\nVerified: antt check -j 4 exit 0 (194 mod, 2370 decl, 0 holes); --no-cache both new exit 0. Zero axioms/sorry.",
+  "novelty": "Proofs: numeric arms unfold check_instr/step_sig/pop_list/pop_one/push_list, rw stack hyp, (refl,refl,refl); op-independence let-binds identical step_sig + grind; poly-stack unfolds poly_stack, 4-face refl. Const widths unfold exec_instr/val_has_type, rw frame hyp, (refl,refl,refl); never-fail absurd(cc h); distinctness grind+cc; two-stacked let h1/h2+grind; step-exact unfold step/step_rem_fuel/apply_fuel (refl,refl); classify let refl+grind. No one-line omega/refl-only export.\nNon-duplicative: no credited module states check_instr numeric or exec_instr constant arms. ConvertSig=eqz/wrap/extend; StackEffect=const typing/select not exec values/frames/fuel; TypedInstrs/StepSigCompose=abstract; NumericExec/Trap=exec not validation; TrapClassify=general outcomes; LocalGlobalExec=local/global. Wrong-type non-substitution, raw-bit non-canonicalisation, never-fail, two-const order, one-fuel cost unstated in credited set.\nDedup 2026-12-23: evidence ledger, bricks/manifest, all 165 PRs (open/merged/closed) searched NumericCheck/ConstExec/check_numeric/const_exec/check_i32_binop/i32_const_exec etc: 0 hits, incl race #156/#159/#162/#164/#165/#167/#148. Name-diff vs 191: own sixteen PR#150 modules already credited inside 191, not re-claimed; only these two new.\nDownstream: anchors sockets import (check_instr/step_sig/poly_stack Stage-1 validator; exec_instr/step/step_rem_fuel/val_has_type Stage-2/3 JIT const materialisation), quantified op/tail/store/frame/payload. Validator cites accept/reject/poly faces, one split per family; JIT/interpreter cites exact pushed value+untouched frame, never-fail/fuel for const prefixes.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/153",
+      "relationship": "Credited 191 frontier (150 pts); artifact carried verbatim, two new modules disjoint from its six invariants."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/150",
+      "relationship": "Own merit-rejected 180 bundle; sixteen modules already credited inside 191, not re-claimed. Only credited carry-forward; every new statement/proof exposed in claim/novelty."
+    }
+  ],
+  "research_direction": "Exact numeric check_instr validation arms and constant exec_instr execution faces for validator and JIT sockets",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/153",
+        "title": "Credited 191-module lemma frontier",
+        "authors": [
+          "Lachesis44"
+        ],
+        "relationship": "Credited frontier extended by two modules, carried verbatim.",
+        "priority_evidence": "Merged PR #153, credited 150 pts (pr-153-236eb000c29a-fea01cc2a86b)."
+      }
+    ],
+    "discovery_basis": "Socket proofs re-expand check_instr numeric arms and exec_instr constant arms; factored into shared exact-face modules. Dedup evidence/bricks/165 PRs 0 hits; 191 name-diff only two new."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-numeric-const-193.json",
+    "reproduce": "Overlay artifact; antt check -j 4 lemmas/src exit 0 (194 mod, 2370 decl); antt check --no-cache both new modules exit 0; pnp check submission; Open-Mathematics-Check preflight.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [
+    {
+      "id": "pr-153-236eb000c29a-fea01cc2a86b",
+      "use": "Credited 191 frontier carried verbatim, extended to 193.",
+      "importance": "Standing frontier; royalty attribution."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x1cCF32BeF7Dca3fA4446e51935f2070c478ffA8E",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "rojinasharkar55-eng authored NumericCheckAlgebra (11 exports) and ConstExecAlgebra (10 exports), assembled on credited 191 verbatim, verified exit 0. No authorship claimed for carry-forward."
+  },
+  "limitations": "Lemma ratchet only, frozen semantics + Rattle/AnTT preview. Numeric faces: nine check arms concrete/poly stacks (eqz/conversion/select stay credited elsewhere); constant faces pin values/frames/never-fail/fuel, not full execution/JIT lowering. Credit only for two new modules."
+}
