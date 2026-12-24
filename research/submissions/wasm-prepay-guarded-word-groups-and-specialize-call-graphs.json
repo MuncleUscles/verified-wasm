@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Specialize effectful Wasm calls and group contiguous memory operations under exact fuel guards",
+  "claim": "The cumulative compiler extends the Stage 3 baseline in #314. It propagates literal i32 parameters through a bounded graph of direct calls and emits shared native subroutines for the remaining work. Each invocation still reads and writes live globals in guest order. The compiler tracks the total guest debit and maximum call depth of the selected branches, including repeated calls and inlined linear helpers. It checks both before the first effect. A budget or depth miss executes the original call from its original state, preserving any writes before a later trap. The same principle allows a guarded memory walk to process complete groups before its scalar tail. The new paths leave the public ABI, interpreter, manifest, validator and proof modules unchanged.",
+  "novelty": "The prior short-arm optimization follows one branch at runtime. Here each completed subroutine has a precise callee, argument tuple, depth, cost and known return. Calls with equal literal inputs share code and still execute every residual effect. A mutable read yields a register and can never decide a static branch. On contiguous walks, ordered groups handle overlapping transfers. A packed map requires disjoint source and destination ranges within each group. Later groups can observe earlier writes. For a single dword reduction, four AVX2 registers accumulate 32 positions independently, then a tree rotates the earlier terms by their distance before combining. A block spans a full rotation period for every shift. Only bitwise operators distribute across nonzero rotations. Subtraction accumulates a sum and subtracts it from the incoming word once.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/91",
+      "relationship": "Lord-Bogdanoff’s #91 describes counted backedges, guarded modular batching and shallow recursive calls. That precedent passes through #302. Here each complete call path has a bound for guest depth and an exact cost. Live global operations remain in the emitted code."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/274",
+      "relationship": "Our #274 (pr-274-e6a5390b2a34-061cda3250fa) introduced typed literal pairs and independent packed local updates through #285 and #299. The new groups access guest memory under explicit range and overlap checks."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/268",
+      "relationship": "Our credited #268 introduced a signed decoder and register survey. Both remain through #274, #285 and #299. The dependency list keeps the immediate parents and earlier third-party sources."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+      "relationship": "The byte-at-cursor and suffix facts of brilliantnodes’ earlier StartSection work remain in Prefix and InstrTokens."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/152",
+      "relationship": "The signed immediate grammar, magnitude proofs and VM context offset work remain in the register-compiler lineage through #268 and #274."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/283",
+      "relationship": "brilliantnodes proved scalar validation equivalence under explicit limits in #283. This compiler keeps the validator lineage of #274. It makes no claim of completeness or first-pass equivalence."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/302",
+      "relationship": "Our #302 established guarded walks and bounded reductions. #311 and #314 carry those changes. Our Stage 1 work, including #297, #301, #303, #305, #307, #309, #313 and #315, uses separate validation and code-sharing strategies. This artifact retains the register engine's validator and all of the proof modules from #314."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/285",
+      "relationship": "Our pr-285-020facf4fe33-f0bad96d8112 supplies scalar register surveys and reusable placement through #299. We retain its label representation and integer division paths."
+    }
+  ],
+  "research_direction": "Extend entry guards to functions with live caller values and measure when smaller vector groups outweigh their setup cost.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/314",
+        "title": "Compile short conditional calls and alternate pure loop arms under exact Wasm fuel",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Extend the #314 compiler directly. Retain its loop guards, argument handling, straight-line helpers, shared return charges and ordinary call path.",
+        "priority_evidence": "Credited pr-314-ca593dacc613-633f101ce3a2 at ca593dacc6130f59cd86d722adadd7446a041cd1 on Stage 3."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/311",
+        "title": "Guard nested loop costs, replay checked Wasm layouts and pass leaf arguments in registers",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Retain #311's register plans, bulk loop guards and guarded bounds, including the code inherited from #299.",
+        "priority_evidence": "Public parent revision b1d2b7b3f5e4754261c729d5e474087cbb5e809e credited as pr-311-b1d2b7b3f5e4-b234ac52b117."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+        "title": "Run all nine programs in the Rattle engine with a register JIT: universal score about 2,870 (26,186 before)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Use brilliantnodes’ #262 compiler, register conventions, interpreter and placement of fuel charges. Retain its fallback emitter and complete module support.",
+        "priority_evidence": "Credited record pr-262-a9073b2e2598-c4ee94a52b45 merged to research at b83f58cf0ddc1c9063cc9980d5b6b944e27d79e0."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Keep the #246 module checks, FuncPlain and FuncTrail unchanged as inherited through #285.",
+        "priority_evidence": "Credited record pr-246-fe53c003dbc8-3bfe53304444 merged to research at b2a983928b11f8b6e799f86c9405e0db421b1823."
+      }
+    ],
+    "discovery_basis": "Repeated calls with fixed arguments still performed branch and frame work in #314. Separately, ordered memory operations with a complete range guard still advanced one word at a time. We measured ordered groups, packed maps, rotated reductions and call propagation independently, then combined them on #314. The eight declared dependencies include the immediate core and register compilers and six inherited sources. Earlier work on guarded costs and reductions in https://github.com/MuncleUscles/verified-wasm/pull/302 (record pr-302-6169912b00fc-7c2653b2032e) passes through both."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage3-core-jit-x86",
+    "artifact_path": "research/artifacts/wasm-prepay-guarded-word-groups-and-specialize-call-graphs.json",
+    "reproduce": "Run pnp check research/submissions/wasm-prepay-guarded-word-groups-and-specialize-call-graphs.json then pnp preflight PR_NUMBER --wait. In the pinned checker use python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Add two to the sum of the four core scores and divide by four with integer truncation. Compare ten files with #314. Test repeated literal calls with changing globals and interrupted writes, live helper inputs, depths 63 to 66, unsupported control, all rotate distances, overlaps, wrapped origins and partial final groups. Compare fuel, traps, values, globals and memory across the interpreter and JIT."
+  },
+  "dependencies": [
+    {
+      "id": "pr-314-ca593dacc613-633f101ce3a2",
+      "use": "Extend the #314 compiler directly. Retain its loop guards, argument handling, straight-line helpers, shared return charges and ordinary call path.",
+      "importance": "This is the measured baseline and the fallback. Its walk guards establish the range and the complete charge required for grouping, and its register rules govern the lifetime of helper operands."
+    },
+    {
+      "id": "pr-311-b1d2b7b3f5e4-b234ac52b117",
+      "use": "Retain #311's register plans, bulk loop guards and guarded bounds, including the code inherited from #299.",
+      "importance": "The existing register masks distinguish live values from scratch. Range calculations and the original scalar paths are necessary on overlapping groups and partial walks."
+    },
+    {
+      "id": "pr-262-a9073b2e2598-c4ee94a52b45",
+      "use": "Use brilliantnodes’ #262 compiler, register conventions, interpreter and placement of fuel charges. Retain its fallback emitter and complete module support.",
+      "importance": "This supplies the backend and fallback paths, the native calling convention and the executable whose cumulative cost is measured."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Keep the #246 module checks, FuncPlain and FuncTrail unchanged as inherited through #285.",
+      "importance": "These proof obligations and the verified scalar admission path are part of the complete overlay and remain the basis for ordinary validation."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Retain the WideLeb decoder and its bounded suffix reasoning in the inherited unsigned groups.",
+      "importance": "The residual length and the final digit restriction still constrain the decoded value and absolute cursor."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "Apply the existing Prefix byte grammar and its terminal and continuation lemmas to the bounded wide decoder.",
+      "importance": "These laws connect a validated prefix, its cursor and its unread suffix to the recursive grammar, including padded encodings."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "Use the original scalar type rules for stack operations, local lookup, and known and polymorphic operands.",
+      "importance": "These rules determine the frame boundary and whether each token can continue the checked run."
+    },
+    {
+      "id": "pr-74-13ee6ba93022-937740f28c1f",
+      "use": "Retain the uleb_cursor_bounds argument in the module and wide-immediate paths.",
+      "importance": "Subsequent instructions depend on the cursor remaining inside the decoding window and advancing on a successful read."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and independent subagents developed the call specialization, guarded memory groups, packed reductions, arithmetic models and differential Linux tests. The inherited proof and compiler contributions retain their original attribution.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, x86 builds, V8 comparisons, emitted images and Cachegrind"
+    }
+  },
+  "limitations": "Specialization requires an empty caller stack below literal i32 arguments, a module without memory, scalar parameters without additional locals, known branch decisions and constant returns. The planner attempts at most four graphs per module. Each uses at most 16,384 planning steps and 16 KiB for subroutines, plus a short dispatch sequence. Unsupported operations and excessive expansion fall back. The vector path uses the existing checked range and trip budget. It keeps scalar tails and declines unsupported overlaps. The new lowering is tested experimentally. Passing the existing proofs and differential suites does not establish a general native-code equivalence theorem."
+}
