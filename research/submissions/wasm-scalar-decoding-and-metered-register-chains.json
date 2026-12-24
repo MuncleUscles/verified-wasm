@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove metered i32 immediate chains, register writeback and scalar float decoding",
+  "claim": "The artifact proves 159 of 180 sockets. It retains all 155 from #258 and adds s1-instr-float-decoder, s4-ratchet-imm-alu-encoding, s4-ratchet-superblock-fuel and s4-ratchet-tos-reg-cache. The decoder is an independent implementation of a socket also present on the universal track in #262. The total is three above #261 and one above the 158 reported in #265. It keeps explicit load bounds checks and omits s4-ratchet-4gib-zero-branch-sfi. The scalar reader links constants, memory arguments, numeric operations and 0xfc saturating conversions to a suffix decoder. The compiler emits accumulator immediates, charges a whole eligible span and writes one or two dirty slots to scratch. Each of the three first rungs records the same combined nine-workload measurement of 32,318 against the architectural baseline of 34,514. This submission concerns the socket count only.",
+  "novelty": "We specialize the charged trace to a store-preserving prefix and a final instruction. With insufficient fuel the proof accounts for every partial prefix and reaches the linked out-of-fuel exit with zero remaining. A successful charge exposes the residual evaluation. A second argument expands mixed i32 chains into ordered literal and binary source steps, including cuts inside pairs. We relate the five accumulator encodings to frozen arithmetic and execute the appended bytes in the x86 model. The cache proof covers both a single RAX store and ordered RCX then RAX stores, with exact memory, preservation of registers and flags, and stack order witnessed by drop. Adjacent literals use the two-slot route only when the second literal is free of a following direct i32 binary operation. This leaves constant division and immediate arithmetic available. In the reader, opcodes outside the frozen syntax have a typed description alongside the frozen instruction cases. The new result is the combination of these proofs with the live emitters and decoder. Earlier speed entries already used batching and register caches.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/261",
+      "relationship": "pr-261-fc6b4bf85111-4bed74295297 is the 156-socket package. It relies on the host signal handler for fixed-memory i32.load. Its author reports that blocking SIGSEGV or replacing the handler can terminate the host on an out-of-bounds access. We retain the checked load in #258 and omit this one optimization. We took no source from #261."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+      "relationship": "In pr-262-a9073b2e2598-c4ee94a52b45, brilliantnodes already labels the float decoder proved on the universal track. We implemented it independently. The same proof sources appear in our private 8632a7df904670e693be0b2e31f2d6a0357f1273 and the integrated decoder in 6ac6c9a8ebbb78a015e29a260f7a00a570ca17da. This adds a decoder to the #258 and #261 socket sets. We claim no priority for that socket, SIMD coverage or universal speed."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/34",
+      "relationship": "Lord-Bogdanoff reported batching, RAX caching and two-slot caching in pr-26-1e066813c532-2507c7f1a28e, pr-28-dd24cf860c6c-e5669d34c5f4, pr-33-68471bfab5fb-a075dc93767b and pr-34-f65008142265-4c3ac1236905. Those are prior speed results. Here we implement and prove the emitter contracts on the cumulative proof branch."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/265",
+      "relationship": "The parallel #265 reports 158 from #261 with the same five immediate forms and a compare-branch proof. Ours uses an independent accumulator proof in mixed spans. It adds fuel coalescing, register writeback and float decoding to that reported socket set while omitting both its compare-branch entry and #261’s guard change. We claim no priority for immediate fusion. The parallel unions #248, #251, #252, #254, #257 and #260 also describe related decoder or runtime work. We took no source from those proposals or #265."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/256",
+      "relationship": "pr-256-b2dd92a61629-7ed44ae9ac1b supplies the live structured, indexed and metered host routes and the DirectTrap, ContextSteps, PageBytes and PageCode machine lemmas. Internal scalar tuples are interpreter-only. A module defining a multi-result function gets no native image. Host entry accepts at most one result. Constant division and its credited history remain intact."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/228",
+      "relationship": "The machine proofs use TrapJump and LocalAccess from pr-228-5fa0b89aab3e-93e8e8f468f4, SfiMachine and SfiRun from pr-94-afa5d4355f99-d8d41d369146 and ConstMov from pr-178-4230c16a5a50-08ad60523a98. These also appear in the direct ancestry of #258. Guarded widened addressing comes from evgk in pr-131-31ff8c2d3477-8ba020acaabe."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/158",
+      "relationship": "The existing numerical implementation includes disturbing’s pr-158-cf44c6adbf30-386b374d1ba6 and the arithmetic work of cruzlxyz in pr-45-5fb3197c52b6-319ddfd623f7. The preexisting register, opcode, trap and memory lemmas stay attributed to their original authors. We use the existing float and scalar runtime where the decoder selects those instructions."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+      "relationship": "brilliantnodes supplied interpreter and module-validation proofs in pr-244-2b0f1a51b86c-070fdd7c0a22 and pr-246-fe53c003dbc8-3bfe53304444. As in #258 the manifest here leaves those two entries open. It includes neither a general interpreter simulation nor a whole-module validation theorem."
+    }
+  ],
+  "research_direction": "Connect local WebAssembly source steps, fuel accounting and register state to the exact x86 bytes emitted by the cumulative compiler.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/258",
+        "title": "Constant unsigned division and remainder on the 155-socket compiler",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "We integrate the existing literal-division selector after the nontrapping accumulator case and keep its two separate charges. The division proof files retain the earlier argument.",
+        "priority_evidence": "pr-258-e05a9fea63c2-cad5ce90519d provides the complete 155-entry comparison manifest."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/63",
+        "title": "Inductive fuel replay and exhaustion",
+        "authors": [
+          "Lord-Bogdanoff"
+        ],
+        "relationship": "BlockSource and BlockPairs directly apply Cursor, Charged and replay. BlockSource also uses charged_fuel_exhausted. The new superblock record lists FuelTraceAlgebra in its royalty chain.",
+        "priority_evidence": "pr-63-e15971272de4-e85c75d48409 supplies the abstract trace algebra before this specialization."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/42",
+        "title": "Little-endian immediate emission",
+        "authors": [
+          "akwayi20"
+        ],
+        "relationship": "Proofs use the little-endian byte identities and prefix cancellation when relating a Rattle append to a decoded x86 instruction.",
+        "priority_evidence": "pr-42-2d69fd4a395a-8b3e9156e6a0 establishes the reused byte representation."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/194",
+        "title": "Register arithmetic and logic on the x86 model",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "ImmMachine and FusedImmediate reuse the existing register write and binary execution relations for accumulator forms.",
+        "priority_evidence": "pr-194-634c268ce11c-a528dd4880ff establishes the register arithmetic baseline."
+      }
+    ],
+    "discovery_basis": "We compared the frozen signatures, credited packages and public descriptions of overlapping work. Starting with #256 we developed the scalar decoder, immediate lowering and mixed chains separately. After #258 landed we carried its constant quotient and remainder path and tested mixed programs. A review of the cache task led us to add a distinct RCX/RAX case and prove the order of both writes. The eight direct slots identify the carried implementation, shared fuel and encoding work, machine traces and decoder dependencies. Our register loop plan comes from our private f119a663fab866ae5480ad4b39c6f7a91e6a1c61. Our private 16d1855f0c664e4ab32730b1cfaf0162db701d34 already contained the full independent implementation when #265 appeared. Further uses are named in prior art. The float reader directly uses #74 and #204. Separately the inherited integer decoder uses prefix proofs from pr-66-aebfc0a05544-e7b4ae8e1a38, bounded integer facts including keyneszeng’s pr-77-d61792d3af48-f4dfd20b65b5 and the existing signed-immediate infrastructure of pr-152-512dde83f334-9b10fb3d6f8e. Our search concerns this repository and its record history. We make no general priority claim."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-scalar-decoding-and-metered-register-chains.json",
+    "reproduce": "Run pnp check research/submissions/wasm-scalar-decoding-and-metered-register-chains.json and pnp preflight PR_NUMBER --wait. In the checker overlay run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the manifest against #258 and #261. Trace decode_float_opcode in float_validate.rt against FloatOpcodes and FloatOpcode. Inspect immediate_at and lower_immediate_span with FusedImmediate and ImmMachine, emit_coalesced_block_fuel with BlockSource, BlockPairs and BlockRun, and flush_tos_cache with TosFlush. For a live scalar compare fuel budgets below, at and above each span length. For adjacent literals check RCX at RSI-16 and RAX at RSI-8. Insert a direct i32 binary instruction after the second literal to check exclusion."
+  },
+  "dependencies": [
+    {
+      "id": "pr-258-e05a9fea63c2-cad5ce90519d",
+      "use": "Carry every proved entry from the 155-socket remote artifact. Preserve jit_divconst.rt, the DivConst proofs and the continuation in FuelRun.",
+      "importance": "The selector must still reach the existing division path. Its historical rung and credit belong to #258."
+    },
+    {
+      "id": "pr-63-e15971272de4-e85c75d48409",
+      "use": "Use FuelTraceAlgebra to replay a chain of charged steps and recover the out-of-fuel result for a short budget.",
+      "importance": "The source argument needs induction over the length of a span, including exhaustion after a proper prefix."
+    },
+    {
+      "id": "pr-42-2d69fd4a395a-8b3e9156e6a0",
+      "use": "Use LeImmProofs.drop_prefix, le32_bytes and le32_is_toBytes to recover the exact suffix of emitted code and immediate bytes.",
+      "importance": "The proofs require the machine decoder to see the immediate and displacement in exactly the emitted order."
+    },
+    {
+      "id": "pr-80-7868b125a147-d320158a9ac2",
+      "use": "Use DivRemProgram, DivRemArrive, DivRemSteps and DivRemLink for concrete program positions, control transfer and the in-range rel32 patch.",
+      "importance": "These helpers let the new charge proof run in the full linked image and reach the correct trap pad."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Reuse FuelDecode and FuelMachine load, write, readback and memory frame proofs in the metering and cache fragments.",
+      "importance": "The balance and scratch slots must be observable in physical memory with unrelated locations preserved."
+    },
+    {
+      "id": "pr-194-634c268ce11c-a528dd4880ff",
+      "use": "Use RegBinary.Writes and the existing binary operation execution argument for the five accumulator operations.",
+      "importance": "The result must agree with the frozen i32 operation including wrapping and upper-register behavior."
+    },
+    {
+      "id": "pr-74-13ee6ba93022-937740f28c1f",
+      "use": "FloatOpcodes uses UlebPrefix.uleb_prefix_cut and uleb32_pair to relate a consumed prefix to the remaining bytes.",
+      "importance": "Memory alignment, offsets and saturating conversion selectors must consume exactly the encoded unsigned integer."
+    },
+    {
+      "id": "pr-204-9abf0ebf6883-3eee6e6b7190",
+      "use": "Reuse GlobalInitializers.float32, float64 and suffix to describe consumed scalar payloads at the actual cursor.",
+      "importance": "The decoder must preserve constant bits and leave the following instruction available at the correct offset."
+    }
+  ],
+  "attribution": {
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the work. Codex and subagents implemented the new decoder and emitter proofs, integrated the earlier division path and ran the kernel, native, V8 and reference checks. The carried authors retain their records. Earlier speed work and independent float decoders are acknowledged separately.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle, AnTT, x86 model, native and V8 comparisons, Cachegrind"
+    },
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067"
+  },
+  "limitations": "The proofs are local. The runtime also combines the type readers and handles internal scalar tuples. We ported our private register interpreter for eligible balanced direct loops of at most 512 operations and 255 locals. Unsupported and short-budget cases resume ordinary dispatch. These integration changes have runtime tests only. Relevant JIT arithmetic saves and restores MXCSR. The interpreter assumes host FP defaults. Feature gates, memory presence, stack validation and reinterpret direction remain caller responsibilities. Float instructions beyond the frozen syntax use typed tags. This is a scalar decoder argument, with no new SIMD decoder or floating-point arithmetic theorem. The accumulator proof covers ADD, SUB, AND, OR and XOR with the previous operand already in RAX. The cache covers one dirty word or two adjacent literal words. Registers must contain the stated values and RSI must point just past aligned scratch inside the sandbox. The charge proof requires an admissible source prefix, valid VM context, executable image and in-range exit. The live scan, loads, RSI increment, structural labels, skipped-position sentinels, and composition of the separate machine fragments are exercised by integration checks. We leave the general compiler refinement theorems open. The charge precedes only spans whose partial execution has no visible store effect. Possible traps, calls, state accesses and control transfers end the optimization. The aggregate score includes inherited work and the SIMD workload uses fallback. Adding the two-slot case changed the local score from 32,316 to 32,318 while shortening five control fixtures by 20 bytes each. The single measurement gives no independent speed attribution to each rung. We keep the original bounds check and make no claim to the host-dependent socket from #261."
+}
