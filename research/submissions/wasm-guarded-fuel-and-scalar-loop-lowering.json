@@ -1,0 +1,140 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Reserve exact fuel for guarded Wasm loops and defer bounded reductions",
+  "claim": "This Stage 3 implementation builds on #299. Its range guard establishes that grouped array accesses are in bounds. We now use two specialized paths within that guard.\n\nFor a straight integer loop with a fixed positive stride and at most one store per iteration, the emitter computes the exact number of remaining trips and checks the full cost before the first store. The check covers the incoming debt and the final loop test. It subtracts only the cost of the complete trips, leaving the same exit debt that the ordinary path expects. When the check fails, the original code runs with its per-store charges and can commit a prefix before a fuel trap.\n\nFor read-only loops that add bytes or halfwords to unsigned sums under a common modulus, the emitter can accumulate in wider registers. It admits a second sum fed by a first-level sum under explicit bounds. The specialized code reduces at exit and restores the last pointer and final index. The checked fallback remains available.\n\nThe compiler also derives integer bit counts forced by literal masks, forwards a private integer temporary to its sole read and uses the low word of a wrapped load after checking the original access width. A following pointer read is consumed by grouped emission only when it starts another group member.\n\nOn Linux the four proved-core development scores were 1,575, 1,455, 1,114 and 1,283. Their rounded mean is 1,357, compared with 1,613 for #91 and 1,558 for our development build of #299. All five proof targets and all nine development workloads passed.",
+  "novelty": "The key distinction is whether the loop can have visible intermediate effects. A short budget in the single-store case must enter the unchanged fallback without a debit. The compiler checks the signed fuel balance against incoming debt plus four header operations and all complete trips. For a positive distance, trips equal the distance rounded up by the stride. A bound of at most 2^18 and a step at most 2^31 minus one keep both the rounded numerator and final index in u32. The body excludes inner control, calls and potentially trapping arithmetic. The range proof covers the original memory widths.\n\nIn the read-only sum path no intermediate local state is observable on a fuel trap. Initial residues must be canonical under a common modulus between 2 and 2^31 minus one. The original additions fit in u32. At most 20 terms in each of at most 2^18 trips give fewer than 2^23 additions. A first-level sum stays below 2^31 + 2^23 times 2^16, hence below 2^40. Adding such values to a second-level sum stays below 2^31 + 2^23 times 2^40, hence below 2^64. The dependency check prevents a second-level sum from feeding another accumulator. Congruence and the final reduction then give the original residues.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/91",
+      "relationship": "Lord-Bogdanoff’s pr-91-86c61d6a3037-a547eb3f7826 is the Stage 3 baseline. It describes counted backedges, guarded modular batching and shallow recursive calls. We credit that precedent. We wrote this lowering in the separate register compiler inherited through #299 and imported no #91 code."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/274",
+      "relationship": "Our #274 (pr-274-e6a5390b2a34-061cda3250fa) remains in #285 and #299. It introduced typed literal pairs and independent packed local updates. We retain both. The eight dependency slots below prioritize the immediate compiler and the underlying work, including original third-party sources."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/268",
+      "relationship": "Our credited pr-268-47f2a23f70bd-48514dcd3025 underlies #274. Its signed decoder and register survey pass through the two more recent compiler parents. Both parents are included in the eight direct dependency slots."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+      "relationship": "The byte-at-cursor and suffix facts of brilliantnodes’ earlier StartSection work remain in Prefix and InstrTokens."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/152",
+      "relationship": "The signed immediate grammar, magnitude proofs and VM context offset work remain in the register-compiler lineage through #268 and #274."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/283",
+      "relationship": "brilliantnodes proved scalar validation equivalence under explicit limits in #283. This compiler keeps the validator lineage of #274. It makes no claim of completeness or first-pass equivalence."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/301",
+      "relationship": "Our separate Stage 1 proposal reuses numeric instruction spans in a validator. No #301 code is included. This Stage 3 artifact uses the native loop machinery in #299."
+    }
+  ],
+  "research_direction": "Use proven loop limits and exact guest costs to reduce repeated fuel checks and arithmetic in the core x86 compiler.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/299",
+        "title": "Guard bounded memory loops and reuse checked register plans in the nine-workload compiler",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use the 578-file #299 compiler with shared register planning and range guards over groups of indexed accesses. Retain the checked full-width address bounds, slow copy and metered branch machinery.",
+        "priority_evidence": "Accepted as pr-299-74ae0f9e0f58-95e01a448fc9 on the universal track before this Stage 3 submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/285",
+        "title": "Share scalar register surveys and specialize metered loop exits, integer division and ordered memory accesses",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Retain #285’s scalar register survey, exit labels, division optimizations and reuse of plans over neighboring functions. Those plans and the earlier decoder remain part of the parent compiler.",
+        "priority_evidence": "Credited record pr-285-020facf4fe33-f0bad96d8112 merged to research at 26cb9a07be2a7015b881e750ecb88d9221915768."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+        "title": "Run all nine programs in the Rattle engine with a register JIT: universal score about 2,870 (26,186 before)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Use brilliantnodes’ #262 compiler, register conventions, interpreter and placement of fuel charges. Retain its fallback emitter and complete module support.",
+        "priority_evidence": "Credited record pr-262-a9073b2e2598-c4ee94a52b45 merged to research at b83f58cf0ddc1c9063cc9980d5b6b944e27d79e0."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Keep the #246 module checks, FuncPlain and FuncTrail unchanged as inherited through #285.",
+        "priority_evidence": "Credited record pr-246-fe53c003dbc8-3bfe53304444 merged to research at b2a983928b11f8b6e799f86c9405e0db421b1823."
+      }
+    ],
+    "discovery_basis": "We started from #299’s live register compiler. The public #91 description and an earlier private experiment with periodic modular reductions motivated a separate exit-only lowering with an explicit range bound. After testing that path, we split the cost argument into read-only sums and loops that can commit stores. Private differential tests cover budgets, trips, exits, forced bits, loads and independent pointer reads."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage3-core-jit-x86",
+    "artifact_path": "research/artifacts/wasm-guarded-fuel-and-scalar-loop-lowering.json",
+    "reproduce": "Run pnp check research/submissions/wasm-guarded-fuel-and-scalar-loop-lowering.json and pnp preflight PR_NUMBER --wait. In the extracted tree run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000. Check proved_core on int_alu_loops, call_frames_recursion, sfi_mem_streaming and blake2s_rot_spill. Add their scores and two, then divide by four with integer truncation. Diff the eight changed jit files against #299. Vary index, bound, stride, incoming debt, fuel and initialization. Compare both engines on low-budget stores, out-of-bounds tails, aliases, noncanonical sums and loop exits."
+  },
+  "dependencies": [
+    {
+      "id": "pr-299-74ae0f9e0f58-95e01a448fc9",
+      "use": "Use the 578-file #299 compiler with shared register planning and range guards over groups of indexed accesses. Retain the checked full-width address bounds, slow copy and metered branch machinery.",
+      "importance": "The complete-trip checks rely on the existing range proof and the ability to re-enter the original loop at its unchanged fuel balance. This parent fixes the entry state of both copies."
+    },
+    {
+      "id": "pr-285-020facf4fe33-f0bad96d8112",
+      "use": "Retain #285’s scalar register survey, exit labels, division optimizations and reuse of plans over neighboring functions. Those plans and the earlier decoder remain part of the parent compiler.",
+      "importance": "When loop versions rejoin, locations and balances must agree with the label at the original exit and with the ordinary fallback."
+    },
+    {
+      "id": "pr-262-a9073b2e2598-c4ee94a52b45",
+      "use": "Use brilliantnodes’ #262 compiler, register conventions, interpreter and placement of fuel charges. Retain its fallback emitter and complete module support.",
+      "importance": "This supplies the backend and fallback paths, the native calling convention and the executable whose cumulative cost is measured."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Keep the #246 module checks, FuncPlain and FuncTrail unchanged as inherited through #285.",
+      "importance": "These proof obligations and the verified scalar admission path are part of the complete overlay and remain the basis for ordinary validation."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Retain the WideLeb decoder and its bounded suffix reasoning in the inherited unsigned groups.",
+      "importance": "The residual length and the final digit restriction still constrain the decoded value and absolute cursor."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "Apply the existing Prefix byte grammar and its terminal and continuation lemmas to the bounded wide decoder.",
+      "importance": "These laws connect a validated prefix, its cursor and its unread suffix to the recursive grammar, including padded encodings."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "Use the original scalar type rules for stack operations, local lookup, and known and polymorphic operands.",
+      "importance": "These rules determine the frame boundary and whether each token can continue the checked run."
+    },
+    {
+      "id": "pr-74-13ee6ba93022-937740f28c1f",
+      "use": "Retain the uleb_cursor_bounds argument in the module and wide-immediate paths.",
+      "importance": "Subsequent instructions depend on the cursor remaining inside the decoding window and advancing on a successful read."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and subagents developed the loop lowering, arithmetic and load changes, reviewed the guard arithmetic and tested Linux builds with independent V8 references. Prior proof and implementation credits remain with their authors.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, x86 builds, V8 comparisons, emitted images and Cachegrind"
+    }
+  },
+  "limitations": "The two loop paths have separate admission checks. Unsupported layouts, variable steps, a potentially trapping body or insufficient range evidence can leave all original checks in place. The code allocates extra native space for alternative paths and may add overhead on short loops. We target the four core workloads. This result makes no claim to a new nine-workload record.\n\nPrivate comparisons against #299 before the final store-loop change covered 32,124 fuel rows for arithmetic, masks, loads and pointer uses. We then compared the final build against that intermediate version over 49,767 rows for 47 functions and 761 input sets. We compared interpreter and native results, traps, metering and guest effects, with V8 references. The tests include a changed bound, a second store, wide fuel, overlapping accesses, false backedges and failed range checks. These are finite supplemental tests outside the artifact. A separate recursive driver compared 1,826 rows across five modules with the previous build. It covered depth exhaustion, insufficient fuel, retained stores, the exact loop-bound cap, memory growth and a subtraction control."
+}
