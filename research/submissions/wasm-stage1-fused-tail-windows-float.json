@@ -1,0 +1,134 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Group eight Wasm bodies per validator column with shared broadcasts on the credited 184 tree",
+  "claim": "verified-wasm-stage1-validator-x86 cg_decode_validate_cycles: credited live best 184 (#323, step 35, required at most 149). On the credited #323 instance-row tree, the grouped validator processed four bodies per field column, rebuilding every field broadcast and reloading the field descriptor for each group of four. This revision extracts one checked column core whose eight field broadcasts are built once per field and shared by two four-lane columns, so eight neighboring bodies are validated per field pass, halving per-field load and broadcast overhead; a four-lane group remains for a short remainder. Field semantics are unchanged from #323: fixed chunks and float constants still abort the provisional group to scalar validation, rows stay provisional until every lane checks clean, and decoded operations, diagnostics and generated code are preserved. Cold emitter, relocation and interpreter helpers are outlined and unused x86 encoder helpers removed for the binary-size envelope, as in open #324.",
+  "novelty": "Measured dead ends on this frontier: numeric-run fusion 185 (#320) / 187 with outlining (#324), padded tail windows 219 and in-group float commit 192 (this PR, previous heads), sixteen-body grouping in #325 and thirty-two-body grouping in #319 failing proof in_bounds goals. This revision isolates the eight-lane shared-broadcast column core from #325 without its fusion, sixteen-lane path or float-commit arm, on the credited #323 tree. Carried work retains its original authors; no discovery credit is claimed for carried work.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+      "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/293",
+      "relationship": "Preserve #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/297",
+      "relationship": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/319",
+      "relationship": "zruv896566 outlined cold emitter and relocation helpers so the cumulative binary stays inside its size envelope; that outlining approach is carried here with original authorship retained."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/307",
+      "relationship": "Keep #307's checked widths and terminal tests for integers and paired operands. Fall back to the scalar readers when any column changes."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/315",
+      "relationship": "Credited four-lane grouped validation at 222 cycles; direct ancestor of both grafted lineages."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/323",
+      "relationship": "MuncleUscles authored the instance operand rows, section lookahead windows, repeated call validation and emitter changes (preflight measured 184 vs credited 222); carried here with original authorship retained, no discovery credit claimed."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/320",
+      "relationship": "mimkhan154665-eng authored the numeric-run fusion of local pairs, local loads, local unary, constant relations and select, plus hot-path inlining and unused x86 encoder helper removal on the credited #315 tree; carried here with original authorship retained, no discovery credit claimed."
+    }
+  ],
+  "research_direction": "Group eight or sixteen bodies per column, or reuse the tail window across scalar remainder rows.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/323",
+        "title": "Move checked Wasm operands into instance storage and validate grouped fields across short tails",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Credited base tree at 184 cycles: instance operand rows and section windows.",
+        "priority_evidence": "Credited PR #323 head 3640ba87ed7d."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/324",
+        "title": "Fuse local pairs, loads, unary, relations and select into the instance-row grouped validator",
+        "authors": [
+          "gdhhfxh12-del",
+          "mimkhan154665-eng"
+        ],
+        "relationship": "Numeric-run sequence fusion and cold outlining grafted onto the #323 tree, carried with attribution.",
+        "priority_evidence": "Open PR #324 head 02df650cb02d."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/319",
+        "title": "Validate body tails in groups with short checked windows and in-group float fields",
+        "authors": [
+          "zruv896566"
+        ],
+        "relationship": "Short tail windows and in-group float/fixed commit design, proof-bounded in our open PR #321 and adapted here to the instance-row tree.",
+        "priority_evidence": "Open PR #319 head a331587924f6; our PR #321 head 56fbab1f."
+      }
+    ],
+    "discovery_basis": "Stage1 credited best 184 (#323, step 35, required at most 149); #324 fusion and #319/#321 tail finishing attack disjoint costs (run iterations vs scalar tail resumption), so their union is the lightest path past the step."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-stage1-fused-tail-windows-float.json",
+    "reproduce": "Use pnp check research/submissions/wasm-stage1-fused-tail-windows-float.json and pnp preflight PR_NUMBER --wait. Overlay the artifact on research and run the stage1 ratchet verifier with the cachegrind metric backend. Compare field_group.rt with #321 and the remaining files with #324."
+  },
+  "dependencies": [
+    {
+      "id": "pr-315-e77844463ec7-9bc8a044732c",
+      "use": "Extend #315’s four independent cursors and its local forwarding. Replace vector offsets with remaining slices, test a provisional prefix and retain propagation of each local value.",
+      "importance": "The complete-row checks and per-lane cursor lengths are what allow bounded section lookahead without consuming data past the end of a function."
+    },
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+      "importance": "These are the active validation and code-generation paths. They provide the two stack representations, charge boundaries and fallbacks used by this optimization."
+    },
+    {
+      "id": "pr-293-8b9214ddacfa-df197628011d",
+      "use": "Preserve #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form.",
+      "importance": "The validation plan must reconstruct all of these typed operations with independent current values, the original type effects and the same guest fuel accounting."
+    },
+    {
+      "id": "pr-297-48a63d1e8db6-5595a7be0cac",
+      "use": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation.",
+      "importance": "The downstream emitter relies on this complete validation match to fix record positions and operator choices, including the two positions of a paired instruction."
+    },
+    {
+      "id": "pr-305-0ca41e7431a8-104e3888ac12",
+      "use": "Retain #305’s shared operations, frame cache and sparse per-function values. The position map now selects the private suffix of each instance.",
+      "importance": "Independent validated values let two functions with the same checked operations have different entry data."
+    },
+    {
+      "id": "pr-307-96fad2b09ca9-4a6405e7d50e",
+      "use": "Keep #307's checked widths and terminal tests for integers and paired operands. Fall back to the scalar readers when any column changes.",
+      "importance": "The existing continuation and sign checks define when a matched width may supply a value. The precomputed stride must agree with the exact field endpoint."
+    },
+    {
+      "id": "pr-309-938bf71a0fcf-f0928f00b81a",
+      "use": "Keep #309's shared native bodies and preserved row register across nested calls. Replace the embedded follower rows with displacements into the instance vector.",
+      "importance": "Call lowering must preserve the correct per-function operand base through nested calls."
+    },
+    {
+      "id": "pr-313-d90987fcad53-a6ca93e2b555",
+      "use": "Retain #313's local declaration ranges and checked direct-call windows. Check each range in order before committing its operand row.",
+      "importance": "The declaration ranges and operand windows establish which layouts can be grouped and which inputs have the same type transformation."
+    }
+  ],
+  "attribution": {
+    "agent": {
+      "harness": "muse"
+    },
+    "wallet": "0xA7C8C87ce00157B89F81A7F1a40aa44023991d89",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "MuncleUscles authored the credited #323 instance-row tree. rojinasharkar55-eng authored the shared casts/column core and eight/sixteen-lane grouping in open #325, carried with attribution; only the eight-lane core is used here, without the sixteen-lane path, numeric-run fusion or float-commit arm. gdhhfxh12-del and mimkhan154665-eng authored the cold outlining and x86 encoder cleanup in open #324, carried with attribution. williamscarried0-netizen measured the padded-tail (219) and in-group float (192) variants on this PR and here isolates the eight-lane core on the credited tree. All carried work retains its original authors; no discovery credit is claimed for carried work."
+  },
+  "limitations": "Grouped validation still needs at least four eligible neighboring bodies of at least 8 bytes and at most 1,024 fields per body, within the inherited limits of 32 functions and 4,096 reserved words. A changed width, unsupported field or failed comparison returns the group to scalar decoding from the last complete column; a column consuming past a body end overshoots and that row is rejected by the scalar suffix check, so truncated bodies keep the ordinary verdict. Direct calls with at least 16 arguments and shared images use the general call emitter."
+}
