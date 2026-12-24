@@ -1,0 +1,126 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove one theorem from an import-free scalar module's bytes to its interpreter and JIT calls, when JIT code exists, and a launcher for any code (179 -> 180)",
+  "claim": "Three results, from the bytes of a module file to the receipt of a call on machine code. The new socket is `s3-cabi-call-jit-metered`. No socket is open in this tree.\n\n1. From the file to the results. `read_module` (lemmas/src/ModuleGrammar.antt) is a grammar of a whole module file, for scalar files without imports and element segments. The live validator reads such files with `read_file`, proved equal to it, also in what it refuses. `decode_and_validate_module` has two new contracts (specs/WholeFile.antt):\n- `FollowsFile`: if it accepts a file in which each function has at most one result, the frozen `validate_module` accepts the module m in it, and what the engine keeps is m in flat form.\n- `AcceptsFile`: it accepts a file exactly when the frozen `validate_module_cfg`, with the same configuration, accepts m. The engine limits of #283 are premises.\n`from_file` (proofs/FileTurns.antt) joins them with instantiation (#278) and the compiler (#275). The first store is the one that the file declares. The start function has run on it as the frozen `run_metered`. Every list of turns after that has the results of the frozen semantics of m. Turns are calls in the interpreter or in compiled code, and writes of the host.\n\n2. When there is code. #264, #275, #277 and #278 name this as not proved. `AlwaysCompiles` (specs/LeafWalk.antt): for a module that the frozen validator accepts, in the language of the compiler, with small frames, right heights and branches and at most 2^22 operations, the module compiler returns an image, which runs as `CompilesCalls` of #275 says. `BytesToCode` gives the module, the heights and the branches for bytes that the live validator accepts.\n\n3. The launcher and calls by name. C enters compiled code through 34 bytes, which `verified_wasm_wx_invoke` writes. By `Launches`, for any machine code behind them that comes back as the contract says, both frozen theorems hold for the code that C calls, on every CPU model. `verified_wasm_call_jit_metered` turns a name and arguments into a block of words. With it in place, the machine is in a frozen `JitEntryState`. `finish_jit_call` turns the final state into the receipt of what `DecodeJitExit` reads, and the instance into the store of that outcome.\n\nA correction: the four operations that change the precision of a float keep the sign and payload of a NaN, as Wasmtime does. Our #310, with the same proofs, gave the canonical NaN and was judged invalid by the random test.\n\nCount: 180 is one new socket and 179 others. 176 are carried and not claimed: the 169 of credited #283, and those that the credited #276, #284, #251, #288 and #296 add. The others are credited: #306 for `s1-instr-simd-prefix-decoder`, #308 for `s4-ratchet-singlepass-validate-jit` and #254 for `s3-wx-native-trampoline`. This tree has our own functions there. We do not count them as new, and nothing of #254, #306 and #308 is used.",
+  "novelty": "They close gaps that credited records of the same author name. #283: \"No theorem here joins them into one statement from the bytes to the answer.\" #278: \"Only the functions of the frozen module are tied to the bytes.\" #264, #275, #277 and #278: \"When the compiler returns an image is not proved.\" The limitations of #308 say: \"It does not construct the native launch state or verify the C launcher.\"\n\nWhat is new:\n- A grammar of whole module files as a function from bytes to the frozen `WasmModule`, a live reader equal to it, and exact acceptance.\n- One theorem from the file to every later result, with no premise on the decoded module.\n- A model of the compiler with the size and place of each operation, which the live compiler is proved to follow.\n- A launcher with a contract for the code of any compiler.\n- `JitEntryState` follows from what a proved function has written, and `DecodeJitExit` becomes a receipt.\n- `memory.grow`, all integer loads and stores, bit counts and copysign in the proved compiler.\n\nThe credited #308 has `s4-ratchet-singlepass-validate-jit`. Its function emits the code of each function as it leaves the validator. Its contract is about a successful image. It can decline valid modules. The open #250, #257, #292, #295, #300, #304, #312 and #316 list it with this function. At 09:56 UTC on 24 December the open #289, #291 and #298 listed `s4-ratchet-singlepass-validate-jit`. The function calls the validator and then the existing compiler. The contract is about a result that is `Ok`, not about when there is one. The credited #254 has `s3-wx-native-trampoline`. The function runs the image on its own model of a few instructions. The contract does not say what a run from the entry does on the frozen model. The open #250, #257, #292, #295, #298, #300, #304, #312 and #316 list it too. The open #250, #257, #292, #295, #298, #300, #304, #312 and #316 list `s3-cabi-call-jit-metered`. The function calls the interpreter and runs no machine code.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/283",
+      "relationship": "Credited record pr-283-c286afc09dde-84ff28c55a27, by the same author: exact validation of a decoded module. `AcceptsFile` uses its proof. The grammar of the code section in `read_module` is from pr-246-fe53c003dbc8-3bfe53304444 (#246), by the same author too."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/278",
+      "relationship": "Credited record pr-278-43b06a21efa9-a8775d7d2270, by the same author: sessions, `Serves`, instantiation, and calls by name on the interpreter."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/275",
+      "relationship": "Credited record pr-275-c77b7cc1eaf1-93266eb8160f, by the same author: what the machine code does if there is an image. It extends #264. Its contract stays, with a larger language and one new condition."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/296",
+      "relationship": "Credited records pr-276-a029b1944359-1aa85b9724d6, pr-284-8be7f2afbf4b-8c087ddfefef, pr-251-f3097c7b9f86-68b9d6309c2a, pr-288-c106f9202b09-437278318da5, pr-296-5c6c61db7f94-43033ddcc878. Their sockets `s2-cabi-validate`, `s2-cabi-instantiate`, `s1-module-validator`, `s2-host-import-trampoline`, `s3-lower-call-indirect`, `s3-wx-mmap-mprotect` and `s1-instr-float-decoder` are carried here under their authors and not claimed."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/306",
+      "relationship": "Credited record pr-306-3e1cf73bfca4-9c5fb6243a2d, by the repository's owner: the socket `s1-instr-simd-prefix-decoder`, for all 236 opcodes. This tree has our own decoder, which goes back to our #262. We do not claim it as new."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/308",
+      "relationship": "Credited record pr-308-521790d63740-7645359b1489, by the repository's owner: the socket `s4-ratchet-singlepass-validate-jit`, with a contract about successful images. Its code and proofs are not used here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/254",
+      "relationship": "Credited record pr-254-5c250767e74a-dc8c0a75996a, by another author: the socket `s3-wx-native-trampoline`. Its function runs the image on its own model of a few instructions. This tree has our own launcher, with a theorem on the frozen x86-model. Its code and proofs are not used here."
+    },
+    {
+      "reference": "https://www.w3.org/TR/wasm-core-2/",
+      "relationship": "The published text of WebAssembly Core 2.0, from which the grammar of files is written."
+    }
+  ],
+  "research_direction": "Verified WebAssembly engine from the bytes of a module file to the receipt of a call on x86-64 machine code",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/283",
+        "title": "Prove that the live validator and the frozen validate_module_cfg accept the same scalar modules, up to engine limits named in the contract (168 -> 169)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "The tree that this one extends, with its 169 sockets.",
+        "priority_evidence": "Credited as pr-283-c286afc09dde-84ff28c55a27 before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+        "title": "Run all nine programs in the Rattle engine with a register JIT: universal score about 2,870 (26,186 before)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "The first version of the SIMD decoder's proof, and the register code for vectors, by the same author.",
+        "priority_evidence": "Credited as pr-262-a9073b2e2598-c4ee94a52b45 before this submission."
+      }
+    ],
+    "discovery_basis": "The limitations of #264, #275, #277, #278 and #283 name the gaps. The functions of others for the four sockets were read in their artifacts. No search was made for other verified Wasm engines or for other formal grammars of module files."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-bricks-180",
+    "artifact_path": "research/artifacts/wasm-file-to-jit-receipt-nan-bits.json",
+    "reproduce": "Overlay the artifact's `files` on a checkout of main, run the documented build, then `VERIFIED_WASM_CUMULATIVE_RATCHET=1 python3 verifier/verify_submission.py --mode full --metric-backend cachegrind --fuzz-count 10000`. Or run `pnp preflight PR_NUMBER --wait`. Statements are in the specs WholeFile, FileReader, LeafWalk, BytesToCode, Launcher, JitCall and SimdDecode of crates/verified_wasm_core, and the joined theorems in proofs/FileTurns.antt and proofs/CodeCalls.antt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-283-c286afc09dde-84ff28c55a27",
+      "use": "`AcceptsFile` goes through its `ValidatesExactly`. The proofs about heights use its `lower_from`.",
+      "importance": "It gives exact validation of a decoded module."
+    },
+    {
+      "id": "pr-278-43b06a21efa9-a8775d7d2270",
+      "use": "`from_file` uses `Instantiates` and the theorem on lists of turns.",
+      "importance": "It gives everything after the validation of a file."
+    },
+    {
+      "id": "pr-275-c77b7cc1eaf1-93266eb8160f",
+      "use": "`CompilesCalls` is a part of the conclusions.",
+      "importance": "It gives the meaning of the machine code."
+    },
+    {
+      "id": "pr-276-a029b1944359-1aa85b9724d6",
+      "use": "The artifact carries `s2-cabi-validate` and `s2-cabi-instantiate` from it, under its authors. They are not claimed here.",
+      "importance": "A part of the count, under its authors."
+    },
+    {
+      "id": "pr-284-8be7f2afbf4b-8c087ddfefef",
+      "use": "The artifact carries `s1-module-validator` from it, under its authors. They are not claimed here.",
+      "importance": "A part of the count, under its authors."
+    },
+    {
+      "id": "pr-251-f3097c7b9f86-68b9d6309c2a",
+      "use": "The artifact carries `s2-host-import-trampoline` and `s3-lower-call-indirect` from it, under its authors. They are not claimed here.",
+      "importance": "A part of the count, under its authors."
+    },
+    {
+      "id": "pr-288-c106f9202b09-437278318da5",
+      "use": "The artifact carries `s3-wx-mmap-mprotect` from it, under its authors. They are not claimed here. `AlwaysCompiles` uses its contract `WxPrepareExact`.",
+      "importance": "It prepares an image for the mapper."
+    },
+    {
+      "id": "pr-296-5c6c61db7f94-43033ddcc878",
+      "use": "The artifact carries `s1-instr-float-decoder`, the interpreter on registers and functions with several results from it, under its authors. They are not claimed here.",
+      "importance": "A part of the count, under its authors."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x61A20910667331e7507e2c3B7442816D82446601",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "claude-opus-5-6",
+      "harness": "claude-code",
+      "effort": "xhigh"
+    },
+    "contributions": "New here: 61 files, which the pull request lists, with 39 proof modules, 8 modules of statements and 6 source files of the engine. Changed: 87 files, for the larger language and the new calls. The register code for vectors is from #262, with one addition for locals. The rest is carried from #283, #276, #284, #251, #288 and #296. Written with an AI coding agent under the direction of the wallet's owner."
+  },
+  "limitations": "`read_module` finds no module in a file with an import, an element segment, v128 as a type, `call_indirect`, SIMD, or an instruction that the frozen syntax does not have (as `br_table`, sign extension, bulk memory, float comparisons). The file grammar is our transcription of the W3C text. For SIMD only the decoder has a contract. That modules with v128 run is only tested.\n\n`from_file` is a theorem on the contracts of the live functions. It needs an accepted file, an instance and an image, and at most one result in each function. The start function ends without a trap with a fuel of 10,000,000. Premises of `AcceptsFile`: less than 0x0FFF_0000 bytes, a memory if there is data, a start function without parameters and results, at most one result and 4096 parameters and locals, no block with parameters or several results.\n\nThe language of the compiler: integer operations, bit counts, float constants and copysign, integer memory operations, structured control, direct calls. Anything else goes to the older path, and when that returns an image is not proved. At most 510 slots in each function; 64 nested calls fit in 512 slots; a memory of whole pages (new).\n\nThe host's part is a premise: it maps the image, puts block and memory in place, jumps, and copies them back. The C functions are in the frozen FFI crate, have no contract, and do not call `verified_wasm_call_jit_metered`. No engine code calls `finish_jit_call`.\n\nThe manifest's `validate_and_compile_streaming` takes bytes. The live one takes the validated module.\n\nThat the functions end, and that stack and memory are enough, is not proved. A file with 20,000 small functions overflowed a stack of 8 MB, as in the engine of #296.\n\nWhich bits a NaN has after a change of precision is tested, not proved.\n\nWe claim no speed-up. We measure the universal score 25,147 and 3,621 for `decode_validate_compile`. The rung of `s4-ratchet-singlepass-validate-jit` is 30,358."
+}
