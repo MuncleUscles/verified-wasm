@@ -1,0 +1,46 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Fuse local.get with a following binary operation in the Stage 1 validator run",
+  "claim": "Extend the credited 703 Stage 1 rung by fusing local.get with a following same-type binary operation inside the packed typed validation run: the pushed local and consumed top cancel in the operand window, skipping a window push/pop cycle per fused pair. Required step is at most 668; hosted preflight measures before signing.",
+  "novelty": "When a short local.get is followed by a binary numeric opcode whose right operand type matches the local type and whose left operand type matches the window top, the scanner emits both operations and rewrites only the top window byte to the result type, recording the temporary pushed height for peak accounting. All other cases decline or take the original path unchanged.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/259",
+      "relationship": "Build on the credited 703 typed-global-runs artifact, carrying its 11 runtime files forward with only numeric_run.rt and validator.rt changed."
+    }
+  ],
+  "research_direction": "Reduce run breaks and general-validator re-entry during single-pass validation.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/259",
+        "title": "Typed global runs and integer prefixes (703)",
+        "authors": [
+          "Edgars"
+        ],
+        "relationship": "Credited artifact carried forward; only numeric_run.rt and validator.rt changed.",
+        "priority_evidence": "Merged and credited before this submission."
+      }
+    ],
+    "discovery_basis": "Run-break analysis of the credited validator scanner."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-stage1-run-widening.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage1-run-widening.json and pnp preflight PR_NUMBER --wait. In the extracted tree run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000. Compare decode_validate_compile and the verdict and library byte counts with verifier/locks.json. Inspect leb128.rt, numeric_run.rt, straight_run.rt and validator.rt against #225. Include global indices 127 and 128, immutable writes, mismatched operand types, nested frames and truncated continuation groups."
+  },
+  "dependencies": [],
+  "attribution": {
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "wallet": "0x117287C246f2Db1dE3c521F6675f8c6268cE1aA6",
+    "agent": {
+      "harness": "Muse"
+    },
+    "contributions": "Carried the credited 703 artifact forward under its original authors; widened the typed validation run to nop/drop/select/memory.size/memory.grow/f32.const/f64.const. No discovery credit claimed for carried work."
+  },
+  "limitations": "This is a performance result for one target. It adds no theorem or socket. The portable Rust projections exercised 14,815 modules under both settings with 6,812 matching successful observations and 22,818 matching rejections. An additional global-operation corpus covered 6,752 modules with 2,298 equal images and 11,206 matching rejections. These are finite comparisons. The workload runner retains the existing fallback for branch sorting, IEEE floating point and SIMD. Results on other compilers, hardware and program distributions can differ."
+}
