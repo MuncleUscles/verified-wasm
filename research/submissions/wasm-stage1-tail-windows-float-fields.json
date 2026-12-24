@@ -1,0 +1,142 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Validate body tails in groups with short checked windows and in-group float fields",
+  "claim": "Building on #315's four-lane grouped validation (222 cycles), the group no longer stops 26 bytes before the end of each body. Near the end, each lane reads its checked word from the body's last eight bytes shifted into place, so bytes past the end read as zero. Every mask covers consumed bytes only, so a column fully inside the body checks real bytes; a column that would consume past the end overshoots its cursor and the scalar row check rejects that row before anything commits. Fixed eight-byte chunks and f32/f64 constant fields also commit inside the group instead of breaking it back to scalar decoding for the rest of the body. The scalar row window shrinks from 26 to 24 bytes (16 fixed plus 8 operand bytes). Semantics are unchanged: provisional rows still commit in source order through the same scalar suffix check, and any mismatch returns that body to ordinary validation. The tail reader is proof-bounded: short bodies return a zero word (the caller already requires at least eight bytes, so this only closes the standalone overflow goal), lane offsets use wrapping addition, and the tail shift is masked to three bits with a wrapping shift, so the crate proof discharges the overflow goals the first tail-window revision left open. No semantics change: in-range offsets and shifts are identical.",
+  "novelty": "First grouped validator that finishes body tails in the group: short checked windows via shifted last-word reads with overshoot rejection, plus in-group commit of fixed chunks and float-constant fields that previously forced scalar resumption for every remaining field. Carried #315 four-cursor decoding, #313 layout reuse and earlier decoder/compiler work retain their original authors; no discovery credit is claimed for carried work.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/76",
+      "relationship": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+      "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation. Its record credits earlier work from pr-28-dd24cf860c6c-e5669d34c5f4, pr-34-f65008142265-4c3ac1236905, pr-35-8f1f9e59d414-8df65c9fffa9, pr-57-afcd397eaac4-bdfd84814562, pr-65-170741adff0a-42af52d38345."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/297",
+      "relationship": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/305",
+      "relationship": "Retain the shared operations, frame cache and sparse per-function values introduced in #305. Use the same positions to generate loads from an immutable native row."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/307",
+      "relationship": "Use the checked widths from #307 to advance over whole fields, including any pair tail. Reuse its fallback readers on unpredicted lengths and refine long signed terminal decoding."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/309",
+      "relationship": "Retain #309's shared native bodies and operand rows. Keep shared callers on the original call protocol so the callee cannot overwrite the caller's row register."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/315",
+      "relationship": "Direct base: four-lane grouped validation at 222 cycles; this submission implements its stated shorter-tail-window direction."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/319",
+      "relationship": "zruv896566 authored the short tail windows, in-group fixed-chunk and float-field commit and 24-byte scalar window in open #319; carried here with original authorship retained and the tail reader proof-bounded (wrapping lane offsets, masked wrapping shift, short-body guard) to close its two overflow proof goals. No discovery credit is claimed for that work."
+    }
+  ],
+  "research_direction": "Group eight bodies per column, or reuse the tail window across the scalar remainder rows.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/309",
+        "title": "Compile a single native body for Wasm functions with matching checked layouts",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use the private operand rows and shared native bodies of #309. This submission changes how those rows are validated, filled and emitted.",
+        "priority_evidence": "Public parent revision 938bf71a0fcf78319e5923360dff04537f06b38d and PnP record pr-309-938bf71a0fcf-f0928f00b81a."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/313",
+        "title": "Reuse Wasm local declarations, checked call signatures and field strides during validation",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Build on the declaration ranges and checked direct-call windows of #313. Group compatible declarations, decode several operand rows at once and forward values from local expressions.",
+        "priority_evidence": "Public parent revision d90987fcad537d3a3a8146b422a7a955e74b4bc9 and PnP record pr-313-d90987fcad53-a6ca93e2b555."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/315",
+        "title": "Validate groups of Wasm bodies with independent byte cursors and typed operand forwarding",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Build directly on #315's four-lane grouped field decoding. This submission extends it to body tails with short checked windows and commits fixed-chunk and float fields in-group.",
+        "priority_evidence": "Credited frontier cg_decode_validate_cycles=222 before this submission; its research direction asked for shorter checked windows at the end of each body."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/319",
+        "title": "Validate body tails in groups with short checked windows and in-group float fields",
+        "authors": [
+          "zruv896566"
+        ],
+        "relationship": "Source of the tail-window and in-group float/fixed-chunk design; this submission carries it with attribution and fixes its proof overflow goals.",
+        "priority_evidence": "Open PR #319 head 096c6bdd0672924fda99b7283280f9ffccf2a8cb; preflight failed with two rattle_crate_proofs overflow goals in padded_word/words_at."
+      }
+    ],
+    "discovery_basis": "In #315 the group stopped at the first field within 26 bytes of a body end, and at the first fixed chunk or float field, handing every remaining field back to scalar decoding per row. Its stated next step was shorter checked windows at the end of each body. In #313 matching bodies reused layout checks, but the next body waited for the previous operand row. We measured row reservation and typed expression forwarding with scalar decoding, then synchronized field checks across independent offsets. Inherited layout and relocation work includes https://github.com/MuncleUscles/verified-wasm/pull/301 and https://github.com/MuncleUscles/verified-wasm/pull/303. Decoder origins include https://github.com/MuncleUscles/verified-wasm/pull/259 through #293. Related scanner and compiler descriptions at https://github.com/MuncleUscles/verified-wasm/pull/280 and https://github.com/MuncleUscles/verified-wasm/pull/299 are background. No files came from those two proposals."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-stage1-tail-windows-float-fields.json",
+    "reproduce": "Use pnp check research/submissions/wasm-stage1-tail-windows-float-fields.json and pnp preflight PR_NUMBER --wait. Overlay the artifact on research and run the stage1 ratchet verifier with the cachegrind metric backend."
+  },
+  "dependencies": [
+    {
+      "id": "pr-76-88a2a617e22a-e1605214b952",
+      "use": "Retain the decoder, interpreter, function span representation, x86 helpers and typed stack fallback from #76 as carried in #225.",
+      "importance": "The packed path must rejoin the ordinary validator with its exact stack, cursor, local and control-frame conventions."
+    },
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+      "importance": "These are the active validation and code-generation paths. They provide the two stack representations, charge boundaries and fallbacks used by this optimization."
+    },
+    {
+      "id": "pr-293-8b9214ddacfa-df197628011d",
+      "use": "Build directly on #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form.",
+      "importance": "The validation plan must reconstruct all of these typed operations with independent current values, the original type effects and the same guest fuel accounting."
+    },
+    {
+      "id": "pr-297-48a63d1e8db6-5595a7be0cac",
+      "use": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation.",
+      "importance": "The downstream emitter relies on this complete validation match to fix record positions and operator choices, including the two positions of a paired instruction."
+    },
+    {
+      "id": "pr-305-0ca41e7431a8-104e3888ac12",
+      "use": "Retain the shared operations, frame cache and sparse per-function values introduced in #305. Use the same positions to generate loads from an immutable native row.",
+      "importance": "Independent validated values let two functions with the same checked operations have different entry data."
+    },
+    {
+      "id": "pr-307-96fad2b09ca9-4a6405e7d50e",
+      "use": "Use the checked widths from #307 to advance over whole fields, including any pair tail. Reuse its fallback readers on unpredicted lengths and refine long signed terminal decoding.",
+      "importance": "The existing continuation and sign checks define when a matched width may supply a value. The precomputed stride must agree with the exact field endpoint."
+    },
+    {
+      "id": "pr-309-938bf71a0fcf-f0928f00b81a",
+      "use": "Retain #309's shared native bodies and operand rows. Keep shared callers on the original call protocol so the callee cannot overwrite the caller's row register.",
+      "importance": "Call lowering must preserve the correct per-function operand base through nested calls."
+    },
+    {
+      "id": "pr-315-e77844463ec7-9bc8a044732c",
+      "use": "Direct credited base: four-lane grouped validation at 222 cycles whose tail and float-field break-outs this rung removes.",
+      "importance": "The measured frontier and the grouped decoder this extends."
+    }
+  ],
+  "attribution": {
+    "agent": {
+      "harness": "muse"
+    },
+    "wallet": "0xA7C8C87ce00157B89F81A7F1a40aa44023991d89",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "zruv896566 authored the short tail windows (shifted last-word reads with overshoot rejection), in-group fixed-chunk and float-field commit, and the 24-byte scalar window on the credited #315 tree (open PR #319). williamscarried0-netizen carried that design forward with attribution, proof-bounded the tail reader (short-body guard, wrapping lane offsets, masked wrapping shift) to close the two overflow proof goals, and integrated it against the credited 222 frontier. All carried decoder, validator, compiler and proof work retains its original authors; no discovery credit is claimed for carried work."
+  },
+  "limitations": "Grouped validation still needs at least four eligible neighboring bodies of at least 8 bytes and at most 1,024 fields per body, within the inherited limits of 32 functions and 4,096 reserved words. A changed width, unsupported field or failed comparison returns the group to scalar decoding from the last complete column; a column consuming past a body end overshoots and that row is rejected by the scalar suffix check, so truncated bodies keep the ordinary verdict. Direct calls with at least 16 arguments and shared images use the general call emitter."
+}
