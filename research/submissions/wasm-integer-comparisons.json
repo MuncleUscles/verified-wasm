@@ -1,0 +1,57 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove signed and unsigned i32 and i64 comparisons in the Wasm interpreter",
+  "claim": "The cumulative artifact targets 17 proved sockets. It adds s2-i32-comparisons and s2-i64-comparisons to the 15-socket base. For each width the ten binary comparisons return the i32 flag specified by eval_i32_relop or eval_i64_relop. The interpreter routes eqz through equality with zero. The selector maps each IntRelKind to its Wasm operation index.",
+  "novelty": "The seed interpreter evaluated both sets of comparisons inline. The new compare.rt gives each width a total function with a postcondition against the frozen semantics. SignedCompare.antt connects Rattle’s signed casts to the model’s two’s-complement ordering for both strict and non-strict comparisons. Compare.antt relates the boolean tests to 32-bit result words. Reversing the operands reuses the order proofs for greater-than and greater-or-equal. Both widths are included together.",
+  "prior_art": [
+    {
+      "reference": "pr-45-5fb3197c52b6-319ddfd623f7",
+      "relationship": "This 15-socket artifact supplies the cumulative implementation, including the arithmetic dispatcher, proof imports and manifest. The comparison code replaces the two inline relation evaluators and connects both zero tests."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/d016bc7ca68431b25096a3fca9fa778547922d36/spec/src/Semantics.antt",
+      "relationship": "The frozen Wasm relation evaluators define the reference results. The signed proofs also use the existing Rattle SDK word and integer conversion lemmas."
+    }
+  ],
+  "research_direction": "Connect the integer operations executed by the Wasm interpreter to the frozen word-level semantics.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/45",
+        "title": "VerifiedWasm cumulative i32 addition, subtraction and multiplication artifact",
+        "authors": [
+          "cruzlxyz"
+        ],
+        "relationship": "The complete source file map from wasm-i32-add-sub-mul.json is the starting point. The bundle preserves 43 paths unchanged, edits five integration files, and adds four comparison modules.",
+        "priority_evidence": "The credited record pr-45-5fb3197c52b6-319ddfd623f7 landed on research at d016bc7ca68431b25096a3fca9fa778547922d36 before this comparison bundle."
+      }
+    ],
+    "discovery_basis": "I checked the code-only relay, research artifact paths, the credited socket count and open PR filenames. The two comparison sockets were open in that base. This contribution formalizes existing Wasm semantics and makes no claim to a new comparison algorithm."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-integer-comparisons.json",
+    "ratchet": "verified-wasm-bricks-180",
+    "reproduce": "Run pnp check research/submissions/wasm-integer-comparisons.json, then pnp preflight PR_NUMBER --wait on the research PR. The verified-wasm-v1 checker runs the cumulative impl artifact. Compare the two new manifest rows, the selector and both relop contracts with the base in PR #45."
+  },
+  "dependencies": [
+    {
+      "id": "pr-45-5fb3197c52b6-319ddfd623f7",
+      "use": "I started from all 48 code paths in the credited artifact and retained its implementations, dispatch, proof exports and socket records while integrating the new comparison functions.",
+      "importance": "This dependency supplies the existing 15 proved sockets. It keeps the previous proofs active in the runtime and lets the checker measure only the two new comparison sockets as the advance."
+    }
+  ],
+  "attribution": {
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the work. Codex and its subagents implemented the comparison functions, signed-order bridges, relational proofs and interpreter routing, reviewed the changes and tested the two widths against V8 and the previous runtime.",
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "agent": {
+      "harness": "Codex",
+      "workflow": "Parallel proof review and differential testing"
+    }
+  },
+  "limitations": "The proof covers the comparison helpers and selector. The eqz dispatch uses the equality case. The surrounding stack machine, decoder, JIT lowering and fuel accounting are outside the proved contracts. Differential tests sample executions. This submission claims no speed improvement."
+}
