@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas InstrSigTyping + BlockLoopTyping + ValidateModuleAlgebra on credited union (24 -> 34)",
+  "claim": "Adds three new VerifiedWasmLemmas modules by mariyakho35-bot, advancing verified_shared_lemmas 24 -> 34 by packing the union of all credited lemma modules (including TrapUnwindAlgebra, SignedDivision/SignedRemainder, TypeIndexResolve, FuncSigResolve, MemByteCompose, AlignWidthAlgebra and the eight validator-algebra modules credited in PR #107) plus the three new modules, preserving every credited module. InstrSigTyping gives exact check_instr fibers for nop, unreachable, i32/v128 consts, i32 binop, i64 relop, i32.wrap_i64, f64 binop and simd binop arms. BlockLoopTyping decomposes block, loop and if_else exactly: resolve block type, pop params, check body from pushed params with label types consed (results for block/if, params for loop), finish_frame gate, push results; plus bad-type, body-failure and bad-condition rejections. ValidateModuleAlgebra decomposes validate_module into its five gates (at-most-one-memory bound, memory limits, export validity, resolvable signatures, per-function validity) with necessity projections and sufficiency, and validate_func into type resolution plus body check to a finish_frame state. Zero axioms, zero holes, dual-kernel AnTT checked (antt check -j 4 src exit 0, 34 manifest modules).",
+  "novelty": "No credited module covers these arms: PR #107 covered sequence/pop_any/export/local/global/call/memory/float-gate fibers but not constant/numeric signature arms, structured block/loop/if decomposition, or validate_module/validate_func gate decomposition. Downstream consumers: numeric/parametric validator sockets, s2-ctrl-block-if, s2-ctrl-loop-br, s1-typecheck-control-calls, and module/function-body validation sockets. Each module anchors on distinct frozen spec functions (check_instr arms, validate_module, validate_func); nothing is a width clone of a credited proof.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/107",
+      "relationship": "Own credited 24-module validator algebra bundle (325 points); all eight modules preserved in the union pack, new modules cover disjoint arms."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/106",
+      "relationship": "Credited TrapUnwindAlgebra pack; its modules preserved in the union."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/104",
+      "relationship": "Credited TypeIndexResolve/FuncSigResolve/MemByteCompose/AlignWidthAlgebra; preserved in the union."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+      "relationship": "Frozen validation specification defining check_instr, validate_module and validate_func; unchanged."
+    }
+  ],
+  "research_direction": "Reusable AnTT validator lemma library: exact typing fibers and gate decompositions for the frozen Wasm checker.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/107",
+        "title": "VerifiedWasmLemmas validator algebra bundle (PR #107)",
+        "authors": [
+          "mariyakho35-bot"
+        ],
+        "relationship": "Credited frontier extended cumulatively; exact-fiber proof pattern continues, no theorem reused.",
+        "priority_evidence": "Merged research PR #107, credited 325 points."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+        "title": "Frozen validation specification",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Defines every function whose contract is proved here.",
+        "priority_evidence": "Frozen spec in repository."
+      }
+    ],
+    "discovery_basis": "Inspected credited/open lemma module exports; structured-control and module-validation gate decompositions and constant/numeric arm fibers were uncovered."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-instrsig-block-validate.json",
+    "reproduce": "Add the three lemmas/src/*.antt modules and register in Lib/manifest on the credited union; cd lemmas && antt check -j 4 src (exit 0, 34 modules); ./pnp-wasm pack wasm-lemma-instrsig-block-validate --target verified-wasm-lemmas; pnp check research/submissions/wasm-lemma-instrsig-block-validate.json; pnp preflight PR_NUMBER --wait.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [
+    {
+      "id": "pr-107-c1316b3eae68-8fb3e19cc637",
+      "use": "Credited validator-algebra frontier preserved cumulatively in the union pack; exact-fiber pattern extended to disjoint arms.",
+      "importance": "Credited frontier that this rung cumulatively preserves and extends; without it the metric would not beat the live best."
+    }
+  ],
+  "attribution": {
+    "wallet": "0xFFc4dF0699432CE147477b188a207EA393Cb4CF9",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Authored InstrSigTyping, BlockLoopTyping and ValidateModuleAlgebra (16 exported theorems), registered them in Lib/manifest (mariyakho35-bot, proved_swarm), preserved all credited modules in the union pack, verified with antt check and packed."
+  },
+  "limitations": "Exact fibers are for the frozen check_instr/validate_module/validate_func model only. Block/loop/if decomposition is stated with explicit resolve/pop/body/finish hypotheses rather than as a single iff, matching how downstream socket proofs consume it."
+}
