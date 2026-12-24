@@ -1,0 +1,140 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Guard bounded memory loops and reuse checked register plans in the nine-workload compiler",
+  "claim": "For eligible loops, the compiler groups memory accesses by invariant base. It emits a widened guard for each group before choosing a loop version. The fast version can use the established bounds. On guard failure the ordinary version retains each access check, including the original wrapping arithmetic. Both versions use the same charged entry and preserve the order of guest effects. In jit_index.rt, the compiler can also reuse an invariant native array address for eligible floating-point and vector accesses.\n\nFor compatible integer functions, jit_plan.rt and jit_dest.rt store the register operations once and append the fixed register fields together. The emitter must still read literal values from each body and select the correct immediate width. Other changes eliminate private arithmetic with a proven constant result, skip saving an overwritten home at a direct call and handle short tails of parallel updates when the earlier source lanes are still available.\n\nWe also reuse register placement in runs of compatible scalar functions and remove redundant count definitions where only the low bits can be observed. Compatible rows can now link to the end of their run once per layout. Direct entry into the middle of a run is preserved. The writer also prepares the fixed register fields of a base-plus-offset address, while choosing the displacement size anew and retaining the ordinary emitter for unsupported forms.\n\nAgainst #285 at 2,035, our development run scored 1,725 (mean 1,616, worst 1,834). Both the candidate and the local #285 engine were exercised in interpreter and JIT modes. The comparison covered 205 functions with 1,371 argument sets and 47,011 fuel cases, including 129 bounded runs of nonterminating loops. We checked return values, traps and observable state and compared terminating programs with V8. A separate count suite checked 60 functions across 13,354 cases, including both widths and controls where the definition must stay. An additional comparison of 200 functions against the same implementation before linking confirmed identical native images across 21 modules, with matching behavior in 15,620 fuel cases. These are private development checks. Only the pinned checker measures the submitted artifact.",
+  "novelty": "The credited #285 compiler already shares register surveys and specializes loop exits. This work extends that design in two directions. A single bound can protect accesses to the same array with different strides and widths. The guard checks the sum of an unsigned base and a scaled unsigned upper bound in 64 bits, with room for the largest displacement plus width in the declared minimum memory. A nested decreasing index can inherit the outer bound only if the compiler sees a valid seed, an unsigned underflow test and a stable decrement. A second decrement requires another test. A zero step still consumes guest fuel.\n\nThe assignment plan now stores reusable register encoding fields. Replay still checks the operation shape, current shift literal and sign-extension rules. Consecutive rows can share emission work only across suitable local writes, with no live memory facts. Short parallel tails reuse preceding lanes only if earlier writes left their sources intact. Dropped producers must be pure and nontrapping and reach only the proven use. Each guest instruction keeps its charge.\n\nA follower with matching types, access weights, operand order and call pressure can reuse the leader’s physical placement. When any home needs first-use initialization it gets distinct storage. Floating-point state, bounds facts, labels and guest charges stay local to each function.\n\nA private integer used only as a shift or rotate count can take its value from a parameter. The definition must preserve the low five or six bits and every intermediate use must preserve congruence at that width. The scan rejects mutable sources, intervening control transfers, non-count uses and later writes. The shifts themselves run as before.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/268",
+      "relationship": "Our credited pr-268-47f2a23f70bd-48514dcd3025 underlies #274. Its signed decoder and register survey pass through the two more recent compiler parents. Both parents are included in the eight direct dependency slots."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+      "relationship": "The byte-at-cursor and suffix facts of brilliantnodes’ earlier StartSection work remain in Prefix and InstrTokens."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/152",
+      "relationship": "The signed immediate grammar, magnitude proofs and VM context offset work remain in the register-compiler lineage through #268 and #274."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/293",
+      "relationship": "Our separately credited Stage 1 implementation carries checked local expressions into interpretation and compilation. It belongs to another validator line. The register backend used here is that of #285."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/297",
+      "relationship": "Our Stage 1 proposal shares a validation plan between compatible functions in one module. The universal compiler here specializes native assignment emission using the existing register plan from #285. It uses no files from the Stage 1 PR."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/283",
+      "relationship": "brilliantnodes proved scalar validation equivalence under explicit limits in #283. This compiler keeps the validator lineage of #274. It makes no claim of completeness or first-pass equivalence."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/281",
+      "relationship": "Our pinned leaf-register work belongs to the cumulative proof line. This submission measures the register compiler inherited through #285."
+    }
+  ],
+  "research_direction": "Reduce repeated native work in bounded loops and families of functions with shared register layouts while retaining exact guest charges.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/285",
+        "title": "Share scalar register surveys and specialize metered loop exits, integer division and ordered memory accesses",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Take the full 577-file implementation from #285. Its stored register assignments, metered loop exits, scalar lowering, memory order and call protocol provide the starting point for the new native code.",
+        "priority_evidence": "Credited record pr-285-020facf4fe33-f0bad96d8112 merged to research at 26cb9a07be2a7015b881e750ecb88d9221915768."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/274",
+        "title": "Type literal pairs and pack independent scalar local updates (universal 2,604 → 2,315)",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Retain #274’s typed-pair validator and packed independent local updates, including the decoder and reverse register scan inherited from our earlier pr-268-47f2a23f70bd-48514dcd3025.",
+        "priority_evidence": "Credited record pr-274-e6a5390b2a34-061cda3250fa merged to research at b70501527fa4c2191f6c01aa90438ac0dc4f15f5."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+        "title": "Run all nine programs in the Rattle engine with a register JIT: universal score about 2,870 (26,186 before)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Keep brilliantnodes’ nine-workload register compiler and interpreter. Extend its register survey, spill plan, metering, branch handling and ordered memory access code.",
+        "priority_evidence": "Credited record pr-262-a9073b2e2598-c4ee94a52b45 merged to research at b83f58cf0ddc1c9063cc9980d5b6b944e27d79e0."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Keep the #246 module checks, FuncPlain and FuncTrail unchanged as inherited through #285.",
+        "priority_evidence": "Credited record pr-246-fe53c003dbc8-3bfe53304444 merged to research at b2a983928b11f8b6e799f86c9405e0db421b1823."
+      }
+    ],
+    "discovery_basis": "We started from #285’s exact credited overlay (SHA-256 8eb3923b617bb5b069790ba362139826cc411774b4e8b8c04361444f667f3879). The high cost of repeated bounds checks and branch exits led us to version bounded loops. The hot memory path needs both a nonwrapping effective address and a usable register for the array base. After reducing these costs, code generation and mixed workloads dominated. We traced repeated operand encoding to replay of the register plan and inspected which otherwise dead values still require a guest tick. We measured the nine-workload objective at each major revision. The final change linked consecutive assignments and reused addressing fields. We checked it against the previous version to distinguish compile-time effects from a changed instruction stream."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "wasm-core20-x86-64-universal-9w-v2",
+    "artifact_path": "research/artifacts/wasm-guarded-loops-and-register-updates.json",
+    "reproduce": "Run pnp check research/submissions/wasm-guarded-loops-and-register-updates.json then pnp preflight PR_NUMBER --wait. In the pinned checker use python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the nine workload scores with #285 and compute floor((mean_9 + worst_9) / 2). Exercise both guard outcomes, an invariant base near 2^32, unaligned accesses, a zero decrement, a second decrement, a live value at a backedge, and exhaustion around the first store. Vary literals across signed 8- and 32-bit boundaries in adjacent functions. Break the assignment chain with a tee and a live address fact. Check both emitted paths with held values at calls and overlapping register updates. Include counts 31, 32, 63, 64 and negative bit patterns with and without wrap or extension. Test a read of the temporary as data, and a write to its source."
+  },
+  "dependencies": [
+    {
+      "id": "pr-285-020facf4fe33-f0bad96d8112",
+      "use": "Take the full 577-file implementation from #285. Its stored register assignments, metered loop exits, scalar lowering, memory order and call protocol provide the starting point for the new native code.",
+      "importance": "The fast compiler, register ownership, metering and fallback decisions operate directly on these representations. This is the 2,035 baseline for the nine workloads."
+    },
+    {
+      "id": "pr-274-e6a5390b2a34-061cda3250fa",
+      "use": "Retain #274’s typed-pair validator and packed independent local updates, including the decoder and reverse register scan inherited from our earlier pr-268-47f2a23f70bd-48514dcd3025.",
+      "importance": "Consecutive assignment emission and short vector tails depend on the original overlap conditions, type checks and guest instruction boundaries."
+    },
+    {
+      "id": "pr-262-a9073b2e2598-c4ee94a52b45",
+      "use": "Keep brilliantnodes’ nine-workload register compiler and interpreter. Extend its register survey, spill plan, metering, branch handling and ordered memory access code.",
+      "importance": "This supplies the backend and fallback paths, the native calling convention and the executable whose cumulative cost is measured."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Keep the #246 module checks, FuncPlain and FuncTrail unchanged as inherited through #285.",
+      "importance": "These proof obligations and the verified scalar admission path are part of the complete overlay and remain the basis for ordinary validation."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Retain the WideLeb decoder and its bounded suffix reasoning in the inherited unsigned groups.",
+      "importance": "The residual length and the final digit restriction still constrain the decoded value and absolute cursor."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "Apply the existing Prefix byte grammar and its terminal and continuation lemmas to the bounded wide decoder.",
+      "importance": "These laws connect a validated prefix, its cursor and its unread suffix to the recursive grammar, including padded encodings."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "Use the original scalar type rules for stack operations, local lookup, and known and polymorphic operands.",
+      "importance": "These rules determine the frame boundary and whether each token can continue the checked run."
+    },
+    {
+      "id": "pr-74-13ee6ba93022-937740f28c1f",
+      "use": "Retain the uleb_cursor_bounds argument in the module and wide-immediate paths.",
+      "importance": "Subsequent instructions depend on the cursor remaining inside the decoding window and advancing on a successful read."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and subagents implemented the compiler changes, reviewed the guard arithmetic and register assumptions, and compared the native builds on Linux. All prior proof and implementation credits remain with their authors.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, x86 builds, V8 comparisons, emitted images and Cachegrind"
+    }
+  },
+  "limitations": "Versioning can enlarge the native image. Eligibility is bounded per loop and guard failure still pays dispatch cost. A guard may decline a valid access, for example when it would depend on memory growth. Code planning can cost more on irregular functions. The compiler retains the existing x86-64-v3 assumptions. The proof build covers the existing obligations. Some specialized JIT code lies outside theorem coverage. We tested the new control and emission invariants on finite inputs. The 147 proved manifest entries are inherited unchanged. There is no new proof socket claim. The aggregate can improve while individual workloads regress. The extra dispatch and larger code footprint can affect code placement and branch prediction. Compared with a local build of #285 at 2,034, we measured an increase in the rotate and spill workload from 1,257 to 1,286."
+}
