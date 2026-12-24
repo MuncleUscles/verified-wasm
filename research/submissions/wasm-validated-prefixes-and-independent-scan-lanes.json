@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Replay checked scalar prefixes and vectorize independent descending Wasm memory walks",
+  "claim": "This cumulative compiler extends the universal record in #311 and includes the guarded call and memory changes from #318. It reduces work in both validation and execution. Validation records a straight prefix ending at an empty operand stack. A later body must match its local types and each permitted typing step. The compiler uses the new body's actual operands, then checks the suffix. A mismatch discards the partial projection. The new proofs connect scalar spans and prefix replay to ordinary typing and nesting. The execution improvements include independent descending transfers, ordered floating-point and vector walks, paired induction updates, register reuse within a leaf function and exact costs on dense branches.",
+  "novelty": "A checked layout only suggests trying a typing prefix. A proof of each compatible step lets the next body use different same-width literals or integer binary operators while retaining the same stack transition. Local and global references must still agree. For a descending walk the compiler forms groups of four or eight consecutive dwords only when chains cannot intersect and all lanes share a lower boundary. Each lane stops at its own comparison. A mask counts actual transfers and the lower-bound refund independently. The final scalar work restores the visible locals. Dense comparison chains can use a jump table whose entries carry the debt for each path. For a branch choosing x or its negation, the signed factor m also accounts for the arm cost of 2 minus m.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/91",
+      "relationship": "Lord-Bogdanoff’s #91 describes counted backedges, guarded modular batching and shallow recursive calls. Here the descending transfers test a whole region before grouping and compute the exact per-lane cost under a changing mask."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/274",
+      "relationship": "Our #274 introduced typed literal pairs and independent packed local updates through #285 and #299. The new paths include complete scalar assignments with proofs of their boundary and replay of checked prefixes across bodies."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/268",
+      "relationship": "Our credited #268 introduced a signed decoder and register survey. Both remain through #274, #285 and #299. The dependency list keeps the immediate parents and earlier third-party sources."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+      "relationship": "The byte-at-cursor and suffix facts of brilliantnodes’ earlier StartSection work remain in Prefix and InstrTokens."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/152",
+      "relationship": "The signed immediate grammar, magnitude proofs and VM context offset work remain in the register-compiler lineage through #268 and #274."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/283",
+      "relationship": "brilliantnodes proved scalar validation equivalence under explicit limits in #283. This compiler keeps the validator lineage of #274. It makes no claim of completeness or first-pass equivalence."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/302",
+      "relationship": "Our #302 established guarded walks and bounded reductions. #311, #314 and #318 carry this work. Our Stage 1 work, including #297, #301, #303, #305, #307, #309, #313 and #315, explored layouts and per-body fields. This compiler checks a sequence of typed steps and emits the current operands. It does not import the Stage 1 grouped decoder or native body sharing."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/285",
+      "relationship": "Our pr-285-020facf4fe33-f0bad96d8112 supplies scalar register surveys and reusable placement through #299. We retain its label representation and integer division paths."
+    }
+  ],
+  "research_direction": "Measure mask costs by stride and lane exit rate. Extend typed replay to more stack transitions with proofs of replacement and nesting.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/311",
+        "title": "Guard nested loop costs, replay checked Wasm layouts and pass leaf arguments in registers",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Extend #311, the universal baseline, including its register call convention, whole-loop guards and inherited #299 compiler.",
+        "priority_evidence": "Public parent revision b1d2b7b3f5e4754261c729d5e474087cbb5e809e credited as pr-311-b1d2b7b3f5e4-b234ac52b117."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/318",
+        "title": "Specialize effectful Wasm calls and group contiguous memory operations under exact fuel guards",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use #318’s guarded call graphs, grouped walks and reductions. The copy, memory and sum emitters match #318. The call-arm emitter addresses stack slots through the new frame layout.",
+        "priority_evidence": "Record pr-318-346affb17755-4aea9ea8505b at 346affb17755bc0e4a8e94bc2720e064c2181d23 on Stage 3."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+        "title": "Run all nine programs in the Rattle engine with a register JIT: universal score about 2,870 (26,186 before)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Use brilliantnodes’ #262 compiler, register conventions, interpreter and placement of fuel charges. Retain its fallback emitter and complete module support.",
+        "priority_evidence": "Credited record pr-262-a9073b2e2598-c4ee94a52b45 merged to research at b83f58cf0ddc1c9063cc9980d5b6b944e27d79e0."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Extend the module checks inherited from #246. Reuse FuncPlain and make FuncTrail.one_place public. Extend ModuleChecks with scalar span typing and replay of compatible prefixes.",
+        "priority_evidence": "Credited record pr-246-fe53c003dbc8-3bfe53304444 merged to research at b2a983928b11f8b6e799f86c9405e0db421b1823."
+      }
+    ],
+    "discovery_basis": "We measured #311's individual workloads and compared separate branches for assignment proofs, register reuse, scalar and vector walks, dense dispatch and grouped transfers. The full overlay changes 35 files from #311 and 32 from #318. Earlier guarded reductions in #302 and conditional calls and alternating loops in https://github.com/MuncleUscles/verified-wasm/pull/314 (record pr-314-ca593dacc613-633f101ce3a2) are inherited through these parents. Eight dependencies cover the immediate lines and six earlier sources."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "wasm-core20-x86-64-universal-9w-v2",
+    "artifact_path": "research/artifacts/wasm-validated-prefixes-and-independent-scan-lanes.json",
+    "reproduce": "Run pnp check research/submissions/wasm-validated-prefixes-and-independent-scan-lanes.json then pnp preflight PR_NUMBER --wait. In the pinned checker use python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the nine-workload mean and maximum with #311. Check scalar prefix mismatches, changed operands, invalid suffixes, missed branch predicates, interrupted writes, overlapping ranges and exact fuel at transfer and guard boundaries. Compare return bits, trap, fuel, globals and memory with the interpreter and V8. Inspect the 35 changed files including PrefixReplay, ScalarSpans and ScalarSpan."
+  },
+  "dependencies": [
+    {
+      "id": "pr-311-b1d2b7b3f5e4-b234ac52b117",
+      "use": "Extend #311, the universal baseline, including its register call convention, whole-loop guards and inherited #299 compiler.",
+      "importance": "The previous frame and charge plans are the basis for reusing registers, preserving live operands and charging only active lanes."
+    },
+    {
+      "id": "pr-318-346affb17755-4aea9ea8505b",
+      "use": "Use #318’s guarded call graphs, grouped walks and reductions. The copy, memory and sum emitters match #318. The call-arm emitter addresses stack slots through the new frame layout.",
+      "importance": "This parallel line from #314 supplies the call and streaming improvements in the cumulative result. The programs on the universal track exercise both paths."
+    },
+    {
+      "id": "pr-262-a9073b2e2598-c4ee94a52b45",
+      "use": "Use brilliantnodes’ #262 compiler, register conventions, interpreter and placement of fuel charges. Retain its fallback emitter and complete module support.",
+      "importance": "This supplies the backend and fallback paths, the native calling convention and the executable whose cumulative cost is measured."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Extend the module checks inherited from #246. Reuse FuncPlain and make FuncTrail.one_place public. Extend ModuleChecks with scalar span typing and replay of compatible prefixes.",
+      "importance": "These proof obligations and the verified scalar admission path are part of the complete overlay and remain the basis for ordinary validation."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Retain the WideLeb decoder and its bounded suffix reasoning in the inherited unsigned groups.",
+      "importance": "The residual length and the final digit restriction still constrain the decoded value and absolute cursor."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "Apply the existing Prefix byte grammar and its terminal and continuation lemmas to the bounded wide decoder.",
+      "importance": "These laws connect a validated prefix, its cursor and its unread suffix to the recursive grammar, including padded encodings."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "Use the original scalar type rules for stack operations, local lookup, and known and polymorphic operands.",
+      "importance": "These rules determine the frame boundary and whether each token can continue the checked run."
+    },
+    {
+      "id": "pr-74-13ee6ba93022-937740f28c1f",
+      "use": "Retain the uleb_cursor_bounds argument in the module and wide-immediate paths.",
+      "importance": "Subsequent instructions depend on the cursor remaining inside the decoding window and advancing on a successful read."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and independent subagents developed the replay proofs, guarded compiler changes, arithmetic models and differential tests. Earlier compiler and validation work remains attributed to its original contributors.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, x86 builds, V8 comparisons, emitted images and Cachegrind"
+    }
+  },
+  "limitations": "The typing proofs apply to the accepted scalar transitions. They do not prove native-code equivalence. The new native paths retain the existing fallback and target the pinned x86-64 environment. A short, nearly sorted walk may gain little from computing lane masks. A lane group requires the whole-loop range and budget guards, compatible addressing, a private cursor and a final store of the original input at the final cursor position using the same base, scale and offset. Narrow gaps and boundary crossings can require scalar work. Other workloads may see a different trade-off between code size and saved instructions."
+}
