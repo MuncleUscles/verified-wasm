@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Move checked Wasm operands into instance storage and validate grouped fields across short tails",
+  "claim": "This validator extends #315. It builds each instance's initial globals and private operand rows in one allocation. When functions share a checked layout, each follower now selects its own row through the instance data pointer. The native image retains the leader's literals. Validation can decode more complete columns across four bodies by including up to 25 lookahead bytes within the current code section. A row is committed only after checking its own function type, declarations, expression length, consumed bytes and exact tail. The emitter also appends a local assignment, matching read and immediate arithmetic expression together when the value is cached, both indices are below 16, the code is unshared, a non-shift immediate is eligible and the entire sequence fits its fuel span. When a direct call restores the prior type window, the validator can also reuse that transition for later calls.",
+  "novelty": "The prior shared compiler placed each row in the executable image. Here validation writes instance data once and moves the allocation on instantiation. The interpreter and native code select the same private values. Guest globals are bounded by the declarations. Group validation advances four remaining slices separately, including different ninth and tenth bytes of signed integers. A mismatch in any processed column discards the provisional group and restarts the scalar checks at the original expressions. A short physical window preserves a fully checked prefix. Bytes outside the consumed field are masked, and crossing a true expression boundary prevents the row from being committed. A change of local declarations ends the consecutive group in order, even after lookahead. Repeated arithmetic arguments must rebuild the checked stack state with the same local and operator. Each argument literal and call target is read anew. Each new function index must carry the same checked type index. A store and readback must use the same local and preserve the type window. Reuse requires the store and immediate readback on every repetition. That slot can change between repetitions and can alias the arithmetic source. The emitter shares one local address encoder to keep the linked program compact.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/315",
+      "relationship": "Extend #315’s four independent cursors and its local forwarding. Replace vector offsets with remaining slices, test a provisional prefix and retain propagation of each local value."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+      "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/293",
+      "relationship": "Preserve #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/297",
+      "relationship": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/305",
+      "relationship": "Retain #305’s shared operations, frame cache and sparse per-function values. The position map now selects the private suffix of each instance."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/307",
+      "relationship": "Keep #307's checked widths and terminal tests for integers and paired operands. Fall back to the scalar readers when any column changes."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/309",
+      "relationship": "Keep #309's shared native bodies and preserved row register across nested calls. Replace the embedded follower rows with displacements into the instance vector."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/313",
+      "relationship": "Retain #313's local declaration ranges and checked direct-call windows. Check each range in order before committing its operand row."
+    }
+  ],
+  "research_direction": "Measure the cost of replay after late mismatches and compare shorter groups on mixed function layouts and changing integer widths.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/315",
+        "title": "Validate groups of Wasm bodies with independent byte cursors and typed operand forwarding",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Extend #315’s four independent cursors and its local forwarding. Replace vector offsets with remaining slices, test a provisional prefix and retain propagation of each local value.",
+        "priority_evidence": "Public parent revision e77844463ec7462f2c74f75ebca081acd7896e8a and PnP record pr-315-e77844463ec7-9bc8a044732c."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+        "title": "Packed validation and straight-line lowering",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+        "priority_evidence": "Credited as pr-225-fe3b10a8a09e-008d3a1db32e before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/309",
+        "title": "Compile a single native body for Wasm functions with matching checked layouts",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Keep #309's shared native bodies and preserved row register across nested calls. Replace the embedded follower rows with displacements into the instance vector.",
+        "priority_evidence": "Public parent revision 938bf71a0fcf78319e5923360dff04537f06b38d and PnP record pr-309-938bf71a0fcf-f0928f00b81a."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/313",
+        "title": "Reuse Wasm local declarations, checked call signatures and field strides during validation",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Retain #313's local declaration ranges and checked direct-call windows. Check each range in order before committing its operand row.",
+        "priority_evidence": "Public parent revision d90987fcad537d3a3a8146b422a7a955e74b4bc9 and PnP record pr-313-d90987fcad53-a6ca93e2b555."
+      }
+    ],
+    "discovery_basis": "In #315 each follower retained an operand row in the executable image and grouped fields ended when a body had fewer than 26 bytes left. We measured the effects of separating the row storage, extending the physical read window, delaying the column checks and advancing independent slices. Earlier work from https://github.com/MuncleUscles/verified-wasm/pull/76 remains through #225 (pr-76-88a2a617e22a-e1605214b952). Layouts, local operations and relocation include https://github.com/MuncleUscles/verified-wasm/pull/259, https://github.com/MuncleUscles/verified-wasm/pull/301 and https://github.com/MuncleUscles/verified-wasm/pull/303 through the credited dependencies. The universal compiler replay work uses a separate implementation. Related independent approaches appeared in https://github.com/MuncleUscles/verified-wasm/pull/319 and https://github.com/MuncleUscles/verified-wasm/pull/321, which shift final words within one body and group additional field types, and https://github.com/MuncleUscles/verified-wasm/pull/320, which fuses numeric validation patterns. This work was developed independently. It uses bounded lookahead in the existing code section, provisional slices and a separate instance data layout. It uses no source from these proposals."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-instance-operand-rows-and-section-windows.json",
+    "reproduce": "Run pnp check research/submissions/wasm-instance-operand-rows-and-section-windows.json and pnp preflight PR_NUMBER --wait. In the pinned extracted tree run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare 12 files with #315. Check interleaved instances with different follower literals, mixed mutable and read-only globals, nested calls, boundary fuel and traps. Compare memory and receipts in both engines with V8 reference outputs. Vary local declarations and widths near 8, 9 and 10 bytes across all four lanes. Test changed suffixes at the end of a section. Compare the decode metric and both linked sizes."
+  },
+  "dependencies": [
+    {
+      "id": "pr-315-e77844463ec7-9bc8a044732c",
+      "use": "Extend #315’s four independent cursors and its local forwarding. Replace vector offsets with remaining slices, test a provisional prefix and retain propagation of each local value.",
+      "importance": "The complete-row checks and per-lane cursor lengths are what allow bounded section lookahead without consuming data past the end of a function."
+    },
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+      "importance": "These are the active validation and code-generation paths. They provide the two stack representations, charge boundaries and fallbacks used by this optimization."
+    },
+    {
+      "id": "pr-293-8b9214ddacfa-df197628011d",
+      "use": "Preserve #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form.",
+      "importance": "The validation plan must reconstruct all of these typed operations with independent current values, the original type effects and the same guest fuel accounting."
+    },
+    {
+      "id": "pr-297-48a63d1e8db6-5595a7be0cac",
+      "use": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation.",
+      "importance": "The downstream emitter relies on this complete validation match to fix record positions and operator choices, including the two positions of a paired instruction."
+    },
+    {
+      "id": "pr-305-0ca41e7431a8-104e3888ac12",
+      "use": "Retain #305’s shared operations, frame cache and sparse per-function values. The position map now selects the private suffix of each instance.",
+      "importance": "Independent validated values let two functions with the same checked operations have different entry data."
+    },
+    {
+      "id": "pr-307-96fad2b09ca9-4a6405e7d50e",
+      "use": "Keep #307's checked widths and terminal tests for integers and paired operands. Fall back to the scalar readers when any column changes.",
+      "importance": "The existing continuation and sign checks define when a matched width may supply a value. The precomputed stride must agree with the exact field endpoint."
+    },
+    {
+      "id": "pr-309-938bf71a0fcf-f0928f00b81a",
+      "use": "Keep #309's shared native bodies and preserved row register across nested calls. Replace the embedded follower rows with displacements into the instance vector.",
+      "importance": "Call lowering must preserve the correct per-function operand base through nested calls."
+    },
+    {
+      "id": "pr-313-d90987fcad53-a6ca93e2b555",
+      "use": "Retain #313's local declaration ranges and checked direct-call windows. Check each range in order before committing its operand row.",
+      "importance": "The declaration ranges and operand windows establish which layouts can be grouped and which inputs have the same type transformation."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and independent subagents developed the instance data layout, section lookahead, field checks, repeated call validation, emitter changes and differential tests. Earlier decoder and compiler contributions retain their original attribution.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle, x86 Linux builds, differential tests, V8 and Cachegrind"
+    }
+  },
+  "limitations": "This is a validator and compiler optimization for the pinned x86-64 build. It gives no general proof of native equivalence. Small or dissimilar functions gain little and an early mismatch can cost an extra scalar pass. The internal representation changed. The instance global vector now has a private suffix and the count exposed to Wasm remains the number of declarations. Instantiating consumes the prepared initializer. Metadata with a spent nonempty initializer cannot be used to construct another instance. Internal callers needing another instance must retain the original prepared data or decode again. The recorded allocation length allows recompilation for the matching instance. A native image depends on its instance rows, so equal instruction bytes alone do not imply equal guest constants. The product wrappers compile before consumption."
+}
