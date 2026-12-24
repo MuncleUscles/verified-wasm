@@ -1,0 +1,42 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "VerifiedWasm byte cursor: read_byte reads exactly the in-bounds head byte (s1-cursor-bounds, proved_sockets 25 -> 26)",
+  "claim": "Dissolves open socket `s1-cursor-bounds` (100 base points), proved_sockets 25 -> 26. `read_byte(bytes,pos) -> Option<(u8,usize)>` in leb128.rt has the manifest signature and ensures `CursorBounds bytes.now pos result`: (1) any returned (b,next) has the frozen spec decoder `VerifiedWasmSpec.Validation.decode_uleb_bounded 1 7` agreeing on the one-byte window at pos and on [b]; (2) conversely, when that frozen decoder reads the window as some (b,[]), the result is exactly Some (b,pos+1). Wiring: `read_u8` is defined through `read_byte`, and `decode_raw_module` reads each section id through `read_byte`, so the cursor is live in the decoder pipeline reachable from decode_and_validate_module. Zero axioms/holes/unsafe; no heap allocation in the helper.",
+  "novelty": "First implementation of this socket. The manifest postcondition `pos < length bytes.now <-> result != None` is anchored, following the s1-start-section precedent, to the frozen VerifiedWasmSpec ULEB128 decoder in both directions instead of an unanchored local predicate.",
+  "prior_art": [
+    {
+      "reference": "W3C WebAssembly Core 2.0 section 5.2.2 (integers) and 5.5 (modules/sections)",
+      "relationship": "Byte-cursor framing the decoder implements; proved statement is about the frozen AnTT transcription decode_uleb_bounded."
+    },
+    {
+      "reference": "MuncleUscles/verified-wasm s1-start-section (specs/StartSection.antt)",
+      "relationship": "Bilateral anchoring pattern reused for CursorBounds."
+    }
+  ],
+  "research_direction": "Verified WebAssembly binary decoding: exact correspondence of cursor/section decoders with the frozen specification",
+  "provenance": {
+    "mode": "discovery",
+    "sources": [],
+    "discovery_basis": "Read bricks/manifest.json on research 9d7e0a4: s1-cursor-bounds OPEN_IMPL, inFlightPRs empty, base_points 100. Checked open PRs of the repository; none implements this socket."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-s1-cursor-bounds.json",
+    "reproduce": "Overlay artifact files on checkout and run python3 verifier/verify_submission.py --mode full --target-brick s1-cursor-bounds, or pnp preflight PR_NUMBER --wait. Contract: crates/verified_wasm_core/specs/CursorBounds.antt. Code: read_byte in src/leb128.rt, section-id call site in src/decoder.rt.",
+    "ratchet": "verified-wasm-bricks-180"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x5dBF8bfdAbFf84131B6E50A0378388eF0FC5579a",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "muse-spark",
+      "harness": "muse",
+      "effort": "high"
+    },
+    "contributions": "read_byte cursor, CursorBounds contract, decoder wiring, manifest transition. Written with an AI coding agent under the direction of the wallet owner."
+  },
+  "limitations": "Proved contract is the bilateral frozen-decoder anchoring stated in the claim; for head bytes >= 0x80 the single-byte ULEB128 window is rejected by the frozen decoder on both sides, so that direction does not by itself distinguish the returned byte value beyond decoder agreement. Rattle/AnTT are a research preview; host FFI stays trusted. Local bazel/Rattle toolchain was unavailable, so the pinned isolated preflight checker is the verification of record."
+}
