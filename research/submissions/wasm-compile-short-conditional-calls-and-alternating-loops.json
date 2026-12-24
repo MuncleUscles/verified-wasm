@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Compile short conditional calls and alternate pure loop arms under exact Wasm fuel",
+  "claim": "A caller can evaluate one short arm of a conditional Wasm callee after checking its actual arguments, available depth and fuel. Returning from a previous call to the same target in the same straight-line block establishes one available slot. It establishes a second only when both branches require a further call. This lets later calls reuse depth information without assuming which branch was taken.\n\nThe other two changes address integer loops and byte walks. On Linux the four core development scores sum to 4,399. Applying the checker formula gives 1,100 against the previous 1,358. All nine workloads ran in the proved core. All five build targets passed.",
+  "novelty": "Keep an ordinary call path whenever the short arm cannot run. A selected helper must have a checked effect and cost. A direct subtraction through a global write requires that write to be the only one and the suffix to carry precisely the remaining debt. The backwards scan stops at control flow and joins.\n\nIn a loop with a guarded count and an odd induction step, a low-bit predicate alternates. Two copies of the body can each drop an unused pure select operand. Entry uses the actual low bit. Both exits test the updated induction value. Funding includes every original operation, including the discarded expression.\n\nFor guarded walks over adjacent unsigned bytes, each 16-byte group contributes its byte sum and a weighted sum to the running prefixes. Each dependent total gains sixteen times the incoming sum plus the weighted contribution. The largest adjacent weighted pair is 255 times 31, below signed saturation. A scalar tail handles the final bytes. The pointer adjustment and modular exit reduction remain those of the original walk.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/91",
+      "relationship": "Lord-Bogdanoff’s #91 describes counted backedges, guarded modular batching and shallow recursive calls. We credit that precedent through #302. Here we retain the caller and use a previous successful call in a straight block to establish room at the same guest depth."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/274",
+      "relationship": "Our #274 (pr-274-e6a5390b2a34-061cda3250fa) introduced typed literal pairs and independent packed local updates. Both pass through #285 and #299. The new packed changes concern which bits of the destination are observable."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/268",
+      "relationship": "Our credited #268 introduced a signed decoder and register survey. Both remain through #274, #285 and #299. The dependency list keeps the immediate parents and earlier third-party sources."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/8",
+      "relationship": "The byte-at-cursor and suffix facts of brilliantnodes’ earlier StartSection work remain in Prefix and InstrTokens."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/152",
+      "relationship": "The signed immediate grammar, magnitude proofs and VM context offset work remain in the register-compiler lineage through #268 and #274."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/283",
+      "relationship": "brilliantnodes proved scalar validation equivalence under explicit limits in #283. This compiler keeps the validator lineage of #274. It makes no claim of completeness or first-pass equivalence."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/301",
+      "relationship": "Our Stage 1 work on #297 and #301 suggested matching function layout across adjacent definitions. Related proposals #303, #305, #307 and #309 explore relocation and operand sharing. This compiler keeps the full decoder and checker of the register engine, generates separate native entries and uses its own frame and relocation structures."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/285",
+      "relationship": "Our pr-285-020facf4fe33-f0bad96d8112 supplies scalar register surveys and reusable placement through #299. We retain its label representation and integer division paths."
+    }
+  ],
+  "research_direction": "Extend the call-depth proof to more control-flow joins. Measure when an induction product saves enough work to justify the extra register and branch.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/311",
+        "title": "Guard nested loop costs, replay checked Wasm layouts and pass leaf arguments in registers",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use #311 as the source parent, including guarded nested loops, register calls and bounds on live assignments. Retain the checked register and memory plans of #299.",
+        "priority_evidence": "Public parent revision b1d2b7b3f5e4754261c729d5e474087cbb5e809e credited as pr-311-b1d2b7b3f5e4-b234ac52b117."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/302",
+        "title": "Reserve exact fuel for guarded Wasm loops and defer bounded reductions",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Extend the guarded trip counts and widened reductions of the core JIT record #302.",
+        "priority_evidence": "Credited pr-302-6169912b00fc-7c2653b2032e at 49acd403dd90bd9328a0dcd566783e80f3c5d9db on Stage 3."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/262",
+        "title": "Run all nine programs in the Rattle engine with a register JIT: universal score about 2,870 (26,186 before)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Use brilliantnodes’ #262 compiler, register conventions, interpreter and placement of fuel charges. Retain its fallback emitter and complete module support.",
+        "priority_evidence": "Credited record pr-262-a9073b2e2598-c4ee94a52b45 merged to research at b83f58cf0ddc1c9063cc9980d5b6b944e27d79e0."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/246",
+        "title": "Prove from the bytes that import-free scalar modules accepted by the live validator pass validate_module and run as run_metered (2 sockets)",
+        "authors": [
+          "brilliantnodes"
+        ],
+        "relationship": "Keep the #246 module checks, FuncPlain and FuncTrail unchanged as inherited through #285.",
+        "priority_evidence": "Credited record pr-246-fe53c003dbc8-3bfe53304444 merged to research at b2a983928b11f8b6e799f86c9405e0db421b1823."
+      }
+    ],
+    "discovery_basis": "Repeated checks for depth and short exits remained in caller code after #311. We measured stack reuse, a pure alternating loop and contiguous prefix sums separately. The source parent includes the guarded register compiler from https://github.com/MuncleUscles/verified-wasm/pull/299, record pr-299-74ae0f9e0f58-95e01a448fc9. This submission targets the four-workload core record of #302."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage3-core-jit-x86",
+    "artifact_path": "research/artifacts/wasm-compile-short-conditional-calls-and-alternating-loops.json",
+    "reproduce": "Run pnp check research/submissions/wasm-compile-short-conditional-calls-and-alternating-loops.json then pnp preflight PR_NUMBER --wait. In the pinned checker use python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Add two to the sum of the four core scores and divide by four with integer truncation. Compare ten files against #311 and 24 against #302. Check both choices at depths 62 to 65, intervening branches, effects during exhaustion, odd and even steps, repeated uses of a prefix, address boundaries and nonmultiples of 16. Compare the interpreter and JIT on fuel, traps, returns, memory and globals."
+  },
+  "dependencies": [
+    {
+      "id": "pr-311-b1d2b7b3f5e4-b234ac52b117",
+      "use": "Use #311 as the source parent, including guarded nested loops, register calls and bounds on live assignments. Retain the checked register and memory plans of #299.",
+      "importance": "The short-arm and loop emitters share the current register file, pending charges, merge points and fallback conventions."
+    },
+    {
+      "id": "pr-302-6169912b00fc-7c2653b2032e",
+      "use": "Extend the guarded trip counts and widened reductions of the core JIT record #302.",
+      "importance": "The original guard proves the full walk stays in memory and that integer reductions can be delayed. The grouped version consumes exactly that range."
+    },
+    {
+      "id": "pr-262-a9073b2e2598-c4ee94a52b45",
+      "use": "Use brilliantnodes’ #262 compiler, register conventions, interpreter and placement of fuel charges. Retain its fallback emitter and complete module support.",
+      "importance": "This supplies the backend and fallback paths, the native calling convention and the executable whose cumulative cost is measured."
+    },
+    {
+      "id": "pr-246-fe53c003dbc8-3bfe53304444",
+      "use": "Keep the #246 module checks, FuncPlain and FuncTrail unchanged as inherited through #285.",
+      "importance": "These proof obligations and the verified scalar admission path are part of the complete overlay and remain the basis for ordinary validation."
+    },
+    {
+      "id": "pr-166-8b551ba54ce9-27cbb75ca8b8",
+      "use": "Retain the WideLeb decoder and its bounded suffix reasoning in the inherited unsigned groups.",
+      "importance": "The residual length and the final digit restriction still constrain the decoded value and absolute cursor."
+    },
+    {
+      "id": "pr-66-aebfc0a05544-e7b4ae8e1a38",
+      "use": "Apply the existing Prefix byte grammar and its terminal and continuation lemmas to the bounded wide decoder.",
+      "importance": "These laws connect a validated prefix, its cursor and its unread suffix to the recursive grammar, including padded encodings."
+    },
+    {
+      "id": "pr-70-425f5c3f05f5-1a5b0e34972a",
+      "use": "Use the original scalar type rules for stack operations, local lookup, and known and polymorphic operands.",
+      "importance": "These rules determine the frame boundary and whether each token can continue the checked run."
+    },
+    {
+      "id": "pr-74-13ee6ba93022-937740f28c1f",
+      "use": "Retain the uleb_cursor_bounds argument in the module and wide-immediate paths.",
+      "importance": "Subsequent instructions depend on the cursor remaining inside the decoding window and advancing on a successful read."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and independent subagents developed conditional arm lowering, sibling depth checks, alternating loops, widened prefix sums, arithmetic arguments and Linux and V8 tests. The inherited proof and compiler contributions retain their original credits.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle and AnTT, x86 builds, V8 comparisons, emitted images and Cachegrind"
+    }
+  },
+  "limitations": "The inline path covers only a short arm with checked integer operations and bounded effects. Unknown joins, insufficient room or unmatched signatures retain the general compiler. The parity split requires a single supported selection with no observable effect in either discarded operand. Prefix packing requires adjacent bytes and the original widening bounds. The measured validation workload rose from 1,501 to 1,506 against the #311 development build.\n\nPrivate checks used both engines and V8. The first call change matched on 4,197 rows and prefix sums matched on 5,888. Against that intermediate build, depth reuse matched on 17,981 rows and alternating loops on 5,516. The direct call panel includes joins, intermittent calls, traps, multiple writes and inputs near the depth limit. The parity panel includes short budgets and controls containing a potentially trapping operand. An additional panel combined both changes in ten modules without memory. All 12,222 rows agreed, with 36,666 observations from each engine per library. All ten images changed. These comparisons supplement the pinned checker."
+}
