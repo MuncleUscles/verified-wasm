@@ -1,0 +1,47 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas.SigFrameAlgebra: signature-step composition and frame-exit algebra (10 -> 11)",
+  "claim": "Adds reusable shared AnTT proof module VerifiedWasmLemmas.SigFrameAlgebra (lemmas/src/SigFrameAlgebra.antt) cumulatively on top of the standing 10-module lemma library, advancing verified-wasm-lemmas (verified_shared_lemmas) from 10 to 11 with zero axioms and zero proof holes under dual-kernel AnTT. Exports seven theorems over VerifiedWasmSpec.Validation step_sig/finish_frame: step_sig_self_on_push (consuming exactly what was pushed is the identity step, generalizing local_tee/br_if), step_sig_compose (a->b then b->c equals a->c whenever the first step succeeds), step_sig_preserves_poly, step_sig_on_poly (any step succeeds above the polymorphic base), finish_frame_push (frame exit over just-pushed results reduces to emptiness underneath), finish_frame_poly (polymorphic stack finishes any frame), and finish_frame_step_sig (frame exit after a signature step equals frame exit before it).",
+  "novelty": "Prior lemma modules cover pop_list/push_list stack algebra (StackPolyAlgebra) and execution-model properties, but none states the algebra of the two composite consumers every check_instr arm and structured-control frame exit actually goes through: step_sig and finish_frame. Composition of signature steps and the finish-after-step cancellation are the recurring proof obligations when sequencing typed instructions and discharging block/loop/if frame exits in Stage-1 validator sockets; factoring them once here removes repeated unfolding of the pop/push machinery downstream.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+      "relationship": "Standing 10-module lemma rung (StackPolyAlgebra); its pop_list_reverse_push_list, pop_list_on_poly_empty and pop_list_preserves_poly are imported and composed here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/main/spec/src/Validation.antt",
+      "relationship": "Frozen specification defining step_sig, finish_frame, pop_list and push_list over the polymorphic operand stack."
+    }
+  ],
+  "research_direction": "Signature-step composition and frame-exit algebra for W3C stack-typing validation sockets",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+        "title": "VerifiedWasmLemmas.StackPolyAlgebra (PR #68)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Standing 10-module lemma library extended cumulatively to 11 modules with VerifiedWasmLemmas.SigFrameAlgebra.",
+        "priority_evidence": "Merged research PR #68."
+      }
+    ],
+    "discovery_basis": "Stage-1 validator and structured-control proofs repeatedly unfold step_sig/finish_frame to compose typed instruction signatures and discharge frame exits; factored the seven composite laws into VerifiedWasmLemmas.SigFrameAlgebra."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-sig-frame-algebra.json",
+    "reproduce": "Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode static-and-antt. Pack with ./pnp-wasm pack wasm-lemma-sig-frame-algebra --target verified-wasm-lemmas --mode lemma; pnp check research/submissions/wasm-lemma-sig-frame-algebra.json.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0x7b46395482D22F5CDAF0E033D561BD9883F7eeef",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "zruv896566 authored VerifiedWasmLemmas.SigFrameAlgebra with seven zero-axiom dual-kernel AnTT theorems extending VerifiedWasmLemmas from 10 to 11 modules."
+  },
+  "limitations": "Adds one shared lemma module (10 -> 11) without modifying runtime .rt files; downstream Stage-1 validator and structured-control proofs can import VerifiedWasmLemmas.SigFrameAlgebra directly. Rattle and AnTT are research previews."
+}
