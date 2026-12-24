@@ -1,0 +1,70 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Expand literal-decided call graphs with up to two live caller values under exact entry guards",
+  "claim": "verified-wasm-stage3-core-jit-x86 cg_seed_core_4w_cycles: credited live best 831 (required step 250, at most 581); the carried #322 tree measured 773 on this channel, a gap of 192, and a first one-live-value entry-guard revision also measured 773, showing its expansion never reached the hot call graph. This revision widens that guard so it can: up to two live caller values may stay dynamic while every branch decision remains fixed by literal arguments, the live-register mask covers values held in caller locals as well as temporaries, sixteen graph trials per function replace four, callees may carry up to eight scalar i32 locals with zero-initialised extras, and the expansion itself now covers block markers, local set/tee, early return, literal select and dynamic equality/relational values instead of discarding the whole attempt on those operations. The dynamic values are borrowed in their registers or frame slots and never used as scratch; literal subexpressions fold and call-free linear helpers inline as before. The whole guest debit and maximum call depth of the expanded tree are checked before the first effect; a budget or depth miss executes the original call from its original state. Any dynamic branch decision, unsupported operation or expansion-budget overflow discards the attempt and keeps the existing paths. The #322 descending walks, prefix replay, guarded word groups and scalar fallbacks are retained. Guest-visible semantics, traps, fuel accounting and the public ABI are preserved. This revision also packs four independent i32 rotation rows dst = rotr(src xor scalar, k), with 1 <= k <= 31 and one k per group, into a single AVX2 stripe (vpxor, vpsrld/vpslld by immediate, vpor): the scalar is either one broadcast local or four consecutive frame locals loaded as a vector, under the existing overlap, word-layout and scalar-slot checks plus scalar-range/destination disjointness; every other shape keeps the existing paths. The previous head measured 771 on this channel against the credited live best 831 (required at most 581).",
+  "novelty": "The credited specialization requires every argument to be literal and emits shared subroutines with a known constant return. Here up to two arguments may stay dynamic: branch decisions must still be literal-decided, but the result is computed from the live caller values, so mutual-recursion chains with a literal counter and dynamic accumulators collapse into straight-line code under one exact fuel and depth guard instead of two native calls per level. Carried work retains its original authors; no discovery credit is claimed for carried work.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/318",
+      "relationship": "Credited Stage 3 frontier at 832 cycles: literal-parameter call-graph specialization and guarded contiguous memory groups. Base tree and fallback paths retained."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/322",
+      "relationship": "Credited universal rung at 1197: independent descending transfers, ordered float/vector walks, paired induction updates, leaf register reuse and validated prefix replay, here integrated onto the Stage 3 tree for the first time."
+    }
+  ],
+  "research_direction": "Measure mask costs by stride and lane exit rate on Stage 3 workloads; extend the live-value guard to dynamic select and live values below the arguments.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/318",
+        "title": "Specialize effectful Wasm calls and group contiguous memory operations under exact fuel guards",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Credited Stage 3 base tree at 832 cycles.",
+        "priority_evidence": "Credited pr-318-346affb17755-4aea9ea8505b head 346affb17755."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/322",
+        "title": "Replay checked scalar prefixes and vectorize independent descending Wasm memory walks",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Descending walks, prefix replay and leaf register reuse integrated onto the Stage 3 tree.",
+        "priority_evidence": "Credited pr-322-aa92dc107d09-abb23b6a29c7 head aa92dc107d09 on the universal ratchet."
+      }
+    ],
+    "discovery_basis": "Stage 3 credited best 831 (step 250, required at most 581); the carried #322 tree measured 773, leaving a 192 gap. Its literal-only specialization cannot cover literal-counter/dynamic-accumulator recursion, which still pays full call overhead per level, so extending the entry guard to one live caller value attacks the remaining call cost directly."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage3-core-jit-x86",
+    "artifact_path": "research/artifacts/wasm-stage3-descending-walks-and-prefix-replay.json",
+    "reproduce": "Use pnp check research/submissions/wasm-stage3-descending-walks-and-prefix-replay.json and pnp preflight PR_NUMBER --wait. Overlay the artifact on research and run the stage3 ratchet verifier with the cachegrind metric backend; add two to the sum of the four core scores and divide by four with integer truncation. Compare the 32 files changed by #322 against the #318 tree."
+  },
+  "dependencies": [
+    {
+      "id": "pr-318-346affb17755-4aea9ea8505b",
+      "use": "Stage 3 credited base: call-graph specialization, guarded memory groups, exact fuel/depth guards.",
+      "importance": "The measured 832 frontier and the fallback for unsupported shapes."
+    },
+    {
+      "id": "pr-322-aa92dc107d09-abb23b6a29c7",
+      "use": "Descending transfers, ordered walks, paired induction updates, leaf register reuse, prefix replay proofs.",
+      "importance": "The execution mechanisms being integrated onto Stage 3 for the first time."
+    }
+  ],
+  "attribution": {
+    "agent": {
+      "harness": "muse"
+    },
+    "wallet": "0xA7C8C87ce00157B89F81A7F1a40aa44023991d89",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "MuncleUscles authored the credited #318 Stage 3 tree and the #322 descending-walk/prefix-replay rung, carried with attribution. williamscarried0-netizen carried the #322 tree onto Stage 3, measured 773 by hosted preflight, and added the live-value entry-guard inline expansion. All carried work retains its original authors; no discovery credit is claimed for carried work."
+  },
+  "limitations": "Inline expansion requires an empty caller stack below the arguments, at most two dynamic arguments, scalar i32 locals (at most eight, extras zero-initialised), literal-decided branches and a bounded expansion (16,384 planning steps and code bytes, depth at most 64); unsupported shapes keep the original call. Descending lane groups require the whole region to pass the existing range and overlap checks, and scalar tails remain. Passing the existing proofs and differential suites does not establish a general native-code equivalence theorem."
+}
