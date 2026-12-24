@@ -1,0 +1,60 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Add VerifiedWasmLemmas.SeqCheckCompose + InstrSeqAppend: check_seq sequence-composition algebra (11 -> 15)",
+  "claim": "Adds VerifiedWasmLemmas.SeqCheckCompose, the composition algebra for the frozen sequence typechecker VerifiedWasmSpec.Validation.check_seq, advancing verified_shared_lemmas 11 -> 15: two new modules (InstrSeqAppend + SeqCheckCompose) packed with carry-forward union of all credited lemma modules (the 10-module lemmas overlay plus UlebPrefix/IndexVector/IndexSection from the credited counted-index-sections overlay), preserving every credited module. The module defines append_seq (InstrSeq concatenation, absent from the frozen spec) and proves by structural induction: append_seq_snil (right identity), append_seq_assoc, the main homomorphism check_seq_append (checking a concatenation equals checking the prefix and continuing with the suffix from the exact resulting StackState, failure short-circuiting), check_seq_append_none (prefix failure propagates for any suffix), check_seq_append_some (exact-intermediate-state composition), and typed_instrs_append_exact (TypedInstrs composition when the prefix lands on the exact pushed state push_list t2 empty_stack). The naive TypedInstrs composition without the exact-state hypothesis is false because finish_frame tolerates a polymorphic stack, so the exact form is the correct reusable statement. Zero axioms, zero holes, dual-kernel AnTT checked. InstrSeqAppend additionally proves seq_length_append (length additive over concatenation) and append_seq_eq_snil (concatenation empty only when the prefix is empty), with append_seq_snil/append_seq_assoc as its identity/associativity laws; SeqCheckCompose imports append_seq from it.",
+  "novelty": "No existing lemma module composes check_seq itself: StackPolyAlgebra gives pop/push algebra only, and the other credited modules cover SFI bounds, x86 frames, LEB128 bits, fuel monotonicity, JIT SFI composition, sandbox permissions, exec-model properties, SysV call stacks and fuel traces. Downstream socket proofs that validate a block/loop/if/function body by running check_seq over concatenated instruction sequences can now split the check at any sequence boundary instead of re-inducting over InstrSeq: s1-typecheck-control-calls, s1-ctrl-label-stack, s2-ctrl-block-if and s2-ctrl-loop-br are the named consumers. append_seq, its identity/associativity laws, failure propagation and the exact-state TypedInstrs form are all new; nothing is a width clone or parameter substitution of a credited proof.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+      "relationship": "Prior verified-wasm-lemmas rung (9 -> 10) adding StackPolyAlgebra pop/push algebra; preserved cumulatively. SeqCheckCompose composes check_seq over InstrSeq, which StackPolyAlgebra does not cover."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+      "relationship": "Frozen validation specification defining check_seq, check_instr, TypedInstrs, push_list and empty_stack; unchanged."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/73",
+      "relationship": "Open 10 -> 11 lemma PR (FloatCanon); disjoint family, no overlap with sequence typechecking composition."
+    }
+  ],
+  "research_direction": "Reusable AnTT lemma library for the VerifiedWasm validator: sequence-level typechecking composition for control-flow socket proofs.",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/68",
+        "title": "VerifiedWasmLemmas.StackPolyAlgebra (PR #68)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Prior 10-module lemma library extended cumulatively to 11; continue_* proof pattern follows its style, no theorem reused.",
+        "priority_evidence": "Merged research PR #68."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/blob/research/spec/src/Validation.antt",
+        "title": "Frozen validation specification (check_seq, check_instr, TypedInstrs)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Defines the sequence typechecker whose composition contract is proved.",
+        "priority_evidence": "Frozen spec in repository."
+      }
+    ],
+    "discovery_basis": "Inspected the frozen Validation spec and credited lemma modules; identified that check_seq has no composition law while downstream control-flow sockets must validate concatenated bodies; verified no open or merged PR covers append_seq/check_seq composition."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-lemma-seq-check-compose.json",
+    "reproduce": "./pnp-wasm sync --target verified-wasm-lemmas; add lemmas/src/SeqCheckCompose.antt, register it in lemmas/src/Lib.antt and lemmas/manifest.json; cd lemmas && antt check -j 4 src (exit 0); python3 verifier/verify_submission.py --preflight-only (passed); python3 verifier/verify_submission.py --mode static-and-antt (passed, dual-kernel); ./pnp-wasm pack wasm-lemma-seq-check-compose --target verified-wasm-lemmas; pnp check research/submissions/wasm-lemma-seq-check-compose.json; pnp preflight PR_NUMBER --wait.",
+    "ratchet": "verified-wasm-lemmas"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFFc4dF0699432CE147477b188a207EA393Cb4CF9",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Authored lemmas/src/InstrSeqAppend.antt and lemmas/src/SeqCheckCompose.antt (8 exported theorems total), registered both in lemmas/src/Lib.antt and lemmas/manifest.json (author mariyakho35-bot, status proved_swarm), verified locally with antt check, verify_submission --preflight-only and --mode static-and-antt, and packed the artifact."
+  },
+  "limitations": "Composition is stated for the frozen check_seq/StackState model only. TypedInstrs composition requires the prefix to land on the exact pushed intermediate state; the unrestricted form is false under finish_frame's polymorphic-stack tolerance and is deliberately not claimed. append_seq is a new definition in the lemma module, not a spec change; downstream proofs import it from VerifiedWasmLemmas.SeqCheckCompose."
+}
