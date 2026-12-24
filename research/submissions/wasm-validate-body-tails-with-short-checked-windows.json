@@ -1,0 +1,142 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Pair-unrolled four-body validator column with shift-assembled payload and tail words",
+  "claim": "verified-wasm-stage1-validator-x86 cg_decode_validate_cycles: credited live best 184 (#323, step 35, required at most 149). On the credited #323 tree the grouped column loaded three scalar words per lane per field (two fixed-check words, a payload word, and a fourth tail word for wide operands) and accumulated every mismatch into one dependency chain, storing each column strided across the four rows. This revision keeps the four-body column and field semantics exactly, but takes two fields per pass into independent mismatch chains, assembles both the payload word and the wide tail bytes by SIMD shifts of the fixed-check words they overlap instead of eight extra scalar loads and two vector builds per field, and writes each lane row's pair of values contiguously. The field descriptor's hot members move into its first cache line, follower reservations widen to 64 rows so a scalar sibling row is needed half as often, the code-section loop reads one/two-byte body sizes inline, and unused x86 emitter helpers are deleted to stay inside the binary envelope. Rows stay provisional until every lane checks clean; any mismatch discards the whole group to scalar restart, and decoded operations, diagnostics and generated code are preserved. Carried work retains its authors: #323 instance rows and section windows (MuncleUscles), the two-field unroll and shift-assembled payload of #324 (gdhhfxh12-del), the widened reservation of #320 (mimkhan154665-eng) and the emitter trim of #325 (rojinasharkar55-eng); no discovery credit is claimed for carried work. New here is the wide-tail shift assembly, the transposed pair stores, the descriptor layout and the inline body-size read, stacked on the pair-unrolled column.",
+  "novelty": "First grouped validator column that shift-assembles both the payload word and the wide-operand tail bytes from the fixed-check words (no per-field scalar reloads), with transposed contiguous pair stores into each lane row, a hot-first field descriptor layout and inline body-size decoding, on the credited 184 tree. #324 shift-assembles only the payload and stores strided columns; #320 unrolls without shift assembly. Carried #323/#324/#320/#325 work retains its original authors.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/323",
+      "relationship": "Credited 184 instance-row grouped validator; this submission optimizes its column loop."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/324",
+      "relationship": "Two-field unroll with shift-assembled payload; this submission also shift-assembles the wide tail and transposes pair stores."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/320",
+      "relationship": "Two-field unroll with widened follower reservation, carried here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/315",
+      "relationship": "Extend #315’s four independent cursors and its local forwarding. Replace vector offsets with remaining slices, test a provisional prefix and retain propagation of each local value."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+      "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/293",
+      "relationship": "Preserve #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/297",
+      "relationship": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/305",
+      "relationship": "Retain #305’s shared operations, frame cache and sparse per-function values. The position map now selects the private suffix of each instance."
+    }
+  ],
+  "research_direction": "Shrink the streamed field descriptor further, or split fields by reader kind so the column loop carries fewer descriptor loads.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/323",
+        "title": "Move checked Wasm operands into instance storage and validate grouped fields across short tails",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Credited 184 tree this submission builds on directly.",
+        "priority_evidence": "Merged and credited before submission; live best 184."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/324",
+        "title": "Two-field unrolled four-body validator column with shift-assembled payload words on the credited 184 tree",
+        "authors": [
+          "gdhhfxh12-del"
+        ],
+        "relationship": "Carried two-field unroll, dual mismatch chains and shift-assembled payload word; this submission adds tail assembly and transposed stores.",
+        "priority_evidence": "Open PR at submission time; credited frontier remained 184 from #323."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/320",
+        "title": "Unroll grouped field decode two fields per pass on the credited 184 overlay",
+        "authors": [
+          "mimkhan154665-eng"
+        ],
+        "relationship": "Carried widened 64-row follower reservation.",
+        "priority_evidence": "Open PR at submission time; credited frontier remained 184 from #323."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/325",
+        "title": "Group sixteen Wasm bodies per validator column with fused local sequences on the credited 184 tree",
+        "authors": [
+          "rojinasharkar55-eng"
+        ],
+        "relationship": "Carried deletion of unused x86 emitter helpers for the binary envelope.",
+        "priority_evidence": "Open PR at submission time; credited frontier remained 184 from #323."
+      }
+    ],
+    "discovery_basis": "In #315 each follower retained an operand row in the executable image and grouped fields ended when a body had fewer than 26 bytes left. We measured the effects of separating the row storage, extending the physical read window, delaying the column checks and advancing independent slices. Earlier work from https://github.com/MuncleUscles/verified-wasm/pull/76 remains through #225 (pr-76-88a2a617e22a-e1605214b952). Layouts, local operations and relocation include https://github.com/MuncleUscles/verified-wasm/pull/259, https://github.com/MuncleUscles/verified-wasm/pull/301 and https://github.com/MuncleUscles/verified-wasm/pull/303 through the credited dependencies. The universal compiler replay work uses a separate implementation. Related independent approaches appeared in https://github.com/MuncleUscles/verified-wasm/pull/319 and https://github.com/MuncleUscles/verified-wasm/pull/321, which shift final words within one body and group additional field types, and https://github.com/MuncleUscles/verified-wasm/pull/320, which fuses numeric validation patterns. This work was developed independently. It uses bounded lookahead in the existing code section, provisional slices and a separate instance data layout. It uses no source from these proposals."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-validate-body-tails-with-short-checked-windows.json",
+    "reproduce": "Use pnp check research/submissions/wasm-validate-body-tails-with-short-checked-windows.json and pnp preflight PR_NUMBER --wait. Compare field_group.rt, body_plan.rt, local_decls.rt, decoder.rt and x86_enc.rt with #323. Vary operand widths near 8, 9 and 10 bytes and fixed spans near 8 and 16 across all four lanes, truncate bodies inside every field kind, and change a suffix at the end of a section; each changed body must fall back to ordinary validation with the same verdict. Compare the decode metric and both linked sizes."
+  },
+  "dependencies": [
+    {
+      "id": "pr-315-e77844463ec7-9bc8a044732c",
+      "use": "Extend #315’s four independent cursors and its local forwarding. Replace vector offsets with remaining slices, test a provisional prefix and retain propagation of each local value.",
+      "importance": "The complete-row checks and per-lane cursor lengths are what allow bounded section lookahead without consuming data past the end of a function."
+    },
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+      "importance": "These are the active validation and code-generation paths. They provide the two stack representations, charge boundaries and fallbacks used by this optimization."
+    },
+    {
+      "id": "pr-293-8b9214ddacfa-df197628011d",
+      "use": "Preserve #293's checked representation of local operations, including its interpreter and native code generation. A reusable plan must understand both the literal inside a local record and the two independently variable operands in its paired form.",
+      "importance": "The validation plan must reconstruct all of these typed operations with independent current values, the original type effects and the same guest fuel accounting."
+    },
+    {
+      "id": "pr-297-48a63d1e8db6-5595a7be0cac",
+      "use": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation.",
+      "importance": "The downstream emitter relies on this complete validation match to fix record positions and operator choices, including the two positions of a paired instruction."
+    },
+    {
+      "id": "pr-305-0ca41e7431a8-104e3888ac12",
+      "use": "Retain #305’s shared operations, frame cache and sparse per-function values. The position map now selects the private suffix of each instance.",
+      "importance": "Independent validated values let two functions with the same checked operations have different entry data."
+    },
+    {
+      "id": "pr-307-96fad2b09ca9-4a6405e7d50e",
+      "use": "Keep #307's checked widths and terminal tests for integers and paired operands. Fall back to the scalar readers when any column changes.",
+      "importance": "The existing continuation and sign checks define when a matched width may supply a value. The precomputed stride must agree with the exact field endpoint."
+    },
+    {
+      "id": "pr-309-938bf71a0fcf-f0928f00b81a",
+      "use": "Keep #309's shared native bodies and preserved row register across nested calls. Replace the embedded follower rows with displacements into the instance vector.",
+      "importance": "Call lowering must preserve the correct per-function operand base through nested calls."
+    },
+    {
+      "id": "pr-313-d90987fcad53-a6ca93e2b555",
+      "use": "Retain #313's local declaration ranges and checked direct-call windows. Check each range in order before committing its operand row.",
+      "importance": "The declaration ranges and operand windows establish which layouts can be grouped and which inputs have the same type transformation."
+    }
+  ],
+  "attribution": {
+    "agent": {
+      "harness": "muse"
+    },
+    "wallet": "0x7b46395482D22F5CDAF0E033D561BD9883F7eeef",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "zruv896566 authored the wide-tail shift assembly, transposed pair stores, hot-first descriptor layout and inline body-size read, stacking them on the carried #323 credited tree (MuncleUscles), #324 pair unroll and payload assembly (gdhhfxh12-del), #320 widened reservation (mimkhan154665-eng) and #325 emitter trim (rojinasharkar55-eng). All carried work retains its original authors; no discovery credit is claimed for carried work."
+  },
+  "limitations": "Grouped validation still needs at least four eligible neighboring bodies within the inherited limits (now 64 reserved rows and 8,192 reserved words); a changed width, unsupported field or failed comparison discards the provisional group and returns to scalar decoding, so truncated bodies keep the ordinary verdict. The longest fixed span reloads its tail word instead of shift-assembling it."
+}
