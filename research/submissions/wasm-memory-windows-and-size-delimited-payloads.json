@@ -1,0 +1,122 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Prove Wasm read-after-write, trap persistence and bounded payload cuts",
+  "claim": "Three new shared modules export 25 theorems. MemoryWindows characterizes the exact memory after a successful store, identifies contained reads, preserves disjoint read results and composes covering overwrites. MemorySteps uses contained reads and same-address replay in exec_instr and run_steps, and handles a trapping second load. In particular, an in-bounds i32.store followed by i32.load at the same address restores the word and continues from the updated store with two fewer steps and fuel units. A trapping second load preserves the first write. BoundedPayload gives a size-prefixed decoder with exact cuts, uniqueness, cursor positions, truncation rejection, suffix replacement and adjacent reads.",
+  "novelty": "The memory proof keeps the prefix, replaced bytes and suffix of a single concrete memory image. The read and write may use different base and offset pairs. A second read may trap even though the earlier store succeeded. The two-instruction proof exposes the resulting frame, stack suffix, remaining code and fuel. The decoder proves the boundary of an opaque byte payload even for padded unsigned size encodings, where the numeric size alone does not identify the header length. The submitted library preserves 41 earlier modules and adds these three.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/104",
+      "relationship": "MemByteCompose supplies length and byte sequence facts. The new proofs identify which bytes a later instruction sees, including subranges and disjoint reads."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/63",
+      "relationship": "FuelTraceAlgebra provides a replay law. We construct its concrete two-instruction witnesses and prove the typed memory result and the store observable on a later trap."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/74",
+      "relationship": "The earlier prefix and index-vector theorems isolate counts. BoundedPayload consumes the exact declared byte length and proves the cut for a second adjacent payload."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/95",
+      "relationship": "LocalRuns checks a count of groups and expanded locals within an input. BoundedPayload delimits a raw byte slice independently of its inner grammar."
+    }
+  ],
+  "research_direction": "Prove which bytes a later instruction can observe after a store and which bytes a subsequent parser may consume after a size-prefixed payload.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/104",
+        "authors": [
+          "Lachesis44"
+        ],
+        "title": "Memory byte composition",
+        "relationship": "Use mem_store_length_preserved and write_bytes_at_length from MemByteCompose to relate the original memory bound to every later read or write.",
+        "priority_evidence": "Credited as pr-104-4ef672e0eb1d-1f7e440d1234 before integration."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/63",
+        "authors": [
+          "Lord-Bogdanoff"
+        ],
+        "title": "Fuel traces",
+        "relationship": "Use Cursor, Charged, charged_replay and charged_trap_stable from FuelTraceAlgebra to compose successful steps and to account for a trapping second step.",
+        "priority_evidence": "Credited as pr-63-e15971272de4-e85c75d48409 before integration."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/74",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "title": "Unsigned integer prefix and index decoding",
+        "relationship": "Apply UlebPrefix.uleb_prefix_cut and uleb_append to identify the header bytes and preserve decoding across suffix changes.",
+        "priority_evidence": "Credited as pr-74-13ee6ba93022-937740f28c1f before integration."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/97",
+        "authors": [
+          "ujfbeohmtahl"
+        ],
+        "title": "Shared word, data and argument algebra",
+        "relationship": "Preserve the accepted shared library and every original author and export, including MemArgAlgebra, DataSegmentAlgebra and the word operations.",
+        "priority_evidence": "Credited as pr-97-12e0c5b29627-adeab0c7fcea before integration."
+      }
+    ],
+    "discovery_basis": "We compared the frozen memory and decoder operations with the credited libraries, constructed exact post-state and cursor equations, and tested representative operations in V8. The kernel checks establish the exported theorems."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-lemmas",
+    "artifact_path": "research/artifacts/wasm-memory-windows-and-size-delimited-payloads.json",
+    "reproduce": "Run pnp check research/submissions/wasm-memory-windows-and-size-delimited-payloads.json and pnp preflight PR_NUMBER --wait. Check lemmas/src with antt and replay the resulting cache with antt-core --kernel both --allow-native-ext nat,char,string. Inspect write_window, load_inside_store, store_overwrite, run_i32_store_load, load_fault_after_store, payload_unique, payload_truncated and adjacent_payloads."
+  },
+  "dependencies": [
+    {
+      "id": "pr-104-4ef672e0eb1d-1f7e440d1234",
+      "use": "Use mem_store_length_preserved and write_bytes_at_length from MemByteCompose to relate the original memory bound to every later read or write.",
+      "importance": "Length preservation gives the same trap boundary on both sides. A separate position argument identifies the new bytes and the untouched regions."
+    },
+    {
+      "id": "pr-63-e15971272de4-e85c75d48409",
+      "use": "Use Cursor, Charged, charged_replay and charged_trap_stable from FuelTraceAlgebra to compose successful steps and to account for a trapping second step.",
+      "importance": "The instruction pair must charge two steps, preserve the continuation and expose the store that actually reached the trap."
+    },
+    {
+      "id": "pr-74-13ee6ba93022-937740f28c1f",
+      "use": "Apply UlebPrefix.uleb_prefix_cut and uleb_append to identify the header bytes and preserve decoding across suffix changes.",
+      "importance": "Splitting the size field and the payload independently handles padded representations and adjacent payloads."
+    },
+    {
+      "id": "pr-97-12e0c5b29627-adeab0c7fcea",
+      "use": "Preserve the accepted shared library and every original author and export, including MemArgAlgebra, DataSegmentAlgebra and the word operations.",
+      "importance": "Clients retain the existing definitions of operand and byte arithmetic alongside the new window lemmas."
+    },
+    {
+      "id": "pr-107-c1316b3eae68-8fb3e19cc637",
+      "use": "Preserve the validator modules including instruction sequence composition, memory typing, local and global typing, call typing and export validation.",
+      "importance": "Keeps typing proofs available alongside the operational memory results."
+    },
+    {
+      "id": "pr-106-496fd5ac8f34-dc0426bc8f5e",
+      "use": "Preserve the credited trap unwind module and the two signed division modules with their original registrations.",
+      "importance": "Retains the earlier independent trap and arithmetic results when composing the shared library."
+    },
+    {
+      "id": "pr-95-f97e324e70c8-83b6e07865ea",
+      "use": "Preserve LocalRuns and FuncSignatureResolution from our earlier contribution.",
+      "importance": "These remain available to function body clients that first need a bounded input slice."
+    }
+  ],
+  "attribution": {
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and subagents developed MemoryWindows, MemorySteps and BoundedPayload, checked the theorem exports and ran the independent V8 tests. All inherited modules retain their authors and original export lists.",
+    "agent": {
+      "harness": "Codex",
+      "workflow": "Parallel proof development, dual kernels and independent V8 tests"
+    },
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067"
+  },
+  "limitations": "The memory results concern the frozen single-threaded semantics. They require the stated successful first store or bounds, address relationships, stack shape and instruction sequence. Only the same-address i32 pair is specialized to bit-for-bit replay. The covering-store law compares the second store result. It does not roll back an earlier write on a trap. The payload decoder checks byte boundaries and leaves section-specific parsing and validation to its clients. The independent V8 tests cover finite examples. This library makes no JIT or full-runtime equivalence claim."
+}
