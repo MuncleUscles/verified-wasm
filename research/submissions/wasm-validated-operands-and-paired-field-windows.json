@@ -1,0 +1,144 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Record validated Wasm operands once and decode adjacent signed fields across four bodies",
+  "claim": "On the Stage 1 x86 validator, the cumulative artifact builds on #323 and targets a reduction from 184 to at most 149 Cachegrind virtual cycles per work unit. It records eligible operand boundaries during type checking. For a run of matching bodies it checks section bounds for four independent cursors, then decodes neighboring full-width signed fields together. Each pair of 32-bit halves holds the four lower groups of two distinct operands. The fifth byte and optional trailer are checked separately for each operand. Only complete consecutive functions become visible to the caller.",
+  "novelty": "A typed pass can now supply the field map without walking the same operations again. A partial pass or changed shape uses the general planner or ordinary validation. Short standalone i32 literals join the fixed bytes of the validated expression. The JIT emits the original immediate only at an unmapped position whose bytes are checked for every follower. An equal number encoded with extra bytes still has a payload slot when planned as a variable operand. Longer fixed ranges use complete word comparisons. The grouped decoder shares a physical window across fixed advances but applies its own logical end check to each expression. A wide integer ends that interval and advances four cursors independently. Other changes place each external entry beside its internal target, borrow the checked slot map and combine typed local transfers with the following direct call.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/323",
+      "relationship": "Extend #323’s instance-owned operand rows and checked section lookahead. Reuse its separation of the physical read limit from the logical expression end. Add position capture and shared windows across successive fields."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/315",
+      "relationship": "Retain #315’s independent cursors and typed local forwarding. Pair two signed fields from each of four bodies and preserve the individual advances after a variable-width field."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+      "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/297",
+      "relationship": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/305",
+      "relationship": "Retain #305’s shared operations, frame cache and sparse per-function values. The position map now selects the private suffix of each instance."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/307",
+      "relationship": "Keep #307's checked widths and terminal tests for integers and paired operands. Fall back to the scalar readers when any column changes."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/309",
+      "relationship": "Use #309’s shared native bodies and preserved row register across nested calls. Keep the leader and each follower addressable with a separate native entry."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/313",
+      "relationship": "Retain #313's local declaration ranges and checked direct-call windows. Check each range in order before committing its operand row."
+    }
+  ],
+  "research_direction": "Reuse operand boundaries from typed validation and amortize checked field decoding over adjacent operands and functions.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/323",
+        "title": "Move checked Wasm operands into instance storage and validate grouped fields across short tails",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Extend #323’s instance-owned operand rows and checked section lookahead. Reuse its separation of the physical read limit from the logical expression end. Add position capture and shared windows across successive fields.",
+        "priority_evidence": "Public parent revision 3640ba87ed7ddea8bb65e394ddc6f0b001bca1cb and PnP record pr-323-3640ba87ed7d-b2b18aedc8d6."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/315",
+        "title": "Validate groups of Wasm bodies with independent byte cursors and typed operand forwarding",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Retain #315’s independent cursors and typed local forwarding. Pair two signed fields from each of four bodies and preserve the individual advances after a variable-width field.",
+        "priority_evidence": "Public parent revision e77844463ec7462f2c74f75ebca081acd7896e8a and PnP record pr-315-e77844463ec7-9bc8a044732c."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/225",
+        "title": "Packed validation and straight-line lowering",
+        "authors": [
+          "disturbing"
+        ],
+        "relationship": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+        "priority_evidence": "Credited as pr-225-fe3b10a8a09e-008d3a1db32e before this submission."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/309",
+        "title": "Compile a single native body for Wasm functions with matching checked layouts",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Use #309’s shared native bodies and preserved row register across nested calls. Keep the leader and each follower addressable with a separate native entry.",
+        "priority_evidence": "Public parent revision 938bf71a0fcf78319e5923360dff04537f06b38d and PnP record pr-309-938bf71a0fcf-f0928f00b81a."
+      }
+    ],
+    "discovery_basis": "The #323 profile showed repeated work in descriptor construction, read bounds, LEB packing and code assembly. We investigated sharing the checks between consecutive fields and recording locations while types are known. Prior local record work https://github.com/MuncleUscles/verified-wasm/pull/293 (pr-293-8b9214ddacfa-df197628011d) and the earlier layout work in #259, #301 and #303 are carried through the listed parents. The #225 lineage includes https://github.com/MuncleUscles/verified-wasm/pull/76. Concurrent work includes #319 and earlier revisions of #324 on two-field unrolling, #320 on numeric validation, #321 on tail handling and #325 and #326 on larger groups. We developed this implementation independently, using no code from those proposals. Our pairing works on two columns of full-width signed operands in four rows. The carry-free half-word fold, typed boundary recording and checked fixed literals have separate roles."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-validated-operands-and-paired-field-windows.json",
+    "reproduce": "Run pnp check research/submissions/wasm-validated-operands-and-paired-field-windows.json and pnp preflight PR_NUMBER --wait. In the pinned extracted tree run python3 verifier/verify_submission.py --mode auto --cumulative-ratchet --metric-backend cachegrind --fuzz-count 10000. Compare the 12 changed files against #323. Exercise signed endpoints and padded small integers, 8 to 10 byte wide values, changed fixed bytes and declaration or type changes at every group boundary. Compare independently decoded operands, V8 return values, both engines’ trap and fuel receipts, globals and nested calls. Validate native entry targets within each image and check both linked sizes."
+  },
+  "dependencies": [
+    {
+      "id": "pr-323-3640ba87ed7d-b2b18aedc8d6",
+      "use": "Extend #323’s instance-owned operand rows and checked section lookahead. Reuse its separation of the physical read limit from the logical expression end. Add position capture and shared windows across successive fields.",
+      "importance": "The section bounds make the vector loads safe. The checked per-instance ranges let the compiler share code while preserving distinct operand values in each function."
+    },
+    {
+      "id": "pr-315-e77844463ec7-9bc8a044732c",
+      "use": "Retain #315’s independent cursors and typed local forwarding. Pair two signed fields from each of four bodies and preserve the individual advances after a variable-width field.",
+      "importance": "The complete-row checks and per-lane cursor lengths are what allow bounded section lookahead without consuming data past the end of a function."
+    },
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+      "importance": "These are the active validation and code-generation paths. They provide the two stack representations, charge boundaries and fallbacks used by this optimization."
+    },
+    {
+      "id": "pr-297-48a63d1e8db6-5595a7be0cac",
+      "use": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation.",
+      "importance": "The downstream emitter relies on this complete validation match to fix record positions and operator choices, including the two positions of a paired instruction."
+    },
+    {
+      "id": "pr-305-0ca41e7431a8-104e3888ac12",
+      "use": "Retain #305’s shared operations, frame cache and sparse per-function values. The position map now selects the private suffix of each instance.",
+      "importance": "Independent validated values let two functions with the same checked operations have different entry data."
+    },
+    {
+      "id": "pr-307-96fad2b09ca9-4a6405e7d50e",
+      "use": "Keep #307's checked widths and terminal tests for integers and paired operands. Fall back to the scalar readers when any column changes.",
+      "importance": "The existing continuation and sign checks define when a matched width may supply a value. The precomputed stride must agree with the exact field endpoint."
+    },
+    {
+      "id": "pr-309-938bf71a0fcf-f0928f00b81a",
+      "use": "Use #309’s shared native bodies and preserved row register across nested calls. Keep the leader and each follower addressable with a separate native entry.",
+      "importance": "Call lowering must preserve the correct per-function operand base through nested calls."
+    },
+    {
+      "id": "pr-313-d90987fcad53-a6ca93e2b555",
+      "use": "Retain #313's local declaration ranges and checked direct-call windows. Check each range in order before committing its operand row.",
+      "importance": "The declaration ranges and operand windows establish which layouts can be grouped and which inputs have the same type transformation."
+    }
+  ],
+  "attribution": {
+    "wallet": "0x9749f3ae9865a4723105D4c518696aF6397A6067",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "contributions": "Edgars directed the research. Codex and independent subagents developed and tested the typed position capture, shared byte windows, paired signed-field decoder, fixed-literal handling, call lowering and compact entries. Earlier contributions retain their original attribution.",
+    "agent": {
+      "harness": "Codex",
+      "model": "GPT-6",
+      "workflow": "Rattle, x86 Linux builds, differential tests, V8 and Cachegrind"
+    }
+  },
+  "limitations": "This improves the measured validation and compilation workload. It makes no general speed claim for unrelated modules or processors. Variable prefixes and changed short constants can reduce layout sharing. The grouped path needs complete physical windows and resumes scalar decoding at a checked boundary or retries from the start on mismatch. The same source can now produce a different number of shared bodies and different machine-code lengths. Check exported results, traps, metering and state, as well as native entry targets. The kernel builds and differential tests cover different properties. The tests do not establish full WebAssembly semantic equivalence."
+}
