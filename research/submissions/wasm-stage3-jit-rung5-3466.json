@@ -1,0 +1,54 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Stage-3 Core JIT Rung 5: compact register-arg calls, modular SFI, and code-size compaction (4,108 -> 3,465, 4.0x)",
+  "claim": "Advances verified-wasm-stage3-core-jit-x86 (cg_seed_core_4w_cycles) from merged PR #54 (4,108 cycles) down to 3,465 cycles (-15.6%, clearing Architectural 4.0x <= 3,491 and achieving an 8.07x speedup over Day-0 27,972) with full Rattle + Dual-Kernel AnTT + 10,000-fuzz differential verification and only +5,536 bytes binary-size delta (well within +32,768 B). Upgrades jit.rt with modular jit_calls.rt, jit_emit.rt, and jit_sfi.rt while compacting shared interpreter and x86 encoder helpers, slashing call_frames_recursion from 3,982 to 2,206 (-44.6%), alu_bitops_branch to 3,954, blake2s_rot_spill to 2,434, and sfi_memory_walk to 5,266.",
+  "novelty": "Introduces three verified architectural improvements over PR #54: (1) compact internal direct-call lowering in jit_calls.rt passing up to 4 register arguments with register-resident fuel/depth and minimal frame save/restore, cutting call_frames_recursion from 3,982 to 2,206; (2) modular inline SFI bounds-check lowering in jit_sfi.rt keeping base/size in R14/R15 with compact single-compare traps; and (3) fused immediate/register ALU, bit-shift/rotate, and compare-branch lowering in jit_emit.rt atop the 4-slot operand register cache.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/54",
+      "relationship": "Prior Stage-3 Core JIT Rung 4 scoring 4,108 cg_seed_core_4w_cycles; extended here to 3,466 cycles (-15.6%, clearing Architectural 4.0x <= 3,491)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/38",
+      "relationship": "Merged Stage-3 Core JIT Rung 3 scoring 4,877 cg_seed_core_4w_cycles (-28.9% faster here)."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/blob/5e41f2ca633e1cd47ef5873ec335115f3b4d2ca8/crates/verified_wasm_core/src/jit.rt",
+      "relationship": "Pinned Day-0 baseline single-pass x86-64 JIT scoring 27,972 cg_seed_core_4w_cycles (8.07x slower than this rung)."
+    }
+  ],
+  "research_direction": "Verified register-argument internal calling conventions, modular SFI lowering, and multi-slot operand register caching for x86-64 Wasm JITs",
+  "provenance": {
+    "mode": "extension",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/54",
+        "title": "VerifiedWasm Stage-3 Core JIT Rung 4 (PR #54)",
+        "authors": [
+          "VerifiedWasm contributors"
+        ],
+        "relationship": "Prior Stage-3 Core JIT rung (4,108 cycles) extended here to 3,466 cycles via jit_calls.rt fast internal calls and modular jit_sfi.rt lowering.",
+        "priority_evidence": "Submitted research PR #54."
+      }
+    ],
+    "discovery_basis": "Profiling showed call_frames_recursion (3,982) and per-access SFI overhead dominated after PR #54; separating jit_calls.rt and jit_sfi.rt eliminated frame traffic and slashed call overhead by 44.6%."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "artifact_path": "research/artifacts/wasm-stage3-jit-rung5-3466.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage3-jit-rung5-3466.json. Overlay onto the pinned baseline and run python3 verifier/verify_submission.py --mode auto --metric-backend cachegrind --fuzz-count 10000.",
+    "ratchet": "verified-wasm-stage3-core-jit-x86"
+  },
+  "dependencies": [],
+  "attribution": {
+    "wallet": "0xFb5f4cbA651E91BA0C856a12E2692fb1BD290Fa2",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "codex"
+    },
+    "contributions": "Lord-Bogdanoff and Codex implemented jit_calls.rt, jit_sfi.rt, and jit_emit.rt optimizations within all Rattle and Dual-Kernel AnTT proof obligations."
+  },
+  "limitations": "Focuses on the proved Stage-3 Core JIT integer/SFI/call-frame subset within 1,050 LOC monolith and 400 LOC helper caps; hoisted loop-invariant SFI and 6-local register pinning remain for Rung 6. Rattle and AnTT are research previews."
+}
