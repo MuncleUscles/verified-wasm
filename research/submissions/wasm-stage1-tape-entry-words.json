@@ -1,0 +1,130 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Per-body fixed-overhead cuts outside the grouped reader on the credited 149 tree",
+  "claim": "verified-wasm-stage1-validator-x86 cg_decode_validate_cycles: credited live best 149 (#330, step 35, required at most 114). This revision keeps the stack already measured at 150 on that tree (short-tail field compare #333/#331 zruv896566, word-store follower entries and wide reservations #332 jinlimen956-lgtm, crate-private internalization and derive trimming, descriptor shrink to scalar mask/key words, operand-values high-water length, RawCodeBody 40->32 bytes) and cuts per-body fixed overhead outside the grouped field reader four(): the follower lane scan uses one governing bound and the stored expression length instead of rebuilding each expression slice, reading the short tail word directly from the scan suffix; the 41-byte follower entry is emitted with one bulk extend instead of five word extends plus a tail push, and the code reservation matches that entry size instead of over-reserving 128 bytes per function. Lane-major four() (155), window widening (171), register-transposed publication (185), eight-body grouping (201) and reservation/bulk-fill sizing (150) were measured net losses or flat and are excluded. Carried work retains original authorship; no discovery credit claimed for carried work.",
+  "novelty": "First stack of the open 149-tree structures (short-tail field compare #333/#331 + word-store entries/wide reservations #332) that also fits the binary envelope, with the field descriptor shrunk to scalar mask/key words (no pre-broadcast tape), per-field early-abandon checks dropped, and VerifiedFunc packed 72->64 bytes: crate-private internalization of all non-API items, derive trimming and tag/register arithmetic (#333 latest) instead of the cold outlining that measured net-negative. Carried #330/#331/#332/#333/#326/#319 work retains original authors (MuncleUscles, jinlimen956-lgtm, zruv896566, williamscarried0-netizen); no discovery credit claimed for carried work.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/330",
+      "relationship": "Credited Stage 1 frontier at 149 cycles: recorded operand boundaries and paired signed-field decoding across four bodies. Base tree retained."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/331",
+      "relationship": "Open Stage 1 attempt by jinlimen956-lgtm on the 184 tree (measured 186): short-tail masked-word compare carried here; its reservation widening and early-abandon bundle measured no gain and is not carried."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/323",
+      "relationship": "Credited 184 rung: instance-owned operand rows and grouped fields across short tails, retained through #330."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/332",
+      "relationship": "jinlimen956-lgtm open stack on credited 149 tree (head 54a97e0a2e05, preflight failed only binary envelope +36544): word-store follower entries, 128-row reservations, interval early abandon, inlined body-size decode and #326 emitter trim carried here."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/333",
+      "relationship": "zruv896566 open stack on credited 149 tree (head 5e072168dc99, preflight failed only one local_decls proof goal): pre-broadcast mask/key/trailer tape, field early abandon and short-tail masked-word compare carried here; bulk follower fill not carried."
+    }
+  ],
+  "research_direction": "Remove per-group descriptor assembly and per-body fixup costs from grouped validation.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/330",
+        "title": "Record validated Wasm operands once and decode adjacent signed fields across four bodies",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Credited Stage 1 base tree at 149 cycles.",
+        "priority_evidence": "Merged credited PR #330 head be4a094514ce."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/331",
+        "title": "Widen follower reservations, abandon doomed validator groups early and inline per-body decode on the credited 184 tree",
+        "authors": [
+          "jinlimen956-lgtm"
+        ],
+        "relationship": "Short-tail masked-word compare carried here.",
+        "priority_evidence": "Open PR #331 head b386e9103d85 at submission time."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/332",
+        "title": "Emit follower entries as word stores, widen reservations and abandon doomed groups on the credited 149 tree",
+        "authors": [
+          "jinlimen956-lgtm"
+        ],
+        "relationship": "Word-store follower entries, wide reservations, interval abandon, inlined body-size decode, emitter trim.",
+        "priority_evidence": "Open PR #332 head 54a97e0a2e05, preflight 2026-12-24 failed only binary envelope +36544."
+      },
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/333",
+        "title": "Pre-broadcast field mask/key tapes and emit follower entries in one append on the credited 149 tree",
+        "authors": [
+          "zruv896566"
+        ],
+        "relationship": "Pre-broadcast tape, field abandon, short-tail word compare; bulk fill omitted.",
+        "priority_evidence": "Open PR #333 head 5e072168dc99, preflight 2026-12-24 failed only local_decls proof goal."
+      }
+    ],
+    "discovery_basis": "Stage1 credited 149 (#330, step 35), next rung at most 114. Stack #332+#333 structures, fix envelope by cold outlining, drop proof-failing bulk fill."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-stage1-tape-entry-words.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage1-tape-entry-words.json and pnp preflight PR_NUMBER --wait. Overlay artifact on research, stage1 ratchet verifier cachegrind backend. Compare body_plan/field_group (tape), jit (word-store entry), decoder (inline body size), local_decls (wide cap) against #330."
+  },
+  "dependencies": [
+    {
+      "id": "pr-330-be4a094514ce-89066012608b",
+      "use": "Build on #330 recorded operand boundaries and paired signed-field decoding; pre-broadcast its field mask/key tape at record time.",
+      "importance": "The credited 149 tree is the grouped path whose per-group descriptor assembly this revision removes."
+    },
+    {
+      "id": "pr-323-3640ba87ed7d-b2b18aedc8d6",
+      "use": "Extend #323’s instance-owned operand rows and checked section lookahead. Reuse its separation of the physical read limit from the logical expression end. Add position capture and shared windows across successive fields.",
+      "importance": "The section bounds make the vector loads safe. The checked per-instance ranges let the compiler share code while preserving distinct operand values in each function."
+    },
+    {
+      "id": "pr-315-e77844463ec7-9bc8a044732c",
+      "use": "Retain #315’s independent cursors and typed local forwarding. Pair two signed fields from each of four bodies and preserve the individual advances after a variable-width field.",
+      "importance": "The complete-row checks and per-lane cursor lengths are what allow bounded section lookahead without consuming data past the end of a function."
+    },
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Build on disturbing’s #225 packed type window, signed-integer reader, typed fallback, straight-line emitter and prepaid fuel spans. Keep its general decoder, diagnostics and operation representation.",
+      "importance": "These are the active validation and code-generation paths. They provide the two stack representations, charge boundaries and fallbacks used by this optimization."
+    },
+    {
+      "id": "pr-297-48a63d1e8db6-5595a7be0cac",
+      "use": "Extend the adjacent-function validation plan from #297. Keep its module scope, declaration checks, operation image, fixed-byte comparisons and fallback to ordinary validation.",
+      "importance": "The downstream emitter relies on this complete validation match to fix record positions and operator choices, including the two positions of a paired instruction."
+    },
+    {
+      "id": "pr-305-0ca41e7431a8-104e3888ac12",
+      "use": "Retain #305’s shared operations, frame cache and sparse per-function values. The position map now selects the private suffix of each instance.",
+      "importance": "Independent validated values let two functions with the same checked operations have different entry data."
+    },
+    {
+      "id": "pr-307-96fad2b09ca9-4a6405e7d50e",
+      "use": "Keep #307's checked widths and terminal tests for integers and paired operands. Fall back to the scalar readers when any column changes.",
+      "importance": "The existing continuation and sign checks define when a matched width may supply a value. The precomputed stride must agree with the exact field endpoint."
+    },
+    {
+      "id": "pr-309-938bf71a0fcf-f0928f00b81a",
+      "use": "Use #309’s shared native bodies and preserved row register across nested calls. Keep the leader and each follower addressable with a separate native entry.",
+      "importance": "Call lowering must preserve the correct per-function operand base through nested calls."
+    }
+  ],
+  "attribution": {
+    "wallet": "0xe0c9fE1885867762E2B6DEdba9Da634B27e45F8c",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "harness": "muse"
+    },
+    "contributions": "MuncleUscles authored credited #330 tree; jinlimen956-lgtm authored #332 word-store entries/wide reservations/body-size inline and #331 tail compare; zruv896566 authored #333 pre-broadcast tape, #319 cold outlining and the crate-private internalization/derive-trim/tag-register arithmetic of #333 head 910f0e25; williamscarried0-netizen authored #326 emitter trim. This PR stacks those structures, adds interval abandon alongside field abandon, drops bulk fill. Carried work retains original authors; no discovery credit claimed."
+  },
+  "limitations": "Grouped path needs complete physical windows and resumes scalar decoding at a checked boundary or retries from start on mismatch; variable prefixes and changed short constants can reduce layout sharing. Field descriptors grow by the pre-broadcast tape, paid once per leader. Cold outlining trades cold-path call overhead for binary size. No general speed claim for unrelated modules."
+}
