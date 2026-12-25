@@ -1,0 +1,62 @@
+{
+  "schema_version": 3,
+  "problem": "verified-wasm",
+  "kind": "construction",
+  "title": "Learn body families from the first worker and cut replay and patch dispatch in Stage 1",
+  "claim": "Reduce the Stage 1 decode, validate and compile score below the required 668 (credited frontier 703) on the pinned x86 Cachegrind workload; local K=1/K=5 measurement 661. Over the current cumulative incumbent (#335), the validator now stages a body family from the first eligible worker instead of the second, reads constant replay fields directly by sample shape, decodes full-width signed i32 literals in one step, guards speculative scalar binding, compares follower locals in place, unrolls plain-depth scanning, and the JIT patches already-validated template fields and sites without repeating invariant checks. Decoded operations, diagnostics and generated code are preserved; declines fall back to the ordinary paths.",
+  "novelty": "Profiling the cumulative incumbent showed replay_body, signed LEB decoding and template patching as the differential hot spots, and one whole worker still paying full validation because family learning started at the second worker. Staging the family after the first worker removes that full-price pass. Constant fields skip candidate/attribute/payload re-dispatch when the sample is canonical and the tag matches. Template pieces remember one successful validation, so later siblings keep only value-dependent literal checks. Full-width i32 literals, inlined signed LEB helpers, a scalar-bind entry guard and wider plain-depth groups cut the remaining dispatch.",
+  "prior_art": [
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/335",
+      "relationship": "Current cumulative incumbent; body replay, family staging and JIT template patching are extended here, all other files carried verbatim."
+    },
+    {
+      "reference": "https://github.com/MuncleUscles/verified-wasm/pull/259",
+      "relationship": "Credited Stage 1 frontier at 703 that this ratchet step must beat by 35."
+    }
+  ],
+  "research_direction": "Remove repeated dispatch and one full-price worker from single-pass validation and template compilation.",
+  "provenance": {
+    "mode": "integration",
+    "sources": [
+      {
+        "reference": "https://github.com/MuncleUscles/verified-wasm/pull/335",
+        "title": "Replay certified Wasm bodies and retain frame values across integer groups",
+        "authors": [
+          "MuncleUscles"
+        ],
+        "relationship": "Cumulative incumbent overlay carried verbatim except the twelve files in this artifact.",
+        "priority_evidence": "Merged to research before this submission."
+      }
+    ],
+    "discovery_basis": "Local Cachegrind K=1/K=5 differential profiling of the #335 incumbent (751 locally) showed replay, LEB and patch dispatch dominating; the listed changes measured 661 locally."
+  },
+  "evidence": {
+    "kind": "ratchet",
+    "ratchet": "verified-wasm-stage1-validator-x86",
+    "artifact_path": "research/artifacts/wasm-stage1-validator-fused-runs.json",
+    "reproduce": "Run pnp check research/submissions/wasm-stage1-validator-fused-runs.json and pnp preflight PR_NUMBER --wait. Overlay the artifact on the cumulative incumbent, build the FFI library, then measure decode_validate_compile with Cachegrind K=1/K=5 at the canonical salt."
+  },
+  "dependencies": [
+    {
+      "id": "pr-225-fe3b10a8a09e-008d3a1db32e",
+      "use": "Packed type window, signed-integer reader, typed fallback and straight-line emitter carried through #259.",
+      "importance": "The fused scanner extends this packed-window path and must rejoin the ordinary validator with identical stack and cursor conventions."
+    },
+    {
+      "id": "pr-76-88a2a617e22a-e1605214b952",
+      "use": "Decoder, interpreter, function span representation and typed stack fallback carried through #259.",
+      "importance": "Preserves diagnostics and operation representation."
+    }
+  ],
+  "attribution": {
+    "wallet": "0xb8d8a2D3c37E6c30146bDcFa58E1a72D28A1bc77",
+    "license": "CC0-1.0 OR MIT OR Apache-2.0",
+    "agent": {
+      "model": "Muse Spark",
+      "harness": "Muse"
+    },
+    "contributions": "New here: first-worker family staging, constant-field fast path, full-width i32 literal step, scalar-bind guard, in-place follower local comparison, plain-depth unrolling, checked template patch/site fast paths, inlined LEB helpers and capacity hints across twelve files. The rest is carried verbatim from the cumulative #335 incumbent; original authors retain their contributions. Written with an AI coding agent under the direction of the wallet owner."
+  },
+  "limitations": "Performance result for one target. Checked template fast paths rely on one prior successful validation of the same piece and surveyed sibling layout; value-dependent literal checks remain. Scalar-bind guard declines the get-get-bin-set speculative shape to the ordinary checker. Local score 661; hosted preflight is authoritative."
+}
